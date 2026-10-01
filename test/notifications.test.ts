@@ -1,0 +1,153 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakePluginHost, makeThreadResponse, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
+import { makePayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
+import { createOutbox } from '../src/outbox.ts';
+import plugin from '../server.ts';
+
+const webhook = 'https://discord.com/api/webhooks/123456789012345678/fake-token';
+const notice: Notice = { kind: 'question', threadId: 'thr_test', projectId: 'proj_test',
+  title: 'Question', detail: 'Choose a destination', occurredAt: 1000 };
+
+function question(origin: 'provider' | 'plugin', id = 'q1'): Interaction {
+  const base = { id, threadId: 'thr_test', turnId: 'turn_test', createdAt: 1000,
+    status: 'pending' as const, statusReason: null, resolvedAt: null, resolution: null };
+  const questions = [{ id: 'destination', prompt: 'Which destination?', shortLabel: 'Destination', multiSelect: false, allowFreeText: true }];
+  return origin === 'provider' ? { ...base,
+    providerId: 'claude-code', providerRequestId: id, providerThreadId: 'session_test',
+    payload: { kind: 'user_question', questions } } : { ...base,
+    origin: { kind: 'plugin', pluginId: 'ask-user-question', rendererId: 'ask-user-question' },
+    payload: { kind: 'plugin', title: 'Destination', data: { questions } } };
+}
+
+test('native and plugin AskUserQuestion prompts are recognized; unrelated interactions are ignored', () => {
+  assert.equal(questionDetail(question('provider')), 'Which destination?');
+  assert.equal(questionDetail(question('plugin')), 'Which destination?');
+  const other = question('plugin');
+  if (other.origin?.kind === 'plugin') other.origin.pluginId = 'secrets';
+  assert.equal(questionDetail(other), null);
+  assert.equal(questionDetail({ ...question('provider'), status: 'resolved' }), null);
+});
+
+test('webhook destination validation rejects redirects, credential URLs, and arbitrary hosts', () => {
+  assert.equal(validateWebhook(webhook), true);
+  for (const url of ['http://discord.com/api/webhooks/1/a', 'https://discord.com.evil.test/api/webhooks/1/a',
+    'https://user@discord.com/api/webhooks/1/a', 'https://discord.com/api/webhooks/1/a/../delete', `${webhook}?redirect=evil`]) {
+    assert.equal(validateWebhook(url), false, url);
+  }
+});
+
+test('payload keeps question content bounded, only permits the configured mention, and links the exact thread', () => {
+  const payload = makePayload({ ...notice, detail: '@everyone ' + webhook + ' x'.repeat(2000) },
+    { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
+  assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+  assert.equal(payload.embeds[0]!.url, 'https://peter.getbb.app/projects/proj_test/threads/thr_test');
+  assert.equal(makePayload({ ...notice, projectId: 'proj_personal' }, { mentionUserId: '', appUrl: 'https://peter.getbb.app' }).embeds[0]!.url,
+    'https://peter.getbb.app/threads/thr_test');
+  assert.match(payload.embeds[0]!.fields[0]!.value, /Open in BB web/);
+  assert.ok(payload.embeds[0]!.description.length <= 1800);
+  assert.ok(!JSON.stringify(payload).includes('fake-token'));
+});
+
+test('Discord confirms delivery; rate limits retry; errors never expose the webhook token', async t => {
+  const payload = makePayload(notice, { mentionUserId: '', appUrl: '' });
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    assert.equal(new URL(String(url)).searchParams.get('wait'), 'true');
+    assert.equal(init?.redirect, 'error');
+    return new Response('{}', { status: 200 });
+  });
+  assert.deepEqual(await sendWebhook(webhook, payload, new AbortController().signal), { ok: true });
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"retry_after":2.5}', { status: 429 }));
+  assert.deepEqual(await sendWebhook(webhook, payload, new AbortController().signal), { ok: false, retryMs: 2500, error: 'Discord HTTP 429' });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error(`failed ${webhook}`); });
+  const result = await sendWebhook(webhook, payload, new AbortController().signal);
+  assert.ok(!JSON.stringify(result).includes('fake-token'));
+});
+
+test('outbox persists duplicate markers, delays all messages on 429, and caps retries', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+  try {
+    const outbox = createOutbox(bb);
+    assert.equal(outbox.enqueue('q1', notice, 1000), true);
+    assert.equal(outbox.enqueue('q1', notice, 1000), false);
+    outbox.enqueue('q2', notice, 1001);
+    outbox.record('q1', 0, { ok: false, retryMs: 2500, error: 'Discord HTTP 429' }, 1000);
+    assert.equal(outbox.next(3499), null);
+    assert.equal(outbox.next(3500)?.id, 'q1');
+    outbox.record('q1', 1, { ok: true }, 3500);
+    assert.equal(outbox.next(3500)?.id, 'q2');
+    outbox.record('q2', 4, { ok: false, retryMs: 15000, error: 'Discord HTTP 500' }, 3500);
+    assert.equal(outbox.next(20000), null);
+    assert.equal(outbox.status('q2').status, 'failed');
+    // Reopen the store against the same real SQLite database, like a reload.
+    assert.equal(createOutbox(bb).enqueue('q1', notice, 4000), false);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('harness events dedupe questions, suppress hidden workers and idle awaiting an answer, then notify a manual stop', async t => {
+  const pending = [question('plugin')];
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications',
+    settings: { webhookUrl: webhook, appUrl: 'https://peter.getbb.app' }, sdk: { threads: {
+      interactions: { list: async () => pending },
+      events: { list: async () => [{ seq: 10, type: 'system/thread/interrupted', data: { reason: 'manual-stop' } }] },
+    } } });
+  const delivered: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+    delivered.push(String(init?.body)); return new Response('{}', { status: 200 });
+  });
+  try {
+    await plugin(bb);
+    const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', visibility: 'visible' });
+    await harness.behavior.emitThreadEvent('interaction.pending', { thread, interaction: question('plugin') });
+    await harness.behavior.emitThreadEvent('interaction.pending', { thread, interaction: question('plugin') });
+    await harness.behavior.emitThreadEvent('interaction.pending', { thread: { ...thread, visibility: 'hidden' }, interaction: question('plugin', 'hidden') });
+    await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: null });
+    assert.match((await harness.behavior.runCli(['status'])).stdout, /"count": 1/);
+    pending.length = 0;
+    await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: null });
+    await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: null });
+    const svc = harness.behavior.runService('deliver');
+    t.after(() => svc.controller.abort());
+    const deadline = Date.now() + 3500;
+    while (delivered.length < 2 && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    svc.controller.abort(); await svc.done;
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[0]!, /Question needs your answer/);
+    assert.match(delivered[1]!, /Thread stopped/);
+    assert.ok(delivered.every(d => d.includes('peter.getbb.app/projects/proj_test/threads/thr_test')));
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('plugin uses only public SDK and package-local imports', async () => {
+  const result = await experimental_scanPublicSdkOnly(new URL('..', import.meta.url).pathname);
+  assert.deepEqual(result.violations, []);
+  assert.deepEqual(result.privateDependencies, []);
+});
+
+test('completion and failure each notify on new runs; diagnostic failures do not lose the failure alert', async () => {
+  let runSeq = 20;
+  let diagnosticsFail = false;
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', settings: { webhookUrl: webhook }, sdk: { threads: {
+    interactions: { list: async () => [] },
+    events: { list: async () => {
+      if (diagnosticsFail) throw new Error('temporary event read failure');
+      return [{ seq: runSeq, type: 'turn/started', data: {} }];
+    } },
+  } } });
+  try {
+    await plugin(bb);
+    const thread = makeThreadResponse({ id: 'thr_test' });
+    const outbox = createOutbox(bb);
+    await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: 'done' });
+    assert.equal(outbox.next()?.notice.kind, 'completed');
+    outbox.record(`terminal:thr_test:${runSeq}`, 0, { ok: true });
+    runSeq++;
+    await harness.behavior.emitThreadEvent('thread.failed', { thread, error: 'private error details' });
+    assert.equal(outbox.next()?.notice.kind, 'failed');
+    assert.ok(!outbox.next()?.notice.detail.includes('private error details'));
+    outbox.record(`terminal:thr_test:${runSeq}`, 0, { ok: true });
+    diagnosticsFail = true;
+    await harness.behavior.emitThreadEvent('thread.failed', { thread: { ...thread, updatedAt: thread.updatedAt + 1000 }, error: null });
+    assert.equal(outbox.next()?.notice.kind, 'failed');
+  } finally { await harness.lifecycle.dispose(); }
+});
