@@ -41,6 +41,15 @@ test('payload keeps question content bounded, only permits the configured mentio
   const payload = makePayload({ ...notice, detail: '@everyone ' + webhook + ' x'.repeat(2000) },
     { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
   assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+  for (const kind of ['completed', 'stopped'] as const) {
+    const quiet = makePayload({ ...notice, kind, detail: '<@123456789012345678> finished' },
+      { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
+    assert.ok(!quiet.content.includes('<@'));
+    assert.deepEqual(quiet.allowed_mentions, { parse: [], users: [] });
+  }
+  const failure = makePayload({ ...notice, kind: 'failed' },
+    { mentionUserId: '123456789012345678', appUrl: '' });
+  assert.match(failure.content, /^<@123456789012345678>/);
   assert.equal(payload.embeds[0]!.url, 'https://peter.getbb.app/projects/proj_test/threads/thr_test');
   assert.equal(makePayload({ ...notice, projectId: 'proj_personal' }, { mentionUserId: '', appUrl: 'https://peter.getbb.app' }).embeds[0]!.url,
     'https://peter.getbb.app/threads/thr_test');

@@ -50,7 +50,8 @@ export function makePayload(notice: Notice, options: { mentionUserId: string; ap
     question: 'Question needs your answer', completed: 'Thread completed',
     stopped: 'Thread stopped', failed: 'Thread failed', test: 'Notification test',
   };
-  const user = /^\d{17,20}$/.test(options.mentionUserId) ? options.mentionUserId : '';
+  const shouldMention = notice.kind !== 'completed' && notice.kind !== 'stopped';
+  const user = shouldMention && /^\d{17,20}$/.test(options.mentionUserId) ? options.mentionUserId : '';
   let link: string | undefined;
   if (options.appUrl) {
     const base = new URL(options.appUrl);

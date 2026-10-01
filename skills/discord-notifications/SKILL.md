@@ -17,7 +17,8 @@ errors.
 Configure the webhook in **Settings → Discord Notifications** using the
 secret webhook URL field. Never put a webhook URL in chat or command arguments.
 Set `appUrl` to the user's BB Connect address so **Open in BB web** links reach
-the exact thread. The optional `mentionUserId` setting pings one Discord user.
+the exact thread. The optional `mentionUserId` setting pings one Discord user
+for questions, failures, and test messages. Completions and stops never mention users.
 Boolean settings are `enabled`, `notifyQuestions`, `notifyStops`,
 `notifyFailures`, and `includeHiddenThreads`. Non-secret settings can also be
 changed with `bb plugin config discord-notifications set <key> <value>`.
