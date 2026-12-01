@@ -56,7 +56,7 @@ export function buildSample(id: string, at: number, bbHosts: readonly string[]):
   const plan = planScreenshots(shots, caps, options);
   const files = plan.groups[0] ?? [];
   if (body.parts.length !== 1 || body.file || files.length !== 2) throw new Error('The sample no longer fits one message');
-  const content = finalText([body.parts[0], plan.caption].filter(Boolean).join('\n'));
+  const content = finalText([body.parts[0], plan.caption].filter(Boolean).join('\n'), options);
   const status = (s: Extract<FormatEvent, { kind: 'run.status' }>['status'], later: boolean): FormatEvent & { kind: 'run.status' } => ({
     kind: 'run.status', run, status: s, at,
     pullRequest: later ? { number: 1, url: '', title: 'Sample pull request' } : null,

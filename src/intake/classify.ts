@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
+import { scrub } from './secrets.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
@@ -19,6 +20,8 @@ export interface IntakeContext {
   owner: string | null;
   /** The sender's People record, by Discord user id. */
   personOf(discordUserId: string): Person | null;
+  /** Secret values to scrub from every request before it is read, sent to Jev or stored. */
+  secrets: readonly string[];
 }
 
 /** `pullRequest` is the limit written into `brief`; a start compares it with the limit in force then. */
@@ -71,7 +74,9 @@ export async function classify(ctx: IntakeContext, input: {
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
-  const read = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  // Before anything reads it: Jev, the ledger, the brief and every reply see the scrubbed text only.
+  const text = scrub(input.text, ctx.secrets);
+  const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
   const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
   const version = ledger.activeVersion();
 
@@ -101,10 +106,10 @@ export async function classify(ctx: IntakeContext, input: {
   if (input.record) {
     messageId = input.id ?? `${input.source}:${randomUUID()}`;
     ledger.record({
-      id: messageId, source: input.source, channel: channel.id, author: input.author, text: input.text,
+      id: messageId, source: input.source, channel: channel.id, author: input.author, text,
       createdAt: input.createdAt ?? Date.now(), parsed, jev, outcome, version: version.id,
       labelWork: input.label?.work ?? null, labelSource: input.label?.source ?? null, ran: input.ran ?? null,
-      threadId: input.threadId ?? null, title: input.title ?? null,
+      threadId: input.threadId ?? null, title: input.title == null ? null : scrub(input.title, ctx.secrets),
     });
   }
   return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id };

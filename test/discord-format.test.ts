@@ -231,3 +231,44 @@ test('content with a link does not unfurl; embeds stay within every limit', () =
   assert.ok(e.title!.length <= LIMITS.embedTitle && e.description!.length <= LIMITS.embedDescription);
   assert.ok(e.fields!.every(f => f.name.length <= LIMITS.embedFieldName && f.value.length <= LIMITS.embedFieldValue));
 });
+
+test('BB and private links, credentials and home paths leave no output field, literal or encoded', () => {
+  const token = 'ghp_0123456789abcdefghijklmnopqrstuvwxyzAB';
+  const bb = 'https://peter.getbb.app/threads/thr_1';
+  const leaks = (json: string) => [
+    /getbb\.app/i, /localhost/, /10\.1\.2\.3/, /0123456789abcdefghijklmnopqrstuvwxyz/, /someone/,
+    /%2F%2Fpeter/i, /ghp%5F/i, /&#103;hp/, /hunter2/,
+  ].filter(p => p.test(json)).map(String);
+  const events: FormatEvent[] = [
+    // A code fence, a code span, a visual block and encoded forms, short enough for one message.
+    reply([
+      '```sh', `curl ${bb} http://localhost:5173/a http://10.1.2.3/x`, 'cat /Users/someone/.env', '```', '',
+      `Open \`${bb}\` or peter.getbb.app/threads/thr_2.`, '',
+      '```ui', `{"title":"See ${bb}","body":"tok \\u0067hp_0123456789abcdefghijklmnopqrstuvwxyzAB"}`, '```', '',
+      `[web](https://example.com/?next=https%3A%2F%2Fpeter.getbb.app%2Fthreads) and key ghp%5F0123456789abcdefghijklmnopqrstuvwxyzAB`, '',
+      'Entity &#103;hp_0123456789abcdefghijklmnopqrstuvwxyzAB', '',
+    ].join('\n')),
+    // One fence too long for a message: the reply goes to reply.md.
+    reply('```\n' + `curl ${bb} -H "Authorization: Bearer ${token}"\n`.repeat(60) + '```'),
+    { kind: 'message', title: `Title &#103;hp_0123456789abcdefghijklmnopqrstuvwxyzAB \`${bb}\``, markdown: 'ok', at: 0,
+      screenshots: [{ ref: 'r', fileName: 'ghp%5F0123456789abcdefghijklmnopqrstuvwxyzAB.png', contentType: 'image/png', bytes: 10, alt: `Alt \`${bb}\` &#103;hp_0123456789abcdefghijklmnopqrstuvwxyzAB`, label: null }] },
+    { kind: 'run.status', run: { ...run, title: `Run \`${bb}\``, seat: `\`http://localhost:3000\`` }, status: 'pr_ready', at: 0,
+      pullRequest: { number: 7, url: 'https://user:hunter2@github.com/acme/app/pull/7?token=abc123secret#frag', title: `PR \`${bb}\`` },
+      checks: null, summary: '```\n' + `${bb}\n`.repeat(400) },
+    { kind: 'alert', alert: 'question', title: `Q \`${bb}\``, detail: '```\n' + `${bb} ${token}\n`.repeat(80), threadId: 'thr_1',
+      link: 'https://user:hunter2@peter.example/threads/thr_1?token=abc123secret#x', ping: null, at: 0 },
+  ];
+  for (const event of events) {
+    const payloads = formatEvent(event, options);
+    const json = JSON.stringify(payloads);
+    assert.deepEqual(leaks(json), [], `${event.kind}: ${json.slice(0, 400)}`);
+  }
+  const [card] = formatEvent(events[3]!, options);
+  assert.equal(card!.body.embeds![0]!.fields!.find(f => f.name === 'Pull request')!.value, '[#7](https://github.com/acme/app/pull/7) PR [BB link]');
+  const [alert] = formatEvent(events[4]!, options);
+  assert.equal(alert!.body.embeds![0]!.url, 'https://peter.example/threads/thr_1', 'the alert keeps its BB link, without what could carry a secret');
+  const [code] = formatEvent(events[0]!, options);
+  assert.match(code!.body.content!, /^```sh\ncurl \[BB link\] \[local link\] \[local link\]\ncat ~\/\.env\n```/);
+  // Web links are untouched.
+  assert.equal(convert('[docs](https://example.com/docs?q=1) and `https://example.com/x`'), '[docs](https://example.com/docs?q=1) and `https://example.com/x`');
+});

@@ -7,6 +7,8 @@ import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice,
 import { webhookMapSchema } from './src/intake/channels.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
+import { isBotToken } from './src/bot/discord.ts';
+import { safeReason } from './src/bot/rest.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
@@ -60,7 +62,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       }, 'Manage channel webhooks on the Channels page') },
     // Discord bot (FV-8 Phase B). With no token the bot stays off and nothing above changes.
     discordBotToken: { type: 'string', label: 'Discord bot token', secret: true,
-      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page.' },
+      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page.',
+      experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
       description: 'The bot reads nothing, replies to nothing and starts nothing until this is off. Paused messages are never started later.' },
     // Peter accepted in NM-3458 that a Discord-started run has the same permissions as a BB thread, for his own
@@ -90,7 +93,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
 
   const intake = createIntake(bb, {
     current: () => ({
-      webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks,
+      webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks, discordBotToken: current.discordBotToken,
       registryPath: current.registryPath, routeThreshold: current.routeThreshold, ownerDiscordUserId: current.ownerDiscordUserId,
       learningMode: z.enum(LEARNING_MODES).catch('propose').parse(current.learningMode), learningMinDiscord: current.learningMinDiscord,
     }),
@@ -167,8 +170,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
   }
-  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false).catch(e => bb.log.warn(`discord run report failed: ${String(e)}`)); });
-  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true).catch(e => bb.log.warn(`discord run report failed: ${String(e)}`)); });
+  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
+  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {

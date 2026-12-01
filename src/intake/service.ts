@@ -3,6 +3,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
 import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import { configuredSecrets, scrub } from './secrets.ts';
 import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
@@ -19,6 +20,8 @@ import { indexThreads, sdkSource, seedRows } from './seed.ts';
 export interface IntakeSettings {
   webhookUrl: string | undefined;
   typesafeApiKey: string | undefined;
+  /** Only so a pasted copy can be scrubbed from requests. */
+  discordBotToken: string | undefined;
   channelWebhooks: string | undefined;
   registryPath: string;
   routeThreshold: number;
@@ -73,9 +76,15 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return hostCache.list;
   }
 
+  const secrets = () => {
+    const s = settings.current();
+    return configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]);
+  };
+
   async function context(): Promise<IntakeContext> {
     const s = settings.current();
     return {
+      secrets: secrets(),
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
@@ -119,6 +128,8 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
   return {
     db, ledger, channels, people, registry, requireRegistry, context, hosts,
+    /** A request with the plugin's secrets and known credential shapes removed. */
+    scrub: (text: string) => scrub(text, secrets()),
 
     async overview() {
       const r = registry();

@@ -42,6 +42,14 @@ export const THREAD_ARCHIVE_MINUTES = 10080;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
 
+/**
+ * A bot token as Discord issues it: three base64url parts. Checked before the token is used, so a
+ * pasted token with a stray newline or a second copied line never reaches an HTTP header, whose
+ * validation error would quote it.
+ */
+export const BOT_TOKEN_SHAPE = /^[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{20,}$/;
+export const isBotToken = (value: string) => value.length <= 200 && BOT_TOKEN_SHAPE.test(value);
+
 export const gatewayPayloadSchema = z.object({
   op: z.number().int(),
   d: z.unknown().optional(),

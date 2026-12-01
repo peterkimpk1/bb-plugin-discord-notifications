@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Delivery, Notice } from './notification.ts';
 import { openDatabase } from './db.ts';
+import { redact } from './discord/safety.ts';
 
 const rowSchema = z.object({ id: z.string(), notice: z.string(), attempts: z.number() });
 const noticeSchema = z.object({
@@ -12,9 +13,11 @@ const noticeSchema = z.object({
 export function createOutbox(bb: Pick<BbPluginApi, 'storage'>) {
   const db = openDatabase(bb);
   return {
+    /** Queues an alert. Its agent-written title and detail are stored with credentials and home paths already redacted. */
     enqueue(id: string, notice: Notice, now = Date.now()): boolean {
+      const stored: Notice = { ...notice, title: redact(notice.title), detail: redact(notice.detail) };
       return db.prepare('INSERT OR IGNORE INTO notices(id,notice,next_at,created_at) VALUES(?,?,?,?)')
-        .run(id, JSON.stringify(notice), now, now).changes > 0;
+        .run(id, JSON.stringify(stored), now, now).changes > 0;
     },
     next(now = Date.now()) {
       db.prepare('DELETE FROM notices WHERE created_at<?').run(now - 7 * 24 * 60 * 60 * 1000);

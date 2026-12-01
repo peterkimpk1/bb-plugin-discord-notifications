@@ -41,14 +41,20 @@ exports `formatEvent(event, { capabilities, bbHosts })`: a typed event in
   Task lists become ☐ and ☑. `inline-vis`, `ui` and `app` blocks become a short
   text version. `::task{key}` becomes `Task KEY`.
 - Links to the web stay masked links. Links to BB, localhost, private hosts or
-  files become plain labels, because a Discord reader cannot open them.
+  files become plain labels, because a Discord reader cannot open them. In code,
+  a visual's text version and every other field, a BB or private URL (or a bare
+  `*.getbb.app` host) becomes `[BB link]` or `[local link]`. A pull request
+  links only to `https://github.com/<owner>/<repo>/pull/<n>`; any query,
+  fragment or user info is dropped.
 - A reply that is too long for one message is split at block boundaries into
   at most three parts marked `-# 1/3`. Anything longer is attached as
   `reply.md` with a short summary.
 - Agent and task text can never ping anyone: `allowed_mentions` is always
   `{ parse: [] }`, and `@everyone`, `@here` and raw `<@id>`, `<@&id>` and
   `<#id>` are neutralised. Only the operator's `mentionUserId` setting can
-  ping. Credentials and home directory paths are redacted.
+  ping. Credentials and home directory paths are redacted in every field, the
+  `reply.md` file and queued alerts, including when they are hidden behind
+  `%XX` escapes or HTML entities.
 - Screenshots are uploaded as attachments with alt text, never linked. They
   come from the images attached to the run's BB task and the files named by its
   `visual-render` attestation. Before and after images are ordered as a pair.

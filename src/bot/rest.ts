@@ -3,15 +3,35 @@ import {
   API, errorBodySchema, gatewayBotSchema, rateLimitBodySchema, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES,
 } from './discord.ts';
 
+/**
+ * A Discord failure whose message is fixed text: status, method, route and Discord's numeric code.
+ * Never Discord's own message or the runtime's, which can quote request headers. `ambiguous` marks a
+ * request that may have reached Discord without an answer.
+ */
 export class DiscordHttpError extends Error {
   readonly status: number;
   readonly code: number | null;
-  constructor(status: number, code: number | null, message: string) {
+  readonly ambiguous: boolean;
+  constructor(status: number, code: number | null, message: string, ambiguous = false) {
     super(message);
     this.name = 'DiscordHttpError';
     this.status = status;
     this.code = code;
+    this.ambiguous = ambiguous;
   }
+}
+
+/**
+ * What an error may say outside this process: in status, logs, the ledger or a Discord reply. A
+ * Discord error keeps its fixed text; anything else keeps only its kind and a plain code, because a
+ * runtime error can quote its inputs.
+ */
+export function safeReason(error: unknown): string {
+  if (error instanceof DiscordHttpError) return error.message;
+  if (!(error instanceof Error)) return 'an unknown error';
+  if (error.name === 'AbortError' || error.name === 'TimeoutError') return 'cancelled';
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? `${error.name} (${code})` : error.name;
 }
 
 /** A message body the bot may send. Mentions are always off; the formatter decides the rest. */
@@ -68,7 +88,14 @@ export function createRest(o: RestOptions): DiscordRest {
         headers['Content-Type'] = 'application/json';
         payload = JSON.stringify(body);
       }
-      const res = await doFetch(`${API}${path}`, { method, headers, body: payload, signal });
+      let res: Response;
+      try {
+        res = await doFetch(`${API}${path}`, { method, headers, body: payload, signal });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        // A POST that failed in flight may still have reached Discord.
+        throw new DiscordHttpError(0, null, `Could not reach Discord on ${method} ${route}`, method !== 'GET');
+      }
       const remaining = res.headers.get('x-ratelimit-remaining');
       const resetAfter = Number(res.headers.get('x-ratelimit-reset-after'));
       if (remaining === '0' && Number.isFinite(resetAfter)) blockedUntil.set(route, now() + resetAfter * 1000);
@@ -85,8 +112,7 @@ export function createRest(o: RestOptions): DiscordRest {
       if (!res.ok) {
         const err = errorBodySchema.safeParse(await res.json().catch(() => ({})));
         const code = err.success ? err.data.code ?? null : null;
-        const message = (err.success ? err.data.message : undefined) ?? res.statusText;
-        throw new DiscordHttpError(res.status, code, `Discord ${res.status} on ${method} ${route}: ${message}`);
+        throw new DiscordHttpError(res.status, code, `Discord ${res.status} on ${method} ${route}${code ? ` (code ${code})` : ''}`);
       }
       return res.status === 204 ? null : res.json();
     }

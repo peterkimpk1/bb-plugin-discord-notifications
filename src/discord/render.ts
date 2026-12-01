@@ -1,6 +1,7 @@
 import { convertInline, plainText, type InlineContext } from './inline.ts';
 import { POLICY } from './limits.ts';
 import type { Align, Block, ListItem } from './markdown.ts';
+import { scrub } from './safety.ts';
 
 /**
  * Renders parsed blocks as Discord Markdown units. A unit is never split: a
@@ -61,7 +62,7 @@ function renderBlock(block: Block, ctx: RenderContext, place: Place): string {
     case 'code':
       return fence(block.lang, block.text);
     case 'visual':
-      return visual(block.lang, block.text);
+      return visual(block.lang, block.text, ctx);
     case 'list':
       return block.items.map((item, index) => renderItem(item, marker(block, index), ctx)).join('\n');
     case 'quote': {
@@ -176,15 +177,19 @@ function jsonText(value: unknown, out: string[], depth = 0): void {
   }
 }
 
-/** A BB view becomes its text version when that is short, or a one-line note. */
-function visual(lang: string, source: string): string {
+/**
+ * A BB view becomes its text version when that is short, or a one-line note. JSON strings are
+ * decoded here, after the source was redacted, so each one is scrubbed again before markup
+ * characters are dropped (dropping `_` first would hide a token from the credential patterns).
+ */
+function visual(lang: string, source: string, ctx: RenderContext): string {
   let words: string[] = [];
   try {
     jsonText(JSON.parse(source), words);
   } catch {
     words = stripTags(source).replace(/<[^>]*>/g, ' ').split('\n');
   }
-  const text = words.map(w => w.replace(/&nbsp;/g, ' ').replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n')
+  const text = words.map(w => scrub(w.replace(/&nbsp;/g, ' '), ctx.inline.bbHosts).replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n')
     .replace(/[`*_~|<>[\]]/g, '');
   const kind = lang === 'app' ? 'an app view' : 'an interactive view';
   if (!text || text.length > POLICY.visualTextMax) return `-# ${kind[0]!.toUpperCase()}${kind.slice(1)} was left out; it only displays in BB.`;

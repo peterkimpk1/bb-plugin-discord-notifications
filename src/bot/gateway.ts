@@ -3,7 +3,7 @@ import {
   FATAL_CLOSE, GATEWAY_QUERY, gatewayPayloadSchema, helloSchema, NEW_SESSION_CLOSE, OP, readySchema, RESUMABLE_CLOSE,
   type BotUser,
 } from './discord.ts';
-import { DiscordHttpError } from './rest.ts';
+import { DiscordHttpError, safeReason } from './rest.ts';
 
 /** The part of the WHATWG WebSocket the gateway uses. The runtime's own `WebSocket` satisfies it. */
 export interface SocketLike {
@@ -87,7 +87,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       } catch (error) {
         if (signal.aborted) return null;
         if (error instanceof DiscordHttpError && error.status === 401) return 'Discord rejected the bot token';
-        o.onState({ kind: 'waiting', reason: `Could not reach Discord: ${error instanceof Error ? error.message : String(error)}`, until: now() + delay });
+        o.onState({ kind: 'waiting', reason: `Could not reach Discord: ${safeReason(error)}`, until: now() + delay });
         if (!await pause(delay)) return null;
         delay = Math.min(delay * 2, max);
         continue;

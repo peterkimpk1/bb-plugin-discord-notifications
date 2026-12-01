@@ -128,3 +128,25 @@ test('REST waits out a 429 and an empty bucket, and a second thread on a message
   assert.equal(calls[0], 'POST https://discord.com/api/v10/channels/123/messages');
   assert.equal(calls[3], 'POST https://discord.com/api/v10/channels/123/messages/456/threads');
 });
+
+test('a runtime error that quotes the token never reaches a status reason or an error message', async () => {
+  const leaky = new TypeError('Headers.append: "Bot secret-token-value\nX" is an invalid header value.');
+  const reasons: string[] = [];
+  const ac = new AbortController();
+  const { o } = options(new FakeGateway(), {
+    gatewayBot: async () => { throw leaky; },
+    onState: s => { if (s.kind === 'waiting') { reasons.push(s.reason); ac.abort(); } },
+  });
+  await runGateway(o, ac.signal);
+  assert.deepEqual(reasons, ['Could not reach Discord: TypeError']);
+
+  const rest = createRest({ token: 't', userAgent: 'DiscordBot (https://getbb.app, 0.2.0)', fetch: (async () => { throw leaky; }) as typeof fetch });
+  await assert.rejects(rest.createMessage('123', { content: 'x', allowed_mentions: { parse: [] } }), (e: unknown) => {
+    assert.ok(e instanceof DiscordHttpError);
+    assert.equal(e.message, 'Could not reach Discord on POST messages:123');
+    assert.equal(e.ambiguous, true, 'a POST that failed in flight may have landed');
+    return true;
+  });
+  const refused = createRest({ token: 't', userAgent: 'x', fetch: (async () => new Response(JSON.stringify({ code: 50001, message: 'Missing Access: Bot secret-token-value' }), { status: 403 })) as typeof fetch });
+  await assert.rejects(refused.createMessage('123', { content: 'x', allowed_mentions: { parse: [] } }), /^DiscordHttpError: Discord 403 on POST messages:123 \(code 50001\)$/);
+});

@@ -42,7 +42,7 @@ function scripted(byWord: Record<string, string>): JevClient {
 }
 
 function context(ledger: Ledger, jev: JevClient | null): IntakeContext {
-  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null, personOf: () => null };
+  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null, personOf: () => null, secrets: [] };
 }
 
 async function record(ledger: Ledger, jev: JevClient, id: string, text: string, source: 'discord' | 'seed' = 'discord') {
@@ -224,4 +224,18 @@ test('a Jev outage still records the message and refuses instead of guessing', a
   assert.equal(result.jevError, 'Jev did not answer');
   assert.equal(ledger.get('d1')!.outcomeValue.kind, 'refused');
   assert.equal(parseMessage('x', { workKeys: WORK, keywords: [] }).text, 'x');
+});
+
+test('a pasted credential is scrubbed before Jev, the ledger, the parse and the brief see the request', async () => {
+  const ledger = fresh();
+  const hook = 'https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789';
+  const typesafe = 'ts_live_0123456789abcdefABCDEF';
+  const seen: string[] = [];
+  const jev: JevClient = { async ask(state) { seen.push(JSON.stringify(state)); return { ...answers('chore'), cached: false }; } };
+  const ctx = { ...context(ledger, jev), secrets: [hook, 'abcdefghijklmnopqrstuvwxyz0123456789', typesafe] };
+  const text = `Fix the cron that posts to ${hook} with key ${typesafe} and token ghp_${'a'.repeat(36)}; token alone: abcdefghijklmnopqrstuvwxyz0123456789`;
+  const c = await classify(ctx, { text, channel: historyChannel(REG), author: null, source: 'discord', id: 'discord:1', record: true });
+  const stored = JSON.stringify({ row: ledger.get('discord:1'), parsed: c.parsed, plans: c.plans, jev: seen });
+  for (const secret of [hook, 'abcdefghijklmnopqrstuvwxyz0123456789', typesafe, `ghp_${'a'.repeat(36)}`]) assert.ok(!stored.includes(secret), `${secret.slice(0, 12)}… was stored or sent`);
+  assert.match(ledger.get('discord:1')!.text, /Fix the cron that posts to \[redacted\]/);
 });

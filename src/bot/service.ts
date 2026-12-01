@@ -6,10 +6,10 @@
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Intake } from '../intake/service.ts';
-import { INTENTS, messageSchema, type BotUser } from './discord.ts';
+import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { createBotIntake, TASK_KEY, type BotIntake } from './intake.ts';
-import { createRest } from './rest.ts';
+import { createRest, safeReason } from './rest.ts';
 import { createOutbound } from './seam.ts';
 import { createBotStore } from './store.ts';
 
@@ -78,7 +78,7 @@ export function createBot(
       .then(() => current.onMessage(m))
       .then(
         h => { if (h.action !== 'skipped') bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
-        e => { bb.log.warn(`discord message ${m.id} failed: ${e instanceof Error ? e.message : String(e)}`); },
+        e => { bb.log.warn(`discord message ${m.id} failed: ${safeReason(e)}`); },
       );
   }
 
@@ -88,6 +88,11 @@ export function createBot(
         const token = settings.current().token;
         if (!token) {
           state = { kind: 'off' };
+          await tokenChanged(signal);
+          continue;
+        }
+        if (!isBotToken(token)) {
+          state = { kind: 'stopped', reason: 'The bot token is not in the shape Discord issues. Paste it again in plugin settings.' };
           await tokenChanged(signal);
           continue;
         }
@@ -110,7 +115,7 @@ export function createBot(
           onDispatch: dispatch,
           onState: s => { state = s; if (s.kind === 'ready') botUserId = s.user.id; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
-        }, run.signal).catch(e => `The gateway stopped: ${e instanceof Error ? e.message : String(e)}`);
+        }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         signal.removeEventListener('abort', stop);
         restart = null;
         await queue;

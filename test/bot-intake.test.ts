@@ -10,7 +10,7 @@ import { BOT_USER, FakeGateway, fakeDiscordHttp } from './fakes/discord.ts';
 
 const registryPath = new URL('./fixtures/registry.json', import.meta.url).pathname;
 const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
-const BOT_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.fake.bot-token-value';
+const BOT_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAKE1.bot-token-value-for-tests-only-0123';
 const PETER = '111111111111111111';
 const AK = '222222222222222222';
 const STRANGER = '333333333333333333';
@@ -91,6 +91,12 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     pluginId: 'discord-notifications', sdk: sdk as never,
     settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...settings },
   });
+  // Every log line, so a test can prove a secret never reaches one.
+  const logs: string[] = [];
+  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+    const write = fake.bb.log[level].bind(fake.bb.log);
+    fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
+  }
   const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5 };
   await plugin(fake.bb, deps);
   let host = fake;
@@ -102,7 +108,7 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
   let svc = host.harness.behavior.runService('discord-bot');
   const status = async () => JSON.parse((await host.harness.behavior.runCli(['status'])).stdout) as { intake: { bot: Overview['bot'] } };
   const online = () => until(async () => (await status()).intake.bot.state === 'ready');
-  if (settings.discordBotToken !== '') await online();
+  if (settings.discordBotToken === undefined) await online();
 
   const send = (m: { content: string; author?: Record<string, unknown>; channel_id?: string } & Record<string, unknown>) => {
     const id = nextId();
@@ -129,7 +135,7 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     assert.equal(r.ok, true, r.problems?.join('; '));
   };
   return {
-    world, gw, http, rpc, send, drain, repliesIn, setChannel, setPerson, status, online,
+    world, gw, http, rpc, send, drain, repliesIn, setChannel, setPerson, status, online, logs,
     get harness() { return host.harness; },
     async restart() {
       svc.controller.abort();
@@ -160,7 +166,7 @@ test('with no token the bot stays off and the plugin behaves as today; a token t
     assert.match((await t.status()).intake.bot.reason ?? '', /Message Content intent/);
 
     const everything = JSON.stringify([await t.status(), await t.rpc('overview'), await t.rpc('channels.list'), await t.rpc('people.list')]);
-    assert.ok(!everything.includes(BOT_TOKEN) && !everything.includes('fake.bot-token'), 'the bot token never leaves the server');
+    assert.ok(!everything.includes(BOT_TOKEN) && !everything.includes('bot-token-value'), 'the bot token never leaves the server');
   } finally { await t.stop(); }
 });
 
@@ -413,7 +419,7 @@ test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, 
       [{ hostOnline: false }, /Peter's mini is offline/],
       [{ checkout: false }, /the npi-manager checkout is missing on Peter's mini/],
       [{ login: 'unauthenticated' }, /Codex is not signed in on Peter's mini \(unauthenticated\)/],
-      [{ spawnFails: 'host went away' }, /Could not start on Peter's mini: host went away/],
+      [{ spawnFails: 'host went away at /Users/peter/secret' }, /Could not start on Peter's mini \(Error\)/],
     ];
     for (const [patch, why] of cases) {
       Object.assign(t.world, { hostOnline: true, checkout: true, login: 'ready', spawnFails: null }, patch);
@@ -421,6 +427,7 @@ test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, 
       await until(() => t.repliesIn(m).length === 1);
       assert.match(t.repliesIn(m)[0]!, why);
       assert.match(t.repliesIn(m)[0]!, /Nothing ran on any other machine/);
+      assert.doesNotMatch(t.repliesIn(m)[0]!, /host went away|\/Users\//, 'a runtime error message never reaches Discord');
     }
     await t.rpc('people.save', { person: { ...peter, hostId: null }, expectedUpdatedAt: (await t.rpc<{ people: { discordUserId: string; updatedAt: number }[] }>('people.list')).people.find(p => p.discordUserId === PETER)!.updatedAt });
     const noMachine = t.send({ content: 'Fix the dated marketing test #chore' });
@@ -524,5 +531,32 @@ test('request text never becomes a name: the spawn title, its branch and the Dis
     assert.equal((t.world.spawns[0] as { title: string }).title, label);
     assert.equal(t.http.threads()[0]!.body?.name, label);
     for (const name of [label]) assert.doesNotMatch(name, /getbb|thr_secret|touch|rm -rf|\.\.\//);
+  } finally { await t.stop(); }
+});
+
+test('a malformed bot token is never used, and no status, RPC, log or reply carries a secret', async () => {
+  const pasted = `${BOT_TOKEN}\nAuthorization: Bot ${BOT_TOKEN}`;
+  const t = await setup({ discordBotToken: pasted });
+  try {
+    await until(async () => (await t.status()).intake.bot.state === 'stopped');
+    assert.match((await t.status()).intake.bot.reason ?? '', /not in the shape Discord issues/);
+    assert.equal(t.http.calls.length, 0, 'the malformed token reached no request');
+    assert.equal(t.gw.sockets.length, 0);
+    const everything = JSON.stringify([await t.status(), await t.rpc('overview'), t.logs]);
+    assert.ok(!everything.includes('bot-token-value'), 'the token appears nowhere');
+  } finally { await t.stop(); }
+});
+
+test('a request carrying a credential is scrubbed before the brief, the thread binding and a follow-up', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const gh = `ghp_${'b'.repeat(36)}`;
+    const m = t.send({ content: `Fix the hook ${notifyHook} that leaks ${gh} #chore` });
+    await until(() => t.world.spawns.length === 1);
+    t.send({ content: `It also used notify-token and ${gh}`, channel_id: m });
+    await until(() => t.world.sends.length === 1);
+    const out = JSON.stringify([t.world.spawns, t.world.sends, t.http.replies(), t.logs, await t.rpc('learning.get')]);
+    for (const secret of [notifyHook, 'notify-token', gh]) assert.ok(!out.includes(secret), `${secret.slice(0, 10)}… escaped`);
+    assert.match(String((t.world.spawns[0] as { prompt: string }).prompt), /Fix the hook \[redacted\] that leaks \[redacted\]/);
   } finally { await t.stop(); }
 });

@@ -23,14 +23,14 @@ import { channelFor } from '../intake/people.ts';
 import type { Intake } from '../intake/service.ts';
 import { notOwnTypedText, PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import * as say from './replies.ts';
-import type { DiscordRest } from './rest.ts';
+import { safeReason, type DiscordRest } from './rest.ts';
 import type { Outbound, RunRef } from './seam.ts';
 import type { BotStore, BoundThread, MessageState } from './store.ts';
 
 type Sdk = BbPluginApi['sdk'];
 export interface BotIntakeDeps {
   pluginId: string;
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'requireRegistry' | 'hosts'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'requireRegistry' | 'hosts' | 'scrub'>;
   store: BotStore;
   rest: Pick<DiscordRest, 'startThread'>;
   outbound: Outbound;
@@ -101,7 +101,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     try {
       return settle(channel ? await fromChannel(m, channel) : await fromThread(m, bound!));
     } catch (error) {
-      settle({ action: 'failed', why: error instanceof Error ? error.message : String(error) });
+      settle({ action: 'failed', why: safeReason(error) });
       throw error;
     }
   }
@@ -120,7 +120,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const work = c.outcome.kind === 'route' ? c.outcome.work : null;
     const task = c.outcome.kind === 'route' || c.outcome.kind === 'choose' ? c.outcome.task : null;
     const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }));
-    d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: m.content }, now());
+    d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.scrub(m.content) }, now());
     return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, parentChannelId: m.channel_id, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
@@ -260,7 +260,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         pluginMetadata: { discordMessageId: at.messageId, discordThreadId: at.thread, channel: at.channel.id, hostId: ready.hostId },
       });
     } catch (error) {
-      const why = `Could not start on ${ready.name}: ${error instanceof Error ? error.message : String(error)}. Nothing ran on any other machine.`;
+      const why = `Could not start on ${ready.name} (${safeReason(error)}). Nothing ran on any other machine.`;
       await post(at.thread, say.refused([why]));
       return { action: 'failed', why };
     }
@@ -354,13 +354,13 @@ export function createBotIntake(d: BotIntakeDeps) {
     try {
       await d.threads.send({
         threadId: bound.bbThreadId!,
-        input: [{ type: 'text', text: buildFollowUp(m.author.id, m.content), mentions: [] }],
+        input: [{ type: 'text', text: buildFollowUp(m.author.id, d.intake.scrub(m.content)), mentions: [] }],
         mode: 'queue-if-active',
         model: seat.model, reasoningLevel: level.data, serviceTier: SERVICE_TIER, permissionMode: pin.permissionMode,
         executionInputSources: { model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' },
       });
     } catch (error) {
-      const why = `Could not reach the run: ${error instanceof Error ? error.message : String(error)}`;
+      const why = `Could not reach the run (${safeReason(error)})`;
       await post(bound.discordThreadId, say.refused([why]), runRef(bound));
       return { action: 'failed', why };
     }

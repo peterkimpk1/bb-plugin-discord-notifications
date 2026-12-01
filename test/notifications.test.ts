@@ -166,3 +166,14 @@ test('completion and failure each notify on new runs; diagnostic failures do not
     assert.equal(outbox.next()?.notice.kind, 'failed');
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test('queued alerts are stored with credentials and home paths redacted', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+  try {
+    const outbox = createOutbox(bb);
+    outbox.enqueue('q1', { ...notice, title: 'Key ghp_0123456789abcdefghijklmnopqrstuvwxyzAB', detail: 'Read /Users/someone/.env, token=abc123secret' }, 1000);
+    const stored = outbox.next(1000)!.notice;
+    assert.equal(stored.title, 'Key [redacted]');
+    assert.equal(stored.detail, 'Read ~/.env, token=[redacted]');
+  } finally { await harness.lifecycle.dispose(); }
+});
