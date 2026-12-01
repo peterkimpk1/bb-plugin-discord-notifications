@@ -20,7 +20,7 @@ export function createOutbox(bb: Pick<BbPluginApi, 'storage'>) {
       db.prepare('DELETE FROM notices WHERE created_at<?').run(now - 7 * 24 * 60 * 60 * 1000);
       const state = z.object({ blocked_until: z.number() }).parse(db.prepare('SELECT blocked_until FROM delivery_state WHERE id=1').get());
       if (now < state.blocked_until) return null;
-      const raw = db.prepare("SELECT id,notice,attempts FROM notices WHERE status='pending' AND next_at<=? ORDER BY created_at,id LIMIT 1").get(now);
+      const raw = db.prepare("SELECT id,notice,attempts FROM notices WHERE lane IS NULL AND status='pending' AND next_at<=? ORDER BY created_at,id LIMIT 1").get(now);
       if (!raw) return null;
       const row = rowSchema.parse(raw);
       return { id: row.id, attempts: row.attempts, notice: noticeSchema.parse(JSON.parse(row.notice)) };

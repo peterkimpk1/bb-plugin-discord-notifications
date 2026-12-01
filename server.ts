@@ -9,6 +9,10 @@ import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
+import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
+import { webhookCapabilities } from './src/discord/format.ts';
+import { webhookTransport } from './src/discord/webhook.ts';
+import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
 
 export { rpcContract };
 
@@ -69,6 +73,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     bot.settingsChanged(botSettings(next), botSettings(prev));
   });
   const outbox = createOutbox(bb);
+  const bbHosts = () => [current.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
+  // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
+  const discord = createDiscordDelivery(bb, outbox, {
+    bbHosts,
+    resolve: name => (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null),
+  });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<void> | null = null;
@@ -88,7 +99,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     flushing = (async () => {
       if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) return;
       const item = outbox.next();
-      if (!item) return;
+      if (!item) {
+        const sent = await discord.deliverNext(lifecycle.signal);
+        if (sent.error) bb.log.warn(`${sent.error}; Discord message ${sent.id}`);
+        return;
+      }
       const payload = makePayload(item.notice, {
         mentionUserId: current.mentionUserId,
         appUrl: current.appUrl || bb.server.experimental_appUrl || '',
@@ -225,6 +240,35 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           await flushOnce();
           const test = outbox.status(id);
           return { exitCode: test.status === 'failed' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
+        },
+      }),
+      preview: cliCommand({
+        summary: 'Write the Discord payloads for a Markdown file and a page that draws them. Posts nothing.',
+        options: {
+          file: { type: 'string', required: true, description: 'Markdown to format; optional front matter sets title, task, seat, status, pr and checks' },
+          event: { type: 'enum', values: PREVIEW_KINDS, default: 'reply', description: 'What the text is: a run reply, a UI change, status cards, a message, or an alert' },
+          image: { type: 'string', repeatable: true, description: 'Screenshot to attach, as <path> or <path>#<alt text>' },
+          out: { type: 'string', description: 'Output directory; defaults to <file>-discord-preview beside the file' },
+          channel: { type: 'enum', values: ['forum', 'text'], default: 'forum', description: 'Preview a forum channel webhook (a post per run) or a text channel webhook' },
+          json,
+        },
+        async run(input, ctx) {
+          try {
+            const result = await runPreview({ file: input.options.file, event: input.options.event, images: input.options.image ?? [],
+              out: input.options.out, channel: input.options.channel, bbHosts: bbHosts() }, await sdkPreviewIo(bb, ctx));
+            return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify(result, null, 2)}\n` : `Wrote ${result.payloads}\nWrote ${result.html}\n` };
+          } catch (e) { return fail(e, 'preview_failed'); }
+        },
+      }),
+      sample: cliCommand({
+        summary: 'Post one sample message with a status card and two synthetic screenshots, then edit it once. Refuses a second run without --again.',
+        options: { again: { type: 'boolean', description: 'Post another sample even though one was already posted' }, json },
+        async run(input) {
+          const result = await runSample(!!input.options.again, {
+            configured: () => current.enabled && !!current.webhookUrl && validateWebhook(current.webhookUrl),
+            kv: bb.storage.kv, delivery: discord, flush: flushOnce, bbHosts, id: randomUUID(),
+          });
+          return { exitCode: result.exitCode, stdout: `${JSON.stringify(result.report, null, 2)}\n` };
         },
       }),
       classify: cliCommand({

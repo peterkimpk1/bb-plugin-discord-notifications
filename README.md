@@ -38,6 +38,19 @@ bb plugin logs discord-notifications
 message is awaiting the delivery worker or a retry; it does not prove delivery.
 Status and logs never print the webhook URL or its token.
 
+```sh
+bb discord-notifications preview --file reply.md [--event ui] [--image shot.png#"alt text"]
+bb discord-notifications sample [--again]
+```
+
+`preview` formats agent Markdown for Discord and writes `payloads.json` and a
+self-contained `preview.html` (dark and light) without posting anything. Run
+`npm run preview -- --file reply.md` for the same thing outside BB. `sample`
+posts one formatted message with two synthetic screenshots through the
+configured webhook and then edits it once. It refuses to run a second time
+without `--again`. The skill in `skills/discord-notifications` covers the
+formatting rules and lists every Discord limit with its source.
+
 ## Delivery behavior
 
 Notifications use a persistent SQLite outbox. Duplicate interaction IDs and

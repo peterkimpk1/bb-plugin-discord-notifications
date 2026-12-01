@@ -1,0 +1,251 @@
+/**
+ * The Discord formatter's contract: typed events in, webhook payloads out.
+ *
+ * Every string an agent or a task wrote is untrusted. It is converted, redacted
+ * and stripped of mentions before it reaches a payload, and it never chooses a
+ * destination: only `PayloadWrite` does, and the formatter builds that from
+ * typed ids, never from text.
+ */
+
+/** Where a run stands. The status card's colour and label come from this. */
+export type RunStatus =
+  | 'started'
+  | 'working'
+  | 'needs_input'
+  | 'pr_ready'
+  | 'checks_failing'
+  | 'merged'
+  | 'done'
+  | 'failed'
+  | 'stopped';
+
+/** One factory run. `id` keys the run's root message and its thread. */
+export interface RunRef {
+  id: string;
+  title: string;
+  /** Task key such as `NM-3450`, or null. */
+  taskKey: string | null;
+  /** The seat that runs it, such as `Opus 5.5 · xhigh`, or null. */
+  seat: string | null;
+}
+
+export interface PullRequestRef {
+  number: number;
+  /** Kept as a link only when it is a GitHub URL. */
+  url: string;
+  title: string | null;
+}
+
+export interface ChecksSummary {
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+/**
+ * A screenshot to upload. Resolve it before formatting: the formatter reads no
+ * file, it only decides from `bytes` and `contentType` whether to attach or
+ * skip with a note. It never links an image.
+ */
+export interface ScreenshotInput {
+  /** Opaque handle the sender turns into bytes: an outbox blob id, or a path in preview. */
+  ref: string;
+  fileName: string;
+  contentType: string;
+  /** Size in bytes, or null when the image could not be read. */
+  bytes: number | null;
+  /** Alt text. Untrusted: redacted and clipped. */
+  alt: string;
+  /** Marks one half of a before and after pair. */
+  label: 'before' | 'after' | null;
+}
+
+/** A ping the operator configured in settings. Never derived from message text. */
+export interface TrustedPing {
+  userId: string;
+}
+
+export type AlertKind = 'question' | 'completed' | 'stopped' | 'failed' | 'test';
+
+export type FormatEvent =
+  /** Creates the run's status card, or edits it in place once it exists. */
+  | {
+      kind: 'run.status';
+      run: RunRef;
+      status: RunStatus;
+      pullRequest: PullRequestRef | null;
+      checks: ChecksSummary | null;
+      /** Short Markdown shown on the card, or null. */
+      summary: string | null;
+      at: number;
+    }
+  /** A reply under the run's root: a handoff, an agent message, a UI change with screenshots. */
+  | {
+      kind: 'run.message';
+      run: RunRef;
+      markdown: string;
+      screenshots: ScreenshotInput[];
+      at: number;
+    }
+  /** A standalone message in the destination, outside any run (intake replies). */
+  | {
+      kind: 'message';
+      title: string | null;
+      markdown: string;
+      screenshots: ScreenshotInput[];
+      at: number;
+    }
+  /** Today's question, stop and failure alerts. `link` and `ping` come from settings. */
+  | {
+      kind: 'alert';
+      alert: AlertKind;
+      title: string;
+      detail: string;
+      threadId: string;
+      link: string | null;
+      ping: TrustedPing | null;
+      at: number;
+    };
+
+/**
+ * What the sender can do. A webhook can post, upload, post into a thread and
+ * edit its own message. Reactions and starting a thread on a text channel
+ * message need the Phase B bot.
+ */
+export interface DeliveryCapabilities {
+  /** Where a run's root is created. `forum-post` needs a forum or media channel. */
+  runRoot: 'forum-post' | 'channel-message';
+  /** The sender can start a thread on a channel message (bot only). */
+  threadFromMessage: boolean;
+  /** The sender can set a status reaction on the run's root (bot only). */
+  reactions: boolean;
+  /** Largest upload the destination accepts per file, in bytes. */
+  maxFileBytes: number;
+}
+
+/** Where a payload goes and whether it edits an earlier message. */
+export type PayloadWrite =
+  /** A new message in the destination's channel, or the thread its webhook URL names. */
+  | { kind: 'post' }
+  /** A new message in the run's thread. Waits until the run's root exists. */
+  | { kind: 'post-in-run'; runId: string }
+  /**
+   * The run's root. Edited in place when it exists; otherwise created as a
+   * forum post named `threadName` (when `capabilities.runRoot` is
+   * `forum-post`) or as a channel message, and its id stored.
+   */
+  | { kind: 'run-root'; runId: string; threadName: string };
+
+export interface EmbedField {
+  name: string;
+  value: string;
+  inline: boolean;
+}
+
+export interface Embed {
+  title?: string;
+  description?: string;
+  url?: string;
+  color?: number;
+  fields?: EmbedField[];
+  footer?: { text: string };
+  author?: { name: string };
+  timestamp?: string;
+  image?: { url: string };
+}
+
+/** Attachment metadata; `id` is the `files[n]` index. */
+export interface AttachmentMeta {
+  id: number;
+  filename: string;
+  description?: string;
+}
+
+/** The JSON half of a webhook request (`payload_json` when files are attached). */
+export interface WebhookBody {
+  content?: string;
+  embeds?: Embed[];
+  /** `parse` is always empty. `users` holds only a `TrustedPing`. */
+  allowed_mentions: { parse: []; users: string[] };
+  flags?: number;
+  attachments?: AttachmentMeta[];
+  username?: string;
+}
+
+export type FileSource =
+  /** Generated text, such as a long reply attached as Markdown. */
+  | { kind: 'text'; text: string }
+  /** A screenshot the sender resolves through `ref`. */
+  | { kind: 'image'; ref: string; bytes: number };
+
+export interface DiscordFile {
+  /** The `files[n]` index, equal to its `AttachmentMeta.id`. */
+  index: number;
+  filename: string;
+  /** Alt text. */
+  description: string | null;
+  contentType: string;
+  source: FileSource;
+}
+
+export interface DiscordPayload {
+  /** Position within its event, from 0. Stable across retries. */
+  part: number;
+  write: PayloadWrite;
+  body: WebhookBody;
+  files: DiscordFile[];
+  /** Emoji for the run's root when the sender has `reactions`; a webhook ignores it. */
+  rootReaction: string | null;
+}
+
+export interface FormatOptions {
+  capabilities: DeliveryCapabilities;
+  /** Hosts whose links need BB to open and become plain labels, such as the BB Connect host. */
+  bbHosts: readonly string[];
+}
+
+/** A message Discord confirmed. For a new forum post, `channelId` is the post's thread id. */
+export interface SentMessage {
+  id: string;
+  channelId: string;
+}
+
+export interface ResolvedFile {
+  index: number;
+  filename: string;
+  contentType: string;
+  data: Uint8Array;
+}
+
+export type TransportResult =
+  | { ok: true; message: SentMessage; pauseMs?: number }
+  /**
+   * `retryMs` null means retrying cannot help. `code` is Discord's JSON error
+   * code when it sent one. `pauseMs`, when set, holds every send to this
+   * destination because Discord reported its rate-limit bucket empty.
+   */
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number };
+
+/**
+ * One Discord destination. The webhook transport implements `create` and
+ * `edit`; the Phase B bot adds `react` and `startThread` and sets the matching
+ * capabilities.
+ */
+export interface DiscordTransport {
+  readonly capabilities: DeliveryCapabilities;
+  create(request: {
+    body: WebhookBody;
+    files: ResolvedFile[];
+    /** Post inside this thread; null posts where the destination points. */
+    threadId: string | null;
+    /** Create a forum post with this name; only with `runRoot: 'forum-post'`. */
+    threadName: string | null;
+  }, signal: AbortSignal): Promise<TransportResult>;
+  edit(request: {
+    messageId: string;
+    threadId: string | null;
+    body: WebhookBody;
+  }, signal: AbortSignal): Promise<TransportResult>;
+  react?(request: { channelId: string; messageId: string; emoji: string }, signal: AbortSignal): Promise<TransportResult>;
+  startThread?(request: { channelId: string; messageId: string; name: string }, signal: AbortSignal): Promise<TransportResult>;
+}

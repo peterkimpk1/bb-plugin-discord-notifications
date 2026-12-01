@@ -2,6 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { BOT_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
+import { DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
@@ -19,6 +20,7 @@ export const MIGRATIONS: string[] = [
    INSERT INTO delivery_state VALUES(1,0)`,
   ...CHANNEL_MIGRATIONS,
   ...LEDGER_MIGRATIONS,
+  ...DISCORD_MIGRATIONS,
   ...BOT_MIGRATIONS,
   ...PEOPLE_MIGRATIONS,
 ];

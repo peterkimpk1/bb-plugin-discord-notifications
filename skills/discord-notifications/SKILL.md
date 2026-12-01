@@ -28,6 +28,115 @@ The plugin does not replay events that occurred while BB was offline. Network
 timeouts can cause a duplicate if Discord accepted a message before the response
 was lost.
 
+## Formatted messages
+
+Agent Markdown is parsed into blocks and rebuilt in Discord's dialect, never
+converted with regular expressions over raw text. `src/discord/format.ts`
+exports `formatEvent(event, { capabilities, bbHosts })`: a typed event in
+(`run.status`, `run.message`, `message`, `alert`), webhook payloads out
+(content, embeds, files, `allowed_mentions`, where to write). It performs no I/O.
+
+- Headings up to `###` stay headings; deeper ones become bold. Tables become an
+  aligned code block, or one list item per row when wider than 64 columns.
+  Task lists become ☐ and ☑. `inline-vis`, `ui` and `app` blocks become a short
+  text version. `::task{key}` becomes `Task KEY`.
+- Links to the web stay masked links. Links to BB, localhost, private hosts or
+  files become plain labels, because a Discord reader cannot open them.
+- A reply that is too long for one message is split at block boundaries into
+  at most three parts marked `-# 1/3`. Anything longer is attached as
+  `reply.md` with a short summary.
+- Agent and task text can never ping anyone: `allowed_mentions` is always
+  `{ parse: [] }`, and `@everyone`, `@here` and raw `<@id>`, `<@&id>` and
+  `<#id>` are neutralised. Only the operator's `mentionUserId` setting can
+  ping. Credentials and home directory paths are redacted.
+- Screenshots are uploaded as attachments with alt text, never linked. They
+  come from the images attached to the run's BB task and the files named by its
+  `visual-render` attestation. Before and after images are ordered as a pair.
+
+One run has one root message, a status card that is edited in place when the
+status changes. With a forum channel webhook, the root is a forum post and
+replies go into its thread. A text channel webhook cannot create threads, so
+replies there are posted in the channel under a `-# run name` line. Reactions
+and threads started from a message need a bot and are declared as
+`DeliveryCapabilities` (`threadFromMessage`, `reactions`).
+
+Question and stop alerts go through the same formatter. Their wording, the
+operator ping and the **Open in BB web** link are unchanged.
+
+### Delivery
+
+Payloads go through the plugin's outbox, one row per payload in a lane per
+run, sent in queue order. A failed send retries that payload alone, and parts
+already sent are not sent again. Screenshot bytes are stored with the queued
+row until it is sent. The root message's id is stored per run (`wait=true`),
+and status changes edit it. Every request uses API v10. Discord's 429
+`retry_after` and the `X-RateLimit-Remaining` / `X-RateLimit-Reset-After`
+headers pause the queue; alerts keep priority over run messages. Each edit
+re-sends `allowed_mentions`. Network timeouts still deliver at least once:
+when Discord accepted a POST but the response was lost, the retry posts a
+duplicate. Edits are idempotent.
+
+### Commands
+
+```sh
+bb discord-notifications preview --file reply.md
+bb discord-notifications preview --file ui.md --event ui --image before.png#"Before: list" --image after.png
+bb discord-notifications preview --file status.md --event status --channel text --json
+bb discord-notifications sample
+```
+
+`preview` writes `payloads.json` (what would be sent, in order) and one
+self-contained `preview.html` (dark and light) beside the file, or in `--out`.
+It posts nothing. `--event` is one of `reply`, `ui`, `status`, `message`,
+`question`, `stopped`, `completed`, `failed`. Front matter in the file sets
+`title`, `task`, `seat`, `pr`, `pr_title`, `checks` and repeated
+`status: <name> | <summary>` lines. Without BB, run
+`npm run preview -- --file <md> [--event <kind>] [--image <path>]`.
+
+`sample` posts one message through the plugin's own webhook setting: a status
+card, a formatted body with a table, a code block and a list, and two
+synthetic screenshots. It then edits that same message once to a later status.
+It does not post a second message and does not start a thread. It refuses to
+run a second time unless you pass `--again`. It is a real post, so run it only
+with the owner's approval.
+
+### Discord limits and their sources
+
+Read on 2026-12-01 from [discord-api-docs](https://github.com/discord/discord-api-docs)
+at commit `639452bd` and Discord's help centre. The values live in
+`src/discord/limits.ts`. Lengths are counted in UTF-16 code units, which is
+never fewer than Discord's count.
+
+| Limit | Value | Source |
+| --- | --- | --- |
+| Message `content` | 2000 characters | `developers/resources/webhook.mdx`: Execute Webhook, Edit Webhook Message |
+| Embeds per message | 10 | `developers/resources/webhook.mdx`: Execute Webhook |
+| Embed title / description | 256 / 4096 | `developers/resources/message.mdx`: Embed Limits |
+| Embed fields, name, value | 25, 256, 1024 | `developers/resources/message.mdx`: Embed Limits |
+| Embed footer / author name | 2048 / 256 | `developers/resources/message.mdx`: Embed Limits |
+| All embed text in one message | 6000 | `developers/resources/message.mdx`: Embed Limits |
+| Attachments per message | 10 | `developers/topics/opcodes-and-status-codes.mdx`: JSON error 30015 |
+| Attachment `description` (alt text) | 1024 characters | `developers/resources/message.mdx`: Attachment Structure |
+| Upload size per file | 20 MiB default | `developers/reference.mdx`: Uploading Files; help centre [File Attachments FAQ](https://support.discord.com/hc/en-us/articles/25444343291031-File-Attachments-FAQ) |
+| Request size | 25 MiB | `developers/resources/message.mdx`: Create Message; `developers/resources/channel.mdx`: Start Thread in Forum or Media Channel |
+| Forum post (thread) name | 1–100 characters | `developers/resources/channel.mdx`: Start Thread in Forum or Media Channel |
+| `thread_name` only for forum or media channels | error 220003 | `developers/resources/webhook.mdx`: Execute Webhook; `opcodes-and-status-codes.mdx` |
+| Forum webhook needs `thread_name` or `thread_id` | error 220001 | `developers/topics/opcodes-and-status-codes.mdx` |
+| Forum requires a tag | error 40067 | `developers/topics/opcodes-and-status-codes.mdx` |
+| Deleted root message | error 10008 | `developers/topics/opcodes-and-status-codes.mdx` |
+| Forum post's starter message id equals the thread id | — | `developers/topics/threads.mdx`: Forums |
+| `allowed_mentions` `{ parse: [] }` suppresses every ping | — | `developers/resources/message.mdx`: Allowed Mentions Object |
+| `SUPPRESS_EMBEDS` flag | `1 << 2` | `developers/resources/message.mdx`: Message Flags; `webhook.mdx`: Execute Webhook |
+| Edit keeps files unless `attachments` is sent | — | `developers/resources/webhook.mdx`: Edit Webhook Message |
+| Multipart: `payload_json` plus `files[n]` | — | `developers/reference.mdx`: Uploading Files |
+| API version | v10 (unversioned URLs use deprecated v6) | `developers/reference.mdx`: API Versioning |
+| 429 `retry_after`, `X-RateLimit-*` headers | — | `developers/topics/rate-limits.mdx` |
+| Markdown: headings `#`–`###`, `-#` subtext, masked links, lists, quotes, code | — | help centre [Markdown Text 101](https://support.discord.com/hc/en-us/articles/210298617-Markdown-Text-101-Chat-Formatting-Bold-Italic-Underline); `developers/reference.mdx`: Message Formatting |
+
+Policy, not Discord's limits: at most three text parts before `reply.md`, an
+inline text version of up to 600 characters for visual blocks, and 256 KiB kept
+free in each multipart request.
+
 ## Discord intake
 
 Intake routes a Discord request to the seat the routing registry names. With
