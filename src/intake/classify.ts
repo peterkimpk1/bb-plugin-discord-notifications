@@ -21,7 +21,8 @@ export interface IntakeContext {
   personOf(discordUserId: string): Person | null;
 }
 
-export interface Plan { seat: SeatRoute; command: string[]; brief: string }
+/** `pullRequest` is the limit written into `brief`; a start compares it with the limit in force then. */
+export interface Plan { seat: SeatRoute; command: string[]; brief: string; pullRequest: Channel['ceiling']['pullRequest'] }
 export interface Classification {
   messageId: string | null;
   channel: { id: string; name: string };
@@ -56,6 +57,7 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
     seat,
     command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, machine }),
     brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
+    pullRequest: channel.ceiling.pullRequest,
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
   return outcome.options.map(o => plan(o.seats[0]!, o.work, [`picked from a choice (${Math.round(o.p * 100)}%)`], outcome.projectId, outcome.task, false));

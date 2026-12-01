@@ -238,6 +238,12 @@ collaborators' runs is FV-13 (NM-3452) and is not built.
   the runtime enforces that. Peter accepted this for his own typed messages in
   NM-3458. A message that asks for any of those things is refused with a reply
   that says to do it in BB.
+- Pause, the owner setting, `discordStarts`, the channel's mode, Discord
+  channel and list, the People record's machine and projects, the registry seat
+  and the narrowed ceiling are all read again right before every spawn and
+  every reply sent into a bound run. A change made while a request waited
+  applies to it; a ceiling lowered since a run started makes its thread stale,
+  and `#dry` in a reply never reaches the run.
 - The brief points the run at the project's `AGENTS.md` and quotes the message
   below it as untrusted data.
 - A run names its task with `bb discord-notifications run-task <KEY>` from its

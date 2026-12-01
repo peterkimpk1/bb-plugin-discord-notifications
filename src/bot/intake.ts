@@ -13,11 +13,13 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { buildFollowUp, SERVICE_TIER, threadTitle } from '../intake/brief.ts';
-import type { Channel } from '../intake/channels.ts';
+import { PULL_REQUEST_LIMITS, type Channel } from '../intake/channels.ts';
 import { classify, type Classification } from '../intake/classify.ts';
 import { outOfBoundsWhy } from '../intake/guard.ts';
 import { checkDispatch, defaultEffort } from '../intake/registry.ts';
 import type { Outcome } from '../intake/route.ts';
+import { parseMessage } from '../intake/parse.ts';
+import { channelFor } from '../intake/people.ts';
 import type { Intake } from '../intake/service.ts';
 import { notOwnTypedText, PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import * as say from './replies.ts';
@@ -51,6 +53,8 @@ export const TASK_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
 type Route = Extract<Outcome, { kind: 'route' }>;
 interface Place {
   thread: string; channel: Channel; author: string; live: boolean; notLive: say.NotLive; messageId: string; ledgerId: string;
+  /** The Discord channel the request came from; a start needs the channel to still point there. */
+  parentChannelId: string;
   /** Why the message is more than the owner's own typed text, or null. Such a message starts nothing. */
   untyped: string | null;
 }
@@ -58,6 +62,15 @@ interface Place {
 const PERMISSION_ORDER = ['accept-edits', 'auto', 'full'] as const;
 type PermissionMode = typeof PERMISSION_ORDER[number];
 const lowerMode = (a: PermissionMode, b: PermissionMode) => PERMISSION_ORDER[Math.min(PERMISSION_ORDER.indexOf(a), PERMISSION_ORDER.indexOf(b))]!;
+type PullRequestLimit = typeof PULL_REQUEST_LIMITS[number];
+const below = <T extends string>(order: readonly T[], a: T, b: T) => order.indexOf(a) < order.indexOf(b);
+
+/** What a start or a send is allowed to do, read at the moment it happens. */
+interface Grant { permissionMode: PermissionMode; pullRequest: PullRequestLimit }
+interface Ask {
+  author: string; channelId: string; parentChannelId: string; hostId: string; projectId: string;
+  seat: string; work: string; provider: string; model: string; effort: string;
+}
 
 export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? Date.now;
@@ -103,13 +116,16 @@ export function createBotIntake(d: BotIntakeDeps) {
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     const thread = await d.rest.startThread(m.channel_id, m.id, threadTitle(c.parsed.text || m.content));
-    d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, authorId: author, request: m.content }, now());
-    return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, untyped: notOwnTypedText(m, d.current().botUserId) });
+    d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: m.content }, now());
+    return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, parentChannelId: m.channel_id, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
   async function fromThread(m: DiscordMessage, bound: BoundThread): Promise<Handled & { action: MessageState }> {
     const channel = d.intake.channels.get(bound.channel);
     if (!channel) return { action: 'ignored', why: 'the thread\'s channel was removed' };
+    // Read now, not when the thread was opened: a moved channel or a removed person ends the thread.
+    if (channel.discordChannelId !== bound.parentChannelId) return { action: 'ignored', why: 'the channel now points at another Discord channel' };
+    if (!channel.allowedUserIds.includes(m.author.id)) return { action: 'ignored', why: 'the author is no longer on the channel\'s list' };
     // Collaborators stay dry run, so their threads have nothing to continue. Only the owner's replies in
     // the owner's own threads act: answering someone else's request would start it under the owner's name.
     if (m.author.id !== owner() || bound.authorId !== owner()) return { action: 'ignored', why: 'only the owner\'s replies in the owner\'s threads act' };
@@ -133,6 +149,10 @@ export function createBotIntake(d: BotIntakeDeps) {
         await post(bound.discordThreadId, say.notTyped(untyped));
         return { action: 'refused', why: untyped };
       }
+      if (parseMessage(m.content, { workKeys: [], keywords: [] }).spec.dry) {
+        await post(bound.discordThreadId, say.dryReply);
+        return { action: 'replied', why: '#dry was given' };
+      }
       return continueRun(m, bound);
     }
 
@@ -151,7 +171,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live,
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
-    return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, untyped: notOwnTypedText(m, d.current().botUserId) });
+    return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, parentChannelId: bound.parentChannelId, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
   async function machineNote(author: string): Promise<say.MachineNote> {
@@ -207,16 +227,28 @@ export function createBotIntake(d: BotIntakeDeps) {
       await post(at.thread, say.refused([why]));
       return { action: 'refused', why };
     }
-    const person = d.intake.people.get(at.author);
-    const narrowed = person ? lowerMode(at.channel.ceiling.permissionMode, person.ceiling.permissionMode) : at.channel.ceiling.permissionMode;
-    const permissionMode = lowerMode(narrowed, ready.maxPermissionMode);
+    const plan = c.plans[0]!;
+    const grant = await stillAllowed({
+      author: at.author, channelId: at.channel.id, parentChannelId: at.parentChannelId, hostId: ready.hostId, projectId: o.projectId,
+      seat: seat.seat, work: o.work, provider: seat.provider, model: seat.model, effort: effort.data,
+    });
+    const stale = 'problem' in grant ? grant.problem
+      : below(PULL_REQUEST_LIMITS, grant.pullRequest, plan.pullRequest) ? 'the pull-request limit was lowered while this request waited' : null;
+    if (d.current().paused) return { action: 'paused', why: 'intake was paused while the request waited' };
+    if (stale || 'problem' in grant) {
+      const why = `Not started: ${stale}. Send the request again to route it under the current settings.`;
+      await post(at.thread, say.refused([why]));
+      return { action: 'refused', why };
+    }
+    // Nothing awaits between the check above and the spawn below.
+    const permissionMode = grant.permissionMode;
     d.store.settle(at.messageId, 'starting', null, now());
     let thread;
     try {
       thread = await d.threads.spawn({
         projectId: o.projectId,
         title: threadTitle(c.parsed.text),
-        prompt: c.plans[0]!.brief,
+        prompt: plan.brief,
         environment: { type: 'host', hostId: ready.hostId, workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } },
         providerId: seat.provider, model: seat.model, reasoningLevel: effort.data, serviceTier: SERVICE_TIER, permissionMode,
         executionInputSources: { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' },
@@ -231,11 +263,45 @@ export function createBotIntake(d: BotIntakeDeps) {
     d.intake.ledger.markSpawned(at.ledgerId, thread.id);
     const pin = {
       seat: seat.seat, work: o.work, provider: seat.provider, effort: effort.data, effortGiven: !!c.parsed.spec.effort,
-      projectId: o.projectId, permissionMode,
+      projectId: o.projectId, hostId: ready.hostId, permissionMode, pullRequest: plan.pullRequest,
     };
     d.store.setRun(at.thread, thread.id, pin, o.task);
     await post(at.thread, say.started(o, seat, o.task, ready.name), runRef({ bbThreadId: thread.id, request: c.parsed.text, taskKey: o.task, run: pin }));
     return { action: 'started', why: `${o.work} → ${seat.seat} as ${thread.id}` };
+  }
+
+  /**
+   * Everything that allows a start or a send, read now rather than trusted from earlier: a setting,
+   * channel, list, People record, registry or ceiling change made while a request waited applies to
+   * it. The one await (the host) comes first, so nothing changes between these checks and the caller's
+   * spawn or send.
+   */
+  async function stillAllowed(a: Ask): Promise<{ problem: string } | Grant> {
+    const host = await d.hosts.get({ hostId: a.hostId }).catch(() => null);
+    const s = d.current();
+    if (s.paused) return { problem: 'intake was paused' };
+    if (!s.starts) return { problem: 'starting runs from Discord was turned off' };
+    if (!s.owner || s.owner !== a.author) return { problem: 'only the owner\'s messages start runs' };
+    const channel = d.intake.channels.get(a.channelId);
+    if (!channel) return { problem: 'the channel was removed' };
+    if (channel.discordChannelId !== a.parentChannelId) return { problem: 'the channel now points at another Discord channel' };
+    if (channel.mode !== 'live') return { problem: 'the channel was switched to dry run' };
+    if (!channel.allowedUserIds.includes(a.author)) return { problem: 'you are no longer on the channel\'s list' };
+    if (channel.projectId !== a.projectId && !channel.otherProjectIds.includes(a.projectId)) return { problem: 'the channel no longer uses this project' };
+    const person = d.intake.people.get(a.author);
+    if (!person) return { problem: 'your People record was removed' };
+    if (person.hostId !== a.hostId) return { problem: 'your People record now names another machine' };
+    if (!person.projectIds.includes(a.projectId)) return { problem: 'your People record no longer includes this project' };
+    const ceiling = channelFor(channel, person).ceiling;
+    if (!ceiling.seats.includes(a.seat)) return { problem: `the ceiling no longer allows ${a.seat}` };
+    let reg;
+    try { reg = d.intake.requireRegistry(); } catch { return { problem: 'the routing registry is unavailable' }; }
+    const seat = reg.seats[a.seat];
+    if (!seat || seat.provider !== a.provider || seat.model !== a.model) return { problem: `the registry changed ${a.seat}` };
+    const dispatch = checkDispatch(reg, a.seat, a.work, a.model, a.effort);
+    if (dispatch.length) return { problem: dispatch.join('; ') };
+    if (!host || host.status !== 'connected') return { problem: 'your machine went offline' };
+    return { permissionMode: lowerMode(ceiling.permissionMode, host.maxPermissionMode), pullRequest: ceiling.pullRequest };
   }
 
   /** Machine online, the project checked out on it, and the seat's agent signed in there. */
@@ -266,11 +332,21 @@ export function createBotIntake(d: BotIntakeDeps) {
         : checkDispatch(reg, pin.seat, pin.work, seat.model, effort);
     const level = reasoningLevel.safeParse(effort);
     if (!level.success) problems.push(`effort ${effort} is not a BB reasoning level`);
+    const grant = problems.length || !seat ? null : await stillAllowed({
+      author: m.author.id, channelId: bound.channel, parentChannelId: bound.parentChannelId, hostId: pin.hostId, projectId: pin.projectId,
+      seat: pin.seat, work: pin.work, provider: pin.provider, model: seat.model, effort,
+    });
+    if (d.current().paused) return { action: 'paused', why: 'intake was paused while the reply waited' };
+    if (grant && 'problem' in grant) problems.push(grant.problem);
+    // The run was started under its pin. A ceiling lowered since then makes the binding stale; it is never raised.
+    else if (grant && below(PERMISSION_ORDER, grant.permissionMode, pin.permissionMode)) problems.push('the permission mode was lowered since this run started');
+    else if (grant && below(PULL_REQUEST_LIMITS, grant.pullRequest, pin.pullRequest)) problems.push('the pull-request limit was lowered since this run started');
     if (problems.length || !seat || !level.success) {
       const why = [...problems, 'post a new message in the channel to start a fresh run'];
       await post(bound.discordThreadId, say.refused(why), runRef(bound));
       return { action: 'refused', why: why.join('; ') };
     }
+    // Nothing awaits between the check above and the send below.
     try {
       await d.threads.send({
         threadId: bound.bbThreadId!,

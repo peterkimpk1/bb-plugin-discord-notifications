@@ -31,8 +31,12 @@ const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak', proj
 
 interface World {
   hostOnline: boolean; checkout: boolean; login: string; spawnFails: string | null;
+  /** Runs once while the next request waits in machine preflight, to change something under it. */
+  duringPreflight: (() => Promise<void>) | null;
   spawns: Record<string, unknown>[]; sends: Record<string, unknown>[]; hostsUsed: string[];
 }
+
+const pick = (p: PersonInput): PersonInput => ({ discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling });
 
 let ids = 0;
 const nextId = () => String(900000000000000000n + BigInt(++ids));
@@ -46,7 +50,7 @@ async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
 }
 
 async function setup(settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}) {
-  const world: World = { hostOnline: true, checkout: true, login: 'ready', spawnFails: null, spawns: [], sends: [], hostsUsed: [] };
+  const world: World = { hostOnline: true, checkout: true, login: 'ready', spawnFails: null, duringPreflight: null, spawns: [], sends: [], hostsUsed: [] };
   const gw = new FakeGateway();
   const http = fakeDiscordHttp();
   const hosts = () => [
@@ -62,7 +66,12 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     hosts: {
       list: async () => hosts(),
       get: async ({ hostId }: { hostId: string }) => { world.hostsUsed.push(hostId); const h = hosts().find(x => x.id === hostId); if (!h) throw new Error('no such host'); return h; },
-      pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, world.checkout])) }),
+      pathsExist: async ({ paths }: { paths: string[] }) => {
+        const change = world.duringPreflight;
+        world.duringPreflight = null;
+        if (change) await change();
+        return { existence: Object.fromEntries(paths.map(p => [p, world.checkout])) };
+      },
     },
     system: { providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, displayName: providerId === 'codex' ? 'Codex' : 'Claude Code', status: world.login })) }) },
     threads: {
@@ -101,9 +110,9 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     return id;
   };
   /** Sequential handling means AK's dry-run reply lands only after everything sent before it. */
-  const drain = async () => {
+  const drain = async (channel = CH) => {
     const before = http.replies().length;
-    send({ content: 'Sentinel #chore', author: { id: AK } });
+    send({ content: 'Sentinel #chore', author: { id: AK }, channel_id: channel });
     await until(() => http.replies().length > before);
   };
   const repliesIn = (thread: string) => http.replies().filter(r => r.thread === thread).map(r => r.content);
@@ -113,8 +122,14 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     const r = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, ...patch }, expectedUpdatedAt: updatedAt });
     assert.equal(r.ok, true, r.problems?.join('; '));
   };
+  const setPerson = async (id: string, patch: Partial<PersonInput>) => {
+    const current = (await rpc<{ people: (PersonInput & { updatedAt: number })[] }>('people.list')).people.find(p => p.discordUserId === id)!;
+    const { updatedAt, ...input } = current;
+    const r = await rpc<{ ok: boolean; problems?: string[] }>('people.save', { person: { ...pick(input), ...patch }, expectedUpdatedAt: updatedAt });
+    assert.equal(r.ok, true, r.problems?.join('; '));
+  };
   return {
-    world, gw, http, rpc, send, drain, repliesIn, setChannel, status, online,
+    world, gw, http, rpc, send, drain, repliesIn, setChannel, setPerson, status, online,
     get harness() { return host.harness; },
     async restart() {
       svc.controller.abort();
@@ -430,5 +445,70 @@ test('a stopped run names its task and pull request by key and number, with no B
     const report = t.repliesIn(m)[1]!;
     assert.equal(report, '**The run stopped.**\nTask NM-3439 · PR #42 (ready for review, checks passing)');
     assert.ok(t.repliesIn(m).every(r => !/https?:\/\//.test(r)), 'no link in any reply');
+  } finally { await t.stop(); }
+});
+
+test('authorization is read again right before the spawn: a change made while the request waited starts nothing', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const cases: [string, () => Promise<void>, RegExp | null, () => Promise<void>][] = [
+      ['pause', () => t.harness.behavior.setSettings({ intakePaused: true }), null, () => t.harness.behavior.setSettings({ intakePaused: false })],
+      ['starts off', () => t.harness.behavior.setSettings({ discordStarts: false }), /starting runs from Discord was turned off/, () => t.harness.behavior.setSettings({ discordStarts: true })],
+      ['owner changed', () => t.harness.behavior.setSettings({ ownerDiscordUserId: NO_RECORD }), /only the owner's messages start runs/, () => t.harness.behavior.setSettings({ ownerDiscordUserId: PETER })],
+      ['dry run', () => t.setChannel({ mode: 'dry-run' }), /the channel was switched to dry run/, () => t.setChannel({ mode: 'live' })],
+      ['list', () => t.setChannel({ allowedUserIds: [AK, NO_RECORD] }), /no longer on the channel's list/, () => t.setChannel({ allowedUserIds: [PETER, AK, NO_RECORD] })],
+      ['machine', () => t.setPerson(PETER, { hostId: 'host_ak' }), /now names another machine/, () => t.setPerson(PETER, { hostId: 'host_peter' })],
+      ['seat', () => t.setPerson(PETER, { ceiling: { ...peter.ceiling, seats: ['ui-author'] } }), /the ceiling no longer allows chores-reviews/, () => t.setPerson(PETER, { ceiling: peter.ceiling })],
+      ['pr limit', () => t.setChannel({ ceiling: { ...factory.ceiling, pullRequest: 'draft' } }), /the pull-request limit was lowered/, () => t.setChannel({ ceiling: factory.ceiling })],
+    ];
+    for (const [name, change, why, undo] of cases) {
+      t.world.duringPreflight = change;
+      const pausedBefore = (await t.status()).intake.bot.today.paused ?? 0;
+      const m = t.send({ content: 'Fix the dated marketing test #chore' });
+      if (why) {
+        await t.drain();
+        assert.match(t.repliesIn(m)[0] ?? '', why, name);
+      } else {
+        await until(async () => ((await t.status()).intake.bot.today.paused ?? 0) > pausedBefore);
+        assert.deepEqual(t.repliesIn(m), [], `${name}: a pause stays silent`);
+      }
+      assert.equal(t.world.spawns.length, 0, name);
+      await undo();
+    }
+    assert.ok(!t.world.hostsUsed.includes('host_ak'), 'nothing ever reached AK\'s machine');
+    const ok = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    assert.match(t.repliesIn(ok)[0]!, /^\*\*Started\*\*/);
+  } finally { await t.stop(); }
+});
+
+test('a reply in a run\'s thread is checked against the current settings before it reaches the run', async () => {
+  const t = await setup(STARTS, { mode: 'live', ceiling: { ...factory.ceiling, permissionMode: 'auto' } });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    assert.equal((t.world.spawns[0] as { permissionMode: string }).permissionMode, 'auto');
+    const reply = async (content: string, channel = CH) => { const before = t.repliesIn(m).length; t.send({ content, channel_id: m }); await t.drain(channel); return t.repliesIn(m).slice(before); };
+
+    assert.match((await reply('Also the empty state #dry'))[0]!, /^\*\*Dry run\.\*\* #dry was given/);
+    await t.setChannel({ allowedUserIds: [AK, NO_RECORD] });
+    assert.deepEqual(await reply('Also the empty state'), [], 'removed from the list: silence');
+    await t.setChannel({ allowedUserIds: [PETER, AK, NO_RECORD] });
+    await t.setPerson(PETER, { hostId: null });
+    assert.match((await reply('Also the empty state'))[0]!, /now names another machine/);
+    await t.setPerson(PETER, { hostId: 'host_peter', ceiling: { ...peter.ceiling, seats: ['ui-author'] } });
+    assert.match((await reply('Also the empty state'))[0]!, /the ceiling no longer allows chores-reviews/);
+    await t.setPerson(PETER, { ceiling: peter.ceiling });
+    await t.setChannel({ ceiling: { ...factory.ceiling, permissionMode: 'accept-edits' } });
+    assert.match((await reply('Also the empty state'))[0]!, /the permission mode was lowered since this run started/);
+    await t.setChannel({ ceiling: { ...factory.ceiling, permissionMode: 'auto', pullRequest: 'draft' } });
+    assert.match((await reply('Also the empty state'))[0]!, /the pull-request limit was lowered since this run started/);
+    await t.setChannel({ ceiling: { ...factory.ceiling, permissionMode: 'auto' }, discordChannelId: '123456789012345679' });
+    assert.deepEqual(await reply('Also the empty state', '123456789012345679'), [], 'the channel moved: the old thread is no longer read');
+    assert.equal(t.world.sends.length, 0, 'none of those reached the run');
+
+    await t.setChannel({ discordChannelId: CH });
+    assert.match((await reply('Also the empty state'))[0]!, /Sent to the run/);
+    assert.equal((t.world.sends[0] as { permissionMode: string }).permissionMode, 'auto');
   } finally { await t.stop(); }
 });

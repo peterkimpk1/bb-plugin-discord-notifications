@@ -8,9 +8,11 @@ export const BOT_MIGRATIONS: string[] = [
   // One row per Discord message id, inserted before anything else happens: a message is handled once.
   `CREATE TABLE bot_messages (id TEXT PRIMARY KEY, discord_channel_id TEXT NOT NULL, author_id TEXT NOT NULL,
     state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  // The Discord thread the bot opened under a message, and the BB run it is bound to once one starts.
+  // The Discord thread the bot opened under a message, the Discord channel it was opened in, and the BB
+  // run it is bound to once one starts.
   `CREATE TABLE bot_threads (discord_thread_id TEXT PRIMARY KEY, origin_message_id TEXT NOT NULL, channel TEXT NOT NULL,
-    author_id TEXT NOT NULL, request TEXT NOT NULL, choice TEXT, bb_thread_id TEXT, run TEXT, task_key TEXT, created_at INTEGER NOT NULL)`,
+    parent_channel_id TEXT NOT NULL, author_id TEXT NOT NULL, request TEXT NOT NULL, choice TEXT, bb_thread_id TEXT, run TEXT,
+    task_key TEXT, created_at INTEGER NOT NULL)`,
   `CREATE UNIQUE INDEX bot_threads_run ON bot_threads(bb_thread_id) WHERE bb_thread_id IS NOT NULL`,
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
 ];
@@ -21,7 +23,8 @@ export type MessageState =
 /** What a started run was pinned to, so a follow-up in its Discord thread reaches the same seat. */
 export const runPinSchema = z.object({
   seat: z.string(), work: z.string(), provider: z.string(), effort: z.string(), effortGiven: z.boolean(),
-  projectId: z.string(), permissionMode: z.enum(['accept-edits', 'auto', 'full']),
+  projectId: z.string(), hostId: z.string(), permissionMode: z.enum(['accept-edits', 'auto', 'full']),
+  pullRequest: z.enum(['none', 'draft', 'ready']),
 });
 export type RunPin = z.infer<typeof runPinSchema>;
 
@@ -29,6 +32,8 @@ export interface BoundThread {
   discordThreadId: string;
   originMessageId: string;
   channel: string;
+  /** The Discord channel the thread was opened in. A reply counts only while the channel still points there. */
+  parentChannelId: string;
   authorId: string;
   request: string;
   /** The two work types offered when the route asked the person to pick. */
@@ -39,7 +44,7 @@ export interface BoundThread {
 }
 
 const threadRow = z.object({
-  discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), author_id: z.string(), request: z.string(),
+  discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(), bb_thread_id: z.string().nullable(), run: z.string().nullable(), task_key: z.string().nullable(),
 });
 const sessionSchema = z.object({
@@ -50,7 +55,8 @@ const sessionSchema = z.object({
 const toThread = (row: unknown): BoundThread => {
   const r = threadRow.parse(row);
   return {
-    discordThreadId: r.discord_thread_id, originMessageId: r.origin_message_id, channel: r.channel, authorId: r.author_id, request: r.request,
+    discordThreadId: r.discord_thread_id, originMessageId: r.origin_message_id, channel: r.channel, parentChannelId: r.parent_channel_id,
+    authorId: r.author_id, request: r.request,
     choice: r.choice ? z.array(z.string()).parse(JSON.parse(r.choice)) : null,
     bbThreadId: r.bb_thread_id, run: r.run ? runPinSchema.parse(JSON.parse(r.run)) : null, taskKey: r.task_key,
   };
@@ -77,9 +83,9 @@ export function createBotStore(db: Db) {
       return Object.fromEntries(rows.map(r => [r.state, r.n])) as Partial<Record<MessageState, number>>;
     },
 
-    bind(t: { discordThreadId: string; originMessageId: string; channel: string; authorId: string; request: string }, now = Date.now()) {
-      db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,author_id,request,created_at) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.authorId, t.request, now);
+    bind(t: { discordThreadId: string; originMessageId: string; channel: string; parentChannelId: string; authorId: string; request: string }, now = Date.now()) {
+      db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,parent_channel_id,author_id,request,created_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.parentChannelId, t.authorId, t.request, now);
     },
     thread(discordThreadId: string): BoundThread | null {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);
