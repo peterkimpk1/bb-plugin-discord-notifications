@@ -45,6 +45,11 @@ export interface GatewayOptions {
    * when it identifies 1000 times in a day.
    */
   identifyFloor?: number;
+  /**
+   * When this bot last sent Identify. Durable, so the 5-second spacing holds across reconnects,
+   * service restarts and reloads. In memory when omitted.
+   */
+  identified?: { last(): number | null; mark(at: number): void };
 }
 
 type Outcome =
@@ -56,6 +61,13 @@ type Outcome =
 const MAX_FAILED_RESUMES = 3;
 
 /**
+ * Discord allows one Identify per rate-limit key every 5 seconds, and the key is
+ * `shard_id % max_concurrency`. This bot runs one shard, id 0, so its key is 0 whatever
+ * `max_concurrency` is, and the spacing is always 5 seconds.
+ */
+export const IDENTIFY_INTERVAL_MS = 5000;
+
+/**
  * Keeps one gateway connection alive until `signal` aborts. Resolves with the reason when Discord
  * closes with a code that reconnecting cannot fix (bad token, intent not enabled), or null on abort.
  */
@@ -65,6 +77,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
   const wait = o.wait ?? ((ms: number, s: AbortSignal) => sleep(ms, undefined, { signal: s }));
   const { min, max } = o.backoff ?? { min: 1000, max: 60_000 };
   const floor = o.identifyFloor ?? 25;
+  const identified = o.identified ?? inMemory();
   let delay = min;
   let failedResumes = 0;
 
@@ -85,6 +98,11 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
           o.onState({ kind: 'waiting', reason: `Discord allows ${bot.remaining} more session starts today`, until: now() + bot.resetAfterMs });
           if (!await pause(bot.resetAfterMs)) return null;
           continue;
+        }
+        const early = (identified.last() ?? -Infinity) + IDENTIFY_INTERVAL_MS - now();
+        if (early > 0) {
+          o.onState({ kind: 'waiting', reason: 'Discord allows one session start every 5 seconds', until: now() + early });
+          if (!await pause(early)) return null;
         }
         url = bot.url;
       } catch (error) {
@@ -170,7 +188,10 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
             if (greeted) return;
             greeted = true;
             if (session) send({ op: OP.resume, d: { token: o.token, session_id: session.sessionId, seq } });
-            else send({ op: OP.identify, d: { token: o.token, intents: o.intents, properties: { os: process.platform, browser: 'bb-discord-notifications', device: 'bb-discord-notifications' } } });
+            else {
+              identified.mark(now());
+              send({ op: OP.identify, d: { token: o.token, intents: o.intents, properties: { os: process.platform, browser: 'bb-discord-notifications', device: 'bb-discord-notifications' } } });
+            }
             return;
           }
           case OP.heartbeatAck: acked = true; return;
@@ -201,4 +222,9 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       };
     });
   }
+}
+
+function inMemory(): NonNullable<GatewayOptions['identified']> {
+  let at: number | null = null;
+  return { last: () => at, mark: t => { at = t; } };
 }

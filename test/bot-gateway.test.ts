@@ -1,22 +1,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { INTENTS } from '../src/bot/discord.ts';
-import { runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { IDENTIFY_INTERVAL_MS, runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
 import { createRest, DiscordHttpError } from '../src/bot/rest.ts';
 import { FakeGateway } from './fakes/discord.ts';
 
 function options(gw: FakeGateway, over: Partial<GatewayOptions> = {}) {
   let session: Session | null = null;
   const states: string[] = [];
+  const waits: number[] = [];
   const o: GatewayOptions = {
     token: 'bot-token-1', intents: INTENTS, socket: gw.factory,
     gatewayBot: async () => ({ url: 'wss://gateway.test', remaining: 999, resetAfterMs: 0 }),
     session: { load: () => session, save: s => { session = s; }, saveSeq: seq => { if (session) session = { ...session, seq }; } },
     onDispatch: () => {}, onState: s => { states.push(s.kind); },
     random: () => 0.5, backoff: { min: 1, max: 4 },
+    // Every wait is recorded and cut short, so the 5-second Identify spacing does not slow the tests.
+    wait: async (ms, signal) => { waits.push(ms); await sleep(Math.min(ms, 5), undefined, { signal }); },
     ...over,
   };
-  return { o, states, session: () => session };
+  return { o, states, waits, session: () => session };
 }
 
 test('identify carries the token, the three intents and the documented properties; READY keeps a resumable session', async () => {
@@ -174,4 +178,39 @@ test('the resume cursor moves only after the event was stored; a failed store re
   await gw.until(() => seen.includes('11'));
   ac.abort();
   await run;
+});
+
+test('Identify is spaced 5 seconds apart across reconnects and restarts, and the daily budget still applies', async () => {
+  let clock = 1_000_000;
+  const marks: number[] = [];
+  const identified = { last: () => marks.at(-1) ?? null, mark: (at: number) => { marks.push(at); } };
+  const gw = new FakeGateway();
+  const { o, states, waits } = options(gw, { now: () => clock, identified });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  await gw.until(() => states.includes('ready'));
+  assert.equal(waits.length, 0, 'the first Identify does not wait');
+  // A non-resumable invalid session right after Identify: the next Identify waits out the rest of 5 seconds.
+  clock += 800;
+  gw.current.push({ op: 9, d: false });
+  await gw.until(() => gw.sent(2).length === 2);
+  assert.ok(waits.includes(IDENTIFY_INTERVAL_MS - 800), `waited ${waits.join(', ')}`);
+  ac.abort();
+  await run;
+
+  // A restart a second later, with the same durable record, waits too; one after 5 seconds does not.
+  const restart = async (advance: number) => {
+    clock += advance;
+    const gw2 = new FakeGateway();
+    const r = options(gw2, { now: () => clock, identified });
+    const ac2 = new AbortController();
+    const running = runGateway(r.o, ac2.signal);
+    await gw2.until(() => r.states.includes('ready'));
+    ac2.abort();
+    await running;
+    return r.waits;
+  };
+  assert.deepEqual(await restart(1000), [IDENTIFY_INTERVAL_MS - 1000]);
+  assert.deepEqual(await restart(IDENTIFY_INTERVAL_MS), []);
+  assert.equal(marks.length, 4);
 });

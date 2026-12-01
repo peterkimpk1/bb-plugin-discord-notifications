@@ -18,6 +18,8 @@ export const BOT_MIGRATIONS: string[] = [
     task_key TEXT, created_at INTEGER NOT NULL)`,
   `CREATE UNIQUE INDEX bot_threads_run ON bot_threads(bb_thread_id) WHERE bb_thread_id IS NOT NULL`,
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
+  // When the bot last sent Identify, so reconnects and restarts keep Discord's 5-second spacing.
+  `CREATE TABLE bot_identify (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
 
 export type MessageState =
@@ -149,6 +151,15 @@ export function createBotStore(db: Db) {
           db.prepare(`UPDATE bot_session SET body=json_set(body,'$.seq',?) WHERE id=1 AND token_hash=?`).run(seq, hash);
         },
       };
+    },
+    identified: {
+      last(): number | null {
+        const row = db.prepare('SELECT at FROM bot_identify WHERE id=1').get() as { at: number } | undefined;
+        return row?.at ?? null;
+      },
+      mark(at: number) {
+        db.prepare('INSERT INTO bot_identify(id,at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET at=excluded.at').run(at);
+      },
     },
   };
 }

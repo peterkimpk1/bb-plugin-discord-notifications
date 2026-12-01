@@ -131,7 +131,7 @@ export function createBot(
         drain(run.signal);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: s => rest.gatewayBot(s), session: store.session(token),
+          gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
           onDispatch: (type, data) => dispatch(type, data, run.signal),
           onState: s => { state = s; if (s.kind === 'ready') botUserId = s.user.id; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
