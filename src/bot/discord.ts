@@ -39,8 +39,6 @@ export const PERSON_MESSAGE_TYPES: ReadonlySet<number> = new Set([0, 19]);
 export const THREAD_ALREADY_EXISTS = 160004;
 /** One week; a thread stays open while a run is likely to report into it. */
 export const THREAD_ARCHIVE_MINUTES = 10080;
-/** Message flag: no link previews in the bot's replies. */
-export const SUPPRESS_EMBEDS = 1 << 2;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
 

@@ -158,7 +158,7 @@ test('a dry-run channel replies in a thread under the message with the route, or
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
     assert.match(reply!, /Machine: Peter's mini/);
     const body = t.http.replies()[0]!.body;
-    assert.deepEqual(body.allowed_mentions, { parse: [] }, 'no reply can ping');
+    assert.deepEqual(body.allowed_mentions, { parse: [], users: [] }, 'no reply can ping');
     assert.doesNotMatch(reply!, /https?:\/\//, 'no BB link');
 
     const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
