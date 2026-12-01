@@ -53,6 +53,8 @@ export function createBot(
   let botUserId: string | null = null;
   let queue: Promise<void> = Promise.resolve();
   let restart: AbortController | null = null;
+  /** Bounds every Discord, Jev and SDK wait the bot makes, on top of the service's stop signal. */
+  const IO_MS = 60_000;
   const waiters = new Set<() => void>();
 
   const bbHosts = () => {
@@ -67,7 +69,7 @@ export function createBot(
     });
   }
 
-  function dispatch(type: string, data: unknown) {
+  function dispatch(type: string, data: unknown, signal: AbortSignal) {
     // Only new messages. MESSAGE_UPDATE is an edit, and an edited message starts nothing.
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
@@ -75,7 +77,8 @@ export function createBot(
     if (!parsed.success || !current) return;
     const m = parsed.data;
     queue = queue
-      .then(() => current.onMessage(m))
+      // A stopped service starts nothing new; the message was not claimed, so a resume replays it.
+      .then(() => (signal.aborted ? { action: 'skipped' as const, why: 'the bot is stopping' } : current.onMessage(m, signal)))
       .then(
         h => { if (h.action !== 'skipped') bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
         e => { bb.log.warn(`discord message ${m.id} failed: ${safeReason(e)}`); },
@@ -112,7 +115,7 @@ export function createBot(
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token),
-          onDispatch: dispatch,
+          onDispatch: (type, data) => dispatch(type, data, run.signal),
           onState: s => { state = s; if (s.kind === 'ready') botUserId = s.user.id; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
@@ -152,9 +155,10 @@ export function createBot(
         today: store.counts(startOfToday()),
       };
     },
-    async onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean) {
+    async onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean, lifecycle: AbortSignal) {
       if (!handler) return;
-      await handler.onRunStopped(thread, failed);
+      const signals = [lifecycle, AbortSignal.timeout(IO_MS), ...(restart ? [restart.signal] : [])];
+      await handler.onRunStopped(thread, failed, AbortSignal.any(signals));
     },
     recordTask(bbThreadId: string, key: string): boolean {
       return TASK_KEY.test(key) && store.setTask(bbThreadId, key);

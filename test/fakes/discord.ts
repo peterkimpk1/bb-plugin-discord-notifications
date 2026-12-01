@@ -77,12 +77,22 @@ export interface DiscordCall { method: string; path: string; body: Record<string
 /** The REST side: gateway URL, threads from messages (the thread id is the message id) and messages. */
 export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
+  /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
+  const control: { hang: RegExp | null } = { hang: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');
     const method = init?.method ?? 'GET';
     const headers = (init?.headers ?? {}) as Record<string, string>;
     calls.push({ method, path, body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null, auth: headers.Authorization ?? null });
+    if (control.hang?.test(path)) {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(signal.reason);
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
     if (path === '/gateway/bot') return json({ url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 990, reset_after: 1000, max_concurrency: 1 } });
     const thread = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/);
     if (thread) return json({ id: thread[2], type: 11, parent_id: thread[1] });
@@ -90,7 +100,7 @@ export function fakeDiscordHttp() {
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
-    calls, fetch,
+    calls, fetch, control,
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
     replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body! })),

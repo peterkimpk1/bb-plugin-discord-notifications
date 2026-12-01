@@ -119,8 +119,9 @@ export async function classify(ctx: IntakeContext, input: {
  * Replays a recorded message under a learned state. A rule decides first, as in routing.
  * Jev is asked only the work question; answers are cached, so an unchanged state costs nothing.
  */
-export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel): Predictor {
+export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel, signal?: AbortSignal): Predictor {
   return async (message, learned) => {
+    signal?.throwIfAborted();
     const rule = matchRule(learned.rules, message.parsed.text);
     if (rule) return { work: rule.work, p: rule.precision };
     if (!ctx.jev) return null;
@@ -128,7 +129,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const state = buildState(message.parsed.text, channel, message.parsed.keywordHits);
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
-      const answers = await ctx.jev.ask(state, questions);
+      const answers = await ctx.jev.ask(state, questions, signal);
       const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {

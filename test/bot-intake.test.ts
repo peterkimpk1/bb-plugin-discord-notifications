@@ -560,3 +560,20 @@ test('a request carrying a credential is scrubbed before the brief, the thread b
     assert.match(String((t.world.spawns[0] as { prompt: string }).prompt), /Fix the hook \[redacted\] that leaks \[redacted\]/);
   } finally { await t.stop(); }
 });
+
+test('a reload during a stalled Discord call stops at once and starts nothing afterwards', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    t.http.control.hang = /\/threads$/;
+    t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.http.threads().length === 1);
+    const began = Date.now();
+    await t.restart();
+    assert.ok(Date.now() - began < 2000, `the bot stopped in ${Date.now() - began} ms`);
+    t.http.control.hang = null;
+    await t.online();
+    await t.drain();
+    assert.equal(t.world.spawns.length, 0, 'the cancelled request started nothing');
+    assert.match(JSON.stringify(t.logs), /failed: cancelled|: failed \(cancelled\)/);
+  } finally { await t.stop(); }
+});

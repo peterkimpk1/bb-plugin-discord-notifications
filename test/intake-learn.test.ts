@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
-import { classify, historyChannel, type IntakeContext } from '../src/intake/classify.ts';
+import { classify, createPredictor, historyChannel, type IntakeContext } from '../src/intake/classify.ts';
 import { BASE_CRITERIA, cacheKey, createJevClient, JEV_URL, JevError, type JevAnswers, type JevClient } from '../src/intake/jev.ts';
 import { learn, proposeRules, type Predictor } from '../src/intake/learn.ts';
 import { createLedger, type Learned, type Ledger } from '../src/intake/ledger.ts';
@@ -238,4 +238,15 @@ test('a pasted credential is scrubbed before Jev, the ledger, the parse and the 
   const stored = JSON.stringify({ row: ledger.get('discord:1'), parsed: c.parsed, plans: c.plans, jev: seen });
   for (const secret of [hook, 'abcdefghijklmnopqrstuvwxyz0123456789', typesafe, `ghp_${'a'.repeat(36)}`]) assert.ok(!stored.includes(secret), `${secret.slice(0, 12)}… was stored or sent`);
   assert.match(ledger.get('discord:1')!.text, /Fix the cron that posts to \[redacted\]/);
+});
+
+test('a learning pass stops when its signal does, before asking Jev again', async () => {
+  const ledger = fresh();
+  let asked = 0;
+  const jev: JevClient = { async ask() { asked += 1; return { ...answers('chore'), cached: false }; } };
+  const stop = new AbortController();
+  stop.abort();
+  const predict = createPredictor(context(ledger, jev), () => historyChannel(REG), stop.signal);
+  await assert.rejects(predict({ parsed: parseMessage('fix it', { workKeys: WORK, keywords: [] }), channel: 'history' } as never, { rules: [], examples: [] } as never));
+  assert.equal(asked, 0);
 });

@@ -72,20 +72,30 @@ interface Ask {
   seat: string; work: string; provider: string; model: string; effort: string;
 }
 
+/** The longest any one Discord, Jev or BB call may hold a message. */
+const IO_MS = 60_000;
+
 export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? Date.now;
   const owner = () => d.current().owner || null;
+  /**
+   * The stop signal of the message being handled. Messages are handled one at a time, so one slot is
+   * enough; run reports run beside them and carry their own signal instead.
+   */
+  let stop: AbortSignal = new AbortController().signal;
+  const io = () => AbortSignal.any([stop, AbortSignal.timeout(IO_MS)]);
 
   const runRef = (bound: Pick<BoundThread, 'bbThreadId' | 'channel' | 'originMessageId' | 'taskKey' | 'run'>): RunRef => ({
     id: bound.bbThreadId ?? '',
     title: requestLabel({ channel: bound.channel, work: bound.run?.work ?? null, task: bound.taskKey, messageId: bound.originMessageId }),
     taskKey: bound.taskKey, seat: bound.run?.seat ?? null,
   });
-  const post = (thread: string, markdown: string, run?: RunRef) => d.outbound.post(thread, run
+  const post = (thread: string, markdown: string, run?: RunRef, signal: AbortSignal = io()) => d.outbound.post(thread, run
     ? { kind: 'run.message', run, markdown, screenshots: [], at: now() }
-    : { kind: 'message', title: null, markdown, screenshots: [], at: now() });
+    : { kind: 'message', title: null, markdown, screenshots: [], at: now() }, signal);
 
-  async function onMessage(m: DiscordMessage): Promise<Handled> {
+  async function onMessage(m: DiscordMessage, signal: AbortSignal): Promise<Handled> {
+    stop = signal;
     const channel = d.intake.channels.byDiscordId(m.channel_id);
     const bound = channel ? null : d.store.thread(m.channel_id);
     if (!channel && !bound) return { action: 'skipped', why: 'not a channel or thread the bot reads' };
@@ -114,12 +124,12 @@ export function createBotIntake(d: BotIntakeDeps) {
     const isOwner = author === owner();
     const live = channel.mode === 'live' && isOwner;
     const c = await classify(await d.intake.context(), {
-      text: m.content, channel, author, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live,
+      text: m.content, channel, author, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live, signal: io(),
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     const work = c.outcome.kind === 'route' ? c.outcome.work : null;
     const task = c.outcome.kind === 'route' || c.outcome.kind === 'choose' ? c.outcome.task : null;
-    const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }));
+    const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }), io());
     d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.scrub(m.content) }, now());
     return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, parentChannelId: m.channel_id, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
@@ -172,7 +182,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       text = `${bound.request} #${pick}`;
     }
     const c = await classify(await d.intake.context(), {
-      text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live,
+      text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live, signal: io(),
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, parentChannelId: bound.parentChannelId, untyped: notOwnTypedText(m, d.current().botUserId) });
@@ -244,7 +254,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       await post(at.thread, say.refused([why]));
       return { action: 'refused', why };
     }
-    // Nothing awaits between the check above and the spawn below.
+    // Nothing awaits between the check above and the spawn below. A stopping bot starts nothing.
+    stop.throwIfAborted();
     const permissionMode = grant.permissionMode;
     d.store.settle(at.messageId, 'starting', null, now());
     let thread;
@@ -350,7 +361,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       await post(bound.discordThreadId, say.refused(why), runRef(bound));
       return { action: 'refused', why: why.join('; ') };
     }
-    // Nothing awaits between the check above and the send below.
+    // Nothing awaits between the check above and the send below. A stopping bot sends nothing.
+    stop.throwIfAborted();
     try {
       await d.threads.send({
         threadId: bound.bbThreadId!,
@@ -369,8 +381,8 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /** A Discord-started run went idle or failed: name its task and pull request in its Discord thread. */
-  async function onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean) {
-    if (d.current().paused) return;
+  async function onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean, signal: AbortSignal) {
+    if (d.current().paused || signal.aborted) return;
     const bound = d.store.threadByRun(thread.id);
     if (!bound) return;
     let pullRequest: say.RunReport['pullRequest'] = null;
@@ -378,7 +390,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       const r = await d.environments.pullRequest({ environmentId: thread.environmentId }).catch(() => null);
       if (r?.outcome === 'available') pullRequest = { number: r.pullRequest.number, state: r.pullRequest.state, checks: r.pullRequest.checks.state.replace('_', ' ') };
     }
-    await post(bound.discordThreadId, say.stopped({ failed, taskKey: bound.taskKey, pullRequest }), runRef(bound));
+    await post(bound.discordThreadId, say.stopped({ failed, taskKey: bound.taskKey, pullRequest }), runRef(bound), signal);
   }
 
   return { onMessage, onRunStopped };

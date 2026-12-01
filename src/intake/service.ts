@@ -266,11 +266,12 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       };
     },
 
-    async runLearning(now = Date.now()) {
+    /** `signal` stops a pass mid-way: the plugin's lifecycle for the schedule, the caller's for a command. */
+    async runLearning(now = Date.now(), signal?: AbortSignal) {
       const s = settings.current();
       if (s.learningMode === 'off') return { created: [], problems: ['Learning is off. Messages and corrections are still recorded.'] };
       const ctx = await context();
-      const runs = await learn(ledger, createPredictor(ctx, channelFor), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
+      const runs = await learn(ledger, createPredictor(ctx, channelFor, signal), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
       db.prepare("INSERT OR REPLACE INTO intake_kv(key,value) VALUES('lastRun',?)").run(JSON.stringify({ at: now, created: runs.length }));
       const active = ledger.activeVersion().id;
       return { created: runs.map(r => versionView(r.version, active)), problems: [] };

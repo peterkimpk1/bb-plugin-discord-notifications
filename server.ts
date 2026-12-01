@@ -101,13 +101,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   });
   const bot = createBot(bb, PLUGIN_ID, intake, { current: () => botSettings(current) }, deps);
 
-  async function flushOnce(): Promise<void> {
+  /** The delivery service passes its own signal, so a reload never waits on a send it already gave up. */
+  async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<void> {
     if (flushing) return flushing;
     flushing = (async () => {
       if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) return;
       const item = outbox.next();
       if (!item) {
-        const sent = await discord.deliverNext(lifecycle.signal);
+        const sent = await discord.deliverNext(signal);
         if (sent.error) bb.log.warn(`${sent.error}; Discord message ${sent.id}`);
         return;
       }
@@ -115,8 +116,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         mentionUserId: current.mentionUserId,
         appUrl: current.appUrl || bb.server.experimental_appUrl || '',
       });
-      const result = await sendWebhook(current.webhookUrl, payload, lifecycle.signal);
-      if (lifecycle.signal.aborted) return;
+      const result = await sendWebhook(current.webhookUrl, payload, signal);
+      if (signal.aborted) return;
       outbox.record(item.id, item.attempts, result);
       if (!result.ok) bb.log.warn(`${result.error}; notification ${item.id}`);
     })().finally(() => { flushing = null; });
@@ -170,12 +171,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
   }
-  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
-  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
+  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false, lifecycle.signal).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
+  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true, lifecycle.signal).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
-      await flushOnce();
+      await flushOnce(signal);
       try { await delay(1000, undefined, { signal }); }
       catch { break; }
     }
@@ -183,7 +184,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
 
   // Learning is a schedule, never an agent turn. In the default `propose` mode it only proposes.
   bb.background.schedule('learn', '23 4 * * *', async () => {
-    const result = await intake.runLearning();
+    const result = await intake.runLearning(Date.now(), lifecycle.signal);
     bb.log.info(`learning: ${result.created.length} version(s) ${result.problems.join('; ')}`.trim());
   });
 
@@ -304,9 +305,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       }),
       learn: cliCommand({
         summary: 'Run the learning pass now: propose, replay, and keep each change as a version', options: { json },
-        async run() {
+        async run(_input, ctx) {
           try {
-            const r = await intake.runLearning();
+            const r = await intake.runLearning(Date.now(), ctx.signal);
             const lines = r.created.map(v => `version ${v.id} ${v.status}: ${v.summary}${v.replay ? ` (${v.replay.reason})` : ''}`);
             return { exitCode: 0, stdout: `${[...r.problems, ...lines].join('\n') || 'Nothing to learn yet.'}\n` };
           } catch (e) { return fail(e, 'learn_failed'); }
