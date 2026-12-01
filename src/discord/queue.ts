@@ -36,7 +36,7 @@ const fileSchema = z.object({
 const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('post') }),
   z.object({ kind: z.literal('post-in-run'), runId: z.string() }),
-  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string() }),
+  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional() }),
 ]);
 const rowSchema = z.object({
   type: z.literal('payload'),
@@ -75,14 +75,32 @@ export function rowId(eventId: string, part: number): string {
 
 export type Resolve = (destination: string) => DiscordTransport | null;
 
+/**
+ * A `discord_runs` row with an empty `message_id` marks a root create that was sent and never
+ * confirmed. It is written before the create, so neither a lost answer nor a restart mid-request
+ * leads to a second create: Discord may already show the root, so the run gets no other.
+ */
+const UNCONFIRMED = '';
+const UNCONFIRMED_ERROR = 'Discord did not confirm the run\'s root message, which may already be posted, so it is not posted again';
+
 export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder) {
   const db = bb.storage.database();
 
   function run(runId: string): RunRoot | null {
-    const row = db.prepare('SELECT message_id,channel_id,thread_id,root_thread_id,thread_name FROM discord_runs WHERE run_id=?').get(runId);
+    const row = db.prepare('SELECT message_id,channel_id,thread_id,root_thread_id,thread_name FROM discord_runs WHERE run_id=? AND message_id<>?').get(runId, UNCONFIRMED);
     if (!row) return null;
     const r = z.object({ message_id: z.string(), channel_id: z.string(), thread_id: z.string().nullable(), root_thread_id: z.string().nullable(), thread_name: z.string() }).parse(row);
     return { messageId: r.message_id, channelId: r.channel_id, threadId: r.thread_id, rootThreadId: r.root_thread_id, threadName: r.thread_name };
+  }
+
+  function unconfirmed(runId: string): boolean {
+    return !!db.prepare('SELECT 1 FROM discord_runs WHERE run_id=? AND message_id=?').get(runId, UNCONFIRMED);
+  }
+
+  /** Records that the run's root create is about to be sent. False when the run already has a row. */
+  function claimCreate(runId: string, threadName: string, now: number): boolean {
+    return db.prepare(`INSERT INTO discord_runs(run_id,message_id,channel_id,thread_id,root_thread_id,thread_name,created_at,updated_at)
+      VALUES(?,?,?,NULL,NULL,?,?,?) ON CONFLICT(run_id) DO NOTHING`).run(runId, UNCONFIRMED, UNCONFIRMED, threadName, now, now).changes > 0;
   }
 
   function saveRun(runId: string, root: RunRoot, now: number) {
@@ -191,7 +209,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     }
     if (write.kind === 'post-in-run') {
       const root = run(write.runId);
-      if (!root) return { ok: false, retryMs: null, error: 'The run has no root message', code: null };
+      if (!root) return { ok: false, retryMs: null, error: unconfirmed(write.runId) ? UNCONFIRMED_ERROR : 'The run has no root message', code: null };
       let threadId = root.threadId;
       if (!threadId) {
         if (!transport.capabilities.threadFromMessage || !transport.startThread) {
@@ -205,6 +223,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       return transport.create({ body, files: resolved.files, threadId, threadName: null }, signal);
     }
     const root = run(write.runId);
+    if (!root && unconfirmed(write.runId)) return { ok: false, retryMs: null, error: UNCONFIRMED_ERROR, code: null };
+    if (!root && write.editOnly) return { ok: false, retryMs: null, error: 'The run has no root message to edit', code: null };
     let result: TransportResult;
     if (root) {
       result = await transport.edit({ messageId: root.messageId, threadId: root.rootThreadId, body }, signal);
@@ -213,10 +233,15 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
       if (result.ok) saveRun(write.runId, root, now());
     } else {
+      if (!claimCreate(write.runId, write.threadName, now())) return { ok: false, retryMs: 1000, error: 'Another send is creating the run\'s root', code: null };
       result = await transport.create({ body, files: resolved.files, threadId: null, threadName: write.threadName }, signal);
-      if (result.ok) {
-        const forum = transport.capabilities.runRoot === 'forum-post';
+      if (!result.ok) {
+        // A definite failure posted nothing, so a retry may create; an ambiguous one keeps the claim.
+        if (result.ambiguous) return { ...result, retryMs: null, error: UNCONFIRMED_ERROR };
+        db.prepare('DELETE FROM discord_runs WHERE run_id=? AND message_id=?').run(write.runId, UNCONFIRMED);
+      } else {
         // A forum post's starter message shares its id with the post's thread.
+        const forum = transport.capabilities.runRoot === 'forum-post';
         saveRun(write.runId, {
           messageId: result.message.id, channelId: result.message.channelId,
           threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,

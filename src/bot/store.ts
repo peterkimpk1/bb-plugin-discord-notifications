@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
+import { messageSchema, type DiscordMessage } from './discord.ts';
 import type { Session } from './gateway.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
 export const BOT_MIGRATIONS: string[] = [
-  // One row per Discord message id, inserted before anything else happens: a message is handled once.
+  // One row per Discord message id, admitted with its body before the gateway's resume cursor moves past
+  // it: a message is handled once, and one that was admitted is handled even after a crash. The body is
+  // dropped once the message is settled.
   `CREATE TABLE bot_messages (id TEXT PRIMARY KEY, discord_channel_id TEXT NOT NULL, author_id TEXT NOT NULL,
-    state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+    state TEXT NOT NULL, detail TEXT, body TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   // The Discord thread the bot opened under a message, the Discord channel it was opened in, and the BB
   // run it is bound to once one starts.
   `CREATE TABLE bot_threads (discord_thread_id TEXT PRIMARY KEY, origin_message_id TEXT NOT NULL, channel TEXT NOT NULL,
@@ -18,7 +21,7 @@ export const BOT_MIGRATIONS: string[] = [
 ];
 
 export type MessageState =
-  | 'claimed' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'starting' | 'started' | 'continued' | 'failed';
+  | 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'starting' | 'started' | 'continued' | 'failed';
 
 /** What a started run was pinned to, so a follow-up in its Discord thread reaches the same seat. */
 export const runPinSchema = z.object({
@@ -66,13 +69,34 @@ export const tokenHash = (token: string) => createHash('sha256').update(token).d
 
 export function createBotStore(db: Db) {
   return {
-    /** True only for the first caller with this message id, across restarts and reconnects. */
-    claim(m: { id: string; channelId: string; authorId: string }, now = Date.now()): boolean {
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,created_at,updated_at) VALUES(?,?,?,'claimed',?,?)
-        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, now, now).changes === 1;
+    /**
+     * Stores a new message before the gateway's resume cursor passes it. True only the first time a
+     * message id arrives, across duplicates, resumes and restarts.
+     */
+    admit(m: DiscordMessage, now = Date.now()): boolean {
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channel_id, m.author.id, JSON.stringify(m), now, now).changes === 1;
+    },
+    /** Admitted messages not yet handled, oldest first. */
+    queued(): DiscordMessage[] {
+      const rows = db.prepare("SELECT body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid").all() as { body: string | null }[];
+      return rows.flatMap(r => { const m = messageSchema.safeParse(JSON.parse(r.body ?? 'null')); return m.success ? [m.data] : []; });
+    },
+    /** Takes a queued message to handle. False when another pass already took it. */
+    begin(id: string, now = Date.now()): boolean {
+      return db.prepare("UPDATE bot_messages SET state='handling', updated_at=? WHERE id=? AND state='queued'").run(now, id).changes === 1;
+    },
+    /**
+     * Messages whose handling was cut off by a crash. Whether they replied or started a run is unknown,
+     * so they are never handled again: a message starts at most one run.
+     */
+    interrupted(now = Date.now()): number {
+      return db.prepare("UPDATE bot_messages SET state='failed', detail='interrupted while it was handled; not retried', body=NULL, updated_at=? WHERE state='handling'")
+        .run(now).changes;
     },
     settle(id: string, state: MessageState, detail: string | null = null, now = Date.now()) {
-      db.prepare('UPDATE bot_messages SET state=?, detail=?, updated_at=? WHERE id=?').run(state, detail?.slice(0, 500) ?? null, now, id);
+      const done = state !== 'queued' && state !== 'handling' && state !== 'starting';
+      db.prepare(`UPDATE bot_messages SET state=?, detail=?, updated_at=?${done ? ', body=NULL' : ''} WHERE id=?`).run(state, detail?.slice(0, 500) ?? null, now, id);
     },
     stateOf(id: string): MessageState | null {
       const row = db.prepare('SELECT state FROM bot_messages WHERE id=?').get(id) as { state: MessageState } | undefined;

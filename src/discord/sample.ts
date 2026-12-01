@@ -6,6 +6,12 @@ import type { DiscordPayload, FormatEvent, RunRef, ScreenshotInput, WebhookBody 
 /** The KV key that records the one sample post, so it is not sent twice by accident. */
 export const SAMPLE_MARK = 'discord-sample-post';
 
+/**
+ * The event id of the first sample. Its outbox rows have fixed ids, so queueing it is an atomic
+ * reservation: a second `sample` run, even one started at the same moment, adds nothing.
+ */
+export const FIRST_SAMPLE = 'sample:first';
+
 export const SAMPLE_MARKDOWN = `### Sample factory run message
 A one-time check of how factory runs read in this channel. Nothing here ran; the text and screenshots are synthetic.
 
@@ -36,9 +42,10 @@ export interface Sample {
 /**
  * One message with a status card, a formatted body and two synthetic
  * screenshots, then one edit of that same message to a later status. It is
- * a channel message: no forum post and no thread.
+ * a channel message: no forum post and no thread. The edit is `editOnly`: if
+ * the post never stored a root, it fails rather than posting a second message.
  */
-export function buildSample(id: string, at: number, bbHosts: readonly string[]): Sample {
+export function buildSample(id: string, at: number, bbHosts: readonly string[], eventId = `sample:${id}`): Sample {
   const caps = webhookCapabilities('channel-message');
   const options = { capabilities: caps, bbHosts };
   const run: RunRef = { id: `sample:${id}`, title: 'Sample run: Discord formatting check', taskKey: 'DEMO-1', seat: 'Opus 5.5 · xhigh' };
@@ -64,9 +71,10 @@ export function buildSample(id: string, at: number, bbHosts: readonly string[]):
     summary: later ? 'Edited in place: this is the same message, now at a later status.' : 'Posted once; it will be edited, not posted again.',
   });
   const write = { kind: 'run-root' as const, runId: run.id, threadName: threadName(run, { bbHosts }) };
+  const edit = { ...write, editOnly: true };
   const mentions = (): WebhookBody['allowed_mentions'] => ({ parse: [], users: [] });
   return {
-    eventId: `sample:${id}`,
+    eventId,
     lane: `run:${run.id}`,
     images,
     payloads: [
@@ -77,7 +85,7 @@ export function buildSample(id: string, at: number, bbHosts: readonly string[]):
           attachments: files.map(f => ({ id: f.index, filename: f.filename, ...(f.description ? { description: f.description } : {}) })),
         },
       },
-      { part: 1, write, files: [], rootReaction: null, body: { content, embeds: [statusCard(status('pr_ready', true), options)], allowed_mentions: mentions() } },
+      { part: 1, write: edit, files: [], rootReaction: null, body: { content, embeds: [statusCard(status('pr_ready', true), options)], allowed_mentions: mentions() } },
     ],
   };
 }

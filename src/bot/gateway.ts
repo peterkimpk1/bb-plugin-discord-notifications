@@ -28,7 +28,10 @@ export interface GatewayOptions {
   intents: number;
   socket: SocketFactory;
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
-  /** Durable, so a restart resumes instead of identifying again and missed events replay. */
+  /**
+   * Durable, so a restart resumes instead of identifying again and missed events replay. `saveSeq` runs
+   * only after `onDispatch` returned for that event.
+   */
   session: { load(): Session | null; save(session: Session | null): void; saveSeq(seq: number): void };
   onDispatch(type: string, data: unknown): void;
   onState(state: GatewayState): void;
@@ -175,7 +178,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
           case OP.reconnect: drop({ kind: 'reconnect', resume: true, ready }); return;
           case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, ready }); return;
           case OP.dispatch: {
-            if (typeof p.s === 'number') { seq = p.s; o.session.saveSeq(p.s); }
+            if (typeof p.s === 'number') seq = p.s;
             if (p.t === 'READY') {
               const r = readySchema.safeParse(p.d);
               if (!r.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
@@ -187,7 +190,11 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               ready = true;
               if (user) o.onState({ kind: 'ready', user });
             }
-            if (p.t) o.onDispatch(p.t, p.d);
+            // The event is stored before the durable cursor moves past it. If storing fails, the cursor stays
+            // and a resume replays the event.
+            try { if (p.t) o.onDispatch(p.t, p.d); }
+            catch { drop({ kind: 'reconnect', resume: true, ready }); return; }
+            if (typeof p.s === 'number') o.session.saveSeq(p.s);
             return;
           }
         }

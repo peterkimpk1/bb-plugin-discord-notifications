@@ -6,7 +6,16 @@ const USER_AGENT = 'DiscordBot (https://getbb.app, 0.1.0)';
 
 export type HttpOutcome =
   | { ok: true; json: unknown; pauseMs: number }
-  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number };
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number; ambiguous?: boolean };
+
+/** Failures that happen before a request is written, so Discord cannot have received it. */
+const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function neverSent(error: unknown): boolean {
+  const cause = (error as { cause?: { code?: unknown; errors?: unknown } } | null)?.cause;
+  const codes = Array.isArray(cause?.errors) ? cause.errors.map(e => (e as { code?: unknown }).code) : [cause?.code];
+  return codes.length > 0 && codes.every(code => typeof code === 'string' && NOT_SENT.has(code));
+}
 
 /**
  * The webhook's API base on v10. An unversioned webhook URL reaches Discord's
@@ -41,9 +50,11 @@ function requestBody(body: WebhookBody, files: ResolvedFile[]): { body: BodyInit
 
 /**
  * One Discord request. Errors never carry the URL, which holds the webhook
- * token. A 429 honours `retry_after`, then `Retry-After`; a 5xx retries.
+ * token. A 429 honours `retry_after`, then `Retry-After`; a 5xx retries. A
+ * throw or timeout after the request may have left is `ambiguous`.
  */
 export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: WebhookBody, files: ResolvedFile[], signal: AbortSignal): Promise<HttpOutcome> {
+  if (signal.aborted) return { ok: false, retryMs: 15_000, error: 'Delivery canceled', code: null, pauseMs: 0 };
   const request = requestBody(body, files);
   const timeout = files.length > 0 ? 60_000 : 10_000;
   try {
@@ -70,8 +81,11 @@ export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: W
       error: `Discord HTTP ${response.status}${code.success ? ` (code ${code.data.code})` : ''}`,
       code: code.success ? code.data.code : null, pauseMs,
     };
-  } catch {
-    return { ok: false, retryMs: 15_000, error: signal.aborted ? 'Delivery canceled' : 'Discord connection failed or timed out', code: null, pauseMs: 0 };
+  } catch (error) {
+    return {
+      ok: false, retryMs: 15_000, error: signal.aborted ? 'Delivery canceled' : 'Discord connection failed or timed out', code: null, pauseMs: 0,
+      ...(neverSent(error) ? {} : { ambiguous: true }),
+    };
   }
 }
 
@@ -80,7 +94,8 @@ const messageSchema = z.object({ id: z.string().regex(/^\d+$/), channel_id: z.st
 function sent(outcome: HttpOutcome): TransportResult {
   if (!outcome.ok) return outcome;
   const message = messageSchema.safeParse(outcome.json);
-  if (!message.success) return { ok: false, retryMs: null, error: 'Discord did not return the message', code: null, pauseMs: outcome.pauseMs };
+  // Discord accepted the request, so the message exists, but its id is unknown.
+  if (!message.success) return { ok: false, retryMs: null, error: 'Discord did not return the message', code: null, pauseMs: outcome.pauseMs, ambiguous: true };
   return { ok: true, message: { id: message.data.id, channelId: message.data.channel_id }, pauseMs: outcome.pauseMs };
 }
 

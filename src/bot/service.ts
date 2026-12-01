@@ -69,20 +69,33 @@ export function createBot(
     });
   }
 
+  /**
+   * Called for each gateway event before the gateway saves its sequence number. A relevant message is
+   * stored first, so a message the cursor has passed is never lost, then handled in order.
+   */
   function dispatch(type: string, data: unknown, signal: AbortSignal) {
     // Only new messages. MESSAGE_UPDATE is an edit, and an edited message starts nothing.
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
+    if (!parsed.success || !handler || handler.skip(parsed.data)) return;
+    // A duplicate delivery or a resume replay finds the row and adds nothing.
+    if (store.admit(parsed.data)) drain(signal);
+  }
+
+  /** Handles admitted messages one at a time. A stopping bot leaves the rest queued for the next start. */
+  function drain(signal: AbortSignal) {
     const current = handler;
-    if (!parsed.success || !current) return;
-    const m = parsed.data;
-    queue = queue
-      // A stopped service starts nothing new; the message was not claimed, so a resume replays it.
-      .then(() => (signal.aborted ? { action: 'skipped' as const, why: 'the bot is stopping' } : current.onMessage(m, signal)))
-      .then(
-        h => { if (h.action !== 'skipped') bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
-        e => { bb.log.warn(`discord message ${m.id} failed: ${safeReason(e)}`); },
-      );
+    if (!current) return;
+    queue = queue.then(async () => {
+      for (const m of store.queued()) {
+        if (signal.aborted) return;
+        if (!store.begin(m.id)) continue;
+        await current.onMessage(m, signal).then(
+          h => { bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
+          e => { bb.log.warn(`discord message ${m.id} failed: ${safeReason(e)}`); },
+        );
+      }
+    });
   }
 
   bb.background.service('discord-bot', {
@@ -112,6 +125,10 @@ export function createBot(
             return { owner: s.owner || null, paused: s.paused, starts: s.starts, botUserId };
           },
         });
+        // A message whose handling a crash cut off is settled, never retried; anything still queued runs now.
+        const cut = store.interrupted();
+        if (cut) bb.log.warn(`discord: ${cut} message(s) were interrupted while handled and will not be retried`);
+        drain(run.signal);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token),

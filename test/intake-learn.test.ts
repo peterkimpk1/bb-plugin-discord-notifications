@@ -250,3 +250,24 @@ test('a learning pass stops when its signal does, before asking Jev again', asyn
   await assert.rejects(predict({ parsed: parseMessage('fix it', { workKeys: WORK, keywords: [] }), channel: 'history' } as never, { rules: [], examples: [] } as never));
   assert.equal(asked, 0);
 });
+
+test('cap usage is reserved at the spawn, dated by the reservation, and released only when the spawn failed', () => {
+  const ledger = fresh();
+  const day = new Date(2026, 11, 1, 23, 59, 59).getTime();
+  const next = new Date(2026, 11, 2, 0, 0, 1).getTime();
+  const caps = { channel: 'factory', author: 'u1', perUserCap: 1, channelCap: 2 };
+  // A request recorded before midnight whose spawn happens after it counts on the day it started.
+  assert.equal(ledger.reserve({ ...caps, messageId: 'discord:1', now: next }), null);
+  assert.deepEqual(ledger.usageToday('factory', 'u1', next), { channelToday: 1, userToday: 1 });
+  assert.deepEqual(ledger.usageToday('factory', 'u1', day), { channelToday: 0, userToday: 0 });
+  assert.match(ledger.reserve({ ...caps, messageId: 'discord:2', now: next }) ?? '', /today's 1 runs for you here are used/);
+  assert.match(ledger.reserve({ ...caps, messageId: 'discord:1', author: 'u2', now: next }) ?? '', /already started a run/);
+  // A start that never reported back still counts; a definite failure is released.
+  assert.equal(ledger.reserve({ ...caps, author: 'u2', messageId: 'discord:3', now: next }), null);
+  assert.match(ledger.reserve({ ...caps, author: 'u3', messageId: 'discord:4', now: next }) ?? '', /today's 2 runs for this channel are used/);
+  ledger.release('discord:3');
+  assert.equal(ledger.reserve({ ...caps, author: 'u3', messageId: 'discord:4', now: next }), null);
+  ledger.markSpawned('discord:4', 'thr_1');
+  ledger.release('discord:4');
+  assert.deepEqual(ledger.usageToday('factory', null, next).channelToday, 2, 'a spawned run is never released');
+});

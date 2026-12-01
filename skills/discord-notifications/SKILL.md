@@ -78,9 +78,13 @@ row until it is sent. The root message's id is stored per run (`wait=true`),
 and status changes edit it. Every request uses API v10. Discord's 429
 `retry_after` and the `X-RateLimit-Remaining` / `X-RateLimit-Reset-After`
 headers pause the queue; alerts keep priority over run messages. Each edit
-re-sends `allowed_mentions`. Network timeouts still deliver at least once:
-when Discord accepted a POST but the response was lost, the retry posts a
-duplicate. Edits are idempotent.
+re-sends `allowed_mentions`. Replies and alerts deliver at least once: when
+Discord accepted a POST but the response was lost, the retry posts a
+duplicate. Edits are idempotent. A run's root is never posted twice: the
+plugin records the create before sending it, and when Discord may have received
+it without answering (a dropped connection, a timeout or a restart mid-request),
+the create is not retried. That run's later messages then fail with an error
+that says so, rather than posting a second root.
 
 ### Commands
 
@@ -103,8 +107,9 @@ It posts nothing. `--event` is one of `reply`, `ui`, `status`, `message`,
 card, a formatted body with a table, a code block and a list, and two
 synthetic screenshots. It then edits that same message once to a later status.
 It does not post a second message and does not start a thread. It refuses to
-run a second time unless you pass `--again`. It is a real post, so run it only
-with the owner's approval.
+run a second time unless you pass `--again`, even when two runs start at once.
+If the post fails or gets no answer, the edit fails too rather than posting a
+new message. It is a real post, so run it only with the owner's approval.
 
 ### Discord limits and their sources
 

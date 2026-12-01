@@ -1,7 +1,7 @@
 import { isAbsolute, join } from 'node:path';
 import type { BbPluginApi, PluginCliContext } from '@get-bb/plugin-sdk';
 import { buildPreview, PREVIEW_KINDS, type PreviewImage, type PreviewKind } from './preview.ts';
-import { buildSample, SAMPLE_MARK } from './sample.ts';
+import { buildSample, FIRST_SAMPLE, SAMPLE_MARK } from './sample.ts';
 import type { DiscordDelivery } from './delivery.ts';
 import { NOTIFICATIONS } from './delivery.ts';
 
@@ -82,7 +82,9 @@ export interface SampleMark { at: string; eventId: string }
 /**
  * Posts one sample message through the plugin's own webhook setting, then
  * edits it once. Refuses a second run unless `again` is set, so a rollout
- * step cannot post twice by accident.
+ * step cannot post twice by accident: the first sample is queued under fixed
+ * row ids, so of two runs started together only one queues anything, and the
+ * KV mark keeps refusing after the outbox has pruned those rows.
  */
 export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exitCode: number; report: Record<string, unknown> }> {
   if (!deps.configured()) {
@@ -93,9 +95,11 @@ export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exi
     return { exitCode: 1, report: { error: `A sample was already queued at ${previous.at}. Pass --again to post another.`, previous: deps.delivery.queue.status(previous.eventId) } };
   }
   const now = deps.now ?? Date.now;
-  const sample = buildSample(deps.id, now(), deps.bbHosts());
+  const sample = buildSample(deps.id, now(), deps.bbHosts(), again ? undefined : FIRST_SAMPLE);
+  if (!deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images)) {
+    return { exitCode: 1, report: { error: 'A sample was already queued. Pass --again to post another.', previous: deps.delivery.queue.status(sample.eventId) } };
+  }
   await deps.kv.set(SAMPLE_MARK, { at: new Date(now()).toISOString(), eventId: sample.eventId } satisfies SampleMark);
-  deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images);
   const wait = deps.wait ?? (ms => new Promise(r => setTimeout(r, ms)));
   const deadline = now() + 90_000;
   let rows = deps.delivery.queue.status(sample.eventId);

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { BOT_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
-import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
+import { LEDGER_MIGRATIONS, START_MIGRATIONS } from './intake/ledger.ts';
 import { DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 
@@ -23,6 +23,7 @@ export const MIGRATIONS: string[] = [
   ...DISCORD_MIGRATIONS,
   ...BOT_MIGRATIONS,
   ...PEOPLE_MIGRATIONS,
+  ...START_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

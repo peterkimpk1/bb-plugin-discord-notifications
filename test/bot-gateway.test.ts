@@ -150,3 +150,28 @@ test('a runtime error that quotes the token never reaches a status reason or an 
   const refused = createRest({ token: 't', userAgent: 'x', fetch: (async () => new Response(JSON.stringify({ code: 50001, message: 'Missing Access: Bot secret-token-value' }), { status: 403 })) as typeof fetch });
   await assert.rejects(refused.createMessage('123', { content: 'x', allowed_mentions: { parse: [] } }), /^DiscordHttpError: Discord 403 on POST messages:123 \(code 50001\)$/);
 });
+
+test('the resume cursor moves only after the event was stored; a failed store resumes and replays it', async () => {
+  const gw = new FakeGateway();
+  let fail = false;
+  const seen: string[] = [];
+  const { o, states, session } = options(gw, {
+    onDispatch: (type, data) => {
+      if (type !== 'MESSAGE_CREATE') return;
+      if (fail) { fail = false; throw new Error('disk full'); }
+      seen.push((data as { id: string }).id);
+    },
+  });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  await gw.until(() => states.includes('ready'));
+  gw.message({ id: '10', content: 'a' });
+  assert.equal(session()?.seq, 2);
+  fail = true;
+  gw.message({ id: '11', content: 'b' });
+  await gw.until(() => gw.sent(6).length === 1);
+  assert.deepEqual(gw.sent(6)[0]!.d, { token: 'bot-token-1', session_id: 'sess-1', seq: 2 }, 'the cursor stayed before the unstored event');
+  await gw.until(() => seen.includes('11'));
+  ac.abort();
+  await run;
+});

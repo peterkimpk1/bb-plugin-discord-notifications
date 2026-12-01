@@ -132,9 +132,12 @@ export type PayloadWrite =
   /**
    * The run's root. Edited in place when it exists; otherwise created as a
    * forum post named `threadName` (when `capabilities.runRoot` is
-   * `forum-post`) or as a channel message, and its id stored.
+   * `forum-post`) or as a channel message, and its id stored. With `editOnly`
+   * it never creates: a run with no stored root fails the write. A create that
+   * comes back `ambiguous` is never repeated: the run's root stays unconfirmed
+   * and every later write for that run fails instead of posting a second root.
    */
-  | { kind: 'run-root'; runId: string; threadName: string };
+  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean };
 
 export interface EmbedField {
   name: string;
@@ -222,9 +225,13 @@ export type TransportResult =
   /**
    * `retryMs` null means retrying cannot help. `code` is Discord's JSON error
    * code when it sent one. `pauseMs`, when set, holds every send to this
-   * destination because Discord reported its rate-limit bucket empty.
+   * destination because Discord reported its rate-limit bucket empty. `ambiguous` is true when the
+   * request may have reached Discord without an answer (the connection dropped or timed out after
+   * sending), so repeating a create could post it twice. A transport sets it on every such `create`,
+   * and on a success status whose body named no message; it leaves it unset for an error status and
+   * for a failure before the request left (no address, connection refused, already aborted).
    */
-  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number };
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number; ambiguous?: boolean };
 
 /**
  * One Discord destination. The webhook transport implements `create` and

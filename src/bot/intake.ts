@@ -44,7 +44,7 @@ export interface BotIntakeDeps {
   now?: () => number;
 }
 
-export type Handled = { action: MessageState | 'skipped' | 'duplicate'; why: string };
+export type Handled = { action: MessageState; why: string };
 
 const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
 const reasoningLevel = z.enum(REASONING_LEVELS);
@@ -66,7 +66,7 @@ type PullRequestLimit = typeof PULL_REQUEST_LIMITS[number];
 const below = <T extends string>(order: readonly T[], a: T, b: T) => order.indexOf(a) < order.indexOf(b);
 
 /** What a start or a send is allowed to do, read at the moment it happens. */
-interface Grant { permissionMode: PermissionMode; pullRequest: PullRequestLimit }
+interface Grant { permissionMode: PermissionMode; pullRequest: PullRequestLimit; perUserCap: number; channelCap: number }
 interface Ask {
   author: string; channelId: string; parentChannelId: string; hostId: string; projectId: string;
   seat: string; work: string; provider: string; model: string; effort: string;
@@ -94,18 +94,27 @@ export function createBotIntake(d: BotIntakeDeps) {
     ? { kind: 'run.message', run, markdown, screenshots: [], at: now() }
     : { kind: 'message', title: null, markdown, screenshots: [], at: now() }, signal);
 
+  /** Why the bot never looks at this message, or null when it is one to admit. Read from gateway fields only. */
+  function skip(m: DiscordMessage): string | null {
+    if (!d.intake.channels.byDiscordId(m.channel_id) && !d.store.thread(m.channel_id)) return 'not a channel or thread the bot reads';
+    if (m.webhook_id) return 'a webhook posted it';
+    if (m.author.bot || m.author.system) return 'a bot posted it';
+    if (m.edited_timestamp) return 'it was edited';
+    if (!PERSON_MESSAGE_TYPES.has(m.type)) return `message type ${m.type} is not a request`;
+    return null;
+  }
+
+  /**
+   * Handles one admitted message (see `BotStore.admit`), which the caller has taken with `begin`. Every
+   * path settles it, so it is never handled twice.
+   */
   async function onMessage(m: DiscordMessage, signal: AbortSignal): Promise<Handled> {
     stop = signal;
+    const skipped = skip(m);
+    const settle = (h: Handled & { action: MessageState }) => { d.store.settle(m.id, h.action, h.why, now()); return h; };
+    if (skipped) return settle({ action: 'ignored', why: skipped });
     const channel = d.intake.channels.byDiscordId(m.channel_id);
     const bound = channel ? null : d.store.thread(m.channel_id);
-    if (!channel && !bound) return { action: 'skipped', why: 'not a channel or thread the bot reads' };
-    if (m.webhook_id) return { action: 'skipped', why: 'a webhook posted it' };
-    if (m.author.bot || m.author.system) return { action: 'skipped', why: 'a bot posted it' };
-    if (m.edited_timestamp) return { action: 'skipped', why: 'it was edited' };
-    if (!PERSON_MESSAGE_TYPES.has(m.type)) return { action: 'skipped', why: `message type ${m.type} is not a request` };
-    // Claim before any side effect: a replay after a reconnect or a restart finds the row and stops here.
-    if (!d.store.claim({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, now())) return { action: 'duplicate', why: 'this message was already handled' };
-    const settle = (h: Handled & { action: MessageState }) => { d.store.settle(m.id, h.action, h.why, now()); return h; };
     // Paused messages stay claimed, so unpausing never starts them later.
     if (d.current().paused) return settle({ action: 'paused', why: 'intake is paused' });
     try {
@@ -256,6 +265,14 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     // Nothing awaits between the check above and the spawn below. A stopping bot starts nothing.
     stop.throwIfAborted();
+    // The caps are reserved now, by today's date, so a request that waited past midnight or a start that
+    // never reported back still counts.
+    const capped = d.intake.ledger.reserve({ messageId: at.ledgerId, channel: at.channel.id, author: at.author, perUserCap: grant.perUserCap, channelCap: grant.channelCap, now: now() });
+    if (capped) {
+      const why = `Not started: ${capped}.`;
+      await post(at.thread, say.refused([why]));
+      return { action: 'refused', why };
+    }
     const permissionMode = grant.permissionMode;
     d.store.settle(at.messageId, 'starting', null, now());
     let thread;
@@ -271,6 +288,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         pluginMetadata: { discordMessageId: at.messageId, discordThreadId: at.thread, channel: at.channel.id, hostId: ready.hostId },
       });
     } catch (error) {
+      d.intake.ledger.release(at.ledgerId);
       const why = `Could not start on ${ready.name} (${safeReason(error)}). Nothing ran on any other machine.`;
       await post(at.thread, say.refused([why]));
       return { action: 'failed', why };
@@ -316,7 +334,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const dispatch = checkDispatch(reg, a.seat, a.work, a.model, a.effort);
     if (dispatch.length) return { problem: dispatch.join('; ') };
     if (!host || host.status !== 'connected') return { problem: 'your machine went offline' };
-    return { permissionMode: lowerMode(ceiling.permissionMode, host.maxPermissionMode), pullRequest: ceiling.pullRequest };
+    return { permissionMode: lowerMode(ceiling.permissionMode, host.maxPermissionMode), pullRequest: ceiling.pullRequest, perUserCap: channel.perUserDailyCap, channelCap: channel.channelDailyCap };
   }
 
   /** Machine online, the project checked out on it, and the seat's agent signed in there. */
@@ -393,6 +411,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     await post(bound.discordThreadId, say.stopped({ failed, taskKey: bound.taskKey, pullRequest }), runRef(bound), signal);
   }
 
-  return { onMessage, onRunStopped };
+  return { skip, onMessage, onRunStopped };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

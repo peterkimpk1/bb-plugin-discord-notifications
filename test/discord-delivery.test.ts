@@ -6,7 +6,7 @@ import { createOutbox } from '../src/outbox.ts';
 import { createDiscordDelivery } from '../src/discord/delivery.ts';
 import { webhookCapabilities } from '../src/discord/format.ts';
 import { webhookTransport } from '../src/discord/webhook.ts';
-import { runPreview, type PreviewIo } from '../src/discord/cli.ts';
+import { runPreview, runSample, type PreviewIo, type SampleDeps } from '../src/discord/cli.ts';
 import { syntheticScreenshot } from '../src/discord/png.ts';
 import type { DeliveryCapabilities, DiscordTransport, FormatEvent, RunRef, TransportResult, WebhookBody } from '../src/discord/types.ts';
 import plugin from '../server.ts';
@@ -317,4 +317,149 @@ test('a run\'s screenshots come from its task and its visual-render attestation;
   assert.match(payload!.body.content!, /Skipped visual-render-f{12}\.png: the image could not be read\./);
   assert.match(payload!.body.content!, /Skipped full-page\.png: 50 MiB is over the 20 MiB upload limit\./);
   assert.match(payload!.body.content!, /Skipped broken\.png: the image could not be read\./);
+});
+
+test('a root create Discord may have received is never sent again, and later writes for that run post no second root', async () => {
+  const { bb, dispose } = await host();
+  try {
+    const { transport, calls } = fakeTransport(webhookCapabilities('forum-post'), call =>
+      call.op === 'create' && call.threadName ? { ok: false, retryMs: 15_000, error: 'Discord connection failed or timed out', code: null, ambiguous: true } : null);
+    const delivery = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => transport, bbHosts: () => [] });
+    delivery.post('s1', 'feed', status('started'));
+    delivery.post('m1', 'feed', reply('Update.'));
+    delivery.post('s2', 'feed', status('pr_ready'));
+    for (let i = 0; i < 6; i++) {
+      const item = delivery.queue.next(Date.now() + i * 60_000);
+      if (!item) break;
+      await delivery.queue.deliver(item, transport, new AbortController().signal, () => Date.now() + i * 60_000);
+    }
+    assert.equal(calls.length, 1, 'one create, never repeated');
+    for (const id of ['s1', 'm1', 's2']) {
+      assert.deepEqual(delivery.queue.status(id).map(r => [r.status, r.error]), [['failed', 'Discord did not confirm the run\'s root message, which may already be posted, so it is not posted again']]);
+    }
+    assert.equal(delivery.queue.run('run_1'), null);
+  } finally { await dispose(); }
+});
+
+test('a root create that failed for certain is retried once and creates one root', async () => {
+  const { bb, dispose } = await host();
+  try {
+    let fail = true;
+    const { transport, calls } = fakeTransport(webhookCapabilities('forum-post'), call => {
+      if (call.op === 'create' && fail) { fail = false; return { ok: false, retryMs: 15_000, error: 'Discord HTTP 503', code: null }; }
+      return null;
+    });
+    const delivery = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => transport, bbHosts: () => [] });
+    delivery.post('s1', 'feed', status('started'));
+    delivery.post('s2', 'feed', status('pr_ready'));
+    for (let i = 0; i < 6; i++) {
+      const at = Date.now() + i * 60_000;
+      const item = delivery.queue.next(at);
+      if (!item) break;
+      await delivery.queue.deliver(item, transport, new AbortController().signal, () => at);
+    }
+    assert.deepEqual(calls.map(c => c.op), ['create', 'create', 'edit']);
+    assert.deepEqual([...delivery.queue.status('s1'), ...delivery.queue.status('s2')].map(r => r.status), ['sent', 'sent']);
+  } finally { await dispose(); }
+});
+
+test('a restart in the middle of a root create does not post the root again', async () => {
+  const { bb, dispose } = await host();
+  try {
+    const controller = new AbortController();
+    const { transport, calls } = fakeTransport(webhookCapabilities('channel-message'), call => {
+      // The request left, then the plugin was stopped before Discord answered.
+      if (call.op === 'create') { controller.abort(); return { ok: false, retryMs: 15_000, error: 'Delivery canceled', code: null, ambiguous: true }; }
+      return null;
+    });
+    const delivery = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => transport, bbHosts: () => [] });
+    delivery.post('s1', 'feed', status('started'));
+    await delivery.queue.deliver(delivery.queue.next()!, transport, controller.signal);
+    assert.equal(delivery.queue.status('s1')[0]!.status, 'pending', 'an aborted send records nothing');
+    // After the restart: the claim written before the create stops a second one.
+    const reloaded = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => transport, bbHosts: () => [] });
+    await drain(reloaded);
+    assert.equal(calls.length, 1);
+    assert.match(reloaded.queue.status('s1')[0]!.error!, /may already be posted/);
+  } finally { await dispose(); }
+});
+
+test('an edit-only root write fails when the run has no root, and never creates one', async () => {
+  const { bb, dispose } = await host();
+  try {
+    const { transport, calls } = fakeTransport(webhookCapabilities('channel-message'));
+    const delivery = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => transport, bbHosts: () => [] });
+    const card = { part: 0, write: { kind: 'run-root', runId: 'run_x', threadName: 'x', editOnly: true } as const,
+      body: { content: 'later', allowed_mentions: { parse: [] as [], users: [] } }, files: [], rootReaction: null };
+    delivery.postPayloads('edit', 'run:run_x', 'feed', [card], new Map());
+    await drain(delivery);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(delivery.queue.status('edit'), [{ id: 'edit#000', status: 'failed', error: 'The run has no root message to edit' }]);
+  } finally { await dispose(); }
+});
+
+/** `runSample` against a fake transport: nothing leaves the process. */
+async function sampleHarness(script?: Parameters<typeof fakeTransport>[1]) {
+  const { bb, dispose } = await host();
+  const fake = fakeTransport(webhookCapabilities('channel-message'), script);
+  const delivery = createDiscordDelivery(bb, createOutbox(bb), { resolve: () => fake.transport, bbHosts: () => [] });
+  const deps = (id: string): SampleDeps => ({
+    configured: () => true, kv: bb.storage.kv, delivery, bbHosts: () => [], id, wait: async () => undefined,
+    flush: async () => { await delivery.deliverNext(new AbortController().signal); },
+  });
+  return { ...fake, deps, dispose };
+}
+
+test('two sample runs started together post one sample', async () => {
+  const { calls, deps, dispose } = await sampleHarness();
+  try {
+    const results = await Promise.all([runSample(false, deps('a')), runSample(false, deps('b'))]);
+    assert.deepEqual(results.map(r => r.exitCode).sort(), [0, 1]);
+    assert.match(JSON.stringify(results.find(r => r.exitCode === 1)!.report), /already queued/);
+    assert.deepEqual(calls.map(c => c.op), ['create', 'edit']);
+    const again = await runSample(true, deps('c'));
+    assert.equal(again.exitCode, 0, '--again still posts another');
+    assert.deepEqual(calls.map(c => c.op), ['create', 'edit', 'create', 'edit']);
+  } finally { await dispose(); }
+});
+
+test('a sample whose post got no answer, or failed, is not posted again by its edit', async () => {
+  for (const failure of [
+    { ok: false, retryMs: 15_000, error: 'Discord connection failed or timed out', code: null, ambiguous: true },
+    { ok: false, retryMs: null, error: 'Discord HTTP 400 (code 50035)', code: 50035 },
+  ] satisfies TransportResult[]) {
+    const { calls, deps, dispose } = await sampleHarness(call => (call.op === 'create' ? failure : null));
+    try {
+      const result = await runSample(false, deps('a'));
+      assert.equal(result.exitCode, 1);
+      assert.equal(calls.length, 1, `${failure.error}: one create, and the edit sends nothing`);
+      const steps = (result.report.steps as { status: string; error: string | null }[]);
+      assert.deepEqual(steps.map(s => s.status), ['failed', 'failed']);
+      assert.match(steps[1]!.error!, failure.ambiguous ? /may already be posted/ : /no root message to edit/);
+    } finally { await dispose(); }
+  }
+});
+
+test('the webhook transport marks a create ambiguous only when Discord may have received it', async t => {
+  let next: () => Response = () => Response.json({ id: '111', channel_id: '222' });
+  const fetches = t.mock.method(globalThis, 'fetch', async () => next());
+  const channel = webhookTransport(webhook, webhookCapabilities('channel-message'))!;
+  const body: WebhookBody = { content: 'hi', allowed_mentions: { parse: [], users: [] } };
+  const create = (signal = new AbortController().signal) => channel.create({ body, files: [], threadId: null, threadName: null }, signal);
+  const ambiguous = (r: TransportResult) => !r.ok && r.ambiguous === true;
+  next = () => { throw new TypeError('fetch failed'); };
+  assert.equal(ambiguous(await create()), true, 'a dropped connection or timeout');
+  next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) }); };
+  assert.equal(ambiguous(await create()), false, 'a refused connection sent nothing');
+  next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ENOTFOUND' })]), { code: 'ENOTFOUND' }) }); };
+  assert.equal(ambiguous(await create()), false, 'no address sent nothing');
+  next = () => new Response('oops', { status: 500 });
+  assert.equal(ambiguous(await create()), false, 'an error status is a definite answer');
+  next = () => new Response('not json', { status: 200 });
+  assert.equal(ambiguous(await create()), true, 'Discord posted it but named no message');
+  const before = fetches.mock.callCount();
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(ambiguous(await create(aborted.signal)), false);
+  assert.equal(fetches.mock.callCount(), before, 'an aborted send never starts');
 });

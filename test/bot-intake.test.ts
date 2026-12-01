@@ -577,3 +577,41 @@ test('a reload during a stalled Discord call stops at once and starts nothing af
     assert.match(JSON.stringify(t.logs), /failed: cancelled|: failed \(cancelled\)/);
   } finally { await t.stop(); }
 });
+
+test('messages the resume cursor has passed are handled after a stop, and the daily cap counts by the time a run starts', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    // The first request stalls; two more arrive and the gateway's cursor moves past them.
+    t.http.control.hang = /\/threads$/;
+    const first = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.http.threads().length === 1);
+    const later = [t.send({ content: 'Fix the second dated test #chore' }), t.send({ content: 'Fix the third dated test #chore' })];
+    await new Promise(r => setTimeout(r, 20));
+    await t.restart();
+    t.http.control.hang = null;
+    await t.online();
+    await until(() => later.every(id => t.repliesIn(id).length === 1));
+    assert.equal(t.gw.sent(2).length, 1, 'the restart resumed: nothing was replayed, the store had them');
+    assert.deepEqual(t.repliesIn(first), [], 'the cut-off request is never retried');
+    assert.equal(t.world.spawns.length, 2);
+  } finally { await t.stop(); }
+});
+
+test('a spawn that fails releases its reservation, and the cap counts reservations by the moment of the spawn', async () => {
+  const t = await setup(STARTS, { mode: 'live', channelDailyCap: 1, perUserDailyCap: 1 });
+  try {
+    t.world.spawnFails = 'host went away';
+    const failed = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(failed).length === 1);
+    t.world.spawnFails = null;
+    // A request that queued behind the start finds the cap used.
+    t.world.duringPreflight = async () => { t.send({ content: 'Fix the racing dated test #chore' }); };
+    const first = t.send({ content: 'Fix the other dated test #chore' });
+    await until(() => t.repliesIn(first).length === 1);
+    assert.match(t.repliesIn(first)[0]!, /^\*\*Started\*\*/, 'a failed spawn did not use up the cap');
+    await t.drain();
+    const replies = t.http.replies().map(r => r.content).join('\n');
+    assert.match(replies, /today's 1 runs/);
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
