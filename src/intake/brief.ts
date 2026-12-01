@@ -72,10 +72,23 @@ export function buildFollowUp(author: string, request: string): string {
   ].join('\n');
 }
 
-export function threadTitle(text: string): string {
-  const line = text.split('\n').find(l => l.trim())?.trim() ?? 'Discord request';
-  const plain = line.replace(/\s+/g, ' ').replace(/[`*_~]/g, '');
-  return plain.length > 60 ? `${plain.slice(0, 59).trimEnd()}…` : plain;
+const TASK_LABEL = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
+const labelPart = (s: string) => s.replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
+
+/**
+ * The name a Discord request goes by: a BB thread title (from which BB derives a branch name), a
+ * Discord thread name and a run's title. Built only from trusted fields: the channel's name, a
+ * registry work key, a checked task key and the message id. The request's own words never become a
+ * name; they stay in the quoted brief.
+ */
+export function requestLabel(r: { channel: string; work: string | null; task: string | null; messageId?: string }): string {
+  return [
+    'Discord',
+    r.task && TASK_LABEL.test(r.task) ? r.task : null,
+    (r.work && labelPart(r.work)) || 'request',
+    `#${labelPart(r.channel) || 'channel'}`,
+    r.messageId && /^\d+$/.test(r.messageId) ? r.messageId.slice(-6) : null,
+  ].filter(Boolean).join(' ');
 }
 
 /** The exact command Phase B would run. The brief goes on stdin, never in argv. */

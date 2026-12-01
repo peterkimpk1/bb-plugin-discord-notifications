@@ -245,7 +245,9 @@ collaborators' runs is FV-13 (NM-3452) and is not built.
   applies to it; a ceiling lowered since a run started makes its thread stale,
   and `#dry` in a reply never reaches the run.
 - The brief points the run at the project's `AGENTS.md` and quotes the message
-  below it as untrusted data.
+  below it as untrusted data. The message never becomes a name: the run's BB
+  title (and so its branch), the Discord thread name and the run's title are
+  built from the channel, the work type, a checked task key and the message id.
 - A run names its task with `bb discord-notifications run-task <KEY>` from its
   own thread. When the run stops, the bot replies with the task key and the pull
   request number. No reply carries a BB link or pings anyone.

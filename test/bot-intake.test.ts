@@ -169,7 +169,7 @@ test('a dry-run channel replies in a thread under the message with the route, or
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, 'Fix the dated marketing test']]);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore #factory ${m.slice(-6)}`]]);
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This channel is in dry run, so nothing started\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
@@ -201,6 +201,7 @@ test('the owner\'s message in a live channel starts the run the route names, pin
     );
     assert.deepEqual(s.executionInputSources, { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' });
     assert.deepEqual(s.environment, { type: 'host', hostId: 'host_peter', workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } });
+    assert.equal(s.title, `Discord chore #factory ${m.slice(-6)}`, 'the title, and so the branch, comes from trusted fields');
     const brief = String(s.prompt);
     assert.ok(brief.indexOf('project\'s AGENTS.md') > 0 && brief.indexOf('> Fix the dated marketing test') > brief.indexOf('project\'s AGENTS.md'), 'the request is quoted below the contract');
     assert.match(brief, /a ready pull request at most, and stop there\. Never merge, never deploy, never touch production or production data, never change a credential/);
@@ -510,5 +511,18 @@ test('a reply in a run\'s thread is checked against the current settings before 
     await t.setChannel({ discordChannelId: CH });
     assert.match((await reply('Also the empty state'))[0]!, /Sent to the run/);
     assert.equal((t.world.sends[0] as { permissionMode: string }).permissionMode, 'auto');
+  } finally { await t.stop(); }
+});
+
+test('request text never becomes a name: the spawn title, its branch and the Discord thread name come from trusted fields', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const hostile = 'https://peter.getbb.app/t/thr_secret $(touch /tmp/x); `rm -rf` --force ../../main\nfix the dated marketing test #chore task:nm-12';
+    const m = t.send({ content: hostile });
+    await until(() => t.world.spawns.length === 1);
+    const label = `Discord NM-12 chore #factory ${m.slice(-6)}`;
+    assert.equal((t.world.spawns[0] as { title: string }).title, label);
+    assert.equal(t.http.threads()[0]!.body?.name, label);
+    for (const name of [label]) assert.doesNotMatch(name, /getbb|thr_secret|touch|rm -rf|\.\.\//);
   } finally { await t.stop(); }
 });

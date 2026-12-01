@@ -12,7 +12,7 @@
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { buildFollowUp, SERVICE_TIER, threadTitle } from '../intake/brief.ts';
+import { buildFollowUp, requestLabel, SERVICE_TIER } from '../intake/brief.ts';
 import { PULL_REQUEST_LIMITS, type Channel } from '../intake/channels.ts';
 import { classify, type Classification } from '../intake/classify.ts';
 import { outOfBoundsWhy } from '../intake/guard.ts';
@@ -76,8 +76,10 @@ export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? Date.now;
   const owner = () => d.current().owner || null;
 
-  const runRef = (bound: Pick<BoundThread, 'bbThreadId' | 'request' | 'taskKey' | 'run'>): RunRef => ({
-    id: bound.bbThreadId ?? '', title: threadTitle(bound.request), taskKey: bound.taskKey, seat: bound.run?.seat ?? null,
+  const runRef = (bound: Pick<BoundThread, 'bbThreadId' | 'channel' | 'originMessageId' | 'taskKey' | 'run'>): RunRef => ({
+    id: bound.bbThreadId ?? '',
+    title: requestLabel({ channel: bound.channel, work: bound.run?.work ?? null, task: bound.taskKey, messageId: bound.originMessageId }),
+    taskKey: bound.taskKey, seat: bound.run?.seat ?? null,
   });
   const post = (thread: string, markdown: string, run?: RunRef) => d.outbound.post(thread, run
     ? { kind: 'run.message', run, markdown, screenshots: [], at: now() }
@@ -115,7 +117,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       text: m.content, channel, author, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live,
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
-    const thread = await d.rest.startThread(m.channel_id, m.id, threadTitle(c.parsed.text || m.content));
+    const work = c.outcome.kind === 'route' ? c.outcome.work : null;
+    const task = c.outcome.kind === 'route' || c.outcome.kind === 'choose' ? c.outcome.task : null;
+    const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }));
     d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: m.content }, now());
     return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, parentChannelId: m.channel_id, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
@@ -247,7 +251,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     try {
       thread = await d.threads.spawn({
         projectId: o.projectId,
-        title: threadTitle(c.parsed.text),
+        title: requestLabel({ channel: at.channel.name, work: o.work, task: o.task, messageId: at.messageId }),
         prompt: plan.brief,
         environment: { type: 'host', hostId: ready.hostId, workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } },
         providerId: seat.provider, model: seat.model, reasoningLevel: effort.data, serviceTier: SERVICE_TIER, permissionMode,
@@ -266,7 +270,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       projectId: o.projectId, hostId: ready.hostId, permissionMode, pullRequest: plan.pullRequest,
     };
     d.store.setRun(at.thread, thread.id, pin, o.task);
-    await post(at.thread, say.started(o, seat, o.task, ready.name), runRef({ bbThreadId: thread.id, request: c.parsed.text, taskKey: o.task, run: pin }));
+    await post(at.thread, say.started(o, seat, o.task, ready.name), runRef({ bbThreadId: thread.id, channel: at.channel.id, originMessageId: at.messageId, taskKey: o.task, run: pin }));
     return { action: 'started', why: `${o.work} → ${seat.seat} as ${thread.id}` };
   }
 

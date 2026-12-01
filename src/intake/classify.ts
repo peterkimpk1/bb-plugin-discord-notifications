@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { buildBrief, shellQuote, spawnArgs, threadTitle } from './brief.ts';
+import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
@@ -50,12 +50,11 @@ export function historyChannel(registry: Registry): Channel {
 
 /** `channel` is the channel as the sender sees it: its ceiling already narrowed by theirs. */
 export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null, collaborator: boolean): Plan[] {
-  const title = threadTitle(request);
   if (outcome.kind !== 'route' && outcome.kind !== 'choose') return [];
   const machine = outcome.machine;
   const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
     seat,
-    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, machine }),
+    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work, task }), machine }),
     brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
     pullRequest: channel.ceiling.pullRequest,
   });
