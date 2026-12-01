@@ -30,6 +30,7 @@
   "scripts": {
     "build": "bb plugin build .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "preview": "node scripts/discord-preview.ts"
   }
 }
