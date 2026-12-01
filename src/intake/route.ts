@@ -1,0 +1,222 @@
+import type { Channel, Runner } from './channels.ts';
+import { ranked, type JevAnswers } from './jev.ts';
+import type { Parsed } from './parse.ts';
+import { phraseIn } from './parse.ts';
+import {
+  checkDispatch, defaultEffort, isEffort, resolveModel, seatsForModel, shapeOf, type Registry,
+} from './registry.ts';
+
+export interface Rule { phrase: string; work: string; support: number; precision: number }
+export interface SeatRoute {
+  seat: string; provider: string; model: string; effort: string; serviceTier?: string;
+  shape: ReturnType<typeof shapeOf>;
+}
+export interface Candidate { work: string; p: number; seats: SeatRoute[]; refusals: string[] }
+export type RouteSource = 'specifier' | 'rule' | 'jev';
+export type Outcome =
+  | { kind: 'route'; source: RouteSource; work: string; confidence: number; seats: SeatRoute[]; projectId: string; task: string | null; dry: boolean; needsDecision: boolean; runner: Runner | null; why: string[] }
+  | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; runner: Runner | null; why: string[] }
+  | { kind: 'ignore'; why: string[] }
+  | { kind: 'refused'; why: string[] };
+
+export interface RouteInput {
+  registry: Registry;
+  channel: Channel;
+  parsed: Parsed;
+  /** The Discord author. `null` means the BB CLI, where the person is already inside BB. */
+  author: string | null;
+  /** Peter's Discord id. Every other allowed person is a collaborator. */
+  owner: string | null;
+  usage: { userToday: number; channelToday: number };
+  jev: JevAnswers | null;
+  jevError?: string | null;
+  rules: Rule[];
+  threshold: number;
+  questionWork: string;
+  projects: { id: string; name: string }[];
+  /**
+   * Scoring BB history, not a Discord message: the owner already ran this work inside BB, so the
+   * daily caps and the production refusal do not apply. A production reading becomes a note instead.
+   */
+  replay?: boolean;
+}
+
+const pct = (p: number) => `${Math.round(p * 100)}%`;
+
+/** The learned rule this text triggers, or none when rules disagree. */
+export function matchRule(rules: Rule[], text: string): Rule | null {
+  const hits = rules.filter(r => phraseIn(r.phrase, text));
+  if (hits.length === 0) return null;
+  if (new Set(hits.map(r => r.work)).size > 1) return null;
+  return [...hits].sort((a, b) => b.precision - a.precision || b.support - a.support)[0]!;
+}
+
+function seatRoute(reg: Registry, seat: string, work: string, effort?: string): SeatRoute {
+  const s = reg.seats[seat]!;
+  return {
+    seat, provider: s.provider, model: s.model, effort: effort ?? defaultEffort(reg, seat, work),
+    ...(s.serviceTier ? { serviceTier: s.serviceTier } : {}), shape: shapeOf(reg, work, seat),
+  };
+}
+
+/** Candidate for one work type at the registry defaults, checked like `check_routing.py`. */
+function candidateFor(reg: Registry, work: string, p: number): Candidate {
+  const seats = (reg.work[work] ?? []).map(seat => seatRoute(reg, seat, work));
+  const refusals = seats.flatMap(s => checkDispatch(reg, s.seat, work, s.model, s.effort));
+  return { work, p, seats, refusals };
+}
+
+function ceilingRefusals(channel: Channel, seats: SeatRoute[]): string[] {
+  const allowed = channel.ceiling.seats;
+  return seats.filter(s => !allowed.includes(s.seat))
+    .map(s => `#${channel.name} cannot start ${s.seat} work; its ceiling allows ${allowed.length ? allowed.join(', ') : 'no seats'}`);
+}
+
+/** Resolve a typed specifier against the registry. Every refusal is returned; nothing is guessed. */
+function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; why: string[] } | { refused: string[] } {
+  const { registry: reg, parsed: { spec }, jev } = input;
+  const refused: string[] = [];
+  let model: string | undefined;
+  if (spec.model) {
+    const r = resolveModel(reg, spec.model);
+    if ('error' in r) refused.push(r.error); else model = r.model;
+  }
+  if (spec.effort && !isEffort(reg, spec.effort)) refused.push(`effort ${spec.effort} is not one of ${reg.effortOrder.join(', ')}`);
+  if (spec.seat && !reg.seats[spec.seat]) refused.push(`seat ${spec.seat} is not in the registry (${Object.keys(reg.seats).join(', ')})`);
+  if (spec.work && !reg.work[spec.work]) refused.push(`work ${spec.work} is not in the registry (${Object.keys(reg.work).join(', ')})`);
+  if (refused.length) return { refused };
+
+  const why: string[] = [];
+  let seats: string[];
+  if (spec.seat) seats = [spec.seat];
+  else if (model && !spec.work) seats = seatsForModel(reg, model).slice(0, 1);
+  else if (spec.work) seats = model ? (reg.work[spec.work]!.filter(s => reg.seats[s]!.model === model).slice(0, 1)) : reg.work[spec.work]!;
+  else seats = [];
+  if (model && seats.length === 0) seats = seatsForModel(reg, model).slice(0, 1);
+
+  let work = spec.work;
+  if (!work) {
+    const seat = seats[0]!;
+    const owned = Object.entries(reg.work).filter(([, owners]) => owners.includes(seat)).map(([w]) => w);
+    const byJev = ranked(jev?.work).find(r => owned.includes(r.option));
+    work = byJev?.option ?? owned[0];
+    if (!work) return { refused: [`seat ${seat} takes no work in the registry`] };
+    why.push(byJev ? `${seat} was asked for; of its work types Jev reads ${work} (${pct(byJev.p)})` : `${seat} was asked for; it takes ${work}`);
+  } else {
+    why.push(spec.workFrom === 'keyword' ? `a channel keyword hashtag picked ${work}` : `#${work} was given`);
+  }
+  const routes = seats.map(seat => seatRoute(reg, seat, work!, spec.effort));
+  const refusals = routes.flatMap(r => checkDispatch(reg, r.seat, work!, r.model, r.effort));
+  if (model && !routes.some(r => r.model === model)) refusals.push(`model ${model} is not the model of any seat that takes ${work} work`);
+  if (refusals.length) return { refused: refusals };
+  if (spec.effort) why.push(`effort ${spec.effort} was given`);
+  return { work, seats: routes, why };
+}
+
+export function route(input: RouteInput): Outcome {
+  const { registry: reg, channel, parsed, jev } = input;
+  const { spec } = parsed;
+
+  // Refusals that do not depend on what the message means.
+  const gate: string[] = [...parsed.problems];
+  const collaborator = input.author !== null && input.author !== input.owner;
+  if (input.author !== null && !channel.allowedUserIds.includes(input.author)) {
+    gate.push(`Discord user ${input.author} is not allowed to start work in #${channel.name}`);
+  } else if (collaborator && !spec.dry && !channel.collaboratorRunner) {
+    gate.push(`#${channel.name} has no isolated runner, so only the owner can start work here`);
+  }
+  const projectIds = [channel.projectId, ...channel.otherProjectIds].filter(Boolean);
+  let projectId = channel.projectId;
+  if (spec.project) {
+    const want = spec.project.toLowerCase();
+    const found = input.projects.find(p => p.id === want || p.name.toLowerCase() === want);
+    if (!found) gate.push(`project ${spec.project} is not a BB project`);
+    else if (!projectIds.includes(found.id)) gate.push(`#${channel.name} cannot start work in ${found.name}`);
+    else projectId = found.id;
+  }
+  if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
+  if (!spec.dry && !input.replay) {
+    if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);
+    if (input.usage.channelToday >= channel.channelDailyCap) gate.push(`#${channel.name} has used today's ${channel.channelDailyCap} runs`);
+  }
+  const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
+  if (production && !input.replay) gate.push(production);
+  if (gate.length) return { kind: 'refused', why: gate };
+  const replayNote = production ? [`from Discord this would be refused: ${production}`] : [];
+
+  const task = spec.task ?? null;
+  // A collaborator's run always goes to the channel's isolated runner, never to a normal worktree.
+  const runner = collaborator ? channel.collaboratorRunner : null;
+  const needsDecision = (jev?.needsDecision ?? 0) >= 0.5;
+  const decisionWhy = needsDecision ? [`it needs a decision before a build (Jev ${pct(jev!.needsDecision!)}), so the brief stops at a decision task`] : [];
+
+  const finish = (source: RouteSource, work: string, confidence: number, seats: SeatRoute[], why: string[]): Outcome => {
+    const over = ceilingRefusals(channel, seats);
+    if (over.length) return { kind: 'refused', why: over };
+    return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, runner, why: [...why, ...decisionWhy, ...replayNote] };
+  };
+
+  // 1. The person said what they want.
+  if (spec.work || spec.seat || spec.model) {
+    const r = explicitRoute(input);
+    if ('refused' in r) return { kind: 'refused', why: r.refused };
+    return finish('specifier', r.work, 1, r.seats, r.why);
+  }
+  // A lone effort still routes by meaning. The registry's floor for the chosen work decides whether it stands.
+  if (spec.effort && !isEffort(reg, spec.effort)) {
+    return { kind: 'refused', why: [`effort ${spec.effort} is not one of ${reg.effortOrder.join(', ')}`] };
+  }
+  const withEffort = (c: Candidate): Candidate => {
+    if (!spec.effort) return c;
+    const seats = c.seats.map(s => ({ ...s, effort: spec.effort! }));
+    return { ...c, seats, refusals: seats.flatMap(s => checkDispatch(reg, s.seat, c.work, s.model, s.effort)) };
+  };
+
+  // 2. A learned keyword rule that survived replay.
+  const rule = matchRule(input.rules, parsed.text);
+  if (rule && reg.work[rule.work]) {
+    const c = withEffort(candidateFor(reg, rule.work, rule.precision));
+    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    return finish('rule', rule.work, rule.precision, c.seats, [`learned rule "${rule.phrase}" → ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
+  }
+
+  // 3. Jev.
+  if (!jev?.work) {
+    const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => reg.work[w]);
+    const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, c.seats).length === 0);
+    const reason = input.jevError ? `Jev is unavailable: ${input.jevError}` : 'Jev is not configured';
+    if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, runner, why: [reason, 'channel keywords suggest these; pick one'] };
+    return { kind: 'refused', why: [reason, 'add #<work> to the message to route it without Jev'] };
+  }
+
+  const intents = ranked(jev.intent);
+  const topIntent = intents[0];
+  if (topIntent?.option === 'chatter' && topIntent.p >= input.threshold) {
+    return { kind: 'ignore', why: [`Jev reads chatter (${pct(topIntent.p)})`] };
+  }
+  if (topIntent?.option === 'question' && topIntent.p >= input.threshold && reg.work[input.questionWork]) {
+    const c = withEffort(candidateFor(reg, input.questionWork, topIntent.p));
+    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    return finish('jev', input.questionWork, topIntent.p, c.seats, [`Jev reads a question (${pct(topIntent.p)}); questions go to ${input.questionWork}`]);
+  }
+
+  const works = ranked(jev.work).filter(r => reg.work[r.option]);
+  const top = works[0];
+  const requestP = jev.intent?.probabilities.request ?? 1;
+  const hintNote = parsed.keywordHits.length ? [`keywords hit: ${parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ')}`] : [];
+  if (top && top.p >= input.threshold && requestP >= input.threshold) {
+    const c = withEffort(candidateFor(reg, top.option, top.p));
+    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    return finish('jev', top.option, top.p, c.seats, [`Jev reads ${top.option} (${pct(top.p)}), a request (${pct(requestP)})`, ...hintNote]);
+  }
+
+  // 4. Below the threshold: never guess. Offer the two most likely routes this channel allows.
+  const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
+    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, c.seats).length === 0)
+    .slice(0, 2);
+  const low = top && top.p < input.threshold
+    ? `Jev's best reading, ${top.option}, is ${pct(top.p)}, below ${pct(input.threshold)}`
+    : `Jev is not sure this is a request (${pct(requestP)})`;
+  if (options.length === 0) return { kind: 'refused', why: [low, `no likely route fits #${channel.name}'s ceiling`] };
+  return { kind: 'choose', options, projectId, task, dry: spec.dry, runner, why: [low, ...hintNote] };
+}

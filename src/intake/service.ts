@@ -1,0 +1,253 @@
+import { statSync } from 'node:fs';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { openDatabase } from '../db.ts';
+import { validateWebhook } from '../notification.ts';
+import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import {
+  channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS, RUNNER_KINDS,
+  type Channel, type ChannelInput,
+} from './channels.ts';
+import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
+import { shellQuote } from './brief.ts';
+import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
+import { learn, type LearningMode } from './learn.ts';
+import { createLedger, type Version } from './ledger.ts';
+import { loadRegistry, RegistryError, type Registry } from './registry.ts';
+import { indexThreads, sdkSource, seedRows } from './seed.ts';
+
+export interface IntakeSettings {
+  webhookUrl: string | undefined;
+  typesafeApiKey: string | undefined;
+  channelWebhooks: string | undefined;
+  registryPath: string;
+  routeThreshold: number;
+  learningMode: LearningMode;
+  learningMinDiscord: number;
+  ownerDiscordUserId: string;
+}
+
+type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
+
+export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }) {
+  const db = openDatabase(bb);
+  const channels = createChannelStore(db);
+  channels.ensureDefault();
+  const ledger = createLedger(db);
+
+  let cached: { path: string; mtime: number; value: Registry | RegistryError } | null = null;
+  function registry(): Registry | RegistryError {
+    const path = settings.current().registryPath;
+    let mtime = -1;
+    try { mtime = statSync(path).mtimeMs; } catch { /* reported by loadRegistry */ }
+    if (cached && cached.path === path && cached.mtime === mtime) return cached.value;
+    let value: Registry | RegistryError;
+    try { value = loadRegistry(path); } catch (e) { value = e instanceof RegistryError ? e : new RegistryError(String(e)); }
+    cached = { path, mtime, value };
+    return value;
+  }
+  function requireRegistry(): Registry {
+    const r = registry();
+    if (r instanceof RegistryError) throw r;
+    return r;
+  }
+
+  let projectCache: { at: number; list: { id: string; name: string }[] } | null = null;
+  async function projects() {
+    if (projectCache && Date.now() - projectCache.at < 60_000) return projectCache.list;
+    try {
+      const result = await bb.sdk.projects.list();
+      projectCache = { at: Date.now(), list: result.map(p => ({ id: p.id, name: p.name })) };
+    } catch { projectCache = { at: Date.now(), list: projectCache?.list ?? [] }; }
+    return projectCache.list;
+  }
+
+  async function context(): Promise<IntakeContext> {
+    const s = settings.current();
+    return {
+      registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
+      owner: s.ownerDiscordUserId || null,
+      jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
+    };
+  }
+
+  const webhookSet = (id: string) => {
+    const s = settings.current();
+    if (id === DEFAULT_CHANNEL_ID) return !!s.webhookUrl && validateWebhook(s.webhookUrl);
+    return !!parseWebhookMap(s.channelWebhooks)[id];
+  };
+
+  function view(c: Channel): ChannelView {
+    const since = new Date(); since.setHours(0, 0, 0, 0);
+    const rows = db.prepare('SELECT outcome, created_at FROM intake_messages WHERE channel=?').all(c.id) as { outcome: string; created_at: number }[];
+    const kinds = rows.map(r => (JSON.parse(r.outcome) as { kind: string }).kind);
+    const { isDefault, updatedAt, ...input } = c;
+    return {
+      ...input, isDefault, updatedAt, webhookSet: webhookSet(c.id),
+      stats: { messages: rows.length, today: rows.filter(r => r.created_at >= since.getTime()).length, routed: kinds.filter(k => k === 'route').length, asked: kinds.filter(k => k === 'choose').length, refused: kinds.filter(k => k === 'refused').length },
+    };
+  }
+
+  function versionView(v: Version, active: number): VersionView {
+    return {
+      id: v.id, parent: v.parent, createdAt: v.createdAt, kind: v.kind, status: v.status, summary: v.summary, replay: v.replay,
+      stale: v.status === 'proposed' && v.parent !== active,
+      rules: v.content.rules, examples: Object.entries(v.content.examples).flatMap(([work, list]) => list.map(e => ({ work, text: e.text }))),
+    };
+  }
+
+  const channelFor = (id: string) => channels.get(id) ?? historyChannel(requireRegistry());
+  const tryHeadline = (c: Classification): string => {
+    const o = c.outcome;
+    const seat = (s: { seat: string; model: string; effort: string }) => `${s.seat} · ${s.model} · ${s.effort}`;
+    if (o.kind === 'route') return `${o.work} → ${o.seats.map(seat).join(' + ')}`;
+    if (o.kind === 'choose') return `Asks the person to pick: ${o.options.map(x => x.work).join(' or ')}`;
+    if (o.kind === 'ignore') return 'No route: Jev reads it as chatter';
+    return 'Refused';
+  };
+
+  return {
+    db, ledger, channels, registry,
+
+    async overview() {
+      const r = registry();
+      const s = settings.current();
+      return {
+        registry: r instanceof RegistryError
+          ? { ok: false, error: r.message, path: s.registryPath, version: null, seats: [], work: [] }
+          : {
+            ok: true, error: null, path: s.registryPath, version: r.version,
+            seats: Object.entries(r.seats).map(([name, x]) => ({ name, provider: x.provider, model: x.model, effort: x.effort })),
+            work: Object.entries(r.work).map(([key, seats]) => ({ key, seats })),
+          },
+        jevConfigured: !!s.typesafeApiKey, threshold: s.routeThreshold,
+        learning: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, ownerSet: !!s.ownerDiscordUserId,
+        projects: await projects(),
+        options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS], runnerKinds: [...RUNNER_KINDS] },
+      };
+    },
+
+    listChannels() { return { channels: channels.list().map(view) }; },
+
+    saveChannel(input: ChannelInput, expectedUpdatedAt: number | null) {
+      const parsed = channelInputSchema.safeParse(input);
+      if (!parsed.success) return { ok: false as const, problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) };
+      const r = registry();
+      const problems = channelProblems(parsed.data, r instanceof RegistryError ? null : { seats: Object.keys(r.seats), work: Object.keys(r.work) });
+      const clash = channels.list().find(c => c.id !== parsed.data.id && parsed.data.discordChannelId && c.discordChannelId === parsed.data.discordChannelId);
+      if (clash) problems.push(`Discord channel ${parsed.data.discordChannelId} already belongs to #${clash.name}`);
+      const nameClash = channels.list().find(c => c.id !== parsed.data.id && c.name.toLowerCase() === parsed.data.name.toLowerCase());
+      if (nameClash) problems.push(`Another channel is already called ${parsed.data.name}`);
+      if (problems.length) return { ok: false as const, problems };
+      try {
+        return { ok: true as const, channel: view(channels.save(parsed.data, { expectedUpdatedAt })) };
+      } catch (e) {
+        return { ok: false as const, problems: [e instanceof Error ? e.message : String(e)] };
+      }
+    },
+
+    async removeChannel(id: string) {
+      try {
+        const removed = channels.remove(id);
+        const map = parseWebhookMap(settings.current().channelWebhooks);
+        if (map[id]) { delete map[id]; await settings.set({ channelWebhooks: JSON.stringify(map) }); }
+        return { ok: removed, problems: removed ? [] : [`No channel ${id}`] };
+      } catch (e) { return { ok: false, problems: [e instanceof Error ? e.message : String(e)] }; }
+    },
+
+    async setWebhook(id: string, url: string | null) {
+      if (!channels.get(id)) return { ok: false, webhookSet: false, problems: [`No channel ${id}`] };
+      if (url !== null && !validateWebhook(url)) return { ok: false, webhookSet: webhookSet(id), problems: ['Enter an HTTPS Discord webhook URL'] };
+      if (id === DEFAULT_CHANNEL_ID) await settings.set({ webhookUrl: url });
+      else {
+        const map = parseWebhookMap(settings.current().channelWebhooks);
+        if (url === null) delete map[id]; else map[id] = url;
+        await settings.set({ channelWebhooks: Object.keys(map).length ? JSON.stringify(map) : null });
+      }
+      return { ok: true, webhookSet: webhookSet(id), problems: [] };
+    },
+
+    /** A dry run from the Channels page. Nothing is recorded and nothing starts. */
+    async tryMessage(id: string, text: string, user: string): Promise<TryResult> {
+      const channel = channels.get(id);
+      if (!channel) return { kind: 'refused', headline: 'Refused', why: [`No channel ${id}`], jev: [], commands: [] };
+      const c = await classify(await context(), { text, channel, author: user || null, source: 'cli', record: false });
+      return {
+        kind: c.outcome.kind, headline: tryHeadline(c), why: c.outcome.why,
+        jev: ranked(c.jev?.work).slice(0, 3).map(r => ({ work: r.option, p: r.p })),
+        commands: c.plans.map(p => shellQuote(p.command)),
+      };
+    },
+
+    async classifyCommand(text: string, channelName: string, user: string | null, json: boolean) {
+      const channel = channelName === 'history' ? historyChannel(requireRegistry()) : channels.byName(channelName);
+      if (!channel) throw new Error(`No channel named ${channelName}. Add it on the Channels page.`);
+      const c = await classify(await context(), { text, channel, author: user, source: 'cli', record: false });
+      return json ? JSON.stringify(c, null, 2) + '\n' : formatClassification(c, requireRegistry());
+    },
+
+    learningView(): LearningView {
+      const s = settings.current();
+      const active = ledger.activeVersion().id;
+      const labelled = ledger.labelled();
+      const blank = () => ({ total: 0, correct: 0, asked: 0 });
+      const byWork = new Map<string, LearningView['byWork'][number]>();
+      for (const m of labelled) {
+        const row = byWork.get(m.label) ?? { work: m.label, discord: blank(), seed: blank() };
+        const b = m.source === 'discord' ? row.discord : row.seed;
+        b.total++;
+        if (m.outcome.kind === 'route' && m.outcome.work === m.label) b.correct++;
+        if (m.outcome.kind === 'choose') b.asked++;
+        byWork.set(m.label, row);
+      }
+      const counts = ledger.counts();
+      return {
+        mode: s.learningMode, minDiscord: s.learningMinDiscord, threshold: s.routeThreshold,
+        counts: { ...counts, discordLabelled: labelled.filter(m => m.source === 'discord').length, seedLabelled: labelled.filter(m => m.source !== 'discord').length },
+        activeId: active,
+        versions: ledger.versions().map(v => versionView(v, active)),
+        signals: ledger.signals(30).map(x => ({ id: x.id, kind: x.kind, at: x.at, text: x.text.slice(0, 200), fromWork: x.from_work, toWork: x.to_work, fromSeat: x.from_seat, toSeat: x.to_seat, teaches: x.kind !== 'escalation' && !!x.to_work })),
+        byWork: [...byWork.values()].sort((a, b) => b.discord.total + b.seed.total - a.discord.total - a.seed.total),
+        lastRun: lastRun(),
+      };
+    },
+
+    async runLearning(now = Date.now()) {
+      const s = settings.current();
+      if (s.learningMode === 'off') return { created: [], problems: ['Learning is off. Messages and corrections are still recorded.'] };
+      const ctx = await context();
+      const runs = await learn(ledger, createPredictor(ctx, channelFor), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
+      db.prepare("INSERT OR REPLACE INTO intake_kv(key,value) VALUES('lastRun',?)").run(JSON.stringify({ at: now, created: runs.length }));
+      const active = ledger.activeVersion().id;
+      return { created: runs.map(r => versionView(r.version, active)), problems: [] };
+    },
+
+    applyVersion(id: number) {
+      try { const v = ledger.apply(id); return { ok: true as const, version: versionView(v, ledger.activeVersion().id) }; }
+      catch (e) { return { ok: false as const, problems: [e instanceof Error ? e.message : String(e)] }; }
+    },
+    revertVersion(id: number) {
+      try { const v = ledger.revertTo(id); return { ok: true as const, version: versionView(v, ledger.activeVersion().id) }; }
+      catch (e) { return { ok: false as const, problems: [e instanceof Error ? e.message : String(e)] }; }
+    },
+
+    /** Bootstrap from history through the SDK. Incremental; `limit` bounds one call. */
+    async seed(limit: number, signal?: AbortSignal) {
+      const index = await indexThreads(db, sdkSource(bb.sdk), { limit, concurrency: 4 });
+      const ctx = await context();
+      const known = new Set((db.prepare("SELECT id FROM intake_messages WHERE source='seed'").all() as { id: string }[]).map(r => r.id));
+      const rows = seedRows(db).filter(r => !known.has(`seed:${r.threadId}`)).slice(0, limit);
+      const history = { ...historyChannel(ctx.registry), projectId: ctx.projects[0]?.id ?? 'proj_history' };
+      for (const row of rows) {
+        signal?.throwIfAborted();
+        await classify(ctx, { text: row.text, channel: history, author: null, source: 'seed', id: `seed:${row.threadId}`, record: true, createdAt: row.createdAt, ran: { provider: row.provider, model: row.model, effort: row.effort }, threadId: row.threadId, title: row.title, signal });
+      }
+      return { ...index, classified: rows.length };
+    },
+  };
+
+  function lastRun(): { at: number; created: number } | null {
+    const row = db.prepare("SELECT value FROM intake_kv WHERE key='lastRun'").get() as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as { at: number; created: number } : null;
+  }
+}
+export type Intake = ReturnType<typeof createIntake>;

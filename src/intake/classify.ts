@@ -1,0 +1,158 @@
+import { randomUUID } from 'node:crypto';
+import { buildBrief, shellQuote, spawnArgs, threadTitle } from './brief.ts';
+import type { Channel, ChannelStore } from './channels.ts';
+import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
+import type { Learned, Ledger, MessageRecord } from './ledger.ts';
+import type { Predictor } from './learn.ts';
+import { parseMessage, type Parsed } from './parse.ts';
+import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
+import type { Registry } from './registry.ts';
+
+export interface IntakeContext {
+  registry: Registry;
+  criteria: WorkCriteria;
+  ledger: Ledger;
+  jev: JevClient | null;
+  threshold: number;
+  projects: { id: string; name: string }[];
+  owner: string | null;
+}
+
+export interface Plan { seat: SeatRoute; command: string[]; brief: string }
+export interface Classification {
+  messageId: string | null;
+  channel: { id: string; name: string };
+  parsed: Parsed;
+  jev: JevAnswers | null;
+  jevError: string | null;
+  outcome: Outcome;
+  /** The commands Phase B would run, one per seat. Nothing here is executed. */
+  plans: Plan[];
+  version: number;
+}
+
+export const examplesOf = (learned: Learned) =>
+  Object.fromEntries(Object.entries(learned.examples).map(([w, list]) => [w, list.map(e => e.text)]));
+
+/** Seeds and other replays read through a channel that can reach every seat. */
+export function historyChannel(registry: Registry): Channel {
+  return {
+    id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
+    discordChannelId: '', keywords: [], allowedUserIds: [],
+    ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
+    collaboratorRunner: null, perUserDailyCap: 0, channelDailyCap: 0, isDefault: false, updatedAt: 0,
+  };
+}
+
+export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null): Plan[] {
+  const title = threadTitle(request);
+  if (outcome.kind !== 'route' && outcome.kind !== 'choose') return [];
+  const runner = outcome.runner;
+  const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
+    seat,
+    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, runner }),
+    brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator: runner !== null, request }),
+  });
+  if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
+  return outcome.options.map(o => plan(o.seats[0]!, o.work, [`picked from a choice (${Math.round(o.p * 100)}%)`], outcome.projectId, outcome.task, false));
+}
+
+export async function classify(ctx: IntakeContext, input: {
+  text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string; record: boolean;
+  createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
+  ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
+}): Promise<Classification> {
+  const { registry, ledger } = ctx;
+  const channel = input.channel;
+  const parsed = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const version = ledger.activeVersion();
+
+  let jev: JevAnswers | null = null;
+  let jevError: string | null = null;
+  if (ctx.jev && parsed.problems.length === 0 && parsed.text.trim()) {
+    try {
+      const state = buildState(parsed.text, channel, parsed.keywordHits);
+      const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
+      const { cached: _cached, ...answers } = await ctx.jev.ask(state, questions, input.signal);
+      jev = answers;
+    } catch (error) {
+      if (!(error instanceof JevError)) throw error;
+      jevError = error.message;
+    }
+  }
+
+  const outcome = route({
+    registry, channel, parsed, author: input.author, owner: ctx.owner, usage: ledger.usageToday(channel.id, input.author),
+    jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
+    replay: input.source === 'seed',
+  });
+  const plans = plansFor(outcome, channel, parsed.text, input.author);
+  let messageId: string | null = null;
+  if (input.record) {
+    messageId = input.id ?? `${input.source}:${randomUUID()}`;
+    ledger.record({
+      id: messageId, source: input.source, channel: channel.id, author: input.author, text: input.text,
+      createdAt: input.createdAt ?? Date.now(), parsed, jev, outcome, version: version.id,
+      labelWork: input.label?.work ?? null, labelSource: input.label?.source ?? null, ran: input.ran ?? null,
+      threadId: input.threadId ?? null, title: input.title ?? null,
+    });
+  }
+  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id };
+}
+
+/**
+ * Replays a recorded message under a learned state. A rule decides first, as in routing.
+ * Jev is asked only the work question; answers are cached, so an unchanged state costs nothing.
+ */
+export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel): Predictor {
+  return async (message, learned) => {
+    const rule = matchRule(learned.rules, message.parsed.text);
+    if (rule) return { work: rule.work, p: rule.precision };
+    if (!ctx.jev) return null;
+    const channel = channelFor(message.channel);
+    const state = buildState(message.parsed.text, channel, message.parsed.keywordHits);
+    const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
+    try {
+      const answers = await ctx.jev.ask(state, questions);
+      const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
+      return top ? { work: top.option, p: top.p } : null;
+    } catch (error) {
+      if (error instanceof JevError) return null;
+      throw error;
+    }
+  };
+}
+
+const pct = (p: number) => `${Math.round(p * 100)}%`;
+
+export function formatClassification(c: Classification, registry: Registry): string {
+  const lines: string[] = [];
+  const row = (label: string, value: string) => lines.push(`${label.padEnd(9)} ${value}`);
+  row('Channel', `#${c.channel.name}`);
+  row('Request', JSON.stringify(c.parsed.text.length > 200 ? `${c.parsed.text.slice(0, 200)}…` : c.parsed.text));
+  const s = c.parsed.spec;
+  const given = [s.work && `work:${s.work}`, s.seat && `seat:${s.seat}`, s.model && `model:${s.model}`, s.effort && `effort:${s.effort}`,
+    s.project && `project:${s.project}`, s.task && `task:${s.task}`, s.dry && '#dry'].filter(Boolean);
+  row('Given', given.length ? given.join(' ') : 'nothing');
+  row('Keywords', c.parsed.keywordHits.length ? c.parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ') : 'none hit');
+  if (c.parsed.problems.length) row('Grammar', c.parsed.problems.join('; '));
+  if (c.jev) {
+    row('Jev', `work ${ranked(c.jev.work).slice(0, 3).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
+    row('', `intent ${ranked(c.jev.intent).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
+    row('', `needs a decision ${pct(c.jev.needsDecision ?? 0)} · production ${pct(c.jev.production ?? 0)}`);
+  } else row('Jev', c.jevError ? `not asked: ${c.jevError}` : 'not asked');
+  const o = c.outcome;
+  const seat = (r: SeatRoute) => `${r.seat}, ${r.provider}/${r.model} at ${r.effort}${r.shape === 'one-thread' ? '' : `, ${r.shape.replace(/-/g, ' ')}`}`;
+  if (o.kind === 'route') row('Route', `${o.work} → ${o.seats.map(seat).join(' + ')} (${o.source}, ${pct(o.confidence)})${o.dry ? ', dry run' : ''}`);
+  if (o.kind === 'choose') row('Route', `ask the person to pick: ${o.options.map((opt, i) => `${i + 1}) ${opt.work} → ${opt.seats.map(seat).join(' + ')} (${pct(opt.p)})`).join('  ')}`);
+  if (o.kind === 'ignore') row('Route', 'none: not addressed to the factory');
+  if (o.kind === 'refused') row('Route', 'refused');
+  o.why.forEach((w, i) => row(i === 0 ? 'Why' : '', `- ${w}`));
+  for (const [i, p] of c.plans.entries()) {
+    row(c.plans.length > 1 ? `Command ${i + 1}` : 'Command', `${shellQuote(p.command)} <<'BRIEF'`);
+    lines.push(p.brief, 'BRIEF');
+  }
+  if (c.plans.length) lines.push('', 'Nothing was started. Phase A only prints the command.');
+  lines.push(`Learning version ${c.version}; registry v${registry.version}`);
+  return lines.join('\n') + '\n';
+}

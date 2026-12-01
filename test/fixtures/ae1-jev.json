@@ -1,0 +1,277 @@
+{
+  "note": "Jev answers recorded from the live API for the six AE-1 dry-read dispatches. Brief text is omitted; sha256 identifies it.",
+  "model": "jev-1.14.0",
+  "recordedAt": "2026-12-01T21:17:11.485Z",
+  "rows": [
+    {
+      "thread": "thr_4bq7mxyvv9",
+      "title": "RW-4 Forecast table (NM-3213)",
+      "chars": 8383,
+      "sha256": "bcc06f54d97caf77288a61e90930e998dfa54bcd89d8c901bb30cfbe10f58ce9",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "long-horizon",
+          "confidence": 0.17,
+          "probabilities": {
+            "ui": 0.08,
+            "ui-small": 0.01,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0.26,
+            "complex-backend": 0.07,
+            "review": 0.19,
+            "chore": 0.23,
+            "planning": 0.13,
+            "triage": 0.03
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 0.97,
+          "probabilities": {
+            "request": 0.98,
+            "question": 0,
+            "chatter": 0.02
+          }
+        },
+        "needsDecision": 0.15,
+        "production": 0.07,
+        "inputTokens": 3368
+      }
+    },
+    {
+      "thread": "thr_yca3ejsvvq",
+      "title": "#3799 BP-4a pricing math (NM-3220)",
+      "chars": 4121,
+      "sha256": "9f3c6c0e7fca1d51ecacfdc98497245cb71f8cc7273e800a3303922c7de94865",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "complex-backend",
+          "confidence": 1,
+          "probabilities": {
+            "ui": 0,
+            "ui-small": 0,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0,
+            "complex-backend": 1,
+            "review": 0,
+            "chore": 0,
+            "planning": 0,
+            "triage": 0
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 1,
+          "probabilities": {
+            "request": 1,
+            "question": 0,
+            "chatter": 0
+          }
+        },
+        "needsDecision": 0.12,
+        "production": 0.52,
+        "inputTokens": 2724
+      }
+    },
+    {
+      "thread": "thr_x5jbawb26y",
+      "title": "#3748 retail ingest fix owner (NM-3179)",
+      "chars": 3274,
+      "sha256": "cf6d7a8bb131b9bcc5454caea1a06e8001b07126b1a4de79bcd7086f349ac80d",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "complex-backend",
+          "confidence": 0.94,
+          "probabilities": {
+            "ui": 0,
+            "ui-small": 0,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0,
+            "complex-backend": 0.95,
+            "review": 0.04,
+            "chore": 0.01,
+            "planning": 0,
+            "triage": 0
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 1,
+          "probabilities": {
+            "request": 1,
+            "question": 0,
+            "chatter": 0
+          }
+        },
+        "needsDecision": 0.15,
+        "production": 0.73,
+        "inputTokens": 2588
+      }
+    },
+    {
+      "thread": "thr_ze5ar4iv59",
+      "title": "Delete dead code and comment noise (NM-3382)",
+      "chars": 16967,
+      "sha256": "fb7874fc0486fd27acf0bf70e57b71b813592155b239afd7a4383fa0863fbf6f",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "chore",
+          "confidence": 0.81,
+          "probabilities": {
+            "ui": 0,
+            "ui-small": 0,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0.15,
+            "complex-backend": 0,
+            "review": 0,
+            "chore": 0.83,
+            "planning": 0.02,
+            "triage": 0
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 0.98,
+          "probabilities": {
+            "request": 0.99,
+            "question": 0,
+            "chatter": 0.01
+          }
+        },
+        "needsDecision": 0.46,
+        "production": 0.6,
+        "inputTokens": 3274
+      }
+    },
+    {
+      "thread": "thr_jk8gvbum3n",
+      "title": "Fix dated marketing-moves test (NM-3399)",
+      "chars": 5182,
+      "sha256": "f748ddc3707e6895d78042108968a3fe6177a12d4ec8cea78fbe781c1f15b6fc",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "chore",
+          "confidence": 0.7,
+          "probabilities": {
+            "ui": 0,
+            "ui-small": 0,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0,
+            "complex-backend": 0.01,
+            "review": 0.26,
+            "chore": 0.73,
+            "planning": 0,
+            "triage": 0
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 0.98,
+          "probabilities": {
+            "request": 0.99,
+            "question": 0,
+            "chatter": 0.01
+          }
+        },
+        "needsDecision": 0.11,
+        "production": 0.44,
+        "inputTokens": 3003
+      }
+    },
+    {
+      "thread": "thr_atxrbf4pxy",
+      "title": "RW-3a pre-push review (NM-2039)",
+      "chars": 5971,
+      "sha256": "8c18ecf30bbb5fcb6f17d5c39162e035567cab2d838764c37fe4184eff03f336",
+      "parsed": {
+        "spec": {
+          "dry": false
+        },
+        "keywordHits": [],
+        "problems": []
+      },
+      "jev": {
+        "model": "jev-1.14.0",
+        "work": {
+          "type": "choice",
+          "choice": "review",
+          "confidence": 1,
+          "probabilities": {
+            "ui": 0,
+            "ui-small": 0,
+            "ui-revamp-pair": 0,
+            "long-horizon": 0,
+            "complex-backend": 0,
+            "review": 1,
+            "chore": 0,
+            "planning": 0,
+            "triage": 0
+          }
+        },
+        "intent": {
+          "type": "choice",
+          "choice": "request",
+          "confidence": 0.97,
+          "probabilities": {
+            "request": 0.98,
+            "question": 0.01,
+            "chatter": 0.01
+          }
+        },
+        "needsDecision": 0.2,
+        "production": 0.1,
+        "inputTokens": 3173
+      }
+    }
+  ]
+}

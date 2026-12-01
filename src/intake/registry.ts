@@ -1,0 +1,132 @@
+import { readFileSync } from 'node:fs';
+import { z } from 'zod';
+
+/**
+ * The routing registry (NM-3411) is the only source for seat, model and effort.
+ * This module reads it and applies the same refusals as `check_routing.py`;
+ * it never carries a copy of the registry's table.
+ */
+const seatSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  effort: z.string(),
+  serviceTier: z.string().optional(),
+  pool: z.string(),
+  subagents: z.union([z.literal(false), z.object({ model: z.string(), effort: z.string() })]),
+  coverWhenPoolLow: z.string().optional(),
+});
+const registrySchema = z.object({
+  version: z.number(),
+  effortOrder: z.array(z.string()).min(1),
+  /** The floor for every work type unless `effortFloorByWork` names one. Optional: the registry decides. */
+  effortFloor: z.string().optional(),
+  effortFloorByWork: z.record(z.string(), z.string()).optional(),
+  pools: z.record(z.string(), z.string()),
+  seats: z.record(z.string(), seatSchema),
+  work: z.record(z.string(), z.array(z.string()).min(1)),
+  effortByWork: z.record(z.string(), z.string()).optional(),
+});
+export type Registry = z.infer<typeof registrySchema>;
+export type Seat = z.infer<typeof seatSchema>;
+
+export class RegistryError extends Error { override name = 'RegistryError'; }
+
+export function parseRegistry(json: unknown): Registry {
+  const parsed = registrySchema.safeParse(json);
+  if (!parsed.success) throw new RegistryError(`Registry is not in the expected shape: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
+  const problems = validateRegistry(parsed.data);
+  if (problems.length) throw new RegistryError(`Registry refused: ${problems.join('; ')}`);
+  return parsed.data;
+}
+
+export function loadRegistry(path: string): Registry {
+  if (!path) throw new RegistryError('Set registryPath to the routing registry.json');
+  let text: string;
+  try { text = readFileSync(path, 'utf8'); }
+  catch { throw new RegistryError(`Cannot read the registry at ${path}`); }
+  let json: unknown;
+  try { json = JSON.parse(text); }
+  catch { throw new RegistryError(`The registry at ${path} is not JSON`); }
+  return parseRegistry(json);
+}
+
+const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortOrder.indexOf(effort) : -1;
+/** The lowest effort the registry allows for a kind of work, or null when it sets none. */
+export const floorFor = (reg: Registry, work?: string): string | null =>
+  (work ? reg.effortFloorByWork?.[work] : undefined) ?? reg.effortFloor ?? null;
+export const belowFloor = (reg: Registry, effort: string | undefined, work?: string) => {
+  const floor = floorFor(reg, work);
+  return floor !== null && rank(reg, effort) < rank(reg, floor);
+};
+export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.includes(effort);
+
+/** Same checks as `validate_registry` in check_routing.py, plus per-work floors when the registry has them. */
+export function validateRegistry(reg: Registry): string[] {
+  const floors = [reg.effortFloor, ...Object.values(reg.effortFloorByWork ?? {})].filter((f): f is string => f !== undefined);
+  const badFloor = floors.find(f => rank(reg, f) < 0);
+  if (badFloor) return [`effort floor ${badFloor} is not in effortOrder`];
+  const out: string[] = [];
+  for (const [name, seat] of Object.entries(reg.seats)) {
+    if (belowFloor(reg, seat.effort)) out.push(`seat ${name}: effort ${seat.effort} is below ${reg.effortFloor}`);
+    if (!(seat.pool in reg.pools)) out.push(`seat ${name}: unknown pool ${seat.pool}`);
+    if (seat.subagents && seat.provider === 'codex') out.push(`seat ${name}: a Codex seat cannot run subagents`);
+    if (seat.subagents && belowFloor(reg, seat.subagents.effort)) out.push(`seat ${name}: subagent effort ${seat.subagents.effort} is below ${reg.effortFloor}`);
+    if (seat.coverWhenPoolLow && !(seat.coverWhenPoolLow in reg.seats)) out.push(`seat ${name}: cover seat ${seat.coverWhenPoolLow} does not exist`);
+  }
+  for (const [work, names] of Object.entries(reg.work)) {
+    for (const n of names) if (!(n in reg.seats)) out.push(`work ${work}: seat ${n} does not exist`);
+  }
+  for (const [work, effort] of Object.entries(reg.effortByWork ?? {})) {
+    if (!(work in reg.work)) out.push(`effortByWork ${work}: work does not exist`);
+    if (belowFloor(reg, effort, work)) out.push(`effortByWork ${work}: effort ${effort} is below ${floorFor(reg, work)}`);
+  }
+  for (const work of Object.keys(reg.effortFloorByWork ?? {})) {
+    if (!(work in reg.work)) out.push(`effortFloorByWork ${work}: work does not exist`);
+  }
+  return out;
+}
+
+/** Same refusals as `check_dispatch` in check_routing.py. An empty list admits the dispatch. */
+export function checkDispatch(reg: Registry, seat: string, work: string, model: string, effort: string): string[] {
+  const entry = reg.seats[seat];
+  if (!entry) return [`seat ${seat} is not in the registry`];
+  const owners = reg.work[work];
+  if (!owners) return [`work ${work} is not in the registry`];
+  const out: string[] = [];
+  if (!owners.includes(seat)) out.push(`seat ${seat} does not take ${work} work; it goes to ${owners.join(', ')}`);
+  if (model !== entry.model) out.push(`model ${model} is not the ${seat} model (${entry.model})`);
+  if (belowFloor(reg, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
+  return out;
+}
+
+export const registryModels = (reg: Registry) => [...new Set(Object.values(reg.seats).map(s => s.model))];
+
+/**
+ * Resolve what a person typed (`opus`, `opus-5.5`, `gpt-6.2-sol`) to one registry model.
+ * Only models a registry seat names can resolve; anything else is refused.
+ */
+export function resolveModel(reg: Registry, typed: string): { model: string } | { error: string } {
+  const models = registryModels(reg);
+  const want = typed.toLowerCase().replace(/\./g, '-');
+  if (models.includes(want)) return { model: want };
+  const hits = models.filter(m => `-${m}-`.includes(`-${want}-`));
+  if (hits.length === 1) return { model: hits[0]! };
+  if (hits.length > 1) return { error: `model ${typed} is ambiguous: ${hits.join(', ')}` };
+  return { error: `model ${typed} is not in the registry (${models.join(', ')})` };
+}
+
+/** The seats whose own model is this model. */
+export const seatsForModel = (reg: Registry, model: string) =>
+  Object.entries(reg.seats).filter(([, s]) => s.model === model).map(([name]) => name);
+
+/** The registry's default effort for a seat doing a kind of work. */
+export function defaultEffort(reg: Registry, seat: string, work: string): string {
+  return reg.effortByWork?.[work] ?? reg.seats[seat]!.effort;
+}
+
+/** How the registry shapes a dispatch: two seats on one work type pair; a seat with subagents leads. */
+export function shapeOf(reg: Registry, work: string, seat: string): 'one-thread' | 'pair-then-consolidate' | 'lead-with-subagents' {
+  if ((reg.work[work]?.length ?? 0) > 1) return 'pair-then-consolidate';
+  if (reg.seats[seat]?.subagents) return 'lead-with-subagents';
+  return 'one-thread';
+}
