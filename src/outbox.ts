@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Delivery, Notice } from './notification.ts';
+import { openDatabase } from './db.ts';
 
 const rowSchema = z.object({ id: z.string(), notice: z.string(), attempts: z.number() });
 const noticeSchema = z.object({
@@ -9,14 +10,7 @@ const noticeSchema = z.object({
 });
 
 export function createOutbox(bb: Pick<BbPluginApi, 'storage'>) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
-    `CREATE TABLE notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
-    `CREATE INDEX notices_due ON notices(status, next_at)`,
-    `CREATE TABLE delivery_state (id INTEGER PRIMARY KEY CHECK(id=1), blocked_until INTEGER NOT NULL);
-     INSERT INTO delivery_state VALUES(1,0)`,
-  ]);
+  const db = openDatabase(bb);
   return {
     enqueue(id: string, notice: Notice, now = Date.now()): boolean {
       return db.prepare('INSERT OR IGNORE INTO notices(id,notice,next_at,created_at) VALUES(?,?,?,?)')

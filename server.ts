@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { createOutbox } from './src/outbox.ts';
 import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
+import { webhookMapSchema } from './src/intake/channels.ts';
+import { LEARNING_MODES } from './src/intake/learn.ts';
+import { createIntake } from './src/intake/service.ts';
+import { rpcContract } from './src/rpc.ts';
+
+export { rpcContract };
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -22,6 +28,28 @@ export default async function plugin(bb: BbPluginApi) {
     notifyStops: { type: 'boolean', label: 'Notify when a thread completes or stops', default: true },
     notifyFailures: { type: 'boolean', label: 'Notify when a thread fails', default: true },
     includeHiddenThreads: { type: 'boolean', label: 'Include hidden worker threads', default: false },
+    // Discord intake (FV-8). Phase A reads no Discord message and starts no thread.
+    registryPath: { type: 'string', label: 'Routing registry path', default: '',
+      description: 'Absolute path to the routing skill\'s registry.json. It is the only source for seat, model and effort.' },
+    typesafeApiKey: { type: 'string', label: 'TypeSafe API key for Jev', secret: true },
+    routeThreshold: { type: 'number', label: 'Route when Jev is at least this sure', default: 0.7,
+      description: 'Below it, the person picks from the two most likely routes.',
+      experimental_schema: z.number().min(0.5).max(0.99) },
+    ownerDiscordUserId: { type: 'string', label: 'Owner\'s Discord user ID', default: '',
+      description: 'Every other allowed person is a collaborator and runs only on a channel\'s isolated runner.',
+      experimental_schema: z.string().regex(/^(?:\d{17,20})?$/, 'Enter a Discord user ID or leave blank') },
+    learningMode: { type: 'select', label: 'Learning', options: [...LEARNING_MODES], default: 'propose',
+      description: 'off: record only. propose: replay changes and keep them for you to apply. apply: also apply a change that passes replay on enough Discord messages.' },
+    learningMinDiscord: { type: 'number', label: 'Labelled Discord messages before a change can apply by itself', default: 100,
+      experimental_schema: z.number().int().min(10).max(100_000) },
+    channelWebhooks: { type: 'string', label: 'Channel webhooks (managed on the Channels page)', secret: true,
+      experimental_schema: z.string().refine(value => {
+        if (value === '') return true;
+        try {
+          const parsed = webhookMapSchema.safeParse(JSON.parse(value));
+          return parsed.success && Object.values(parsed.data).every(validateWebhook);
+        } catch { return false; }
+      }, 'Manage channel webhooks on the Channels page') },
   });
   let current = await settings.get();
   settings.onChange(next => { current = next; });
@@ -29,6 +57,15 @@ export default async function plugin(bb: BbPluginApi) {
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<void> | null = null;
+
+  const intake = createIntake(bb, {
+    current: () => ({
+      webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks,
+      registryPath: current.registryPath, routeThreshold: current.routeThreshold, ownerDiscordUserId: current.ownerDiscordUserId,
+      learningMode: z.enum(LEARNING_MODES).catch('propose').parse(current.learningMode), learningMinDiscord: current.learningMinDiscord,
+    }),
+    set: patch => settings.experimental_set(patch),
+  });
 
   async function flushOnce(): Promise<void> {
     if (flushing) return flushing;
@@ -106,34 +143,99 @@ export default async function plugin(bb: BbPluginApi) {
     }
   } });
 
-  bb.cli.register({
-    name: 'discord-notifications', summary: 'Inspect and test harness Discord notifications',
-    commands: [
-      { name: 'status', summary: 'Show configuration and delivery counts without secrets', usage: 'bb discord-notifications status [--json]' },
-      { name: 'test', summary: 'Queue a test Discord ping', usage: 'bb discord-notifications test [--json]' },
-    ],
-    async run(argv, ctx) {
-      const args = argv.filter(a => a !== '--json');
-      if (args.length !== 1 || !['status', 'test'].includes(args[0]!)) {
-        return { exitCode: 1, stdout: '', stderr: 'Usage: bb discord-notifications <status|test> [--json]\n' };
-      }
-      let test: { status: string; error: string | null } | null = null;
-      if (args[0] === 'test') {
-        if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) {
-          return { exitCode: 1, stdout: '', stderr: 'Set the secret webhook URL in BB Settings > Discord Notifications and enable notifications first.\n' };
-        }
-        const id = `test:${randomUUID()}`;
-        outbox.enqueue(id, {
-          kind: 'test', threadId: ctx.threadId ?? 'test', projectId: ctx.projectId ?? '',
-          title: 'BB Discord notifications', detail: 'Test ping. Questions and thread stops will appear in this channel.', occurredAt: Date.now(),
-        });
-        await flushOnce();
-        test = outbox.status(id);
-      }
-      const status = { enabled: current.enabled, configured: !!current.webhookUrl && validateWebhook(current.webhookUrl),
-        notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
-        mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}) };
-      return { exitCode: test?.status === 'failed' ? 1 : 0, stdout: JSON.stringify(status, null, 2) + '\n', stderr: '' };
-    },
+  // Learning is a schedule, never an agent turn. In the default `propose` mode it only proposes.
+  bb.background.schedule('learn', '23 4 * * *', async () => {
+    const result = await intake.runLearning();
+    bb.log.info(`learning: ${result.created.length} version(s) ${result.problems.join('; ')}`.trim());
   });
+
+  bb.rpc.register(rpcContract, {
+    overview: () => intake.overview(),
+    'channels.list': () => intake.listChannels(),
+    'channels.save': ({ channel, expectedUpdatedAt }) => intake.saveChannel(channel, expectedUpdatedAt),
+    'channels.remove': ({ id }) => intake.removeChannel(id),
+    'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
+    'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),
+    'learning.get': () => intake.learningView(),
+    'learning.run': () => intake.runLearning(),
+    'learning.apply': ({ id }) => intake.applyVersion(id),
+    'learning.revert': ({ id }) => intake.revertVersion(id),
+  });
+
+  function status(test: { status: string; error: string | null } | null) {
+    const r = intake.registry();
+    const counts = intake.ledger.counts();
+    return {
+      enabled: current.enabled, configured: !!current.webhookUrl && validateWebhook(current.webhookUrl),
+      notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
+      mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
+      intake: {
+        phase: 'A: classify and record only; reads no Discord message and starts no thread',
+        channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
+        jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
+      },
+    };
+  }
+  const json = { type: 'boolean', description: 'Emit machine-readable JSON' } as const;
+  const fail = (e: unknown, code: string): never => {
+    throw new PluginCliError(e instanceof Error ? e.message : String(e), { code });
+  };
+
+  bb.cli.register(defineCli({
+    name: 'discord-notifications',
+    summary: 'Inspect and test harness Discord notifications, and dry-run Discord intake routing',
+    commands: {
+      status: cliCommand({
+        summary: 'Show configuration and delivery counts without secrets', options: { json },
+        run: () => ({ exitCode: 0, stdout: JSON.stringify(status(null), null, 2) + '\n' }),
+      }),
+      test: cliCommand({
+        summary: 'Queue a test Discord ping', options: { json },
+        async run(_input, ctx) {
+          if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) {
+            return { exitCode: 1, stdout: '', stderr: 'Set the secret webhook URL in BB Settings > Discord Notifications and enable notifications first.\n' };
+          }
+          const id = `test:${randomUUID()}`;
+          outbox.enqueue(id, {
+            kind: 'test', threadId: ctx.threadId ?? 'test', projectId: ctx.projectId ?? '',
+            title: 'BB Discord notifications', detail: 'Test ping. Questions and thread stops will appear in this channel.', occurredAt: Date.now(),
+          });
+          await flushOnce();
+          const test = outbox.status(id);
+          return { exitCode: test.status === 'failed' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
+        },
+      }),
+      classify: cliCommand({
+        summary: 'Dry run: show the parse, Jev\'s answer, the route, the spawn command and why. Starts nothing.',
+        positionals: [{ name: 'text', description: 'The message, quoted', required: true }],
+        options: {
+          channel: { type: 'string', required: true, description: 'Channel name from the Channels page, or "history"' },
+          user: { type: 'string', description: 'Pretend a Discord user id sent it, to check the allow-list' },
+          json,
+        },
+        async run(input) {
+          try { return { exitCode: 0, stdout: await intake.classifyCommand(input.positionals.text, input.options.channel, input.options.user ?? null, !!input.options.json) }; }
+          catch (e) { return fail(e, 'classify_failed'); }
+        },
+      }),
+      learn: cliCommand({
+        summary: 'Run the learning pass now: propose, replay, and keep each change as a version', options: { json },
+        async run() {
+          try {
+            const r = await intake.runLearning();
+            const lines = r.created.map(v => `version ${v.id} ${v.status}: ${v.summary}${v.replay ? ` (${v.replay.reason})` : ''}`);
+            return { exitCode: 0, stdout: `${[...r.problems, ...lines].join('\n') || 'Nothing to learn yet.'}\n` };
+          } catch (e) { return fail(e, 'learn_failed'); }
+        },
+      }),
+      seed: cliCommand({
+        summary: 'Index BB history incrementally and classify new seed messages',
+        options: { limit: { type: 'integer', min: 1, max: 500, default: 50, description: 'Threads to read in this call' }, json },
+        async run(input, ctx) {
+          try { return { exitCode: 0, stdout: JSON.stringify(await intake.seed(input.options.limit, ctx.signal)) + '\n' }; }
+          catch (e) { return fail(e, 'seed_failed'); }
+        },
+      }),
+    },
+  }));
 }

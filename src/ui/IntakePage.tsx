@@ -1,0 +1,128 @@
+import { useState } from 'react';
+import type { ChannelView, Overview } from '../rpc.ts';
+import { useApi, useLoad } from './api.ts';
+import { ChannelsPage } from './ChannelsPage.tsx';
+import { LearningPage } from './LearningPage.tsx';
+import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
+
+/** Routes inside the panel: "" or "channels/<id>", "channels/new", "learning". */
+export type IntakeRoute = { tab: 'channels'; id: string | null; creating: boolean } | { tab: 'learning' };
+export function parseRoute(subPath: string): IntakeRoute {
+  const [head, rest] = subPath.split('/').map(decodeURIComponent);
+  if (head === 'learning') return { tab: 'learning' };
+  if (head === 'channels' && rest === 'new') return { tab: 'channels', id: null, creating: true };
+  return { tab: 'channels', id: head === 'channels' && rest ? rest : null, creating: false };
+}
+
+export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (subPath: string, replace?: boolean) => void }) {
+  const api = useApi();
+  const toast = useToast();
+  const route = parseRoute(subPath);
+  const overview = useLoad(a => a.call('overview', null));
+  const channels = useLoad(a => a.call('channels.list', null).then(r => r.channels));
+  const learning = useLoad(a => a.call('learning.get', null));
+  const [running, setRunning] = useState(false);
+  const [learnProblems, setLearnProblems] = useState<string[]>([]);
+
+  const error = overview.error ?? channels.error ?? learning.error;
+  if (error) {
+    return (
+      <Shell>
+        <Problems problems={[`Could not load Discord intake: ${error}`]} />
+        <Button onClick={() => { void overview.reload(); void channels.reload(); void learning.reload(); }}>Try again</Button>
+      </Shell>
+    );
+  }
+  if (!overview.data || !channels.data || !learning.data) return <Shell><Skeleton /></Shell>;
+  const o = overview.data;
+  const list = channels.data;
+
+  const replace = (c: ChannelView) => channels.set(list.some(x => x.id === c.id) ? list.map(x => (x.id === c.id ? c : x)) : [...list, c]);
+  const runLearning = async () => {
+    setRunning(true);
+    try {
+      const r = await api.call('learning.run', null);
+      setLearnProblems(r.problems);
+      await learning.reload();
+      if (!r.problems.length) toast(r.created.length ? `${r.created.length} change${r.created.length === 1 ? '' : 's'} replayed` : 'Nothing new to propose');
+    } finally { setRunning(false); }
+  };
+
+  return (
+    <Shell>
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-lg font-semibold">Discord intake</h1>
+          <StatusLine o={o} />
+        </div>
+        {route.tab === 'channels' && !route.creating && (
+          <Button variant="primary" onClick={() => navigate('channels/new')}><Icon name="plus" className="size-3.5" />New channel</Button>
+        )}
+      </header>
+
+      <nav role="tablist" aria-label="Discord intake" className="flex gap-1 border-b border-border">
+        <Tab current={route.tab === 'channels'} onClick={() => navigate('')}>Channels <span className="tabular-nums text-muted-foreground">{list.length}</span></Tab>
+        <Tab current={route.tab === 'learning'} onClick={() => navigate('learning')}>
+          Learning {learning.data.versions.some(v => v.status === 'proposed' && !v.stale) && <span className="size-1.5 rounded-full bg-primary" aria-label="Proposals waiting" />}
+        </Tab>
+      </nav>
+
+      {route.tab === 'channels' ? (
+        <ChannelsPage
+          overview={o}
+          channels={list}
+          selected={route.id}
+          creating={route.creating}
+          onSelect={id => navigate(`channels/${id}`)}
+          onSaved={replace}
+          onRemoved={id => { channels.set(list.filter(c => c.id !== id)); navigate('', true); }}
+          onCreated={c => { replace(c); navigate(`channels/${c.id}`, true); }}
+          onCancelCreate={() => navigate('', true)}
+        />
+      ) : (
+        <LearningPage view={learning.data} onChange={learning.reload} running={running} onRun={runLearning} problems={learnProblems} />
+      )}
+    </Shell>
+  );
+}
+
+function Shell({ children }: { children: React.ReactNode }) {
+  return <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-4 py-5 text-foreground sm:px-6">{children}</div>;
+}
+
+function Tab({ current, onClick, children }: { current: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button type="button" role="tab" aria-selected={current} onClick={onClick}
+      className={cx('-mb-px flex h-9 items-center gap-1.5 border-b-2 px-3 text-sm', current ? 'border-primary font-medium text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')}>
+      {children}
+    </button>
+  );
+}
+
+/** What can and cannot happen today, in one line. Problems turn into badges a reader can act on. */
+function StatusLine({ o }: { o: Overview }) {
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <Badge tone="info">Dry run only</Badge>
+      <span>No Discord bot runs and nothing is started from Discord yet.</span>
+      {o.registry.ok
+        ? <span className="tabular-nums">Routing registry v{o.registry.version} · {o.registry.seats.length} seats</span>
+        : <Badge tone="bad"><Icon name="alert" className="size-3" />Routing registry: {o.registry.error ?? 'not set'}</Badge>}
+      {!o.jevConfigured && <Badge tone="warn">No TypeSafe key: keywords and specifiers only</Badge>}
+      {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
+    </div>
+  );
+}
+
+function Skeleton() {
+  return (
+    <div aria-busy="true" aria-label="Loading" className="space-y-4">
+      <div className="h-6 w-48 animate-pulse rounded bg-muted" />
+      <div className="h-9 w-full animate-pulse rounded bg-muted/60" />
+      <div className="flex gap-4">
+        <div className="hidden h-64 w-64 animate-pulse rounded-lg bg-muted/60 md:block" />
+        <div className="h-64 flex-1 animate-pulse rounded-lg bg-muted/60" />
+      </div>
+    </div>
+  );
+}

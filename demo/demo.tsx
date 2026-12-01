@@ -1,0 +1,287 @@
+import { StrictMode, useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import registryJson from '../test/fixtures/registry.json' with { type: 'json' };
+import { shellQuote, spawnArgs, threadTitle } from '../src/intake/brief.ts';
+import type { Channel, ChannelInput } from '../src/intake/channels.ts';
+import type { JevAnswers } from '../src/intake/jev.ts';
+import { parseMessage } from '../src/intake/parse.ts';
+import { parseRegistry, shapeOf } from '../src/intake/registry.ts';
+import { route, type Outcome } from '../src/intake/route.ts';
+import type { ChannelView, LearningView, Overview, TryResult, VersionView } from '../src/rpc.ts';
+import { ApiContext, type Api } from '../src/ui/api.ts';
+import { IntakePage } from '../src/ui/IntakePage.tsx';
+import { ToastHost } from '../src/ui/kit.tsx';
+
+/**
+ * The real Channels and Learning pages on an in-memory backend with synthetic data. Routing runs
+ * the plugin's own parser and router against the routing registry fixture; only Jev is simulated.
+ */
+const REG = parseRegistry(registryJson);
+const OWNER = '100000000000000001';
+const ANA = '200000000000000002';
+const SAM = '300000000000000003';
+const HOUR = 3_600_000;
+const NOW = Date.now();
+
+const projects = [
+  { id: 'proj_shop', name: 'Storefront' },
+  { id: 'proj_ops', name: 'Ops portal' },
+  { id: 'proj_tools', name: 'Internal tools' },
+];
+
+const overview: Overview = {
+  registry: {
+    ok: true, error: null, path: '~/routing/registry.json', version: REG.version,
+    seats: Object.entries(REG.seats).map(([name, s]) => ({ name, provider: s.provider, model: s.model, effort: s.effort })),
+    work: Object.entries(REG.work).map(([key, seats]) => ({ key, seats })),
+  },
+  jevConfigured: true, threshold: 0.7, learning: { mode: 'propose', minDiscord: 100 }, ownerSet: true, projects,
+  options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'], runnerKinds: ['machine', 'environment-provider'] },
+};
+
+let channels: ChannelView[] = [
+  {
+    id: 'default', name: 'general', area: 'Notifications and small asks', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '400000000000000004',
+    keywords: [], allowedUserIds: [OWNER], ceiling: { seats: ['chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
+    collaboratorRunner: null, perUserDailyCap: 3, channelDailyCap: 10, isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
+    stats: { messages: 41, today: 2, routed: 29, asked: 8, refused: 4 },
+  },
+  {
+    id: 'storefront', name: 'storefront', area: 'Shopify storefront, checkout and product pages', projectId: 'proj_shop', otherProjectIds: ['proj_ops'],
+    discordChannelId: '500000000000000005',
+    keywords: [{ word: 'css', work: 'ui-small' }, { word: 'copy', work: 'ui-small' }, { word: 'checkout', work: 'complex-backend' }],
+    allowedUserIds: [OWNER, ANA, SAM], ceiling: { seats: ['ui-author', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
+    collaboratorRunner: { kind: 'environment-provider', id: 'sandbox' }, perUserDailyCap: 3, channelDailyCap: 10, isDefault: false,
+    updatedAt: NOW - 20 * HOUR, webhookSet: true, stats: { messages: 188, today: 6, routed: 131, asked: 39, refused: 18 },
+  },
+  {
+    id: 'backend', name: 'backend', area: 'Database, sync and costing', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '',
+    keywords: [{ word: 'migration', work: 'complex-backend' }, { word: 'rls', work: 'complex-backend' }, { word: 'flaky', work: 'chore' }],
+    allowedUserIds: [OWNER], ceiling: { seats: ['hard-backend', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
+    collaboratorRunner: null, perUserDailyCap: 2, channelDailyCap: 6, isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
+    stats: { messages: 83, today: 1, routed: 61, asked: 17, refused: 5 },
+  },
+];
+
+/** A stand-in for Jev: word lists, softened into probabilities. Clearly worse than the real model. */
+const CUES: Record<string, string[]> = {
+  ui: ['page', 'screen', 'panel', 'table', 'redesign', 'layout', 'design', 'mockup', 'dashboard', 'drawer'],
+  'ui-small': ['button', 'label', 'column', 'filter', 'copy', 'string', 'css', 'spacing', 'align', 'tooltip', 'icon'],
+  'ui-revamp-pair': ['two takes', 'compare directions', 'two directions'],
+  'long-horizon': ['epic build', 'this week', 'several slices', 'phases', 'over days'],
+  'complex-backend': ['migration', 'rls', 'grant', 'ledger', 'costing', 'sync', 'concurrent', 'checkout', 'inventory', 'webhook'],
+  review: ['review', 'qualify', 'pull request', 'audit', 'look over'],
+  chore: ['test', 'rename', 'flaky', 'docs', 'clean up', 'cleanup', 'delete', 'refresh', 'bump', 'lint', 'dead code'],
+  planning: ['plan', 'epic', 'roadmap', 'research', 'options', 'break down', 'spec'],
+  triage: ['status', 'what happened', 'check in', 'where are we', 'is it done'],
+};
+function simulatedJev(text: string): JevAnswers {
+  const t = text.toLowerCase();
+  const score = Object.fromEntries(Object.entries(CUES).map(([w, cues]) => [w, cues.filter(c => t.includes(c)).length * 2.2]));
+  const sum = Object.values(score).reduce((a, s) => a + Math.exp(s), 0);
+  const probabilities = Object.fromEntries(Object.entries(score).map(([w, s]) => [w, Math.round((Math.exp(s) / sum) * 100) / 100]));
+  const [choice, confidence] = Object.entries(probabilities).sort((a, b) => b[1] - a[1])[0]!;
+  const chatter = /^(thanks|thank you|lol|nice|gm|ok|cool)\b/.test(t.trim()) ? 0.9 : 0.03;
+  const question = chatter < 0.5 && /\?\s*$/.test(t.trim()) && !/^(can|could|would|please)\b/.test(t.trim()) ? 0.75 : 0.06;
+  const request = Math.max(0, 1 - chatter - question);
+  return {
+    model: 'jev-1.14.0 (simulated)', inputTokens: 0,
+    work: { type: 'choice', choice, confidence, probabilities },
+    intent: { type: 'choice', choice: chatter > 0.5 ? 'chatter' : question > 0.5 ? 'question' : 'request', confidence: Math.max(chatter, question, request), probabilities: { request, question, chatter } },
+    needsDecision: /\b(should we|which one|decide)\b/.test(t) ? 0.7 : 0.1,
+    production: /\b(deploy|production|prod|merge it|release)\b/.test(t) ? 0.85 : 0.04,
+  };
+}
+
+const daysAgo = (d: number) => NOW - d * 24 * HOUR;
+const score = (total: number, correct: number) => ({ total, correct, wrong: Math.round((total - correct) * 0.4), asked: total - correct - Math.round((total - correct) * 0.4), byWork: {} });
+const replay = (d: [number, number, number], s: [number, number, number], gate: 'discord' | 'seed-only', reason: string) => ({
+  before: { discord: score(d[0], d[1]), seed: score(s[0], s[1]) }, after: { discord: score(d[0], d[2]), seed: score(s[0], s[2]) }, gate, reason,
+});
+let versions: VersionView[] = [
+  { id: 0, parent: null, createdAt: daysAgo(21), kind: 'base', status: 'retired', summary: 'Base: work criteria only, no learned rules or examples', replay: null, stale: false, rules: [], examples: [] },
+  {
+    id: 1, parent: 0, createdAt: daysAgo(12), kind: 'rules', status: 'retired', summary: '+2 rules: "pre-push" → review, "flaky" → chore',
+    replay: replay([22, 14, 16], [96, 71, 73], 'seed-only', 'no worse, but only 22 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }], examples: [],
+  },
+  {
+    id: 2, parent: 1, createdAt: daysAgo(6), kind: 'examples', status: 'active', summary: '+4 examples for ui-small, triage',
+    replay: replay([31, 21, 23], [96, 73, 74], 'seed-only', 'no worse, but only 31 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }],
+    examples: [
+      { work: 'ui-small', text: 'make the price column right aligned on the variants table' },
+      { work: 'ui-small', text: 'swap the trash icon for the archive icon on saved carts' },
+      { work: 'triage', text: 'did the nightly sync finish?' },
+      { work: 'triage', text: 'where are we on the checkout fix' },
+    ],
+  },
+  {
+    id: 3, parent: 2, createdAt: daysAgo(3), kind: 'rules', status: 'rejected', summary: '+1 rule: "table" → ui',
+    replay: replay([35, 25, 23], [96, 74, 74], 'seed-only', 'worse on Discord messages'),
+    stale: false, rules: [{ phrase: 'table', work: 'ui', support: 4, precision: 0.92 }], examples: [],
+  },
+  {
+    id: 4, parent: 2, createdAt: daysAgo(1), kind: 'examples', status: 'proposed', summary: '+3 examples for complex-backend',
+    replay: replay([38, 27, 29], [96, 74, 76], 'seed-only', 'no worse, but only 38 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }],
+    examples: [
+      { work: 'complex-backend', text: 'the ledger total drifts when two returns post at once' },
+      { work: 'complex-backend', text: 'add the grant so the reporting role can read refunds' },
+      { work: 'complex-backend', text: 'checkout double-charges when the webhook retries' },
+    ],
+  },
+];
+let activeId = 2;
+
+const learning = (): LearningView => ({
+  mode: 'propose', minDiscord: 100, threshold: 0.7,
+  counts: { messages: 408, labelled: 134, discordLabelled: 38, seedLabelled: 96, signals: 29 },
+  activeId, versions: versions.map(v => ({ ...v, stale: v.status === 'proposed' && v.parent !== activeId })).reverse(),
+  signals: [
+    { id: 9, kind: 'override', at: NOW - 2 * HOUR, text: 'the refund total on the order page is off by tax', fromWork: 'ui-small', toWork: 'complex-backend', fromSeat: null, toSeat: null, teaches: true },
+    { id: 8, kind: 'choice', at: NOW - 5 * HOUR, text: 'make the shipping banner less shouty', fromWork: null, toWork: 'ui-small', fromSeat: null, toSeat: null, teaches: true },
+    { id: 7, kind: 'escalation', at: NOW - 26 * HOUR, text: 'rebuild the bundle builder page', fromWork: null, toWork: null, fromSeat: 'light', toSeat: 'ui-author', teaches: false },
+    { id: 6, kind: 'reroute', at: NOW - 30 * HOUR, text: 'tidy up the old promo code paths', fromWork: 'planning', toWork: 'chore', fromSeat: null, toSeat: null, teaches: true },
+    { id: 5, kind: 'override', at: NOW - 50 * HOUR, text: 'check whether the nightly inventory sync ran', fromWork: 'complex-backend', toWork: 'triage', fromSeat: null, toSeat: null, teaches: true },
+  ],
+  byWork: [
+    { work: 'ui-small', discord: { total: 11, correct: 8, asked: 2 }, seed: { total: 6, correct: 4, asked: 1 } },
+    { work: 'complex-backend', discord: { total: 9, correct: 6, asked: 2 }, seed: { total: 14, correct: 10, asked: 2 } },
+    { work: 'ui', discord: { total: 7, correct: 4, asked: 2 }, seed: { total: 12, correct: 5, asked: 4 } },
+    { work: 'chore', discord: { total: 5, correct: 4, asked: 1 }, seed: { total: 19, correct: 16, asked: 1 } },
+    { work: 'triage', discord: { total: 4, correct: 3, asked: 1 }, seed: { total: 3, correct: 0, asked: 2 } },
+    { work: 'review', discord: { total: 2, correct: 2, asked: 0 }, seed: { total: 31, correct: 25, asked: 5 } },
+    { work: 'planning', discord: { total: 0, correct: 0, asked: 0 }, seed: { total: 11, correct: 6, asked: 4 } },
+  ],
+  lastRun: { at: daysAgo(1), created: 1 },
+});
+
+const asChannel = (c: ChannelView): Channel => {
+  const { webhookSet: _w, stats: _s, ...rest } = c;
+  return rest;
+};
+function headline(o: Outcome): string {
+  const seat = (s: { seat: string; model: string; effort: string }) => `${s.seat} · ${s.model} · ${s.effort}`;
+  if (o.kind === 'route') return `${o.work} → ${o.seats.map(seat).join(' + ')}`;
+  if (o.kind === 'choose') return `Asks the person to pick: ${o.options.map(x => x.work).join(' or ')}`;
+  if (o.kind === 'ignore') return 'No route: Jev reads it as chatter';
+  return 'Refused';
+}
+
+const wait = (ms = 220) => new Promise(r => setTimeout(r, ms));
+const validWebhook = (url: string) => /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url);
+
+/** Implements the plugin's RPC contract in memory. */
+const api: Api = {
+  async call(method: string, input?: unknown) {
+    await wait();
+    const i = input as Record<string, unknown>;
+    switch (method) {
+      case 'overview': return overview;
+      case 'channels.list': return { channels };
+      case 'channels.save': {
+        const c = i.channel as ChannelInput;
+        const existing = channels.find(x => x.id === c.id);
+        if (existing && i.expectedUpdatedAt !== existing.updatedAt) return { ok: false, problems: ['Someone saved this channel since you opened it. Reload to see their change.'] };
+        if (!existing && i.expectedUpdatedAt !== null) return { ok: false, problems: [`No channel ${c.id}`] };
+        if (!c.name.trim()) return { ok: false, problems: ['Give the channel a name'] };
+        if (channels.some(x => x.id !== c.id && x.name === c.name)) return { ok: false, problems: [`A channel named ${c.name} exists`] };
+        if (c.discordChannelId && !/^\d{17,20}$/.test(c.discordChannelId)) return { ok: false, problems: ['A Discord channel ID is 17 to 20 digits'] };
+        if (c.keywords.some(k => !k.word.trim() || !REG.work[k.work])) return { ok: false, problems: ['Each keyword needs a word and a work type'] };
+        if (c.collaboratorRunner && !c.collaboratorRunner.id) return { ok: false, problems: ['Name the collaborator runner, or pick None'] };
+        const view: ChannelView = { ...c, isDefault: existing?.isDefault ?? false, updatedAt: Date.now(), webhookSet: existing?.webhookSet ?? false, stats: existing?.stats ?? { messages: 0, today: 0, routed: 0, asked: 0, refused: 0 } };
+        channels = existing ? channels.map(x => (x.id === c.id ? view : x)) : [...channels, view];
+        return { ok: true, channel: view };
+      }
+      case 'channels.remove': {
+        const c = channels.find(x => x.id === i.id);
+        if (!c) return { ok: false, problems: [`No channel ${String(i.id)}`] };
+        if (c.isDefault) return { ok: false, problems: ['The default channel is the notifications webhook; it cannot be removed'] };
+        channels = channels.filter(x => x.id !== i.id);
+        return { ok: true, problems: [] };
+      }
+      case 'channels.setWebhook': {
+        const c = channels.find(x => x.id === i.id);
+        if (!c) return { ok: false, webhookSet: false, problems: [`No channel ${String(i.id)}`] };
+        if (i.url !== null && !validWebhook(String(i.url))) return { ok: false, webhookSet: c.webhookSet, problems: ['Enter an HTTPS Discord webhook URL'] };
+        channels = channels.map(x => (x.id === c.id ? { ...x, webhookSet: i.url !== null } : x));
+        return { ok: true, webhookSet: i.url !== null, problems: [] };
+      }
+      case 'channels.try': {
+        const view = channels.find(x => x.id === i.id)!;
+        const channel = asChannel(view);
+        const text = String(i.text);
+        const parsed = parseMessage(text, { workKeys: Object.keys(REG.work), keywords: channel.keywords });
+        const jev = parsed.problems.length ? null : simulatedJev(parsed.text);
+        const author = String(i.user) || null;
+        const o = route({
+          registry: REG, channel, parsed, author, owner: OWNER, usage: { userToday: 0, channelToday: view.stats.today }, jev, rules: versions.find(v => v.id === activeId)!.rules,
+          threshold: 0.7, questionWork: 'triage', projects,
+        });
+        const seats = o.kind === 'route' ? o.seats : o.kind === 'choose' ? o.options.map(x => x.seats[0]!) : [];
+        const runner = o.kind === 'route' || o.kind === 'choose' ? o.runner : null;
+        const projectId = o.kind === 'route' || o.kind === 'choose' ? o.projectId : '';
+        const result: TryResult = {
+          kind: o.kind, headline: headline(o), why: o.why,
+          jev: jev?.work ? Object.entries(jev.work.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([work, p]) => ({ work, p })) : [],
+          commands: seats.map(s => shellQuote(spawnArgs(s, { projectId, permissionMode: channel.ceiling.permissionMode, title: threadTitle(parsed.text), runner }))),
+        };
+        if (o.kind === 'route' && shapeOf(REG, o.work, o.seats[0]!.seat) !== 'one-thread') result.why = [...result.why, `shape: ${shapeOf(REG, o.work, o.seats[0]!.seat)}`];
+        return result;
+      }
+      case 'learning.get': return learning();
+      case 'learning.run': {
+        await wait(900);
+        const id = Math.max(...versions.map(v => v.id)) + 1;
+        const v: VersionView = {
+          id, parent: activeId, createdAt: Date.now(), kind: 'rules', status: 'proposed', summary: '+1 rule: "banner" → ui-small',
+          replay: replay([38, 29, 30], [96, 76, 76], 'seed-only', 'no worse, but only 38 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+          stale: false, rules: [...versions.find(x => x.id === activeId)!.rules, { phrase: 'banner', work: 'ui-small', support: 4, precision: 1 }], examples: versions.find(x => x.id === activeId)!.examples,
+        };
+        versions = [...versions, v];
+        return { created: [v], problems: [] };
+      }
+      case 'learning.apply': {
+        const v = versions.find(x => x.id === i.id);
+        if (!v || v.status !== 'proposed') return { ok: false, problems: ['Only a proposed version can be applied'] };
+        if (v.parent !== activeId) return { ok: false, problems: ['This proposal was replayed against an older version. Run learning again.'] };
+        versions = versions.map(x => (x.id === activeId ? { ...x, status: 'retired' as const } : x.id === v.id ? { ...x, status: 'active' as const } : x));
+        activeId = v.id;
+        return { ok: true, version: versions.find(x => x.id === v.id)! };
+      }
+      case 'learning.revert': {
+        const v = versions.find(x => x.id === i.id);
+        if (!v || v.status !== 'retired') return { ok: false, problems: ['Only a retired version can be restored'] };
+        const id = Math.max(...versions.map(x => x.id)) + 1;
+        const copy: VersionView = { ...v, id, parent: activeId, createdAt: Date.now(), kind: 'revert', status: 'active', summary: `Back to version ${v.id}`, replay: null };
+        versions = [...versions.map(x => (x.id === activeId ? { ...x, status: 'retired' as const } : x)), copy];
+        activeId = id;
+        return { ok: true, version: copy };
+      }
+    }
+    throw new Error(`Unknown method ${method}`);
+  },
+} as Api;
+
+function Demo() {
+  const [subPath, setSubPath] = useState(() => decodeURIComponent(location.hash.slice(1)));
+  useEffect(() => {
+    const on = () => setSubPath(decodeURIComponent(location.hash.slice(1)));
+    addEventListener('hashchange', on);
+    return () => removeEventListener('hashchange', on);
+  }, []);
+  const navigate = (path: string, replace?: boolean) => {
+    if (replace) history.replaceState(null, '', `#${path}`); else history.pushState(null, '', `#${path}`);
+    setSubPath(path);
+  };
+  return (
+    <ApiContext.Provider value={api}>
+      <ToastHost>
+        <IntakePage subPath={subPath} navigate={navigate} />
+      </ToastHost>
+    </ApiContext.Provider>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<StrictMode><Demo /></StrictMode>);

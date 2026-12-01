@@ -1,0 +1,76 @@
+{
+  "source": "Option descriptions from the 'Classify the work' table of the route-work skill draft (NM-3410, Peter's rules of 2026-12-01). Seats, models and efforts come only from registry.json.",
+  "questionWork": "triage",
+  "work": {
+    "ui-small": {
+      "what": "A small UI change: add or adjust one control, column, filter or string on an existing screen, reusing its components, tokens and layout. No new surface, panel or state.",
+      "not_for": "A new page, panel, table or restructure, visual polish across a screen, or a mockup (ui). Backend-only work.",
+      "examples": [
+        "Rename the 'Archive' button on the inventory row to 'Retire'.",
+        "Add a Supplier column to the receiving list."
+      ]
+    },
+    "ui": {
+      "what": "UI work: a new surface, page, panel or table, a restructure, visual polish, design authorship, a mockup or an interactive demo of a screen.",
+      "not_for": "One control, column, filter or string on an existing screen (ui-small). A revamp the request asks two models to compete on (ui-revamp-pair).",
+      "examples": [
+        "Build a new Suppliers page with a list and a detail panel.",
+        "Redesign the receiving form into editable cards."
+      ]
+    },
+    "ui-revamp-pair": {
+      "what": "A UI revamp of a heavily used surface where the request asks for two competing takes, a comparison of directions from two models, or a pair that one author then consolidates.",
+      "not_for": "UI work with one author (ui).",
+      "examples": [
+        "Have Opus and Astra each take a pass at the Orders workbench and compare."
+      ]
+    },
+    "long-horizon": {
+      "what": "Long-horizon delivery across several slices, pull requests or phases: an epic build, a lead coordinating several parts over days.",
+      "not_for": "One pull request or one slice of work.",
+      "examples": [
+        "Deliver Epic FV end to end: the plugin, the checks tab and the Discord feed."
+      ]
+    },
+    "complex-backend": {
+      "what": "Complex backend: a database migration with RLS, grants or a privileged function, ledger or costing math, concurrent writes, sync, METRC, a change across several tables, or a backend fix after review rounds kept finding defects.",
+      "not_for": "Routine backend, test repair, renames, refreshes (chore). UI.",
+      "examples": [
+        "Add a migration that splits the batch cost ledger by lot, with RLS on the new table.",
+        "Make the METRC package sync safe under concurrent writes."
+      ]
+    },
+    "review": {
+      "what": "Review a pull request or a change for defects, or qualify a pull request for merge.",
+      "not_for": "Writing the fix itself.",
+      "examples": [
+        "Review PR #4120 before it goes ready.",
+        "Qualify the open PRs in the merge queue."
+      ]
+    },
+    "chore": {
+      "what": "A token-heavy chore: test repair, a rename, a migration renumber, an artifact refresh, conflict repair, bulk docs, deleting dead code, mining logs, a sync, routine backend.",
+      "not_for": "Complex backend math, migrations with RLS or privileged functions (complex-backend). UI.",
+      "examples": [
+        "Repair the flaky date test in the orders suite.",
+        "Rename the vendor_code column across the app and refresh the generated types."
+      ]
+    },
+    "planning": {
+      "what": "Planning and coordination: write a plan or an epic, break work into tasks, order a queue, research options before anything is built.",
+      "not_for": "Building, fixing or reviewing.",
+      "examples": [
+        "Write the epic for the Factory views and split it into tasks."
+      ]
+    },
+    "triage": {
+      "what": "Desk intake, triage, a relay, a scheduled check-in or a status readback: answer what is happening, with no source change and no judgment call.",
+      "not_for": "Anything that writes source, reviews, designs or decides.",
+      "examples": [
+        "What is the status of NM-3163?",
+        "Which pull requests are waiting on me?"
+      ]
+    }
+  },
+  "testSetNote": "No example here may come from the AE-1 dry-read test set (NM-3410)."
+}

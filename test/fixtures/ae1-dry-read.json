@@ -1,0 +1,11 @@
+{
+  "source": "NM-3410 comment of 2026-12-01T18:31Z: dry read of six real dispatches. Work type and seat are that comment's reading of each thread under the route-work skill.",
+  "rows": [
+    { "thread": "thr_4bq7mxyvv9", "title": "RW-4 Forecast table (NM-3213)", "work": "ui", "seat": "ui-author", "effort": "max" },
+    { "thread": "thr_yca3ejsvvq", "title": "#3799 BP-4a pricing math (NM-3220)", "work": "complex-backend", "seat": "hard-backend", "effort": "high" },
+    { "thread": "thr_x5jbawb26y", "title": "#3748 retail ingest fix owner (NM-3179)", "work": "complex-backend", "seat": "hard-backend", "effort": "high" },
+    { "thread": "thr_ze5ar4iv59", "title": "Delete dead code and comment noise (NM-3382)", "work": "chore", "seat": "chores-reviews", "effort": "high" },
+    { "thread": "thr_jk8gvbum3n", "title": "Fix dated marketing-moves test (NM-3399)", "work": "chore", "seat": "chores-reviews", "effort": "high" },
+    { "thread": "thr_atxrbf4pxy", "title": "RW-3a pre-push review (NM-2039)", "work": "review", "seat": "chores-reviews", "effort": "high" }
+  ]
+}

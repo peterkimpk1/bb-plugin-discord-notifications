@@ -1,0 +1,81 @@
+import { defineRpcContract } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
+import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS, RUNNER_KINDS } from './intake/channels.ts';
+
+/** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
+const seatSchema = z.object({ name: z.string(), provider: z.string(), model: z.string(), effort: z.string() });
+export const overviewSchema = z.object({
+  registry: z.object({ ok: z.boolean(), error: z.string().nullable(), path: z.string(), version: z.number().nullable(), seats: z.array(seatSchema), work: z.array(z.object({ key: z.string(), seats: z.array(z.string()) })) }),
+  jevConfigured: z.boolean(),
+  threshold: z.number(),
+  learning: z.object({ mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number() }),
+  ownerSet: z.boolean(),
+  projects: z.array(z.object({ id: z.string(), name: z.string() })),
+  options: z.object({ permissionModes: z.array(z.enum(PERMISSION_MODES)), pullRequest: z.array(z.enum(PULL_REQUEST_LIMITS)), runnerKinds: z.array(z.enum(RUNNER_KINDS)) }),
+});
+
+export type Overview = z.infer<typeof overviewSchema>;
+
+export const channelViewSchema = channelInputSchema.extend({
+  isDefault: z.boolean(), updatedAt: z.number(), webhookSet: z.boolean(),
+  stats: z.object({ messages: z.number(), today: z.number(), routed: z.number(), asked: z.number(), refused: z.number() }),
+});
+export type ChannelView = z.infer<typeof channelViewSchema>;
+
+const saveResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), channel: channelViewSchema }),
+  z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
+]);
+
+const scoreSchema = z.object({ total: z.number(), correct: z.number(), wrong: z.number(), asked: z.number(), byWork: z.record(z.string(), z.object({ total: z.number(), correct: z.number() })) });
+const replaySchema = z.object({ before: z.object({ discord: scoreSchema, seed: scoreSchema }), after: z.object({ discord: scoreSchema, seed: scoreSchema }), gate: z.enum(['discord', 'seed-only']), reason: z.string() });
+export const versionViewSchema = z.object({
+  id: z.number(), parent: z.number().nullable(), createdAt: z.number(), kind: z.enum(['base', 'rules', 'examples', 'revert']),
+  status: z.enum(['active', 'retired', 'proposed', 'rejected']), summary: z.string(), replay: replaySchema.nullable(), stale: z.boolean(),
+  rules: z.array(z.object({ phrase: z.string(), work: z.string(), support: z.number(), precision: z.number() })),
+  examples: z.array(z.object({ work: z.string(), text: z.string() })),
+});
+export type VersionView = z.infer<typeof versionViewSchema>;
+export const signalViewSchema = z.object({
+  id: z.number(), kind: z.enum(['override', 'reroute', 'escalation', 'choice']), at: z.number(), text: z.string(),
+  fromWork: z.string().nullable(), toWork: z.string().nullable(), fromSeat: z.string().nullable(), toSeat: z.string().nullable(), teaches: z.boolean(),
+});
+const bucketSchema = z.object({ total: z.number(), correct: z.number(), asked: z.number() });
+export const learningSchema = z.object({
+  mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number(), threshold: z.number(),
+  counts: z.object({ messages: z.number(), labelled: z.number(), discordLabelled: z.number(), seedLabelled: z.number(), signals: z.number() }),
+  activeId: z.number(), versions: z.array(versionViewSchema), signals: z.array(signalViewSchema),
+  /** Discord and history seed are scored apart: briefs read differently from chat. */
+  byWork: z.array(z.object({ work: z.string(), discord: bucketSchema, seed: bucketSchema })),
+  lastRun: z.object({ at: z.number(), created: z.number() }).nullable(),
+});
+export type LearningView = z.infer<typeof learningSchema>;
+
+const versionResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), version: versionViewSchema }),
+  z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
+]);
+
+export const tryResultSchema = z.object({
+  kind: z.enum(['route', 'choose', 'ignore', 'refused']),
+  headline: z.string(),
+  why: z.array(z.string()),
+  jev: z.array(z.object({ work: z.string(), p: z.number() })),
+  commands: z.array(z.string()),
+});
+export type TryResult = z.infer<typeof tryResultSchema>;
+
+export const rpcContract = defineRpcContract({
+  overview: { input: z.null(), output: overviewSchema },
+  'channels.list': { input: z.null(), output: z.object({ channels: z.array(channelViewSchema) }) },
+  'channels.save': { input: z.object({ channel: channelInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: saveResult },
+  'channels.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },
+  /** Write-only. `null` clears it. The default channel's webhook is the existing Discord webhook URL setting. */
+  'channels.setWebhook': { input: z.object({ id: z.string(), url: z.string().nullable() }).strict(), output: z.object({ ok: z.boolean(), webhookSet: z.boolean(), problems: z.array(z.string()) }) },
+  'channels.try': { input: z.object({ id: z.string(), text: z.string().min(1).max(4000), user: z.string().regex(/^(?:\d{17,20})?$/) }).strict(), output: tryResultSchema },
+  'learning.get': { input: z.null(), output: learningSchema },
+  'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },
+  'learning.apply': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
+  'learning.revert': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
+});
+export type RpcContract = typeof rpcContract;

@@ -1,0 +1,39 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
+import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
+
+/** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
+export type Db = ReturnType<BbPluginApi['storage']['database']>;
+
+/**
+ * One append-only list for the whole plugin database: the statement index is the migration id,
+ * so every store must share it. Never reorder or edit a shipped statement.
+ */
+export const MIGRATIONS: string[] = [
+  `CREATE TABLE notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
+  `CREATE INDEX notices_due ON notices(status, next_at)`,
+  `CREATE TABLE delivery_state (id INTEGER PRIMARY KEY CHECK(id=1), blocked_until INTEGER NOT NULL);
+   INSERT INTO delivery_state VALUES(1,0)`,
+  ...CHANNEL_MIGRATIONS,
+  ...LEDGER_MIGRATIONS,
+];
+
+export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
+  const db = bb.storage.database();
+  bb.storage.migrate(db, MIGRATIONS);
+  return db;
+}
+
+/** For the standalone script: the same migrations on a local SQLite file, tracked the same way. */
+export function migrateLocal(db: Db) {
+  db.exec('CREATE TABLE IF NOT EXISTS _local_migrations (id INTEGER PRIMARY KEY)');
+  const done = new Set((db.prepare('SELECT id FROM _local_migrations').all() as { id: number }[]).map(r => r.id));
+  db.transaction(() => {
+    MIGRATIONS.forEach((sql, id) => {
+      if (done.has(id)) return;
+      db.exec(sql);
+      db.prepare('INSERT INTO _local_migrations(id) VALUES(?)').run(id);
+    });
+  })();
+}

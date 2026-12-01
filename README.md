@@ -1,6 +1,6 @@
 # BB Discord Notifications
 
-A headless plugin that listens to BB harness events across providers. It sends
+A plugin that listens to BB harness events across providers. It sends
 Discord notifications for native and plugin AskUserQuestion prompts, completed
 turns, stopped threads, and failures. Every notification includes an **Open in BB
 web** link when a public BB URL is configured. BB desktop currently registers no
@@ -54,6 +54,34 @@ message can result in a duplicate on retry. Events while BB is offline are not
 replayed. Question text and thread titles are shared with the configured channel;
 failure logs and complete assistant messages are not sent.
 
+## Discord intake (Phase A)
+
+The **Discord intake** page manages channels (name, area, BB project, Discord
+channel, keywords, allowed Discord users, ceiling, collaborator runner, daily
+caps, outbound webhook) and shows the learning ledger: versions with their
+replay scores, apply and revert, accuracy by work type, and recent
+corrections. Phase A classifies and records only. It reads no Discord message,
+posts nothing and starts no thread. The message grammar, commands, settings
+and safety rules are in `skills/discord-notifications/SKILL.md`.
+
+Classification uses TypeSafe's Jev (`jev-1.14.0`) through plain `fetch`, with
+answers cached in the plugin database. Routing reads the routing skill's
+`registry.json` from the `registryPath` setting.
+
+`scripts/intake.ts` runs the same code outside BB against a local ledger in
+`.intake/` to seed from history and measure accuracy:
+
+```sh
+node scripts/intake.ts index --concurrency 6   # read BB history through the bb CLI
+node scripts/intake.ts seed                    # classify new seed messages (TYPESAFE_API_KEY or .env)
+node scripts/intake.ts label                   # apply the AE-1 test set and routing/hand-labels.json
+node scripts/intake.ts report --out report.html [--notes notes.txt]
+node scripts/intake.ts fixtures                # record Jev's AE-1 answers for the tests (no brief text)
+```
+
+`node demo/build.mjs <esbuild dir> <out.html>` builds a self-contained demo of
+the intake page on synthetic data, after `bb plugin build .`.
+
 ## Development
 
 Use the exact SDK version in `package.json`:
@@ -68,3 +96,7 @@ bb plugin build .
 Tests drive harness lifecycle events against real temporary SQLite and exercise
 question recognition, hidden-thread filtering, duplicates, stop detection,
 thread routes, mention restrictions, destination validation, and delivery retries.
+Intake tests cover the grammar, refusals of models and efforts the registry
+does not allow, parity with `check_routing.py`, allow-lists and ceilings, the
+confidence gate, replay rejection of a worse learned change, the AE-1 test set
+on recorded Jev answers, write-only webhooks, and that nothing is spawned.
