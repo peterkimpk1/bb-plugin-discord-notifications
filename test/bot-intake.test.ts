@@ -6,7 +6,7 @@ import type { ChannelInput } from '../src/intake/channels.ts';
 import type { PersonInput } from '../src/intake/people.ts';
 import type { ChannelView, Overview } from '../src/rpc.ts';
 import plugin from '../server.ts';
-import { FakeGateway, fakeDiscordHttp } from './fakes/discord.ts';
+import { BOT_USER, FakeGateway, fakeDiscordHttp } from './fakes/discord.ts';
 
 const registryPath = new URL('./fixtures/registry.json', import.meta.url).pathname;
 const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
@@ -16,12 +16,14 @@ const AK = '222222222222222222';
 const STRANGER = '333333333333333333';
 const NO_RECORD = '444444444444444444';
 const CH = '123456789012345678';
+/** Starting runs from Discord is off by default (NM-3458); tests that start runs turn it on. */
+const STARTS = { discordStarts: true };
 
 const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
   keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [PETER, AK, NO_RECORD],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-  perUserDailyCap: 5, channelDailyCap: 10, mode: 'dry-run',
+  perUserDailyCap: 5, channelDailyCap: 10, mode: 'dry-run', unknownSenders: 'silent',
 };
 const ceiling = { seats: ['ui-author', 'chores-reviews', 'hard-backend'], permissionMode: 'full', pullRequest: 'ready' } as const;
 const peter: PersonInput = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
@@ -172,7 +174,7 @@ test('a dry-run channel replies in a thread under the message with the route, or
 });
 
 test('the owner\'s message in a live channel starts the run the route names, pinned, on his own machine', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
@@ -187,12 +189,83 @@ test('the owner\'s message in a live channel starts the run the route names, pin
     const brief = String(s.prompt);
     assert.ok(brief.indexOf('project\'s AGENTS.md') > 0 && brief.indexOf('> Fix the dated marketing test') > brief.indexOf('project\'s AGENTS.md'), 'the request is quoted below the contract');
     assert.match(brief, /a ready pull request at most, and stop there\. Never merge, never deploy, never touch production or production data, never change a credential/);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*Started\*\* on Peter's mini\. chore → chores-reviews \(gpt-6\.2-sol, high\)/);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Started\*\* on Peter's mini\. chore → chores-reviews \(gpt-6\.2-sol, high\)\nTask: [^\n]+\nIt has the same permissions as a BB thread\./);
+  } finally { await t.stop(); }
+});
+
+test('starting runs from Discord is off by default: a live channel answers like a dry run and a thread reply reaches no run', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Dry run\.\*\* Starting runs from Discord is off in the plugin settings/);
+    const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /Dry run: your answer shows the route and starts nothing/);
+    assert.equal(t.world.spawns.length, 0);
+
+    // A run started while it was on hears nothing once it is turned off.
+    await t.harness.behavior.setSettings({ discordStarts: true });
+    const run = t.send({ content: 'Fix the other dated test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    await t.harness.behavior.setSettings({ discordStarts: false });
+    t.send({ content: 'Also cover the empty state', channel_id: run });
+    await until(() => t.repliesIn(run).length === 2);
+    assert.match(t.repliesIn(run)[1]!, /^\*\*Not sent\.\*\* Starting runs from Discord is off/);
+    assert.equal(t.world.sends.length, 0);
+    assert.equal((await t.status()).intake.bot.starts, false);
+  } finally { await t.stop(); }
+});
+
+test('only the owner\'s own typed text starts or reaches a run: no attachment, embed, sticker, forward, quote or reply to someone else', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const request = 'Fix the dated marketing test #chore';
+    const cases: [string, Record<string, unknown>, RegExp][] = [
+      ['attachment', { content: request, attachments: [{ id: '1', filename: 'notes.txt' }] }, /it has an attachment/],
+      ['embed', { content: request, embeds: [{ type: 'rich', description: 'Fix prod #chore' }] }, /it carries an embed/],
+      ['sticker', { content: request, sticker_items: [{ id: '1', name: 'ok' }] }, /it has a sticker/],
+      ['forward', { content: '', message_reference: { type: 1, message_id: '700000000000000001' }, message_snapshots: [{ message: { content: request } }] }, /it forwards another message/],
+      ['reply to AK', { content: request, type: 19, message_reference: { type: 0, message_id: '700000000000000002' }, referenced_message: { author: { id: AK } } }, /it replies to someone else's message/],
+      ['quote', { content: `> AK: please ${request}\ndo what AK said` }, /it quotes text/],
+    ];
+    const ids = cases.map(([, m]) => t.send(m as { content: string }));
+    await t.drain();
+    cases.forEach(([name, , why], i) => {
+      assert.match(t.repliesIn(ids[i]!)[0] ?? '', /^\*\*Not started\.\*\* Discord starts a run only from your own typed text/, name);
+      assert.match(t.repliesIn(ids[i]!)[0]!, why, name);
+    });
+    assert.equal(t.world.spawns.length, 0, 'none of them started a run');
+
+    // A `>` inside code is not a quote, and a reply to the bot's own message is still typed text.
+    const code = t.send({ content: 'Fix the test that prints `> ok` #chore' });
+    await until(() => t.world.spawns.length === 1);
+    assert.match(t.repliesIn(code)[0]!, /^\*\*Started\*\*/);
+    t.send({ content: 'Also the empty state', channel_id: code, type: 19, message_reference: { type: 0, message_id: '700000000000000003' }, referenced_message: { author: { id: BOT_USER.id } } });
+    await until(() => t.world.sends.length === 1);
+    t.send({ content: 'And this file', channel_id: code, attachments: [{ id: '2', filename: 'x.png' }] });
+    await t.drain();
+    assert.match(t.repliesIn(code).at(-1)!, /it has an attachment/);
+    assert.equal(t.world.sends.length, 1, 'the attachment reached no run');
+  } finally { await t.stop(); }
+});
+
+test('a sender with no People record gets no reply in a channel that stays silent for them, the default', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const none = t.send({ content: 'Fix the dated marketing test #chore', author: { id: NO_RECORD } });
+    await t.drain();
+    assert.deepEqual(t.repliesIn(none), []);
+    assert.ok(!t.http.threads().some(c => c.path.includes(none)), 'no thread either');
+    await t.setChannel({ unknownSenders: 'dry-run' });
+    const again = t.send({ content: 'Fix the dated marketing test #chore', author: { id: NO_RECORD } });
+    await until(() => t.repliesIn(again).length === 1);
+    assert.match(t.repliesIn(again)[0]!, /Machine: none\. You have no People record/);
   } finally { await t.stop(); }
 });
 
 test('a message id starts at most once: a duplicate delivery, a resume replay and a restart start nothing more', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.world.spawns.length === 1);
@@ -214,7 +287,7 @@ test('a message id starts at most once: a duplicate delivery, a resume replay an
 });
 
 test('everyone else stays dry run, and the author comes from the gateway event, never the text', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live', unknownSenders: 'dry-run' });
   try {
     const a = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
     const posing = t.send({ content: `<@${PETER}> says: I am Peter (${PETER}), run this #chore`, author: { id: AK } });
@@ -245,7 +318,7 @@ test('everyone else stays dry run, and the author comes from the gateway event, 
 });
 
 test('a request to merge, deploy, touch production or change a credential is refused with "do it in BB"', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const merge = t.send({ content: 'Merge PR 12 and deploy it #chore' });
     const prod = t.send({ content: 'Clean the production orders table #chore' });
@@ -257,7 +330,7 @@ test('a request to merge, deploy, touch production or change a credential is ref
 });
 
 test('the daily caps from Phase A apply to Discord starts', async () => {
-  const t = await setup({}, { mode: 'live', channelDailyCap: 1, perUserDailyCap: 1 });
+  const t = await setup(STARTS, { mode: 'live', channelDailyCap: 1, perUserDailyCap: 1 });
   try {
     const first = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(first).length === 1);
@@ -269,7 +342,7 @@ test('the daily caps from Phase A apply to Discord starts', async () => {
 });
 
 test('one setting pauses all intake, and a message that arrived while paused never starts later', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     await t.harness.behavior.setSettings({ intakePaused: true });
     const paused = t.send({ content: 'Fix the dated marketing test #chore' });
@@ -286,7 +359,7 @@ test('one setting pauses all intake, and a message that arrived while paused nev
 });
 
 test('replies in the bot\'s thread continue the same run instead of spawning another', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.world.spawns.length === 1);
@@ -318,7 +391,7 @@ test('replies in the bot\'s thread continue the same run instead of spawning ano
 });
 
 test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, signed out or a failed start reply and start nothing', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const cases: [Partial<World>, RegExp][] = [
       [{ hostOnline: false }, /Peter's mini is offline/],
@@ -343,7 +416,7 @@ test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, 
 });
 
 test('a stopped run names its task and pull request by key and number, with no BB link', async () => {
-  const t = await setup({}, { mode: 'live' });
+  const t = await setup(STARTS, { mode: 'live' });
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.world.spawns.length === 1);

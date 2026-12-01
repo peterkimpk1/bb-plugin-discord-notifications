@@ -143,7 +143,8 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
   return (
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
-      <span>{bot.liveChannels ? `${bot.liveChannels} live channel${bot.liveChannels === 1 ? '' : 's'}: only your own messages start runs.` : 'Every channel is in dry run.'}</span>
+      <span>{!bot.starts ? 'Starting runs from Discord is off in plugin settings: every reply is a dry run.'
+        : bot.liveChannels ? `${bot.liveChannels} live channel${bot.liveChannels === 1 ? '' : 's'}: only your own typed messages start runs.` : 'Every channel is in dry run.'}</span>
     </>
   );
 }

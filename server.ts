@@ -63,10 +63,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page.' },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
       description: 'The bot reads nothing, replies to nothing and starts nothing until this is off. Paused messages are never started later.' },
+    // Peter accepted in NM-3458 that a Discord-started run has the same permissions as a BB thread, for his own
+    // typed messages only. Nothing in the runtime enforces the pull-request limit; the brief asks for it.
+    discordStarts: { type: 'boolean', label: 'Let my Discord messages start runs', default: false,
+      description: 'Off: every reply is a dry run and nothing reaches a run. On: your own typed messages in a live channel start runs, and your typed replies in a run\'s thread reach that run. A run started this way has the same permissions as a BB thread.' },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
-    token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
+    token: s.discordBotToken || undefined, paused: s.intakePaused, starts: s.discordStarts, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
   });
   settings.onChange((next, prev) => {
     current = next;
@@ -206,7 +210,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       intake: {
         phase: !current.discordBotToken ? 'B: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B: paused; reads nothing and starts no thread'
-            : 'B: the bot replies in configured channels; only the owner starts runs, in live channels',
+            : !current.discordStarts ? 'B: the bot replies with dry runs; starting runs from Discord is off'
+              : 'B: the bot replies in configured channels; only the owner\'s own typed messages start runs, in live channels',
         bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,

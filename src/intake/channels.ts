@@ -39,6 +39,9 @@ export function narrowCeiling(a: Ceiling, b: Ceiling): Ceiling {
  */
 export const CHANNEL_MODES = ['dry-run', 'live'] as const;
 export type ChannelMode = typeof CHANNEL_MODES[number];
+/** What the bot does for an allowed sender with no People record: another person's own bot answers them. */
+export const UNKNOWN_SENDERS = ['silent', 'dry-run'] as const;
+export type UnknownSenders = typeof UNKNOWN_SENDERS[number];
 
 export const channelInputSchema = z.object({
   id: slug,
@@ -54,6 +57,7 @@ export const channelInputSchema = z.object({
   channelDailyCap: z.number().int().min(0).max(500),
   /** Every channel starts in dry run; saved channels from Phase A read as dry run. */
   mode: z.enum(CHANNEL_MODES).default('dry-run'),
+  unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
 }).strict();
 export type ChannelInput = z.infer<typeof channelInputSchema>;
 export type Channel = ChannelInput & { isDefault: boolean; updatedAt: number };
@@ -63,7 +67,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run',
+    perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run', unknownSenders: 'silent',
   };
 }
 

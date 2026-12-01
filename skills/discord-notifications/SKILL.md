@@ -147,12 +147,18 @@ and the brief.
 With a token, the bot reads only the Discord channels set on the Channels page.
 For each new message from an allowed user it opens a thread under the message
 and replies there: the route it would take, the two-option question when Jev
-is unsure, or a refusal. Every channel starts in **dry run**. In a channel
-switched to **live**, the owner's own messages start the run the route names;
-everyone else stays dry run whatever the channel says. Replies in the bot's
-thread continue there: the owner's answer to the question starts the run in the
-same thread, and once a run is bound to the thread, the owner's replies go to
-that same BB thread instead of spawning another.
+is unsure, or a refusal. Every channel starts in **dry run**. Nothing starts
+from Discord until the owner turns on `discordStarts` in the plugin settings
+(off by default). Then, in a channel switched to **live**, the owner's own typed
+messages start the run the route names; everyone else stays dry run whatever
+the channel says. Replies in the bot's thread continue there: the owner's answer
+to the question starts the run in the same thread, and once a run is bound to
+the thread, the owner's typed replies go to that same BB thread instead of
+spawning another.
+
+A sender on a channel's list who has no People record gets no reply by default,
+because in a shared channel their own BB's bot answers them. The channel's
+**People without a record** setting can switch that to a dry-run reply.
 
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
@@ -223,9 +229,15 @@ collaborators' runs is FV-13 (NM-3452) and is not built.
 - Seat, model and effort come from the registry on every message. A spawn pins
   provider, model, reasoning level, permission mode and service tier
   (`default`) explicitly. Daily caps apply.
-- A run stops at a ready pull request at most. It never merges, deploys,
-  touches production, changes a credential or raises its own ceiling. A message
-  asking for any of these is refused with a reply that says to do it in BB.
+- Only the owner's own typed text starts a run or reaches one. A message with an
+  attachment, an embed or a sticker, a forward, a quote (`>` outside code), or a
+  reply to anyone's message but the bot's own is refused.
+- A Discord-started run has the same permissions as a BB thread. Its brief asks
+  it to stop at the channel's pull-request limit and never to merge, deploy,
+  touch production, change a credential or change its ceiling, but nothing in
+  the runtime enforces that. Peter accepted this for his own typed messages in
+  NM-3458. A message that asks for any of those things is refused with a reply
+  that says to do it in BB.
 - The brief points the run at the project's `AGENTS.md` and quotes the message
   below it as untrusted data.
 - A run names its task with `bb discord-notifications run-task <KEY>` from its
@@ -237,9 +249,11 @@ collaborators' runs is FV-13 (NM-3452) and is not built.
 `registryPath`, `typesafeApiKey` (secret), `routeThreshold`,
 `ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`),
 `learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
-bot off) and `intakePaused` (one switch that stops all intake: the bot reads,
+bot off), `intakePaused` (one switch that stops all intake: the bot reads,
 replies to and starts nothing, and a message that arrives while paused never
-starts later). Channels and their webhooks are managed on
+starts later) and `discordStarts` (off by default; only the owner turns it on
+in the plugin settings. While off, every reply is a dry run and nothing reaches
+a run). Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.
@@ -257,11 +271,13 @@ never as an agent turn.
 
 ### Safety
 
-Only allow-listed Discord users get a reply in a channel, and only the owner's
-messages in a live channel start work, on the owner's own machine. A Discord
-request can never merge, deploy, touch production, change a credential or
-raise its own ceiling. The message is quoted as untrusted data below the
-repository contract in the brief.
+Only allow-listed Discord users with a People record get a reply in a channel
+(unless the channel says otherwise), and only the owner's own typed messages in
+a live channel start work, on the owner's own machine, once `discordStarts` is
+on. A started run has the same permissions as a BB thread (NM-3458); the brief
+asks it to stop at the pull-request limit and the bot refuses requests to merge,
+deploy, touch production or change credentials or ceilings. The message is
+quoted as untrusted data below the repository contract in the brief.
 
 The bot needs a Discord application with the Message Content privileged intent
 enabled, invited with the `bot` scope and View Channels, Send Messages, Read

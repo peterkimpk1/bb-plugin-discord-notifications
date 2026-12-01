@@ -43,7 +43,7 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, mode: 'dry-run', isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, mode: 'dry-run', unknownSenders: 'silent', isDefault: false, updatedAt: 0,
   };
 }
 

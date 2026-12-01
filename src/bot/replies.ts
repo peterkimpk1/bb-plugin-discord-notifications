@@ -7,9 +7,10 @@ import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
 
-export type NotLive = 'channel-dry' | 'not-owner' | 'asked-dry';
+export type NotLive = 'channel-dry' | 'not-owner' | 'asked-dry' | 'starts-off';
 const NOT_LIVE: Record<NotLive, string> = {
   'channel-dry': 'This channel is in dry run, so nothing started.',
+  'starts-off': 'Starting runs from Discord is off in the plugin settings, so nothing started.',
   'not-owner': 'Only the owner\'s messages start runs. Yours stay a dry run, so nothing started.',
   'asked-dry': '#dry was given, so nothing started.',
 };
@@ -47,7 +48,8 @@ export function started(o: Extract<Outcome, { kind: 'route' }>, seat: SeatRoute,
   return [
     `**Started** on ${machine}. ${o.work} → ${seatLine(seat)}`,
     task ? `Task: ${task}` : 'Task: the run names it once it has one.',
-    'It stops at a ready pull request. Reply in this thread to add to the same run.',
+    'It has the same permissions as a BB thread. Its brief asks it to stop at a ready pull request.',
+    'Reply in this thread to add to the same run.',
   ].join('\n');
 }
 
@@ -57,6 +59,8 @@ export function continued(seat: { model: string; effort: string }): string {
 
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 export const dryFollowUp = '**Dry run.** This channel is in dry run, so your reply did not reach the run.';
+export const startsOffFollowUp = '**Not sent.** Starting runs from Discord is off in the plugin settings, so your reply did not reach the run.';
+export const notTyped = (why: string) => `**Not started.** Discord starts a run only from your own typed text, and ${why}. Type the request as plain text.`;
 
 export interface RunReport {
   failed: boolean;

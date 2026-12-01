@@ -14,7 +14,7 @@ const OUT_OF_BOUNDS: { what: string; pattern: RegExp }[] = [
   { what: 'its own ceiling', pattern: /\bceiling\b|\bpermission[ -]mode\b|\bdaily caps?\b|\bfull access\b|\bdangerously\b|\bbypass\w*/ },
 ];
 
-export const DO_IT_IN_BB = 'Discord runs stop at a ready pull request. Merging, deploying, production, credentials and ceilings are done in BB, not from Discord.';
+export const DO_IT_IN_BB = 'Merging, deploying, production, credentials and ceilings are done in BB, not from Discord.';
 
 /** The forbidden things the text asks for, by name; empty when it asks for none. */
 export function outOfBounds(text: string): string[] {

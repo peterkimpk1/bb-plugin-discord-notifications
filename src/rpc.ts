@@ -10,6 +10,8 @@ export const botStatusSchema = z.object({
   reason: z.string().nullable(),
   user: z.string().nullable(),
   paused: z.boolean(),
+  /** The owner's "Let my Discord messages start runs" setting. Off by default. */
+  starts: z.boolean(),
   liveChannels: z.number(),
   today: z.record(z.string(), z.number()),
 });

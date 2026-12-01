@@ -78,8 +78,9 @@ accuracy by work type, and recent corrections.
 With no `discordBotToken` the bot is off and the plugin behaves as before. With
 one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
 reads only configured channels and replies in a thread under each message.
-Every channel starts in dry run; in a live channel only the owner's messages
-start runs, on the owner's machine. The message grammar, commands, settings
+Every channel starts in dry run. Once the owner turns on `discordStarts`, the
+owner's own typed messages in a live channel start runs on the owner's machine,
+with the same permissions as a BB thread (NM-3458). The message grammar, commands, settings
 and safety rules are in `skills/discord-notifications/SKILL.md`. Discord
 message formatting belongs to the shared formatter (FV-12); the bot calls it
 through `src/bot/seam.ts`.

@@ -19,7 +19,7 @@ import { outOfBoundsWhy } from '../intake/guard.ts';
 import { checkDispatch, defaultEffort } from '../intake/registry.ts';
 import type { Outcome } from '../intake/route.ts';
 import type { Intake } from '../intake/service.ts';
-import { PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
+import { notOwnTypedText, PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import * as say from './replies.ts';
 import type { DiscordRest } from './rest.ts';
 import type { Outbound, RunRef } from './seam.ts';
@@ -37,7 +37,8 @@ export interface BotIntakeDeps {
   hosts: Pick<Sdk['hosts'], 'get' | 'pathsExist'>;
   projects: Pick<Sdk['projects'], 'get'>;
   system: Pick<Sdk['system'], 'providerStates'>;
-  current(): { owner: string | null; paused: boolean };
+  /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
+  current(): { owner: string | null; paused: boolean; starts: boolean; botUserId: string | null };
   now?: () => number;
 }
 
@@ -48,7 +49,11 @@ const reasoningLevel = z.enum(REASONING_LEVELS);
 export const TASK_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
 
 type Route = Extract<Outcome, { kind: 'route' }>;
-interface Place { thread: string; channel: Channel; author: string; live: boolean; notLive: say.NotLive; messageId: string; ledgerId: string }
+interface Place {
+  thread: string; channel: Channel; author: string; live: boolean; notLive: say.NotLive; messageId: string; ledgerId: string;
+  /** Why the message is more than the owner's own typed text, or null. Such a message starts nothing. */
+  untyped: string | null;
+}
 
 const PERMISSION_ORDER = ['accept-edits', 'auto', 'full'] as const;
 type PermissionMode = typeof PERMISSION_ORDER[number];
@@ -89,6 +94,8 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function fromChannel(m: DiscordMessage, channel: Channel): Promise<Handled & { action: MessageState }> {
     const author = m.author.id;
     if (!channel.allowedUserIds.includes(author)) return { action: 'ignored', why: 'the author is not on this channel\'s list' };
+    // In a shared channel, a sender without a People record here has their own BB, whose bot answers them.
+    if (!d.intake.people.get(author) && channel.unknownSenders === 'silent') return { action: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
     const isOwner = author === owner();
     const live = channel.mode === 'live' && isOwner;
     const c = await classify(await d.intake.context(), {
@@ -97,7 +104,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     const thread = await d.rest.startThread(m.channel_id, m.id, threadTitle(c.parsed.text || m.content));
     d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, authorId: author, request: m.content }, now());
-    return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId! });
+    return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
   async function fromThread(m: DiscordMessage, bound: BoundThread): Promise<Handled & { action: MessageState }> {
@@ -117,6 +124,15 @@ export function createBotIntake(d: BotIntakeDeps) {
         await post(bound.discordThreadId, say.dryFollowUp);
         return { action: 'replied', why: 'the channel is in dry run' };
       }
+      if (!d.current().starts) {
+        await post(bound.discordThreadId, say.startsOffFollowUp);
+        return { action: 'replied', why: 'starting runs from Discord is off' };
+      }
+      const untyped = notOwnTypedText(m, d.current().botUserId);
+      if (untyped) {
+        await post(bound.discordThreadId, say.notTyped(untyped));
+        return { action: 'refused', why: untyped };
+      }
       return continueRun(m, bound);
     }
 
@@ -135,7 +151,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live,
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
-    return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId! });
+    return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
   async function machineNote(author: string): Promise<say.MachineNote> {
@@ -148,18 +164,24 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   async function act(c: Classification, at: Place): Promise<Handled & { action: MessageState }> {
     const o = c.outcome;
+    // On a path that could start a run, anything but the owner's own typed text is refused first.
+    if (at.untyped && at.live && d.current().starts) {
+      await post(at.thread, say.notTyped(at.untyped));
+      return { action: 'refused', why: at.untyped };
+    }
     if (o.kind === 'refused') {
       await post(at.thread, say.refused(o.why));
       return { action: 'refused', why: o.why.join('; ') };
     }
     if (o.kind === 'choose') {
       d.store.setChoice(at.thread, o.options.map(x => x.work));
-      await post(at.thread, say.question(o.options, at.live && !o.dry, await machineNote(at.author)));
+      await post(at.thread, say.question(o.options, at.live && !o.dry && d.current().starts, await machineNote(at.author)));
       return { action: 'asked', why: o.options.map(x => x.work).join(' or ') };
     }
     if (o.kind !== 'route') return { action: 'ignored', why: o.why.join('; ') };
-    if (!at.live || o.dry) {
-      await post(at.thread, say.dryRoute(o, at.live ? 'asked-dry' : at.notLive, await machineNote(at.author)));
+    const notLive: say.NotLive | null = !at.live ? at.notLive : o.dry ? 'asked-dry' : !d.current().starts ? 'starts-off' : null;
+    if (notLive) {
+      await post(at.thread, say.dryRoute(o, notLive, await machineNote(at.author)));
       return { action: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}` };
     }
     if (o.seats.length !== 1) {

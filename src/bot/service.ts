@@ -13,7 +13,7 @@ import { createRest } from './rest.ts';
 import { createOutbound } from './seam.ts';
 import { createBotStore } from './store.ts';
 
-export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string }
+export interface BotSettings { token: string | undefined; paused: boolean; starts: boolean; owner: string; appUrl: string }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
@@ -49,6 +49,8 @@ export function createBot(
   const store = createBotStore(intake.db);
   let state: BotState = { kind: 'off' };
   let handler: BotIntake | null = null;
+  /** The bot's own user id, kept across reconnects: a reply to the bot's own message is still typed text. */
+  let botUserId: string | null = null;
   let queue: Promise<void> = Promise.resolve();
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
@@ -97,13 +99,16 @@ export function createBot(
         handler = createBotIntake({
           pluginId, intake, store, rest, outbound: createOutbound(rest, bbHosts),
           threads: bb.sdk.threads, environments: bb.sdk.environments, hosts: bb.sdk.hosts, projects: bb.sdk.projects, system: bb.sdk.system,
-          current: () => ({ owner: settings.current().owner || null, paused: settings.current().paused }),
+          current: () => {
+            const s = settings.current();
+            return { owner: s.owner || null, paused: s.paused, starts: s.starts, botUserId };
+          },
         });
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token),
           onDispatch: dispatch,
-          onState: s => { state = s; },
+          onState: s => { state = s; if (s.kind === 'ready') botUserId = s.user.id; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${e instanceof Error ? e.message : String(e)}`);
         signal.removeEventListener('abort', stop);
@@ -137,6 +142,7 @@ export function createBot(
         reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
+        starts: s.starts,
         liveChannels: intake.channels.list().filter(c => c.mode === 'live' && c.discordChannelId).length,
         today: store.counts(startOfToday()),
       };

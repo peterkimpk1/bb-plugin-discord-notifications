@@ -10,15 +10,15 @@ export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>
   full: { value: 'full', label: 'Full', detail: 'Runs any command without asking' },
 };
 export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
-  { value: 'none', label: 'No pull request', detail: 'Commits on the branch only' },
-  { value: 'draft', label: 'Draft pull request', detail: 'Opens a draft at most' },
-  { value: 'ready', label: 'Ready pull request', detail: 'Marks it ready at most. Never merges.' },
+  { value: 'none', label: 'No pull request', detail: 'The brief asks for commits on the branch only' },
+  { value: 'draft', label: 'Draft pull request', detail: 'The brief asks for a draft at most' },
+  { value: 'ready', label: 'Ready pull request', detail: 'The brief asks for a ready pull request at most' },
 ];
 
 const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
   keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
-  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, mode: c.mode,
+  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, mode: c.mode, unknownSenders: c.unknownSenders,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -85,7 +85,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run',
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run', unknownSenders: 'silent',
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -199,7 +199,7 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
   );
 }
 
-const MODE = ['mode'] as const;
+const MODE = ['mode', 'unknownSenders'] as const;
 function ModeCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, MODE, onSaved);
   const live = d.draft.mode === 'live';
@@ -207,13 +207,14 @@ function ModeCard({ overview, channel, onSaved }: { overview: Overview; channel:
     !channel.discordChannelId && 'the Discord channel ID under Where',
     !overview.ownerSet && 'your Discord user ID in plugin settings',
     !overview.bot.state || overview.bot.state === 'off' ? 'the bot token in plugin settings' : null,
+    !overview.bot.starts && 'Let my Discord messages start runs in plugin settings',
   ].filter((x): x is string => !!x);
   return (
     <Card title="Mode" description="Every channel starts in dry run: the bot replies in a thread with the route it would take and starts nothing."
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
       <Field label="Mode" hint={live
-        ? 'Your own messages here start the run the route names, and your replies in its thread go to that run. Everyone else stays dry run.'
+        ? 'Your own typed messages here start the run the route names, and your typed replies in its thread go to that run. The run has the same permissions as a BB thread. Everyone else stays dry run.'
         : 'Nothing starts from this channel. Replies show the route it would take.'}>
         <Listbox<ChannelView['mode']>
           label="Mode"
@@ -225,6 +226,14 @@ function ModeCard({ overview, channel, onSaved }: { overview: Overview; channel:
       {live && missing.length > 0 && (
         <p className="mt-2 text-xs text-muted-foreground">Nothing starts until you set {missing.join(', ')}.</p>
       )}
+      <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
+        <Listbox<ChannelView['unknownSenders']>
+          label="People without a record"
+          value={d.draft.unknownSenders}
+          options={[{ value: 'silent', label: 'Stay silent' }, { value: 'dry-run', label: 'Reply with a dry run' }]}
+          onChange={v => d.set('unknownSenders', v)}
+        />
+      </Field>
     </Card>
   );
 }
@@ -335,7 +344,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
         <Field label="Permission mode">
           <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => d.set('ceiling', { ...c, permissionMode: v })} />
         </Field>
-        <Field label="Pull request limit">
+        <Field label="Pull request limit" hint="Written into the run's brief. A run has the same permissions as a BB thread.">
           <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
         </Field>
         <Field label="Runs a day per person"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.perUserDailyCap} onChange={e => d.set('perUserDailyCap', num(e.target.value))} /></Field>
