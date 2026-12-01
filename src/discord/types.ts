@@ -218,9 +218,13 @@ export interface ResolvedFile {
 }
 
 export type TransportResult =
-  | { ok: true; message: SentMessage }
-  /** `retryMs` null means retrying cannot help. `code` is Discord's JSON error code when it sent one. */
-  | { ok: false; retryMs: number | null; error: string; code: number | null };
+  | { ok: true; message: SentMessage; pauseMs?: number }
+  /**
+   * `retryMs` null means retrying cannot help. `code` is Discord's JSON error
+   * code when it sent one. `pauseMs`, when set, holds every send to this
+   * destination because Discord reported its rate-limit bucket empty.
+   */
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number };
 
 /**
  * One Discord destination. The webhook transport implements `create` and
