@@ -26,7 +26,7 @@ const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views and dashboards', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: '123456789012345678',
   keywords: [{ word: 'migration', work: 'complex-backend' }], allowedUserIds: [PETER, FRIEND],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  collaboratorRunner: null, perUserDailyCap: 3, channelDailyCap: 10,
+  perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run',
 };
 
 test('the default channel is the existing webhook, and channel webhooks are write-only', async () => {
@@ -55,7 +55,7 @@ test('the default channel is the existing webhook, and channel webhooks are writ
     const everything = JSON.stringify([await rpc('channels.list'), await rpc('overview'), await rpc('learning.get')]);
     assert.ok(!everything.includes('channel-token') && !everything.includes('notify-token'), 'no RPC returns a webhook');
     const cli = await harness.behavior.runCli(['status']);
-    assert.ok(!cli.stdout.includes('token'), 'status prints no webhook');
+    assert.ok(!cli.stdout.includes('channel-token') && !cli.stdout.includes('notify-token'), 'status prints no webhook');
     assert.equal(JSON.parse(cli.stdout).configured, true, 'notifications still see their webhook');
 
     const removeDefault = await rpc<{ ok: boolean }>('channels.remove', { id: 'default' });
@@ -84,7 +84,7 @@ test('a dry run from the page and the classify command print the route and start
     const stranger = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: '333333333333333333' });
     assert.equal(stranger.kind, 'refused');
     const friend = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: FRIEND });
-    assert.match(friend.why.join(' '), /no isolated runner/);
+    assert.match(friend.why.join(' '), /Only the owner's messages start runs/);
 
     const noJev = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Can you tidy the factory dashboard?', user: '' });
     assert.equal(noJev.kind, 'refused', 'without Jev and without a hint, it refuses instead of guessing');

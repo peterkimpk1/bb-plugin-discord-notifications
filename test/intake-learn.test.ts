@@ -42,7 +42,7 @@ function scripted(byWord: Record<string, string>): JevClient {
 }
 
 function context(ledger: Ledger, jev: JevClient | null): IntakeContext {
-  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null };
+  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null, personOf: () => null };
 }
 
 async function record(ledger: Ledger, jev: JevClient, id: string, text: string, source: 'discord' | 'seed' = 'discord') {

@@ -1,15 +1,17 @@
 import { useState } from 'react';
-import type { ChannelView, Overview } from '../rpc.ts';
+import type { ChannelView, Overview, PersonView } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
 import { ChannelsPage } from './ChannelsPage.tsx';
 import { LearningPage } from './LearningPage.tsx';
+import { PeoplePage } from './PeoplePage.tsx';
 import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
 
-/** Routes inside the panel: "" or "channels/<id>", "channels/new", "learning". */
-export type IntakeRoute = { tab: 'channels'; id: string | null; creating: boolean } | { tab: 'learning' };
+/** Routes inside the panel: "" or "channels/<id>", "channels/new", "people", "people/<id>", "people/new", "learning". */
+export type IntakeRoute = { tab: 'channels' | 'people'; id: string | null; creating: boolean } | { tab: 'learning' };
 export function parseRoute(subPath: string): IntakeRoute {
   const [head, rest] = subPath.split('/').map(decodeURIComponent);
   if (head === 'learning') return { tab: 'learning' };
+  if (head === 'people') return { tab: 'people', id: rest && rest !== 'new' ? rest : null, creating: rest === 'new' };
   if (head === 'channels' && rest === 'new') return { tab: 'channels', id: null, creating: true };
   return { tab: 'channels', id: head === 'channels' && rest ? rest : null, creating: false };
 }
@@ -21,21 +23,24 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
   const overview = useLoad(a => a.call('overview', null));
   const channels = useLoad(a => a.call('channels.list', null).then(r => r.channels));
   const learning = useLoad(a => a.call('learning.get', null));
+  const people = useLoad(a => a.call('people.list', null).then(r => r.people));
   const [running, setRunning] = useState(false);
   const [learnProblems, setLearnProblems] = useState<string[]>([]);
 
-  const error = overview.error ?? channels.error ?? learning.error;
+  const error = overview.error ?? channels.error ?? learning.error ?? people.error;
   if (error) {
     return (
       <Shell>
         <Problems problems={[`Could not load Discord intake: ${error}`]} />
-        <Button onClick={() => { void overview.reload(); void channels.reload(); void learning.reload(); }}>Try again</Button>
+        <Button onClick={() => { void overview.reload(); void channels.reload(); void learning.reload(); void people.reload(); }}>Try again</Button>
       </Shell>
     );
   }
-  if (!overview.data || !channels.data || !learning.data) return <Shell><Skeleton /></Shell>;
+  if (!overview.data || !channels.data || !learning.data || !people.data) return <Shell><Skeleton /></Shell>;
   const o = overview.data;
   const list = channels.data;
+  const folks = people.data;
+  const replacePerson = (p: PersonView) => people.set(folks.some(x => x.discordUserId === p.discordUserId) ? folks.map(x => (x.discordUserId === p.discordUserId ? p : x)) : [...folks, p]);
 
   const replace = (c: ChannelView) => channels.set(list.some(x => x.id === c.id) ? list.map(x => (x.id === c.id ? c : x)) : [...list, c]);
   const runLearning = async () => {
@@ -58,10 +63,14 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
         {route.tab === 'channels' && !route.creating && (
           <Button variant="primary" onClick={() => navigate('channels/new')}><Icon name="plus" className="size-3.5" />New channel</Button>
         )}
+        {route.tab === 'people' && !route.creating && (
+          <Button variant="primary" onClick={() => navigate('people/new')}><Icon name="plus" className="size-3.5" />Add person</Button>
+        )}
       </header>
 
       <nav role="tablist" aria-label="Discord intake" className="flex gap-1 border-b border-border">
         <Tab current={route.tab === 'channels'} onClick={() => navigate('')}>Channels <span className="tabular-nums text-muted-foreground">{list.length}</span></Tab>
+        <Tab current={route.tab === 'people'} onClick={() => navigate('people')}>People <span className="tabular-nums text-muted-foreground">{folks.length}</span></Tab>
         <Tab current={route.tab === 'learning'} onClick={() => navigate('learning')}>
           Learning {learning.data.versions.some(v => v.status === 'proposed' && !v.stale) && <span className="size-1.5 rounded-full bg-primary" aria-label="Proposals waiting" />}
         </Tab>
@@ -78,6 +87,18 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
           onRemoved={id => { channels.set(list.filter(c => c.id !== id)); navigate('', true); }}
           onCreated={c => { replace(c); navigate(`channels/${c.id}`, true); }}
           onCancelCreate={() => navigate('', true)}
+        />
+      ) : route.tab === 'people' ? (
+        <PeoplePage
+          overview={o}
+          people={folks}
+          selected={route.id}
+          creating={route.creating}
+          onSelect={id => navigate(`people/${id}`)}
+          onSaved={replacePerson}
+          onRemoved={id => { people.set(folks.filter(p => p.discordUserId !== id)); navigate('people', true); }}
+          onCreated={p => { replacePerson(p); navigate(`people/${p.discordUserId}`, true); }}
+          onCancelCreate={() => navigate('people', true)}
         />
       ) : (
         <LearningPage view={learning.data} onChange={learning.reload} running={running} onRun={runLearning} problems={learnProblems} />
@@ -103,14 +124,27 @@ function Tab({ current, onClick, children }: { current: boolean; onClick: () => 
 function StatusLine({ o }: { o: Overview }) {
   return (
     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      <Badge tone="info">Dry run only</Badge>
-      <span>No Discord bot runs and nothing is started from Discord yet.</span>
+      <BotBadge bot={o.bot} />
       {o.registry.ok
         ? <span className="tabular-nums">Routing registry v{o.registry.version} · {o.registry.seats.length} seats</span>
         : <Badge tone="bad"><Icon name="alert" className="size-3" />Routing registry: {o.registry.error ?? 'not set'}</Badge>}
       {!o.jevConfigured && <Badge tone="warn">No TypeSafe key: keywords and specifiers only</Badge>}
       {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
     </div>
+  );
+}
+
+function BotBadge({ bot }: { bot: Overview['bot'] }) {
+  if (bot.state === 'off') return <><Badge tone="info">Bot off</Badge><span>Set the bot token in plugin settings to read Discord. Until then nothing is read or started.</span></>;
+  if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>The bot reads, replies to and starts nothing until you turn the pause off in plugin settings.</span></>;
+  if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped: {bot.reason}</Badge>;
+  if (bot.state === 'waiting') return <Badge tone="warn">Bot waiting: {bot.reason}</Badge>;
+  if (bot.state === 'connecting') return <Badge tone="info">Bot connecting</Badge>;
+  return (
+    <>
+      <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
+      <span>{bot.liveChannels ? `${bot.liveChannels} live channel${bot.liveChannels === 1 ? '' : 's'}: only your own messages start runs.` : 'Every channel is in dry run.'}</span>
+    </>
   );
 }
 

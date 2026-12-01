@@ -1,7 +1,9 @@
-import type { Channel, Runner } from './channels.ts';
+import type { Channel } from './channels.ts';
 import { ranked, type JevAnswers } from './jev.ts';
 import type { Parsed } from './parse.ts';
+import { outOfBoundsWhy } from './guard.ts';
 import { phraseIn } from './parse.ts';
+import type { Person } from './people.ts';
 import {
   checkDispatch, defaultEffort, isEffort, resolveModel, seatsForModel, shapeOf, type Registry,
 } from './registry.ts';
@@ -14,8 +16,8 @@ export interface SeatRoute {
 export interface Candidate { work: string; p: number; seats: SeatRoute[]; refusals: string[] }
 export type RouteSource = 'specifier' | 'rule' | 'jev';
 export type Outcome =
-  | { kind: 'route'; source: RouteSource; work: string; confidence: number; seats: SeatRoute[]; projectId: string; task: string | null; dry: boolean; needsDecision: boolean; runner: Runner | null; why: string[] }
-  | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; runner: Runner | null; why: string[] }
+  | { kind: 'route'; source: RouteSource; work: string; confidence: number; seats: SeatRoute[]; projectId: string; task: string | null; dry: boolean; needsDecision: boolean; machine: string | null; why: string[] }
+  | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; machine: string | null; why: string[] }
   | { kind: 'ignore'; why: string[] }
   | { kind: 'refused'; why: string[] };
 
@@ -25,6 +27,11 @@ export interface RouteInput {
   parsed: Parsed;
   /** The Discord author. `null` means the BB CLI, where the person is already inside BB. */
   author: string | null;
+  /**
+   * The sender's People record: their machine, projects and ceiling. `null` when they have none,
+   * and for the BB CLI.
+   */
+  person?: Person | null;
   /** Peter's Discord id. Every other allowed person is a collaborator. */
   owner: string | null;
   usage: { userToday: number; channelToday: number };
@@ -66,10 +73,15 @@ function candidateFor(reg: Registry, work: string, p: number): Candidate {
   return { work, p, seats, refusals };
 }
 
-function ceilingRefusals(channel: Channel, seats: SeatRoute[]): string[] {
+function ceilingRefusals(channel: Channel, person: Person | null, seats: SeatRoute[]): string[] {
   const allowed = channel.ceiling.seats;
-  return seats.filter(s => !allowed.includes(s.seat))
-    .map(s => `#${channel.name} cannot start ${s.seat} work; its ceiling allows ${allowed.length ? allowed.join(', ') : 'no seats'}`);
+  const mine = person?.ceiling.seats;
+  return [
+    ...seats.filter(s => !allowed.includes(s.seat))
+      .map(s => `#${channel.name} cannot start ${s.seat} work; its ceiling allows ${allowed.length ? allowed.join(', ') : 'no seats'}`),
+    ...(person && mine ? seats.filter(s => allowed.includes(s.seat) && !mine.includes(s.seat))
+      .map(s => `${person.name} cannot start ${s.seat} work; their ceiling allows ${mine.length ? mine.join(', ') : 'no seats'}`) : []),
+  ];
 }
 
 /** Resolve a typed specifier against the registry. Every refusal is returned; nothing is guessed. */
@@ -122,8 +134,14 @@ export function route(input: RouteInput): Outcome {
   const collaborator = input.author !== null && input.author !== input.owner;
   if (input.author !== null && !channel.allowedUserIds.includes(input.author)) {
     gate.push(`Discord user ${input.author} is not allowed to start work in #${channel.name}`);
-  } else if (collaborator && !spec.dry && !channel.collaboratorRunner) {
-    gate.push(`#${channel.name} has no isolated runner, so only the owner can start work here`);
+  } else if (collaborator && !spec.dry) {
+    gate.push('Only the owner\'s messages start runs; everyone else stays dry run');
+  }
+  const person = input.person ?? null;
+  if (input.author !== null && !spec.dry && !input.replay) {
+    // A run goes to the sender's own machine or nowhere: never to anyone else's.
+    if (!person) gate.push(`Discord user ${input.author} has no People record, so there is no machine to run on`);
+    else if (!person.hostId) gate.push(`${person.name}'s People record names no machine`);
   }
   const projectIds = [channel.projectId, ...channel.otherProjectIds].filter(Boolean);
   let projectId = channel.projectId;
@@ -135,25 +153,29 @@ export function route(input: RouteInput): Outcome {
     else projectId = found.id;
   }
   if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
+  else if (person && !person.projectIds.includes(projectId)) {
+    gate.push(`${person.name} may not start work in ${input.projects.find(p => p.id === projectId)?.name ?? projectId}`);
+  }
   if (!spec.dry && !input.replay) {
     if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);
     if (input.usage.channelToday >= channel.channelDailyCap) gate.push(`#${channel.name} has used today's ${channel.channelDailyCap} runs`);
   }
+  const forbidden = input.replay ? null : outOfBoundsWhy(parsed.text);
+  if (forbidden) gate.push(forbidden);
   const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
   if (production && !input.replay) gate.push(production);
   if (gate.length) return { kind: 'refused', why: gate };
   const replayNote = production ? [`from Discord this would be refused: ${production}`] : [];
 
   const task = spec.task ?? null;
-  // A collaborator's run always goes to the channel's isolated runner, never to a normal worktree.
-  const runner = collaborator ? channel.collaboratorRunner : null;
+  const machine = person?.hostId ?? null;
   const needsDecision = (jev?.needsDecision ?? 0) >= 0.5;
   const decisionWhy = needsDecision ? [`it needs a decision before a build (Jev ${pct(jev!.needsDecision!)}), so the brief stops at a decision task`] : [];
 
   const finish = (source: RouteSource, work: string, confidence: number, seats: SeatRoute[], why: string[]): Outcome => {
-    const over = ceilingRefusals(channel, seats);
+    const over = ceilingRefusals(channel, person, seats);
     if (over.length) return { kind: 'refused', why: over };
-    return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, runner, why: [...why, ...decisionWhy, ...replayNote] };
+    return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, machine, why: [...why, ...decisionWhy, ...replayNote] };
   };
 
   // 1. The person said what they want.
@@ -183,9 +205,9 @@ export function route(input: RouteInput): Outcome {
   // 3. Jev.
   if (!jev?.work) {
     const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => reg.work[w]);
-    const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, c.seats).length === 0);
+    const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0);
     const reason = input.jevError ? `Jev is unavailable: ${input.jevError}` : 'Jev is not configured';
-    if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, runner, why: [reason, 'channel keywords suggest these; pick one'] };
+    if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [reason, 'channel keywords suggest these; pick one'] };
     return { kind: 'refused', why: [reason, 'add #<work> to the message to route it without Jev'] };
   }
 
@@ -212,11 +234,11 @@ export function route(input: RouteInput): Outcome {
 
   // 4. Below the threshold: never guess. Offer the two most likely routes this channel allows.
   const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
-    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, c.seats).length === 0)
+    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
     .slice(0, 2);
   const low = top && top.p < input.threshold
     ? `Jev's best reading, ${top.option}, is ${pct(top.p)}, below ${pct(input.threshold)}`
     : `Jev is not sure this is a request (${pct(requestP)})`;
   if (options.length === 0) return { kind: 'refused', why: [low, `no likely route fits #${channel.name}'s ceiling`] };
-  return { kind: 'choose', options, projectId, task, dry: spec.dry, runner, why: [low, ...hintNote] };
+  return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [low, ...hintNote] };
 }

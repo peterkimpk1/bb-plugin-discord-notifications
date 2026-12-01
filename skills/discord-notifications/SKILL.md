@@ -28,11 +28,22 @@ The plugin does not replay events that occurred while BB was offline. Network
 timeouts can cause a duplicate if Discord accepted a message before the response
 was lost.
 
-## Discord intake (Phase A: dry run only)
+## Discord intake
 
-Intake classifies a Discord-style request and prints where it would go. In
-Phase A it reads no Discord message, posts nothing to Discord and starts no
-thread. It only prints the `bb thread spawn` command and the brief.
+Intake routes a Discord request to the seat the routing registry names. With
+no `discordBotToken` the bot is off: it reads no Discord message, posts nothing
+and starts nothing, and `classify` only prints the `bb thread spawn` command
+and the brief.
+
+With a token, the bot reads only the Discord channels set on the Channels page.
+For each new message from an allowed user it opens a thread under the message
+and replies there: the route it would take, the two-option question when Jev
+is unsure, or a refusal. Every channel starts in **dry run**. In a channel
+switched to **live**, the owner's own messages start the run the route names;
+everyone else stays dry run whatever the channel says. Replies in the bot's
+thread continue there: the owner's answer to the question starts the run in the
+same thread, and once a run is bound to the thread, the owner's replies go to
+that same BB thread instead of spawning another.
 
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
@@ -65,6 +76,7 @@ bb discord-notifications classify "..." --channel storefront --user 200000000000
 bb discord-notifications classify "..." --channel history --json
 bb discord-notifications learn
 bb discord-notifications seed --limit 50
+bb discord-notifications run-task NM-123   # from a Discord-started run's own thread
 ```
 
 `classify` prints the parse, Jev's answer, the route, the exact spawn command,
@@ -80,11 +92,45 @@ explicit specifier, then an applied keyword rule, then Jev. Below the
 `routeThreshold` setting (default 0.7) it offers the two most likely routes
 and never guesses. The channel ceiling bounds every route.
 
+### People
+
+Each Discord sender who may use intake gets a People record on the **People**
+tab: their own BB machine, the projects they may use and a ceiling. A run goes
+to the sender's machine and never falls back to anyone else's. If that machine
+is offline, lacks the project's checkout or the seat's agent is signed out, the
+reply says so and nothing runs. A person's ceiling and projects narrow each
+channel's. Only the owner's record can start runs for now; everyone else's dry
+run names the machine their run would use, or says they have none. Starting
+collaborators' runs is FV-13 (NM-3452) and is not built.
+
+### Runs started from Discord
+
+- The author is the gateway event's author id, never the message text. A bot, a
+  webhook, an edited message, a system message and an unlisted user start
+  nothing; an unlisted user gets no reply.
+- Each Discord message id is claimed in the plugin database before anything
+  happens, so a duplicate delivery, a gateway resume or a restart never starts
+  a run twice.
+- Seat, model and effort come from the registry on every message. A spawn pins
+  provider, model, reasoning level, permission mode and service tier
+  (`default`) explicitly. Daily caps apply.
+- A run stops at a ready pull request at most. It never merges, deploys,
+  touches production, changes a credential or raises its own ceiling. A message
+  asking for any of these is refused with a reply that says to do it in BB.
+- The brief points the run at the project's `AGENTS.md` and quotes the message
+  below it as untrusted data.
+- A run names its task with `bb discord-notifications run-task <KEY>` from its
+  own thread. When the run stops, the bot replies with the task key and the pull
+  request number. No reply carries a BB link or pings anyone.
+
 ### Settings
 
 `registryPath`, `typesafeApiKey` (secret), `routeThreshold`,
-`ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`) and
-`learningMinDiscord` (default 100). Channels and their webhooks are managed on
+`ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`),
+`learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
+bot off) and `intakePaused` (one switch that stops all intake: the bot reads,
+replies to and starts nothing, and a message that arrives while paused never
+starts later). Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.
@@ -102,9 +148,12 @@ never as an agent turn.
 
 ### Safety
 
-Only allow-listed Discord users can start work in a channel. A collaborator
-(anyone but the owner) runs only on the channel's isolated runner, a machine
-or environment with no merge-capable GitHub token and no production keys. A
-channel without one lets only the owner start work. A Discord request can
-never merge, deploy, touch production or raise its own ceiling. The message is
-quoted as untrusted data below the repository contract in the brief.
+Only allow-listed Discord users get a reply in a channel, and only the owner's
+messages in a live channel start work, on the owner's own machine. A Discord
+request can never merge, deploy, touch production, change a credential or
+raise its own ceiling. The message is quoted as untrusted data below the
+repository contract in the brief.
+
+The bot needs a Discord application with the Message Content privileged intent
+enabled, invited with the `bot` scope and View Channels, Send Messages, Read
+Message History, Create Public Threads and Send Messages in Threads.

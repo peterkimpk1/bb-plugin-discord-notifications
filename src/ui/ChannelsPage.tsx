@@ -4,12 +4,12 @@ import type { ChannelView, Overview, TryResult } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
-const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
+export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
   'accept-edits': { value: 'accept-edits', label: 'Accept edits', detail: 'Edits files; asks before other commands' },
   auto: { value: 'auto', label: 'Auto', detail: 'Runs what the provider judges safe' },
   full: { value: 'full', label: 'Full', detail: 'Runs any command without asking' },
 };
-const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
+export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
   { value: 'none', label: 'No pull request', detail: 'Commits on the branch only' },
   { value: 'draft', label: 'Draft pull request', detail: 'Opens a draft at most' },
   { value: 'ready', label: 'Ready pull request', detail: 'Marks it ready at most. Never merges.' },
@@ -17,8 +17,8 @@ const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
 
 const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
-  keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling, collaboratorRunner: c.collaboratorRunner,
-  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap,
+  keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
+  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, mode: c.mode,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -49,6 +49,7 @@ export function ChannelsPage({ overview, channels, selected, onSelect, onSaved, 
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{c.name}</span>
                     {c.isDefault && <Badge>Default</Badge>}
+                    {c.mode === 'live' && <Badge tone="good">Live</Badge>}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">{summaryLine(c, overview)}</span>
                 </span>
@@ -84,7 +85,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, collaboratorRunner: null, perUserDailyCap: 3, channelDailyCap: 10,
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run',
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -166,6 +167,7 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
           The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
         </p>
       )}
+      <ModeCard overview={overview} channel={channel} onSaved={onSaved} />
       <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
       <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
       <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
@@ -194,6 +196,36 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
         }}
       />
     </div>
+  );
+}
+
+const MODE = ['mode'] as const;
+function ModeCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+  const d = useDraft(channel, MODE, onSaved);
+  const live = d.draft.mode === 'live';
+  const missing = [
+    !channel.discordChannelId && 'the Discord channel ID under Where',
+    !overview.ownerSet && 'your Discord user ID in plugin settings',
+    !overview.bot.state || overview.bot.state === 'off' ? 'the bot token in plugin settings' : null,
+  ].filter((x): x is string => !!x);
+  return (
+    <Card title="Mode" description="Every channel starts in dry run: the bot replies in a thread with the route it would take and starts nothing."
+      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+      <Problems problems={d.problems} />
+      <Field label="Mode" hint={live
+        ? 'Your own messages here start the run the route names, and your replies in its thread go to that run. Everyone else stays dry run.'
+        : 'Nothing starts from this channel. Replies show the route it would take.'}>
+        <Listbox<ChannelView['mode']>
+          label="Mode"
+          value={d.draft.mode}
+          options={[{ value: 'dry-run', label: 'Dry run: reply only' }, { value: 'live', label: 'Live: my own messages start runs' }]}
+          onChange={v => d.set('mode', v)}
+        />
+      </Field>
+      {live && missing.length > 0 && (
+        <p className="mt-2 text-xs text-muted-foreground">Nothing starts until you set {missing.join(', ')}.</p>
+      )}
+    </Card>
   );
 }
 
@@ -229,6 +261,28 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
   );
 }
 
+export function SeatPicker({ seats, selected, onToggle }: { seats: Overview['registry']['seats']; selected: string[]; onToggle: (seat: string) => void }) {
+  return (
+    <div role="group" aria-label="Seats" className="grid gap-1.5 sm:grid-cols-2">
+      {seats.map(seat => {
+        const on = selected.includes(seat.name);
+        return (
+          <button key={seat.name} type="button" aria-pressed={on} onClick={() => onToggle(seat.name)}
+            className={cx('grid grid-cols-[16px_1fr] items-start gap-x-2.5 rounded-md border px-3 py-2 text-left', on ? 'border-primary/60 bg-primary/5' : 'border-border hover:bg-accent/60')}>
+            <span className={cx('mt-0.5 grid size-4 place-items-center rounded border', on ? 'border-primary bg-primary text-primary-foreground' : 'border-border')}>
+              {on && <Icon name="check" className="size-3" />}
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-medium">{seat.name}</span>
+              <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {seat.effort}</span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function Chip({ label, onRemove, mono }: { label: string; onRemove: () => void; mono?: boolean }) {
   return (
     <span className={cx('inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted/50 pl-2 pr-0.5 text-xs', mono && 'font-mono')}>
@@ -240,44 +294,26 @@ function Chip({ label, onRemove, mono }: { label: string; onRemove: () => void; 
   );
 }
 
-const PEOPLE = ['allowedUserIds', 'collaboratorRunner'] as const;
+const PEOPLE = ['allowedUserIds'] as const;
 function PeopleCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, PEOPLE, onSaved);
   const [adding, setAdding] = useState('');
   const valid = /^\d{17,20}$/.test(adding);
-  const runner = d.draft.collaboratorRunner;
   const add = () => { if (valid && !d.draft.allowedUserIds.includes(adding)) { d.set('allowedUserIds', [...d.draft.allowedUserIds, adding]); setAdding(''); } };
   return (
-    <Card title="Who can start work" description="Only these Discord users. Everyone else is ignored." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+    <Card title="Who can use this channel" description="The bot answers only these Discord users. Each person's machine, projects and ceiling are on the People tab."
+      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Allowed Discord users" wide hint={overview.ownerSet ? 'The owner is set in Settings. Everyone else here is a collaborator.' : 'Set the owner\'s Discord ID in Settings; until then everyone here is a collaborator.'}>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
-            <div className="flex w-full gap-1.5 sm:w-auto">
-              <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={adding} invalid={adding.length > 0 && !valid}
-                onChange={e => setAdding(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
-              <Button size="md" disabled={!valid} onClick={add}><Icon name="plus" className="size-3.5" />Add</Button>
-            </div>
+      <Field label="Allowed Discord users" wide hint={overview.ownerSet ? 'Only your own messages can start runs. Everyone else here gets a dry run.' : 'Set your Discord ID in plugin settings; until then nobody here can start a run.'}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
+          <div className="flex w-full gap-1.5 sm:w-auto">
+            <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={adding} invalid={adding.length > 0 && !valid}
+              onChange={e => setAdding(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+            <Button size="md" disabled={!valid} onClick={add}><Icon name="plus" className="size-3.5" />Add</Button>
           </div>
-        </Field>
-        <Field label="Collaborator runner" hint="A machine or environment with no merge-capable GitHub token and no production keys">
-          <Listbox
-            label="Collaborator runner"
-            value={runner?.kind ?? 'none'}
-            options={[
-              { value: 'none', label: 'None: only the owner starts work' },
-              { value: 'machine', label: 'A BB machine' },
-              { value: 'environment-provider', label: 'An environment provider' },
-            ]}
-            onChange={v => d.set('collaboratorRunner', v === 'none' ? null : { kind: v, id: runner?.id ?? '' })}
-          />
-        </Field>
-        <Field label={runner?.kind === 'environment-provider' ? 'Environment provider ID' : 'Machine'} hint={runner ? 'As bb lists it' : 'Pick a runner kind first'}>
-          <TextInput className="font-mono" disabled={!runner} value={runner?.id ?? ''} placeholder={runner ? 'sandbox-mini' : ''}
-            onChange={e => runner && d.set('collaboratorRunner', { ...runner, id: e.target.value.trim() })} />
-        </Field>
-      </div>
+        </div>
+      </Field>
     </Card>
   );
 }
@@ -294,23 +330,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
       {!overview.registry.ok && <Problems problems={[`Registry: ${overview.registry.error ?? 'unavailable'}`]} />}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Seats it can start" wide hint="Model and effort come from the routing registry, not from this page">
-          <div role="group" aria-label="Seats" className="grid gap-1.5 sm:grid-cols-2">
-            {overview.registry.seats.map(seat => {
-              const on = c.seats.includes(seat.name);
-              return (
-                <button key={seat.name} type="button" aria-pressed={on} onClick={() => toggle(seat.name)}
-                  className={cx('grid grid-cols-[16px_1fr] items-start gap-x-2.5 rounded-md border px-3 py-2 text-left', on ? 'border-primary/60 bg-primary/5' : 'border-border hover:bg-accent/60')}>
-                  <span className={cx('mt-0.5 grid size-4 place-items-center rounded border', on ? 'border-primary bg-primary text-primary-foreground' : 'border-border')}>
-                    {on && <Icon name="check" className="size-3" />}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium">{seat.name}</span>
-                    <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {seat.effort}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
         </Field>
         <Field label="Permission mode">
           <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => d.set('ceiling', { ...c, permissionMode: v })} />

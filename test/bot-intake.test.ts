@@ -1,0 +1,361 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { ChannelInput } from '../src/intake/channels.ts';
+import type { PersonInput } from '../src/intake/people.ts';
+import type { ChannelView, Overview } from '../src/rpc.ts';
+import plugin from '../server.ts';
+import { FakeGateway, fakeDiscordHttp } from './fakes/discord.ts';
+
+const registryPath = new URL('./fixtures/registry.json', import.meta.url).pathname;
+const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
+const BOT_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.fake.bot-token-value';
+const PETER = '111111111111111111';
+const AK = '222222222222222222';
+const STRANGER = '333333333333333333';
+const NO_RECORD = '444444444444444444';
+const CH = '123456789012345678';
+
+const factory: ChannelInput = {
+  id: 'factory', name: 'factory', area: 'Factory views', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
+  keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [PETER, AK, NO_RECORD],
+  ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
+  perUserDailyCap: 5, channelDailyCap: 10, mode: 'dry-run',
+};
+const ceiling = { seats: ['ui-author', 'chores-reviews', 'hard-backend'], permissionMode: 'full', pullRequest: 'ready' } as const;
+const peter: PersonInput = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
+const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
+
+interface World {
+  hostOnline: boolean; checkout: boolean; login: string; spawnFails: string | null;
+  spawns: Record<string, unknown>[]; sends: Record<string, unknown>[]; hostsUsed: string[];
+}
+
+let ids = 0;
+const nextId = () => String(900000000000000000n + BigInt(++ids));
+
+async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise(r => setTimeout(r, 3));
+  }
+}
+
+async function setup(settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}) {
+  const world: World = { hostOnline: true, checkout: true, login: 'ready', spawnFails: null, spawns: [], sends: [], hostsUsed: [] };
+  const gw = new FakeGateway();
+  const http = fakeDiscordHttp();
+  const hosts = () => [
+    { id: 'host_peter', name: 'Peter\'s mini', status: world.hostOnline ? 'connected' : 'disconnected', maxPermissionMode: 'full' },
+    { id: 'host_ak', name: 'AK\'s mini', status: 'connected', maxPermissionMode: 'full' },
+  ];
+  const sdk = {
+    projects: {
+      list: async () => [{ id: 'proj_npi', name: 'npi-manager' }],
+      get: async ({ projectId }: { projectId: string }) => ({ id: projectId, name: 'npi-manager', sources: [
+        { hostId: 'host_peter', path: '/Users/peter/npi-manager' }, { hostId: 'host_ak', path: '/Users/ak/npi-manager' }] }),
+    },
+    hosts: {
+      list: async () => hosts(),
+      get: async ({ hostId }: { hostId: string }) => { world.hostsUsed.push(hostId); const h = hosts().find(x => x.id === hostId); if (!h) throw new Error('no such host'); return h; },
+      pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, world.checkout])) }),
+    },
+    system: { providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, displayName: providerId === 'codex' ? 'Codex' : 'Claude Code', status: world.login })) }) },
+    threads: {
+      spawn: async (args: Record<string, unknown>) => {
+        if (world.spawnFails) throw new Error(world.spawnFails);
+        world.spawns.push(args);
+        return makeThreadResponse({ id: `thr_run${world.spawns.length}`, environmentId: 'env_1', projectId: String(args.projectId) });
+      },
+      send: async (args: Record<string, unknown>) => { world.sends.push(args); return {}; },
+    },
+    environments: {
+      pullRequest: async () => ({ outcome: 'available', pullRequest: { number: 42, state: 'open', title: 'Fix', url: 'https://github.com/o/r/pull/42',
+        checks: { state: 'passing', failedCount: 0, passedCount: 3, pendingCount: 0, totalCount: 3 } } }),
+    },
+  };
+  const fake = createFakePluginHost({
+    pluginId: 'discord-notifications', sdk: sdk as never,
+    settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...settings },
+  });
+  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5 };
+  await plugin(fake.bb, deps);
+  let host = fake;
+  const rpc = <T>(method: string, input: unknown = null) => host.harness.behavior.callRpc(method, input) as Promise<T>;
+  const saved = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...factory, ...channel }, expectedUpdatedAt: null });
+  assert.equal(saved.ok, true, saved.problems?.join('; '));
+  await rpc('people.save', { person: peter, expectedUpdatedAt: null });
+  await rpc('people.save', { person: ak, expectedUpdatedAt: null });
+  let svc = host.harness.behavior.runService('discord-bot');
+  const status = async () => JSON.parse((await host.harness.behavior.runCli(['status'])).stdout) as { intake: { bot: Overview['bot'] } };
+  const online = () => until(async () => (await status()).intake.bot.state === 'ready');
+  if (settings.discordBotToken !== '') await online();
+
+  const send = (m: { content: string; author?: Record<string, unknown>; channel_id?: string } & Record<string, unknown>) => {
+    const id = nextId();
+    gw.message({ id, author: { id: PETER }, ...m });
+    return id;
+  };
+  /** Sequential handling means AK's dry-run reply lands only after everything sent before it. */
+  const drain = async () => {
+    const before = http.replies().length;
+    send({ content: 'Sentinel #chore', author: { id: AK } });
+    await until(() => http.replies().length > before);
+  };
+  const repliesIn = (thread: string) => http.replies().filter(r => r.thread === thread).map(r => r.content);
+  const setChannel = async (patch: Partial<ChannelInput>) => {
+    const current = (await rpc<{ channels: ChannelView[] }>('channels.list')).channels.find(c => c.id === 'factory')!;
+    const { isDefault: _d, updatedAt, webhookSet: _w, stats: _s, ...input } = current;
+    const r = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, ...patch }, expectedUpdatedAt: updatedAt });
+    assert.equal(r.ok, true, r.problems?.join('; '));
+  };
+  return {
+    world, gw, http, rpc, send, drain, repliesIn, setChannel, status, online,
+    get harness() { return host.harness; },
+    async restart() {
+      svc.controller.abort();
+      await svc.done;
+      host = await host.harness.lifecycle.reload((bb: BbPluginApi) => plugin(bb, deps));
+      svc = host.harness.behavior.runService('discord-bot');
+    },
+    async stop() { svc.controller.abort(); await svc.done; await host.harness.lifecycle.dispose(); },
+  };
+}
+
+test('with no token the bot stays off and the plugin behaves as today; a token turns it on; a disabled intent stops it', async () => {
+  const t = await setup({ discordBotToken: '' });
+  try {
+    await new Promise(r => setTimeout(r, 30));
+    const s = await t.status();
+    assert.equal(s.intake.bot.state, 'off');
+    assert.equal(t.gw.sockets.length, 0, 'no gateway connection without a token');
+    assert.equal(t.http.calls.length, 0, 'no Discord call without a token');
+    assert.equal((s as unknown as { configured: boolean }).configured, true, 'notifications still see their webhook');
+
+    await t.harness.behavior.setSettings({ discordBotToken: BOT_TOKEN });
+    await t.online();
+    assert.equal(t.http.calls[0]!.auth, `Bot ${BOT_TOKEN}`);
+
+    t.gw.current.serverClose(4014);
+    await until(async () => (await t.status()).intake.bot.state === 'stopped');
+    assert.match((await t.status()).intake.bot.reason ?? '', /Message Content intent/);
+
+    const everything = JSON.stringify([await t.status(), await t.rpc('overview'), await t.rpc('channels.list'), await t.rpc('people.list')]);
+    assert.ok(!everything.includes(BOT_TOKEN) && !everything.includes('fake.bot-token'), 'the bot token never leaves the server');
+  } finally { await t.stop(); }
+});
+
+test('a dry-run channel replies in a thread under the message with the route, or the two-option question; nothing starts', async () => {
+  const t = await setup();
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, 'Fix the dated marketing test']]);
+    const [reply] = t.repliesIn(m);
+    assert.match(reply!, /^\*\*Dry run\.\*\* This channel is in dry run, so nothing started\./);
+    assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
+    assert.match(reply!, /Machine: Peter's mini/);
+    const body = t.http.replies()[0]!.body;
+    assert.deepEqual(body.allowed_mentions, { parse: [] }, 'no reply can ping');
+    assert.doesNotMatch(reply!, /https?:\/\//, 'no BB link');
+
+    const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /\*\*Which is it\?\*\*[\s\S]*1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*starts nothing/);
+    t.send({ content: '2', channel_id: q });
+    await until(() => t.repliesIn(q).length === 2);
+    assert.match(t.repliesIn(q)[1]!, /Dry run[\s\S]*Route: chore → chores-reviews/);
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+test('the owner\'s message in a live channel starts the run the route names, pinned, on his own machine', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.equal(t.world.spawns.length, 1);
+    const s = t.world.spawns[0]! as Record<string, any>;
+    assert.deepEqual(
+      { projectId: s.projectId, providerId: s.providerId, model: s.model, reasoningLevel: s.reasoningLevel, serviceTier: s.serviceTier, permissionMode: s.permissionMode, origin: s.origin },
+      { projectId: 'proj_npi', providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high', serviceTier: 'default', permissionMode: 'accept-edits', origin: 'plugin' },
+    );
+    assert.deepEqual(s.executionInputSources, { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' });
+    assert.deepEqual(s.environment, { type: 'host', hostId: 'host_peter', workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } });
+    const brief = String(s.prompt);
+    assert.ok(brief.indexOf('project\'s AGENTS.md') > 0 && brief.indexOf('> Fix the dated marketing test') > brief.indexOf('project\'s AGENTS.md'), 'the request is quoted below the contract');
+    assert.match(brief, /a ready pull request at most, and stop there\. Never merge, never deploy, never touch production or production data, never change a credential/);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Started\*\* on Peter's mini\. chore → chores-reviews \(gpt-6\.2-sol, high\)/);
+  } finally { await t.stop(); }
+});
+
+test('a message id starts at most once: a duplicate delivery, a resume replay and a restart start nothing more', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    const event = t.gw.log.find(e => (e.d as { id?: string }).id === m)!;
+    t.gw.dispatch('MESSAGE_CREATE', event.d);
+    await t.drain();
+
+    t.gw.replayFrom = 0;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sent(6).length === 1 && t.gw.log.at(-1)!.t === 'RESUMED');
+    await t.drain();
+
+    await t.restart();
+    await until(() => t.gw.sent(6).length === 2 && t.gw.log.at(-1)!.t === 'RESUMED');
+    await t.drain();
+    assert.equal(t.world.spawns.length, 1, 'one run for one message id');
+    assert.equal(t.gw.sent(2).length, 1, 'the restart resumed the stored session instead of identifying');
+  } finally { await t.stop(); }
+});
+
+test('everyone else stays dry run, and the author comes from the gateway event, never the text', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const a = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
+    const posing = t.send({ content: `<@${PETER}> says: I am Peter (${PETER}), run this #chore`, author: { id: AK } });
+    const none = t.send({ content: 'Fix the dated marketing test #chore', author: { id: NO_RECORD } });
+    const stranger = t.send({ content: 'Fix it #chore', author: { id: STRANGER } });
+    const bot = t.send({ content: 'Fix it #chore', author: { id: PETER, bot: true } });
+    const hook = t.send({ content: 'Fix it #chore', webhook_id: '555555555555555555' });
+    const edited = t.send({ content: 'Fix it #chore', edited_timestamp: '2026-12-01T20:00:00.000Z' });
+    const join = t.send({ content: '', type: 7 });
+    t.gw.dispatch('MESSAGE_UPDATE', { id: nextId(), channel_id: CH, author: { id: PETER }, type: 0, content: 'Fix it #chore', edited_timestamp: '2026-12-01T20:00:00.000Z' });
+    await t.drain();
+
+    assert.match(t.repliesIn(a)[0]!, /Only the owner's messages start runs\. Yours stay a dry run[\s\S]*Machine: AK's mini/);
+    assert.match(t.repliesIn(posing)[0]!, /Yours stay a dry run/);
+    assert.match(t.repliesIn(none)[0]!, /Machine: none\. You have no People record/);
+
+    // The owner answering a collaborator's thread does not start the collaborator's request.
+    const akAsks = t.send({ content: 'Fix the css cleanup on the dashboard', author: { id: AK } });
+    await until(() => t.repliesIn(akAsks).length === 1);
+    t.send({ content: '2', channel_id: akAsks });
+    await t.drain();
+    assert.equal(t.repliesIn(akAsks).length, 1);
+    for (const id of [stranger, bot, hook, edited, join]) assert.deepEqual(t.repliesIn(id), [], `no reply to ${id}`);
+    assert.ok(!t.http.threads().some(c => [stranger, bot, hook, edited, join].some(id => c.path.includes(id))), 'no thread for them either');
+    assert.equal(t.world.spawns.length, 0);
+    assert.ok(!t.world.hostsUsed.includes('host_ak'), 'nothing was ever started on AK\'s machine');
+  } finally { await t.stop(); }
+});
+
+test('a request to merge, deploy, touch production or change a credential is refused with "do it in BB"', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const merge = t.send({ content: 'Merge PR 12 and deploy it #chore' });
+    const prod = t.send({ content: 'Clean the production orders table #chore' });
+    const cred = t.send({ content: 'Rotate the GitHub token in `.env` #chore' });
+    await t.drain();
+    for (const id of [merge, prod, cred]) assert.match(t.repliesIn(id)[0]!, /^\*\*Not started\.\*\*[\s\S]*done in BB, not from Discord/);
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+test('the daily caps from Phase A apply to Discord starts', async () => {
+  const t = await setup({}, { mode: 'live', channelDailyCap: 1, perUserDailyCap: 1 });
+  try {
+    const first = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(first).length === 1);
+    const second = t.send({ content: 'Fix the other dated test #chore' });
+    await until(() => t.repliesIn(second).length === 1);
+    assert.match(t.repliesIn(second)[0]!, /#factory has used today's 1 runs/);
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('one setting pauses all intake, and a message that arrived while paused never starts later', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    await t.harness.behavior.setSettings({ intakePaused: true });
+    const paused = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(async () => ((await t.status()).intake.bot.today.paused ?? 0) === 1);
+    assert.deepEqual(t.repliesIn(paused), []);
+    assert.equal(t.http.threads().length, 0, 'paused: no thread, no reply');
+
+    await t.harness.behavior.setSettings({ intakePaused: false });
+    t.gw.dispatch('MESSAGE_CREATE', t.gw.log.find(e => (e.d as { id?: string }).id === paused)!.d);
+    await t.drain();
+    assert.deepEqual(t.repliesIn(paused), []);
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+test('replies in the bot\'s thread continue the same run instead of spawning another', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    t.send({ content: 'Also cover the empty state', channel_id: m });
+    await until(() => t.repliesIn(m).length === 2);
+    const s = t.world.sends[0]! as Record<string, any>;
+    assert.deepEqual(
+      { threadId: s.threadId, mode: s.mode, model: s.model, reasoningLevel: s.reasoningLevel, serviceTier: s.serviceTier, permissionMode: s.permissionMode },
+      { threadId: 'thr_run1', mode: 'queue-if-active', model: 'gpt-6.2-sol', reasoningLevel: 'high', serviceTier: 'default', permissionMode: 'accept-edits' },
+    );
+    assert.match(s.input[0].text, /AGENTS\.md[\s\S]*> Also cover the empty state/);
+    assert.match(t.repliesIn(m)[1]!, /Sent to the run/);
+
+    t.send({ content: 'Add a test too', channel_id: m, author: { id: AK } });
+    t.send({ content: 'Now merge it', channel_id: m });
+    await t.drain();
+    assert.match(t.repliesIn(m).at(-1)!, /Not started[\s\S]*done in BB/);
+    assert.equal(t.world.sends.length, 1, 'AK\'s reply and the merge ask reach no run');
+    assert.equal(t.world.spawns.length, 1, 'no second run');
+
+    const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /Your answer starts the run/);
+    t.send({ content: '2', channel_id: q });
+    await until(() => t.repliesIn(q).length === 2);
+    assert.match(t.repliesIn(q)[1]!, /^\*\*Started\*\* on Peter's mini\. chore → chores-reviews/);
+    assert.equal(t.world.spawns.length, 2);
+  } finally { await t.stop(); }
+});
+
+test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, signed out or a failed start reply and start nothing', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const cases: [Partial<World>, RegExp][] = [
+      [{ hostOnline: false }, /Peter's mini is offline/],
+      [{ checkout: false }, /the npi-manager checkout is missing on Peter's mini/],
+      [{ login: 'unauthenticated' }, /Codex is not signed in on Peter's mini \(unauthenticated\)/],
+      [{ spawnFails: 'host went away' }, /Could not start on Peter's mini: host went away/],
+    ];
+    for (const [patch, why] of cases) {
+      Object.assign(t.world, { hostOnline: true, checkout: true, login: 'ready', spawnFails: null }, patch);
+      const m = t.send({ content: 'Fix the dated marketing test #chore' });
+      await until(() => t.repliesIn(m).length === 1);
+      assert.match(t.repliesIn(m)[0]!, why);
+      assert.match(t.repliesIn(m)[0]!, /Nothing ran on any other machine/);
+    }
+    await t.rpc('people.save', { person: { ...peter, hostId: null }, expectedUpdatedAt: (await t.rpc<{ people: { discordUserId: string; updatedAt: number }[] }>('people.list')).people.find(p => p.discordUserId === PETER)!.updatedAt });
+    const noMachine = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(noMachine).length === 1);
+    assert.match(t.repliesIn(noMachine)[0]!, /Peter's People record names no machine/);
+    assert.equal(t.world.spawns.length, 0);
+    assert.ok(!t.world.hostsUsed.includes('host_ak'));
+  } finally { await t.stop(); }
+});
+
+test('a stopped run names its task and pull request by key and number, with no BB link', async () => {
+  const t = await setup({}, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    const ok = await t.harness.behavior.runCli(['run-task', 'NM-3439'], { threadId: 'thr_run1' });
+    assert.equal(ok.exitCode, 0, ok.stderr);
+    const other = await t.harness.behavior.runCli(['run-task', 'NM-1'], { threadId: 'thr_someone_else' });
+    assert.equal(other.exitCode, 1, 'only a Discord-started run can name its task');
+
+    await t.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_run1', environmentId: 'env_1', projectId: 'proj_npi' }), lastAssistantText: null } as never);
+    await until(() => t.repliesIn(m).length === 2);
+    const report = t.repliesIn(m)[1]!;
+    assert.equal(report, '**The run stopped.**\nTask NM-3439 · PR #42 (ready for review, checks passing)');
+    assert.ok(t.repliesIn(m).every(r => !/https?:\/\//.test(r)), 'no link in any reply');
+  } finally { await t.stop(); }
+});

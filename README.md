@@ -54,15 +54,22 @@ message can result in a duplicate on retry. Events while BB is offline are not
 replayed. Question text and thread titles are shared with the configured channel;
 failure logs and complete assistant messages are not sent.
 
-## Discord intake (Phase A)
+## Discord intake
 
-The **Discord intake** page manages channels (name, area, BB project, Discord
-channel, keywords, allowed Discord users, ceiling, collaborator runner, daily
-caps, outbound webhook) and shows the learning ledger: versions with their
-replay scores, apply and revert, accuracy by work type, and recent
-corrections. Phase A classifies and records only. It reads no Discord message,
-posts nothing and starts no thread. The message grammar, commands, settings
-and safety rules are in `skills/discord-notifications/SKILL.md`.
+The **Discord intake** page manages channels (mode, name, area, BB project,
+Discord channel, keywords, allowed Discord users, ceiling, daily caps,
+outbound webhook), people (each sender's own machine, projects and ceiling)
+and the learning ledger: versions with their replay scores, apply and revert,
+accuracy by work type, and recent corrections.
+
+With no `discordBotToken` the bot is off and the plugin behaves as before. With
+one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
+reads only configured channels and replies in a thread under each message.
+Every channel starts in dry run; in a live channel only the owner's messages
+start runs, on the owner's machine. The message grammar, commands, settings
+and safety rules are in `skills/discord-notifications/SKILL.md`. Discord
+message formatting belongs to the shared formatter (FV-12); the bot calls it
+through `src/bot/seam.ts`.
 
 Classification uses TypeSafe's Jev (`jev-1.14.0`) through plain `fetch`, with
 answers cached in the plugin database. Routing reads the routing skill's

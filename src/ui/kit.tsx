@@ -13,6 +13,7 @@ const ICONS = {
   undo: 'M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-3',
   alert: 'M12 8v5M12 16.5v.5M10.3 3.9L2.6 17.4A2 2 0 004.3 20.4h15.4a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z',
   dot: 'M12 12h.01',
+  user: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4.5 20a7.5 7.5 0 0115 0',
 } as const;
 export function Icon({ name, className }: { name: keyof typeof ICONS; className?: string }) {
   return (

@@ -7,7 +7,8 @@ import type { JevAnswers } from '../src/intake/jev.ts';
 import { parseMessage } from '../src/intake/parse.ts';
 import { parseRegistry, shapeOf } from '../src/intake/registry.ts';
 import { route, type Outcome } from '../src/intake/route.ts';
-import type { ChannelView, LearningView, Overview, TryResult, VersionView } from '../src/rpc.ts';
+import type { PersonInput } from '../src/intake/people.ts';
+import type { ChannelView, LearningView, Overview, PersonView, TryResult, VersionView } from '../src/rpc.ts';
 import { ApiContext, type Api } from '../src/ui/api.ts';
 import { IntakePage } from '../src/ui/IntakePage.tsx';
 import { ToastHost } from '../src/ui/kit.tsx';
@@ -36,14 +37,23 @@ const overview: Overview = {
     work: Object.entries(REG.work).map(([key, seats]) => ({ key, seats })),
   },
   jevConfigured: true, threshold: 0.7, learning: { mode: 'propose', minDiscord: 100 }, ownerSet: true, projects,
-  options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'], runnerKinds: ['machine', 'environment-provider'] },
+  options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'] },
+  hosts: [{ id: 'host_mini', name: 'Owner\'s Mac mini', status: 'connected' }, { id: 'host_ana', name: 'Ana\'s laptop', status: 'disconnected' }],
+  bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, liveChannels: 1, today: { replied: 4, started: 1 } },
 };
+
+let people: PersonView[] = [
+  { discordUserId: OWNER, name: 'Owner', hostId: 'host_mini', projectIds: ['proj_shop', 'proj_ops', 'proj_tools'],
+    ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light', 'lead'], permissionMode: 'accept-edits', pullRequest: 'ready' }, updatedAt: NOW - 30 * HOUR, isOwner: true },
+  { discordUserId: ANA, name: 'Ana', hostId: 'host_ana', projectIds: ['proj_shop'],
+    ceiling: { seats: ['ui-author', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' }, updatedAt: NOW - 20 * HOUR, isOwner: false },
+];
 
 let channels: ChannelView[] = [
   {
     id: 'default', name: 'general', area: 'Notifications and small asks', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '400000000000000004',
     keywords: [], allowedUserIds: [OWNER], ceiling: { seats: ['chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    collaboratorRunner: null, perUserDailyCap: 3, channelDailyCap: 10, isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
+    perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run', isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
     stats: { messages: 41, today: 2, routed: 29, asked: 8, refused: 4 },
   },
   {
@@ -51,14 +61,14 @@ let channels: ChannelView[] = [
     discordChannelId: '500000000000000005',
     keywords: [{ word: 'css', work: 'ui-small' }, { word: 'copy', work: 'ui-small' }, { word: 'checkout', work: 'complex-backend' }],
     allowedUserIds: [OWNER, ANA, SAM], ceiling: { seats: ['ui-author', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    collaboratorRunner: { kind: 'environment-provider', id: 'sandbox' }, perUserDailyCap: 3, channelDailyCap: 10, isDefault: false,
+    perUserDailyCap: 3, channelDailyCap: 10, mode: 'live', isDefault: false,
     updatedAt: NOW - 20 * HOUR, webhookSet: true, stats: { messages: 188, today: 6, routed: 131, asked: 39, refused: 18 },
   },
   {
     id: 'backend', name: 'backend', area: 'Database, sync and costing', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '',
     keywords: [{ word: 'migration', work: 'complex-backend' }, { word: 'rls', work: 'complex-backend' }, { word: 'flaky', work: 'chore' }],
     allowedUserIds: [OWNER], ceiling: { seats: ['hard-backend', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-    collaboratorRunner: null, perUserDailyCap: 2, channelDailyCap: 6, isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
+    perUserDailyCap: 2, channelDailyCap: 6, mode: 'dry-run', isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
     stats: { messages: 83, today: 1, routed: 61, asked: 17, refused: 5 },
   },
 ];
@@ -189,7 +199,6 @@ const api: Api = {
         if (channels.some(x => x.id !== c.id && x.name === c.name)) return { ok: false, problems: [`A channel named ${c.name} exists`] };
         if (c.discordChannelId && !/^\d{17,20}$/.test(c.discordChannelId)) return { ok: false, problems: ['A Discord channel ID is 17 to 20 digits'] };
         if (c.keywords.some(k => !k.word.trim() || !REG.work[k.work])) return { ok: false, problems: ['Each keyword needs a word and a work type'] };
-        if (c.collaboratorRunner && !c.collaboratorRunner.id) return { ok: false, problems: ['Name the collaborator runner, or pick None'] };
         const view: ChannelView = { ...c, isDefault: existing?.isDefault ?? false, updatedAt: Date.now(), webhookSet: existing?.webhookSet ?? false, stats: existing?.stats ?? { messages: 0, today: 0, routed: 0, asked: 0, refused: 0 } };
         channels = existing ? channels.map(x => (x.id === c.id ? view : x)) : [...channels, view];
         return { ok: true, channel: view };
@@ -217,18 +226,32 @@ const api: Api = {
         const author = String(i.user) || null;
         const o = route({
           registry: REG, channel, parsed, author, owner: OWNER, usage: { userToday: 0, channelToday: view.stats.today }, jev, rules: versions.find(v => v.id === activeId)!.rules,
-          threshold: 0.7, questionWork: 'triage', projects,
+          threshold: 0.7, questionWork: 'triage', projects, person: author ? people.find(p => p.discordUserId === author) ?? null : null,
         });
         const seats = o.kind === 'route' ? o.seats : o.kind === 'choose' ? o.options.map(x => x.seats[0]!) : [];
-        const runner = o.kind === 'route' || o.kind === 'choose' ? o.runner : null;
+        const machine = o.kind === 'route' || o.kind === 'choose' ? o.machine : null;
         const projectId = o.kind === 'route' || o.kind === 'choose' ? o.projectId : '';
         const result: TryResult = {
           kind: o.kind, headline: headline(o), why: o.why,
           jev: jev?.work ? Object.entries(jev.work.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([work, p]) => ({ work, p })) : [],
-          commands: seats.map(s => shellQuote(spawnArgs(s, { projectId, permissionMode: channel.ceiling.permissionMode, title: threadTitle(parsed.text), runner }))),
+          commands: seats.map(s => shellQuote(spawnArgs(s, { projectId, permissionMode: channel.ceiling.permissionMode, title: threadTitle(parsed.text), machine }))),
         };
         if (o.kind === 'route' && shapeOf(REG, o.work, o.seats[0]!.seat) !== 'one-thread') result.why = [...result.why, `shape: ${shapeOf(REG, o.work, o.seats[0]!.seat)}`];
         return result;
+      }
+      case 'people.list': return { people };
+      case 'people.save': {
+        const p = i.person as PersonInput;
+        const existing = people.find(x => x.discordUserId === p.discordUserId);
+        if (existing && i.expectedUpdatedAt !== existing.updatedAt) return { ok: false, problems: ['Someone saved this person since you opened it. Reload to see their change.'] };
+        if (!/^\d{17,20}$/.test(p.discordUserId)) return { ok: false, problems: ['A Discord user ID is 17 to 20 digits'] };
+        const view: PersonView = { ...p, updatedAt: Date.now(), isOwner: p.discordUserId === OWNER };
+        people = existing ? people.map(x => (x.discordUserId === p.discordUserId ? view : x)) : [...people, view];
+        return { ok: true, person: view };
+      }
+      case 'people.remove': {
+        people = people.filter(x => x.discordUserId !== i.id);
+        return { ok: true, problems: [] };
       }
       case 'learning.get': return learning();
       case 'learning.run': {

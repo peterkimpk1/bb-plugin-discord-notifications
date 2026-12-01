@@ -5,6 +5,7 @@ import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type Jev
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
 import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
+import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
 import type { Registry } from './registry.ts';
 
@@ -16,6 +17,8 @@ export interface IntakeContext {
   threshold: number;
   projects: { id: string; name: string }[];
   owner: string | null;
+  /** The sender's People record, by Discord user id. */
+  personOf(discordUserId: string): Person | null;
 }
 
 export interface Plan { seat: SeatRoute; command: string[]; brief: string }
@@ -40,18 +43,19 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    collaboratorRunner: null, perUserDailyCap: 0, channelDailyCap: 0, isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, mode: 'dry-run', isDefault: false, updatedAt: 0,
   };
 }
 
-export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null): Plan[] {
+/** `channel` is the channel as the sender sees it: its ceiling already narrowed by theirs. */
+export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null, collaborator: boolean): Plan[] {
   const title = threadTitle(request);
   if (outcome.kind !== 'route' && outcome.kind !== 'choose') return [];
-  const runner = outcome.runner;
+  const machine = outcome.machine;
   const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
     seat,
-    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, runner }),
-    brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator: runner !== null, request }),
+    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, machine }),
+    brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
   return outcome.options.map(o => plan(o.seats[0]!, o.work, [`picked from a choice (${Math.round(o.p * 100)}%)`], outcome.projectId, outcome.task, false));
@@ -59,12 +63,15 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
 
 export async function classify(ctx: IntakeContext, input: {
   text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string; record: boolean;
+  /** Classify as a dry run whatever the message says: nothing this person sends here may start work. */
+  dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
-  const parsed = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const read = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -81,12 +88,14 @@ export async function classify(ctx: IntakeContext, input: {
     }
   }
 
+  const person = input.author === null ? null : ctx.personOf(input.author);
   const outcome = route({
-    registry, channel, parsed, author: input.author, owner: ctx.owner, usage: ledger.usageToday(channel.id, input.author),
+    registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
     jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
     replay: input.source === 'seed',
   });
-  const plans = plansFor(outcome, channel, parsed.text, input.author);
+  const collaborator = input.author !== null && input.author !== ctx.owner;
+  const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
   if (input.record) {
     messageId = input.id ?? `${input.source}:${randomUUID()}`;

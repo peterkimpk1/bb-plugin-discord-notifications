@@ -4,7 +4,7 @@ import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
 import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
 import {
-  channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS, RUNNER_KINDS,
+  channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
 } from './channels.ts';
 import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
@@ -13,6 +13,7 @@ import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, RegistryError, type Registry } from './registry.ts';
+import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 
 export interface IntakeSettings {
@@ -33,6 +34,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   const channels = createChannelStore(db);
   channels.ensureDefault();
   const ledger = createLedger(db);
+  const people = createPeopleStore(db);
 
   let cached: { path: string; mtime: number; value: Registry | RegistryError } | null = null;
   function registry(): Registry | RegistryError {
@@ -61,11 +63,21 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return projectCache.list;
   }
 
+  let hostCache: { at: number; list: { id: string; name: string; status: 'connected' | 'disconnected' }[] } | null = null;
+  async function hosts() {
+    if (hostCache && Date.now() - hostCache.at < 30_000) return hostCache.list;
+    try {
+      const result = await bb.sdk.hosts.list();
+      hostCache = { at: Date.now(), list: result.map(h => ({ id: h.id, name: h.name, status: h.status })) };
+    } catch { hostCache = { at: Date.now(), list: hostCache?.list ?? [] }; }
+    return hostCache.list;
+  }
+
   async function context(): Promise<IntakeContext> {
     const s = settings.current();
     return {
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
-      owner: s.ownerDiscordUserId || null,
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
     };
   }
@@ -106,7 +118,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, registry,
+    db, ledger, channels, people, registry, requireRegistry, context, hosts,
 
     async overview() {
       const r = registry();
@@ -122,11 +134,43 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         jevConfigured: !!s.typesafeApiKey, threshold: s.routeThreshold,
         learning: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, ownerSet: !!s.ownerDiscordUserId,
         projects: await projects(),
-        options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS], runnerKinds: [...RUNNER_KINDS] },
+        options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS] },
+        hosts: await hosts(),
       };
     },
 
     listChannels() { return { channels: channels.list().map(view) }; },
+
+    listPeople() {
+      const owner = settings.current().ownerDiscordUserId;
+      return { people: people.list().map(p => ({ ...p, isOwner: !!owner && p.discordUserId === owner })) };
+    },
+
+    async savePerson(input: PersonInput, expectedUpdatedAt: number | null) {
+      const parsed = personInputSchema.safeParse(input);
+      if (!parsed.success) return { ok: false as const, problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) };
+      const problems: string[] = [];
+      const r = registry();
+      if (!(r instanceof RegistryError)) {
+        for (const seat of parsed.data.ceiling.seats) if (!r.seats[seat]) problems.push(`Seat ${seat} is not in the registry`);
+      }
+      const known = new Set((await projects()).map(p => p.id));
+      for (const id of parsed.data.projectIds) if (known.size && !known.has(id)) problems.push(`Project ${id} is not a BB project`);
+      if (parsed.data.hostId && !(await hosts()).some(h => h.id === parsed.data.hostId)) problems.push(`Machine ${parsed.data.hostId} is not a BB machine`);
+      if (problems.length) return { ok: false as const, problems };
+      try {
+        const saved = people.save(parsed.data, { expectedUpdatedAt });
+        const owner = settings.current().ownerDiscordUserId;
+        return { ok: true as const, person: { ...saved, isOwner: !!owner && saved.discordUserId === owner } };
+      } catch (e) {
+        return { ok: false as const, problems: [e instanceof Error ? e.message : String(e)] };
+      }
+    },
+
+    removePerson(id: string) {
+      const removed = people.remove(id);
+      return { ok: removed, problems: removed ? [] : [`No person with Discord id ${id}`] };
+    },
 
     saveChannel(input: ChannelInput, expectedUpdatedAt: number | null) {
       const parsed = channelInputSchema.safeParse(input);

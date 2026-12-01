@@ -6,12 +6,16 @@ import { createOutbox } from './src/outbox.ts';
 import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
 import { webhookMapSchema } from './src/intake/channels.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
+import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 
 export { rpcContract };
 
-export default async function plugin(bb: BbPluginApi) {
+export const PLUGIN_ID = 'discord-notifications';
+
+/** `deps` is for tests only: a fake gateway socket and a fake Discord transport. */
+export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
     webhookUrl: { type: 'string', label: 'Discord webhook URL', secret: true,
       experimental_schema: z.string().refine(value => value === '' || validateWebhook(value), 'Enter an HTTPS Discord webhook URL') },
@@ -28,7 +32,7 @@ export default async function plugin(bb: BbPluginApi) {
     notifyStops: { type: 'boolean', label: 'Notify when a thread completes or stops', default: true },
     notifyFailures: { type: 'boolean', label: 'Notify when a thread fails', default: true },
     includeHiddenThreads: { type: 'boolean', label: 'Include hidden worker threads', default: false },
-    // Discord intake (FV-8). Phase A reads no Discord message and starts no thread.
+    // Discord intake (FV-8): routing, channels and learning.
     registryPath: { type: 'string', label: 'Routing registry path', default: '',
       description: 'Absolute path to the routing skill\'s registry.json. It is the only source for seat, model and effort.' },
     typesafeApiKey: { type: 'string', label: 'TypeSafe API key for Jev', secret: true },
@@ -50,9 +54,20 @@ export default async function plugin(bb: BbPluginApi) {
           return parsed.success && Object.values(parsed.data).every(validateWebhook);
         } catch { return false; }
       }, 'Manage channel webhooks on the Channels page') },
+    // Discord bot (FV-8 Phase B). With no token the bot stays off and nothing above changes.
+    discordBotToken: { type: 'string', label: 'Discord bot token', secret: true,
+      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page.' },
+    intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
+      description: 'The bot reads nothing, replies to nothing and starts nothing until this is off. Paused messages are never started later.' },
   });
   let current = await settings.get();
-  settings.onChange(next => { current = next; });
+  const botSettings = (s: typeof current): BotSettings => ({
+    token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
+  });
+  settings.onChange((next, prev) => {
+    current = next;
+    bot.settingsChanged(botSettings(next), botSettings(prev));
+  });
   const outbox = createOutbox(bb);
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
@@ -66,6 +81,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     set: patch => settings.experimental_set(patch),
   });
+  const bot = createBot(bb, PLUGIN_ID, intake, { current: () => botSettings(current) }, deps);
 
   async function flushOnce(): Promise<void> {
     if (flushing) return flushing;
@@ -132,8 +148,8 @@ export default async function plugin(bb: BbPluginApi) {
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
   }
-  bb.events.on('thread.idle', ({ thread }) => terminal(thread, false));
-  bb.events.on('thread.failed', ({ thread }) => terminal(thread, true));
+  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false).catch(e => bb.log.warn(`discord run report failed: ${String(e)}`)); });
+  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true).catch(e => bb.log.warn(`discord run report failed: ${String(e)}`)); });
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
@@ -150,12 +166,15 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.rpc.register(rpcContract, {
-    overview: () => intake.overview(),
+    overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
     'channels.list': () => intake.listChannels(),
     'channels.save': ({ channel, expectedUpdatedAt }) => intake.saveChannel(channel, expectedUpdatedAt),
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
     'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),
+    'people.list': () => intake.listPeople(),
+    'people.save': ({ person, expectedUpdatedAt }) => intake.savePerson(person, expectedUpdatedAt),
+    'people.remove': ({ id }) => intake.removePerson(id),
     'learning.get': () => intake.learningView(),
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
@@ -170,7 +189,10 @@ export default async function plugin(bb: BbPluginApi) {
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
       mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
       intake: {
-        phase: 'A: classify and record only; reads no Discord message and starts no thread',
+        phase: !current.discordBotToken ? 'B: bot off (no token); reads no Discord message and starts no thread'
+          : current.intakePaused ? 'B: paused; reads nothing and starts no thread'
+            : 'B: the bot replies in configured channels; only the owner starts runs, in live channels',
+        bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
       },
@@ -216,6 +238,16 @@ export default async function plugin(bb: BbPluginApi) {
         async run(input) {
           try { return { exitCode: 0, stdout: await intake.classifyCommand(input.positionals.text, input.options.channel, input.options.user ?? null, !!input.options.json) }; }
           catch (e) { return fail(e, 'classify_failed'); }
+        },
+      }),
+      'run-task': cliCommand({
+        summary: 'From a Discord-started run: name its BB task so the Discord thread can show the key',
+        positionals: [{ name: 'key', description: 'Task key such as NM-123', required: true }],
+        run(input, ctx) {
+          if (!ctx.threadId) return { exitCode: 1, stdout: '', stderr: 'Run this from the BB thread that Discord started.\n' };
+          const ok = bot.recordTask(ctx.threadId, input.positionals.key);
+          return ok ? { exitCode: 0, stdout: `Recorded ${input.positionals.key} for this run.\n` }
+            : { exitCode: 1, stdout: '', stderr: 'This thread was not started from Discord, or the key is not a task key like NM-123.\n' };
         },
       }),
       learn: cliCommand({

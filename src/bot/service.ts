@@ -1,0 +1,153 @@
+/**
+ * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
+ * token it keeps one gateway connection, reads only MESSAGE_CREATE, and hands each message, one at a
+ * time, to the intake handler. A token change restarts it; a fatal close stops it until the token
+ * changes.
+ */
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { Intake } from '../intake/service.ts';
+import { INTENTS, messageSchema, type BotUser } from './discord.ts';
+import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
+import { createBotIntake, TASK_KEY, type BotIntake } from './intake.ts';
+import { createRest } from './rest.ts';
+import { createOutbound } from './seam.ts';
+import { createBotStore } from './store.ts';
+
+export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string }
+
+/** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
+export interface BotDeps {
+  socket?: SocketFactory;
+  fetch?: typeof fetch;
+  random?: () => number;
+  backoff?: { min: number; max: number };
+}
+
+export type BotState =
+  | { kind: 'off' }
+  | { kind: 'connecting' }
+  | { kind: 'ready'; user: BotUser }
+  | { kind: 'waiting'; reason: string; until: number }
+  | { kind: 'stopped'; reason: string };
+
+const USER_AGENT = 'DiscordBot (https://getbb.app, 0.2.0)';
+
+const runtimeSocket: SocketFactory = url => {
+  if (typeof WebSocket === 'undefined') throw new Error('This runtime has no WebSocket');
+  return new WebSocket(url) as unknown as SocketLike;
+};
+
+const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
+
+export function createBot(
+  bb: Pick<BbPluginApi, 'background' | 'sdk' | 'log'>,
+  pluginId: string,
+  intake: Intake,
+  settings: { current(): BotSettings },
+  deps: BotDeps = {},
+) {
+  const store = createBotStore(intake.db);
+  let state: BotState = { kind: 'off' };
+  let handler: BotIntake | null = null;
+  let queue: Promise<void> = Promise.resolve();
+  let restart: AbortController | null = null;
+  const waiters = new Set<() => void>();
+
+  const bbHosts = () => {
+    try { return settings.current().appUrl ? [new URL(settings.current().appUrl).host] : []; } catch { return []; }
+  };
+
+  function tokenChanged(signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const done = () => { waiters.delete(done); signal.removeEventListener('abort', done); resolve(); };
+      waiters.add(done);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  function dispatch(type: string, data: unknown) {
+    // Only new messages. MESSAGE_UPDATE is an edit, and an edited message starts nothing.
+    if (type !== 'MESSAGE_CREATE') return;
+    const parsed = messageSchema.safeParse(data);
+    const current = handler;
+    if (!parsed.success || !current) return;
+    const m = parsed.data;
+    queue = queue
+      .then(() => current.onMessage(m))
+      .then(
+        h => { if (h.action !== 'skipped') bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
+        e => { bb.log.warn(`discord message ${m.id} failed: ${e instanceof Error ? e.message : String(e)}`); },
+      );
+  }
+
+  bb.background.service('discord-bot', {
+    async start(signal) {
+      while (!signal.aborted) {
+        const token = settings.current().token;
+        if (!token) {
+          state = { kind: 'off' };
+          await tokenChanged(signal);
+          continue;
+        }
+        const run = new AbortController();
+        const stop = () => run.abort();
+        signal.addEventListener('abort', stop, { once: true });
+        restart = run;
+        const rest = createRest({ token, userAgent: USER_AGENT, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+        handler = createBotIntake({
+          pluginId, intake, store, rest, outbound: createOutbound(rest, bbHosts),
+          threads: bb.sdk.threads, environments: bb.sdk.environments, hosts: bb.sdk.hosts, projects: bb.sdk.projects, system: bb.sdk.system,
+          current: () => ({ owner: settings.current().owner || null, paused: settings.current().paused }),
+        });
+        const reason = await runGateway({
+          token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
+          gatewayBot: s => rest.gatewayBot(s), session: store.session(token),
+          onDispatch: dispatch,
+          onState: s => { state = s; },
+          ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
+        }, run.signal).catch(e => `The gateway stopped: ${e instanceof Error ? e.message : String(e)}`);
+        signal.removeEventListener('abort', stop);
+        restart = null;
+        await queue;
+        handler = null;
+        if (signal.aborted) break;
+        if (reason) {
+          state = { kind: 'stopped', reason };
+          bb.log.warn(`discord bot stopped: ${reason}`);
+          await tokenChanged(signal);
+        }
+      }
+      state = { kind: 'off' };
+    },
+  });
+
+  return {
+    store,
+    /** Call from the settings listener. A new or removed token restarts the bot. */
+    settingsChanged(next: BotSettings, prev: BotSettings) {
+      if (next.token === prev.token) return;
+      restart?.abort();
+      for (const wake of [...waiters]) wake();
+    },
+    status() {
+      const s = settings.current();
+      const shown: BotState = s.token ? state : { kind: 'off' };
+      return {
+        state: shown.kind,
+        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
+        user: shown.kind === 'ready' ? shown.user.username : null,
+        paused: s.paused,
+        liveChannels: intake.channels.list().filter(c => c.mode === 'live' && c.discordChannelId).length,
+        today: store.counts(startOfToday()),
+      };
+    },
+    async onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean) {
+      if (!handler) return;
+      await handler.onRunStopped(thread, failed);
+    },
+    recordTask(bbThreadId: string, key: string): boolean {
+      return TASK_KEY.test(key) && store.setTask(bbThreadId, key);
+    },
+  };
+}
+export type Bot = ReturnType<typeof createBot>;

@@ -1,0 +1,130 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { INTENTS } from '../src/bot/discord.ts';
+import { runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
+import { createRest, DiscordHttpError } from '../src/bot/rest.ts';
+import { FakeGateway } from './fakes/discord.ts';
+
+function options(gw: FakeGateway, over: Partial<GatewayOptions> = {}) {
+  let session: Session | null = null;
+  const states: string[] = [];
+  const o: GatewayOptions = {
+    token: 'bot-token-1', intents: INTENTS, socket: gw.factory,
+    gatewayBot: async () => ({ url: 'wss://gateway.test', remaining: 999, resetAfterMs: 0 }),
+    session: { load: () => session, save: s => { session = s; }, saveSeq: seq => { if (session) session = { ...session, seq }; } },
+    onDispatch: () => {}, onState: s => { states.push(s.kind); },
+    random: () => 0.5, backoff: { min: 1, max: 4 },
+    ...over,
+  };
+  return { o, states, session: () => session };
+}
+
+test('identify carries the token, the three intents and the documented properties; READY keeps a resumable session', async () => {
+  const gw = new FakeGateway();
+  const { o, session, states } = options(gw);
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  await gw.until(() => states.includes('ready'));
+  const identify = gw.sent(2)[0]!;
+  assert.deepEqual(identify.d, { token: 'bot-token-1', intents: 1 | 512 | 32768, properties: { os: process.platform, browser: 'bb-discord-notifications', device: 'bb-discord-notifications' } });
+  assert.equal(gw.sockets[0]!.url, 'wss://gateway.test/?v=10&encoding=json');
+  assert.equal(session()?.sessionId, 'sess-1');
+  assert.equal(session()?.resumeUrl, 'wss://resume.test');
+  ac.abort();
+  assert.equal(await run, null);
+  assert.equal(gw.sockets[0]!.closedWith, 4000, 'shutdown keeps the session resumable');
+});
+
+test('Reconnect, a resumable close and a missed heartbeat ACK all resume with the session id and last sequence', async () => {
+  const gw = new FakeGateway();
+  const { o, states } = options(gw);
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  await gw.until(() => states.includes('ready'));
+  gw.message({ id: '1', content: 'a' });
+  gw.message({ id: '2', content: 'b' });
+
+  gw.current.push({ op: 7 });
+  await gw.until(() => gw.sent(6).length === 1);
+  assert.equal(gw.sockets[1]!.url, 'wss://resume.test/?v=10&encoding=json');
+  assert.deepEqual(gw.sent(6)[0]!.d, { token: 'bot-token-1', session_id: 'sess-1', seq: 3 });
+
+  gw.current.serverClose(1006);
+  await gw.until(() => gw.sent(6).length === 2);
+
+  // The next connection beats every 10 ms and Discord stops acknowledging: a zombie, so it resumes again.
+  gw.ack = false;
+  gw.heartbeatMs = 10;
+  gw.current.serverClose(1006);
+  await gw.until(() => gw.sent(6).length >= 4, 3000);
+  assert.equal(gw.sent(2).length, 1, 'never identified again');
+  ac.abort();
+  await run;
+});
+
+test('an invalid session that cannot resume identifies again; 4007 and 4009 start a new session', async () => {
+  const gw = new FakeGateway();
+  const { o, states } = options(gw);
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  await gw.until(() => states.includes('ready'));
+  gw.current.push({ op: 9, d: false });
+  await gw.until(() => gw.sent(2).length === 2);
+  gw.current.serverClose(4009);
+  await gw.until(() => gw.sent(2).length === 3);
+  assert.equal(gw.sent(6).length, 0);
+  ac.abort();
+  await run;
+});
+
+test('a bad token and a missing Message Content intent stop the bot instead of reconnecting', async () => {
+  const gw = new FakeGateway();
+  const { o, states } = options(gw);
+  const run = runGateway(o, new AbortController().signal);
+  await gw.until(() => states.includes('ready'));
+  gw.current.serverClose(4014);
+  assert.match(await run ?? '', /Message Content intent is not enabled/);
+  assert.equal(gw.sockets.length, 1, 'no reconnect after a fatal close');
+
+  const fresh = options(new FakeGateway(), { gatewayBot: async () => { throw new DiscordHttpError(401, 0, 'Unauthorized'); } });
+  const rejected = await runGateway(fresh.o, new AbortController().signal);
+  assert.equal(rejected, 'Discord rejected the bot token');
+});
+
+test('identify waits when Discord says few session starts remain, so the token is never reset', async () => {
+  const gw = new FakeGateway();
+  const waits: number[] = [];
+  const ac = new AbortController();
+  const { o, states } = options(gw, {
+    gatewayBot: async () => ({ url: 'wss://gateway.test', remaining: 3, resetAfterMs: 60_000 }),
+    wait: async ms => { waits.push(ms); ac.abort(); throw new Error('aborted'); },
+  });
+  assert.equal(await runGateway(o, ac.signal), null);
+  assert.deepEqual(waits, [60_000]);
+  assert.equal(gw.sockets.length, 0);
+  assert.ok(states.includes('waiting'));
+});
+
+test('REST waits out a 429 and an empty bucket, and a second thread on a message reuses the first', async () => {
+  let now = 0;
+  const waited: number[] = [];
+  const calls: string[] = [];
+  const responses = [
+    new Response(JSON.stringify({ message: 'slow down', retry_after: 1.5, global: false }), { status: 429 }),
+    new Response(JSON.stringify({ id: 'm1' }), { status: 200, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '2' } }),
+    new Response(JSON.stringify({ id: 'm2' }), { status: 200 }),
+    new Response(JSON.stringify({ code: 160004, message: 'A thread has already been created for this message' }), { status: 400 }),
+  ];
+  const rest = createRest({
+    token: 't', userAgent: 'DiscordBot (https://getbb.app, 0.2.0)', now: () => now,
+    wait: async ms => { waited.push(ms); now += ms; },
+    fetch: (async (url: string, init: RequestInit) => { calls.push(`${init.method} ${url}`); return responses.shift()!; }) as typeof fetch,
+  });
+  assert.deepEqual(await rest.createMessage('123', { content: 'hi', allowed_mentions: { parse: [] } }), { id: 'm1' });
+  assert.deepEqual(waited, [1500]);
+  assert.deepEqual(await rest.createMessage('123', { content: 'again', allowed_mentions: { parse: [] } }), { id: 'm2' });
+  assert.deepEqual(waited, [1500, 2000], 'the empty bucket is waited out before the next call');
+  assert.deepEqual(await rest.startThread('123', '456', 'title'), { id: '456' });
+  assert.equal(calls[0], 'POST https://discord.com/api/v10/channels/123/messages');
+  assert.equal(calls[3], 'POST https://discord.com/api/v10/channels/123/messages/456/threads');
+});
