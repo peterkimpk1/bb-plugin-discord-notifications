@@ -39,7 +39,7 @@ test('a web link stays a named link; a BB, local or file link becomes its label;
   const out = convert('See [the PR](https://github.com/acme/app/pull/12), [run](https://peter.getbb.app/threads/thr_1), '
     + '[preview](http://localhost:5173/a), [server.ts](/Users/someone/app/server.ts:12), @thread:thr_abc123, '
     + 'https://x.getbb.app/p, ![after](https://example.com/a.png) and <https://example.com/docs>.');
-  assert.equal(out, 'See [the PR](https://github.com/acme/app/pull/12), run, preview, server.ts, BB thread, BB link, '
+  assert.equal(out, 'See [the PR](https://github.com/acme/app/pull/12), run, preview, server.ts, a BB thread, a BB page, '
     + '(image: after) and https://example.com/docs.');
 });
 
@@ -153,8 +153,8 @@ test('credentials and home paths are redacted everywhere, including code and fil
 
 test('a UI event carries its screenshots as labelled attachments with alt text; bad images are skipped with a note', () => {
   const shots: ScreenshotInput[] = [
-    { ref: 'sha-after', fileName: 'dashboard-after.png', contentType: 'image/png', bytes: 120_000, alt: 'Dashboard with the new filter bar', label: 'after' },
-    { ref: 'sha-before', fileName: 'dashboard-before.png', contentType: 'image/png', bytes: 110_000, alt: 'Dashboard before the change', label: 'before' },
+    { ref: 'sha-after', fileName: 'filter-bar.png', contentType: 'image/png', bytes: 120_000, alt: 'Dashboard with the new filter bar', label: 'after' },
+    { ref: 'sha-before', fileName: 'dashboard-before.png', contentType: 'image/png', bytes: 110_000, alt: 'Before: dashboard with no filter bar', label: 'before' },
     { ref: 'sha-big', fileName: 'full-page.png', contentType: 'image/png', bytes: 30 * 1024 * 1024, alt: 'Full page', label: null },
     { ref: 'sha-gone', fileName: 'missing.png', contentType: 'image/png', bytes: null, alt: 'Missing', label: null },
     { ref: 'sha-svg', fileName: 'chart.svg', contentType: 'image/svg+xml', bytes: 900, alt: 'Chart', label: null },
@@ -164,12 +164,12 @@ test('a UI event carries its screenshots as labelled attachments with alt text; 
   const [p] = payloads;
   assert.deepEqual(p!.write, { kind: 'post-in-run', runId: 'run_1' });
   assert.deepEqual(p!.files.map(f => [f.index, f.filename, f.description, f.source]), [
-    [0, 'before-dashboard-before.png', 'Before: Dashboard before the change', { kind: 'image', ref: 'sha-before', bytes: 110_000 }],
-    [1, 'after-dashboard-after.png', 'After: Dashboard with the new filter bar', { kind: 'image', ref: 'sha-after', bytes: 120_000 }],
+    [0, 'dashboard-before.png', 'Before: dashboard with no filter bar', { kind: 'image', ref: 'sha-before', bytes: 110_000 }],
+    [1, 'after-filter-bar.png', 'After: Dashboard with the new filter bar', { kind: 'image', ref: 'sha-after', bytes: 120_000 }],
   ]);
   assert.deepEqual(p!.body.attachments, [
-    { id: 0, filename: 'before-dashboard-before.png', description: 'Before: Dashboard before the change' },
-    { id: 1, filename: 'after-dashboard-after.png', description: 'After: Dashboard with the new filter bar' },
+    { id: 0, filename: 'dashboard-before.png', description: 'Before: dashboard with no filter bar' },
+    { id: 1, filename: 'after-filter-bar.png', description: 'After: Dashboard with the new filter bar' },
   ]);
   assert.equal(p!.body.content, [
     'Moved the filters above the table.',

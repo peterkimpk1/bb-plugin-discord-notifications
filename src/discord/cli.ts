@@ -1,0 +1,144 @@
+import { isAbsolute, join } from 'node:path';
+import type { BbPluginApi, PluginCliContext } from '@get-bb/plugin-sdk';
+import { buildPreview, PREVIEW_KINDS, type PreviewImage, type PreviewKind } from './preview.ts';
+import { buildSample, SAMPLE_MARK } from './sample.ts';
+import type { DiscordDelivery } from './delivery.ts';
+import { NOTIFICATIONS } from './delivery.ts';
+
+export { PREVIEW_KINDS };
+
+/** File access for `preview`: the invoking machine's files in BB, or the local disk in the script. */
+export interface PreviewIo {
+  read(path: string): Promise<Uint8Array | null>;
+  write(path: string, text: string): Promise<void>;
+  resolve(path: string): string;
+}
+
+const TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml' };
+
+function base(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+
+function dir(path: string): string {
+  const i = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return i <= 0 ? (i === 0 ? '/' : '.') : path.slice(0, i);
+}
+
+export interface PreviewArgs {
+  file: string;
+  event: PreviewKind;
+  /** `path` or `path#alt text`, as with `gh pr comment --attach`. */
+  images: string[];
+  out: string | undefined;
+  channel: 'forum' | 'text';
+  bbHosts: readonly string[];
+  at?: number;
+}
+
+/** Writes `payloads.json` and `preview.html`; posts nothing. */
+export async function runPreview(args: PreviewArgs, io: PreviewIo) {
+  const file = io.resolve(args.file);
+  const source = await io.read(file);
+  if (!source) throw new Error(`Cannot read ${args.file}`);
+  const images: PreviewImage[] = [];
+  for (const spec of args.images) {
+    const hash = spec.indexOf('#');
+    const path = io.resolve(hash >= 0 ? spec.slice(0, hash) : spec);
+    const name = base(path);
+    const ext = (/\.([A-Za-z0-9]+)$/.exec(name)?.[1] ?? '').toLowerCase();
+    images.push({
+      fileName: name, contentType: TYPES[ext] ?? 'application/octet-stream', data: await io.read(path),
+      alt: hash >= 0 ? spec.slice(hash + 1) : name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '),
+    });
+  }
+  const out = io.resolve(args.out ?? `${dir(file)}/${base(file).replace(/\.[^.]+$/, '')}-discord-preview`);
+  const preview = buildPreview({
+    source: new TextDecoder().decode(source), kind: args.event, images, bbHosts: args.bbHosts, channel: args.channel, at: args.at ?? Date.now(),
+  }, `Discord preview: ${base(file)}`);
+  const jsonPath = `${out}/payloads.json`;
+  const htmlPath = `${out}/preview.html`;
+  await io.write(jsonPath, preview.json);
+  await io.write(htmlPath, preview.html);
+  return {
+    payloads: jsonPath, html: htmlPath,
+    operations: preview.operations.map(o => ({ step: o.step, operation: o.operation, files: o.payload.files.map(f => f.filename) })),
+  };
+}
+
+export interface SampleDeps {
+  configured(): boolean;
+  kv: { get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void> };
+  delivery: DiscordDelivery;
+  flush(): Promise<void>;
+  bbHosts(): readonly string[];
+  now?: () => number;
+  wait?: (ms: number) => Promise<void>;
+  id: string;
+}
+
+export interface SampleMark { at: string; eventId: string }
+
+/**
+ * Posts one sample message through the plugin's own webhook setting, then
+ * edits it once. Refuses a second run unless `again` is set, so a rollout
+ * step cannot post twice by accident.
+ */
+export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exitCode: number; report: Record<string, unknown> }> {
+  if (!deps.configured()) {
+    return { exitCode: 1, report: { error: 'Set the secret webhook URL in BB Settings > Discord Notifications and enable notifications first.' } };
+  }
+  const previous = await deps.kv.get<SampleMark>(SAMPLE_MARK);
+  if (previous && !again) {
+    return { exitCode: 1, report: { error: `A sample was already queued at ${previous.at}. Pass --again to post another.`, previous: deps.delivery.queue.status(previous.eventId) } };
+  }
+  const now = deps.now ?? Date.now;
+  const sample = buildSample(deps.id, now(), deps.bbHosts());
+  await deps.kv.set(SAMPLE_MARK, { at: new Date(now()).toISOString(), eventId: sample.eventId } satisfies SampleMark);
+  deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images);
+  const wait = deps.wait ?? (ms => new Promise(r => setTimeout(r, ms)));
+  const deadline = now() + 90_000;
+  let rows = deps.delivery.queue.status(sample.eventId);
+  while (rows.some(r => r.status === 'pending') && now() < deadline) {
+    await deps.flush();
+    rows = deps.delivery.queue.status(sample.eventId);
+    if (rows.some(r => r.status === 'pending')) await wait(500);
+  }
+  const failed = rows.some(r => r.status === 'failed');
+  const pending = rows.some(r => r.status === 'pending');
+  return {
+    exitCode: failed ? 1 : 0,
+    report: {
+      sample: sample.eventId,
+      steps: rows.map((r, i) => ({ step: i === 0 ? 'post message with card, body and two screenshots' : 'edit the same message to a later status', status: r.status, error: r.error })),
+      ...(pending ? { note: 'Still pending: the delivery worker will retry. Check `bb discord-notifications status`.' } : {}),
+    },
+  };
+}
+
+/**
+ * Preview file access through BB: paths resolve against the caller's working
+ * directory and are read and written on the calling thread's machine.
+ */
+export async function sdkPreviewIo(bb: Pick<BbPluginApi, 'sdk'>, ctx: PluginCliContext): Promise<PreviewIo> {
+  let hostId: string | undefined;
+  if (ctx.threadId) {
+    try {
+      const { environmentId } = await bb.sdk.threads.get({ threadId: ctx.threadId });
+      if (environmentId) hostId = (await bb.sdk.environments.get({ environmentId })).hostId;
+    } catch { hostId = undefined; }
+  }
+  return {
+    resolve: path => (isAbsolute(path) || !ctx.cwd ? path : join(ctx.cwd, path)),
+    async read(path) {
+      try {
+        const file = await bb.sdk.files.read({ ...(hostId ? { hostId } : {}), path });
+        if (!('content' in file)) return null;
+        return file.contentEncoding === 'base64' ? new Uint8Array(Buffer.from(file.content, 'base64')) : new TextEncoder().encode(file.content);
+      } catch { return null; }
+    },
+    async write(path, text) {
+      await bb.sdk.files.write({ ...(hostId ? { hostId } : {}), path, content: text, createParents: true });
+    },
+  };
+}

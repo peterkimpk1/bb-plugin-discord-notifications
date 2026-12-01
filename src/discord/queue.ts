@@ -13,7 +13,7 @@ import type { DiscordPayload, DiscordTransport, FormatEvent, ResolvedFile, Trans
  */
 export const DISCORD_MIGRATIONS = [
   `ALTER TABLE notices ADD COLUMN lane TEXT`,
-  `CREATE INDEX notices_lane ON notices(lane, status, created_at, id)`,
+  `CREATE INDEX notices_lane ON notices(lane, status)`,
   `CREATE TABLE discord_runs (run_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, channel_id TEXT NOT NULL,
     thread_id TEXT, root_thread_id TEXT, thread_name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE discord_blobs (ref TEXT PRIMARY KEY, data BLOB NOT NULL, created_at INTEGER NOT NULL)`,
@@ -127,14 +127,14 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       return added;
     },
 
-    /** The oldest due payload that heads its lane, unless Discord asked to wait. */
+    /** The oldest due payload that heads its lane, unless Discord asked to wait. A lane is FIFO in insertion order (rowid), not by clock. */
     next(now = Date.now()): QueuedPayload | null {
       const state = z.object({ blocked_until: z.number() }).parse(db.prepare('SELECT blocked_until FROM delivery_state WHERE id=1').get());
       if (now < state.blocked_until) return null;
       const raw = db.prepare(`SELECT n.id,n.notice,n.attempts FROM notices n WHERE n.lane IS NOT NULL AND n.status='pending' AND n.next_at<=?
         AND NOT EXISTS (SELECT 1 FROM notices e WHERE e.lane=n.lane AND e.status='pending'
-          AND (e.created_at<n.created_at OR (e.created_at=n.created_at AND e.id<n.id)))
-        ORDER BY n.created_at,n.id LIMIT 1`).get(now);
+          AND e.rowid<n.rowid)
+        ORDER BY n.created_at,n.rowid LIMIT 1`).get(now);
       if (!raw) return null;
       const r = z.object({ id: z.string(), notice: z.string(), attempts: z.number() }).parse(raw);
       const row = rowSchema.parse(JSON.parse(r.notice));

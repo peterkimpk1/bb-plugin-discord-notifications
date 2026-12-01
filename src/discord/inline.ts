@@ -75,7 +75,7 @@ function link(label: string, target: string, ctx: InlineContext, mode: InlineMod
   const words = label.replace(/\s+/g, ' ').trim();
   if (kind !== 'web') {
     if (words) return words;
-    return kind === 'bb' ? 'BB link' : kind === 'local' ? 'local link' : baseName(target);
+    return kind === 'bb' ? 'a BB page' : kind === 'local' ? 'a local page' : baseName(target);
   }
   if (mode === 'plain') return words || target;
   if (!words || looksLikeUrl(words)) return encodeTarget(target);
@@ -229,7 +229,7 @@ function convert(text: string, ctx: InlineContext, mode: InlineMode, slots: Slot
 
     const thread = /^@thread:thr_[A-Za-z0-9]+(?:#msg=\d+)?/.exec(text.slice(i));
     if (thread && (i === 0 || !/\w/.test(text[i - 1]!))) {
-      out += slots.put('BB thread');
+      out += slots.put('a BB thread');
       i += thread[0].length;
       continue;
     }

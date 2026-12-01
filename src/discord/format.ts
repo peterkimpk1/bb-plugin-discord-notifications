@@ -165,13 +165,15 @@ export function planScreenshots(shots: ScreenshotInput[], caps: DeliveryCapabili
   accepted.forEach(({ shot, ext, bytes }, n) => {
     const label = shot.label === 'before' ? 'Before' : shot.label === 'after' ? 'After' : null;
     const alt = plainField(shot.alt, LIMITS.attachmentDescription - 10, inline);
-    const description = clip(label ? `${label}: ${alt || 'screenshot'}` : alt || `Screenshot ${n + 1}`, LIMITS.attachmentDescription);
+    // Name the side once: skip the label when the alt text or file name already says it.
+    const saysLabel = (text: string) => !!label && new RegExp(`(?:^|[^a-z])${label}(?:[^a-z]|$)`, 'i').test(text);
+    const description = clip(label && !new RegExp(`^${label}\\b`, 'i').test(alt) ? `${label}: ${alt || 'screenshot'}` : alt || `Screenshot ${n + 1}`, LIMITS.attachmentDescription);
     if (group.length >= LIMITS.attachmentsPerMessage || (group.length > 0 && groupBytes + bytes > perRequest)) {
       groups.push(group); group = []; groupBytes = 0; index = 0;
     }
     group.push({
       index: index++,
-      filename: safeFileName(shot.fileName, ext, used, label ? `${label.toLowerCase()}-` : ''),
+      filename: safeFileName(shot.fileName, ext, used, label && !saysLabel(shot.fileName) ? `${label.toLowerCase()}-` : ''),
       description,
       contentType: shot.contentType.toLowerCase(),
       source: { kind: 'image', ref: shot.ref, bytes },
