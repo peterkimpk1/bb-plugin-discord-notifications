@@ -35,7 +35,10 @@ export const BOT_MIGRATIONS: string[] = [
  *
  * Everything a handled message does (its reply rows in the outbox, its thread binding, its learning
  * signal and its own settled state) is written in one transaction. So `handling` always means "no
- * effect yet", and such a message can safely be handled again after a stop or a crash.
+ * effect anyone can see yet", and such a message can safely be handled again after a stop or a crash.
+ * Its images are the one thing kept across attempts: each settles on its own as it is downloaded
+ * (`src/intake/images.ts`), so a second attempt fetches only what is still pending, and whatever is
+ * still pending when the message settles, however it settles, is settled with it and its link dropped.
  */
 export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
 export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
@@ -160,6 +163,10 @@ export function createBotStore(db: Db, seal: Sealer) {
     settle(id: string, claim: string, state: Settled, detail: string, now = Date.now()): boolean {
       return db.prepare("UPDATE bot_messages SET state=?, detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=? AND state='handling' AND claim=?")
         .run(state, seal.text(detail).slice(0, 500), now, id, claim).changes === 1;
+    },
+    /** Whether this claim still holds the message: the check every write made while handling it runs first. */
+    holds(id: string, claim: string): boolean {
+      return !!db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='handling' AND claim=?").get(id, claim);
     },
     /** Where a recorded message came from, for the check made again when its reply is sent. */
     origin(id: string): { id: string; channelId: string; authorId: string } | null {

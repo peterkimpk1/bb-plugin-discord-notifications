@@ -41,6 +41,22 @@ test('the link rule covers every scheme whose host is private, and leaves the we
   assert.equal(s.text('profile: x, file: notes, the file:line pair'), 'profile: x, file: notes, the file:line pair', 'prose that only mentions a file is left alone');
 });
 
+test('a signed Discord attachment link loses its signed query wherever it would leave, and keeps its path', () => {
+  const hm = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0';
+  const link = `https://cdn.discordapp.com/attachments/123/456/shot.png?ex=6750a1b2&is=674f5032&hm=${hm}&`;
+  const cases: [string, string][] = [
+    [`see ${link} now`, 'see https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted] now'],
+    [`[shot](${link})`, '[shot](https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted])'],
+    [`${link.replace('cdn.discordapp.com', 'media.discordapp.net')}width=100`, 'https://media.discordapp.net/attachments/123/456/shot.png?[redacted]'],
+    [encodeURIComponent(link), 'https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted]'],
+  ];
+  for (const [text, sealed] of cases) {
+    assert.equal(seal.text(text), sealed);
+    assert.equal(seal.text(sealed), sealed, 'sealing it again changes nothing');
+  }
+  assert.equal(seal.text('https://cdn.discordapp.com/embed/avatars/0.png'), 'https://cdn.discordapp.com/embed/avatars/0.png', 'a link with no query is left alone');
+});
+
 test('a configured secret is removed in literal and escaped text, and sealing sealed text changes nothing', () => {
   const s = sealer(['peter.getbb.app'], [KEY]);
   const hostile = [

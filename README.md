@@ -105,9 +105,14 @@ Three rules hold the bot together, each in one place:
 - One way out (`src/egress.ts`). Every string that leaves for Discord, the
   classifier or the plugin's own tables passes through one sealer.
 
-The bot makes no Discord request of its own: its replies are rows in the same
-outbox as every other message, formatted by the shared formatter (FV-12)
-through `src/bot/seam.ts`. A background service returns from `start` as soon
+The bot's replies are rows in the same outbox as every other message,
+formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only
+requests of its own download a request's image attachments from Discord's
+attachment hosts into the plugin database (`src/bot/attachments.ts`,
+`src/intake/images.ts`): up to 10 a message, at most `intakeImageMaxMiB` each,
+named in the reply when skipped. Everything that reads a past message's
+images, including the Learning page and learning replays, reads the stored
+copy and never asks Discord. The rules are under **Images** in the skill. A background service returns from `start` as soon
 as its signal aborts (`src/lifecycle.ts`).
 
 Classification uses TypeSafe's Jev (`jev-1.14.0`) through plain `fetch`, with

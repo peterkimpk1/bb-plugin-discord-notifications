@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react';
 import type { LearningView, VersionView } from '../rpc.ts';
 import { useApi } from './api.ts';
+import { MessageImages } from './Images.tsx';
 import { Badge, Button, Icon, Problems, cx, pct, useToast, when } from './kit.tsx';
 
 const MODE = {
@@ -263,7 +264,10 @@ function Corrections({ view }: { view: LearningView }) {
           {view.signals.map(s => (
             <li key={s.id} className="grid gap-1 px-4 py-2.5 sm:grid-cols-[7rem_1fr_auto] sm:items-baseline sm:gap-3">
               <span className="text-xs text-muted-foreground">{SIGNAL[s.kind]} · {when(s.at)}</span>
-              <span className="min-w-0 truncate text-sm" title={s.text}>{s.text}</span>
+              <div className="min-w-0">
+                <p className="truncate text-sm" title={s.text}>{s.text}</p>
+                <MessageImages images={view.images[s.messageId]} />
+              </div>
               <span className="flex items-center gap-2 text-xs">
                 <span className="font-mono">{s.toWork ? (s.fromWork ? `${s.fromWork} → ${s.toWork}` : `picked ${s.toWork}`) : `${s.fromSeat ?? 'seat'} → ${s.toSeat ?? 'seat'}`}</span>
                 {s.teaches ? <Badge tone="info">Teaches</Badge> : <Badge>Seat only</Badge>}

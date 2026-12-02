@@ -17,12 +17,17 @@ import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
+import { fetchImage } from './attachments.ts';
 import { createBotIntake } from './intake.ts';
 import { createRest, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES } from './seam.ts';
 import { createBotStore } from './store.ts';
 
-export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string }
+export interface BotSettings {
+  token: string | undefined; paused: boolean; owner: string; appUrl: string;
+  /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
+  imageMaxMiB: number;
+}
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
@@ -60,8 +65,10 @@ export function createBot(
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
     current: () => {
       const s = settings.current();
-      return { owner: s.owner || null, paused: s.paused };
+      return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024 };
     },
+    // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
+    download: (source, maxBytes, signal) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal }),
   });
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);

@@ -22,6 +22,9 @@ const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]
   { pattern: /\b(?:sbp|sb_secret)_[A-Za-z0-9_-]{20,}\b/g },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
   { pattern: /\b[MNO][A-Za-z\d_-]{23,27}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}\b/g },
+  // A Discord attachment link is signed in its query (`ex`, `is`, `hm`) and works by itself until it
+  // expires: the query goes, the path stays.
+  { pattern: /\b(https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/[^\s?#<>"'`]*)\?[^\s<>"'`()[\]]+/gi, keep: (_m, link) => `${link}?${REDACTED}` },
   // Credentials inside a URL: scheme://user:password@host.
   { pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, keep: (_m, scheme) => `${scheme}${REDACTED}@` },
   { pattern: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/g, keep: (_m, kind) => `${kind} ${REDACTED}` },

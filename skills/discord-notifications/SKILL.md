@@ -229,7 +229,8 @@ incrementally and classifies new seed messages.
 ### Order of decisions
 
 Refusals first (grammar, allow-list, project, daily caps, production), then an
-explicit specifier, then an applied keyword rule, then Jev. Below the
+explicit specifier, then a message that is only images (the person picks, see
+**Images**), then an applied keyword rule, then Jev. Below the
 `routeThreshold` setting (default 0.7) it offers the two most likely routes
 and never guesses. The channel ceiling bounds every route.
 
@@ -254,18 +255,21 @@ it. The answer is recorded in that same step and never changes:
   was still waiting when a pause came and went. It is never answered later.
 - `ignored`: the author is not on the channel's list, has no People record in
   a channel that stays silent for them, is not the owner in a bot thread, or
-  the message was edited or has no text.
+  the message was edited or has neither text nor an attachment that says it is
+  an image.
 - `refused`: a Discord reply, a forwarded message or a quote (`>` outside
   code), whoever it points at. These can carry someone else's words, so none is
   read. A Discord reply in a channel gets no answer; a forward or a quote, and
   any of the three in a bot thread, gets a fixed "not read" notice.
 - Otherwise it is queued. Only its id, channel, author, place and text are
   kept, the text through the sealer, and the text is dropped once it is settled.
+  Its attachments are recorded in the same step (see **Images**).
 
 Handling a queued message:
 
 - Each Discord message id is recorded once, so a duplicate delivery, a gateway
   resume or a restart never answers twice.
+- Its waiting images are downloaded, each settled as it ends (see **Images**).
 - The message is classified, then everything it does is written in one
   database transaction: the ledger row, the learning signal, the thread
   binding, the reply rows in the outbox and the message's settled state.
@@ -278,8 +282,9 @@ Handling a queued message:
 - Jev gets 60 seconds for one message. After that the call is cut off and the
   message is routed as when Jev is unavailable: an explicit `#work`, the
   keyword question, or a refusal.
-- The bot makes no Discord request itself. A reply is sent by the delivery
-  service, at most once, on the bot's shared rate limit (see **Delivery**).
+- The bot's only requests of its own are image downloads from Discord's
+  attachment hosts. A reply is sent by the delivery service, at most once, on
+  the bot's shared rate limit (see **Delivery**).
 - A request to merge, deploy, touch production or change a credential or a
   ceiling gets "no route" and a note to do it in BB.
 - A correction (`#work` in the thread) or a pick from the question teaches
@@ -289,6 +294,60 @@ Handling a queued message:
   channel, the work type, a checked task key and the message id. No reply
   carries a BB link or pings anyone.
 
+### Images
+
+A request can carry screenshots. A message the gate admits has its image
+attachments (PNG, JPEG, WebP, GIF) downloaded while it is handled, before it is
+classified, because Discord's attachment links expire (`src/bot/attachments.ts`,
+`src/intake/images.ts`). Discord's developer documentation (read 2026-12-02) is
+the source for the hosts and the default limit.
+
+- Up to 10 images a message. An 11th and later, and an attachment that does not
+  say it is an image, are not downloaded and are named in the reply.
+- Downloads go only to `cdn.discordapp.com` and `media.discordapp.net`, over
+  https (Image Formatting: CDN Endpoints, Signed Attachment CDN URLs). A
+  redirect is followed only to those two hosts, three hops at most. The bot
+  token is not sent.
+- Size: `intakeImageMaxMiB`, 20 by default, Discord's default upload limit per
+  file (Uploading Files). At most 33, under the 35 MB a BB project attachment
+  holds. The declared size is checked before the request and the bytes
+  received during it: the transfer is cut as soon as they pass the limit. A
+  download gets 30 seconds.
+- The type is decided from the first bytes, so a `.png` that is not a PNG is
+  skipped. Nothing downloaded is executed, decoded, passed to a shell, or used
+  as a path or an option.
+- Each attachment is one row: message id, position, the sender's file name
+  (display text only, through the sealer) and its state: `pending`, `stored`,
+  `skipped` with a reason, or `removed`. A stored copy has a generated name
+  (`<message id>-<position>.<ext>`), its type, byte length and SHA-256, and its
+  bytes in the plugin's database, written in the transaction that marks it
+  `stored`: an image is kept whole or not at all.
+- The link and its signed query are kept only while the image waits. The
+  database refuses any other state with one, and the link is dropped when the
+  image or its message settles. It is never logged or shown, and the sealer
+  removes the signed query from any text.
+- A duplicate delivery, a resume or a restart downloads nothing twice. After a
+  crash only the images still waiting are fetched. A pause or a removal during
+  downloads stops the rest, and they are never fetched.
+- A skipped file is named in the thread reply with the reason in plain words:
+  too large, not an image type, download failed, or more than 10. The name is
+  inline code on one line of at most 80 characters, through the sealer, with
+  mentions made inert. No reply can ping, and where a reply goes is decided
+  from gateway ids alone.
+- Jev is sent the text and how many images were kept (`attached_images`),
+  never an image. TypeSafe's docs (docs.typesafe.ai/images) take only PNG and
+  JPEG, 280 to 1568 pixels a side and never resized, behind a header they call
+  not ready for production. A message that is only images is not guessed at:
+  the person picks from two work types (the channel's keywords first, then the
+  registry's, within the ceiling), and the pick routes it with its stored images.
+- Stored copies are kept within 512 MiB together. Over that, copies of
+  messages the learning ledger does not record go first, then the oldest. A
+  message still being handled keeps its own. `status` reports the total.
+- Whatever reads a past message's images reads the stored copy through
+  `ImageStore.of` and makes no request to Discord: a pick, a learning replay
+  and the Learning page, which shows them beside the message. For a run,
+  `ImageStore.forRun` returns a routed message's stored copies in order.
+
 ### Settings
 
 `registryPath`, `typesafeApiKey` (secret), `routeThreshold`,
@@ -296,7 +355,8 @@ Handling a queued message:
 `learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
 bot off) and `intakePaused` (one switch that stops all intake: the bot reads
 and replies to nothing, a message sent before the pause ended is never
-answered later, and a reply not yet sent is dropped). There is no setting that lets the
+answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
+(the largest image kept, 1 to 33 MiB, 20 by default). There is no setting that lets the
 bot start work. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
@@ -320,8 +380,8 @@ reply. Only allow-listed Discord users with a People record get one in a
 channel (unless the channel says otherwise). Message text is never trusted for
 who sent it, never becomes a name, and passes through the sealer before it is
 classified, stored or quoted. Secrets set in the plugin's settings are removed
-from everything that leaves, as are credential patterns and BB, local and
-`file:` links.
+from everything that leaves, as are credential patterns, the signed query of
+a Discord attachment link, and BB, local and `file:` links.
 
 The bot needs a Discord application with the Message Content privileged intent
 enabled, invited with the `bot` scope and View Channels, Send Messages, Read
