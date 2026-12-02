@@ -79,3 +79,8 @@ export function stopped(r: RunReport): string {
     `${task} · ${pr}`,
   ].join('\n');
 }
+
+/** A Discord-started run asked a question in BB. `detail` is the run's own text. */
+export function runAsks(detail: string): string {
+  return ['**The run is asking you something.** Answer it in BB. A reply here reaches the run as a new message.', '', detail].join('\n');
+}

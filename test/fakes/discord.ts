@@ -72,7 +72,7 @@ export class FakeGateway {
   }
 }
 
-export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null }
+export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[] }
 
 /** The REST side: gateway URL, threads from messages (the thread id is the message id) and messages. */
 export function fakeDiscordHttp() {
@@ -84,7 +84,16 @@ export function fakeDiscordHttp() {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');
     const method = init?.method ?? 'GET';
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    calls.push({ method, path, body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null, auth: headers.Authorization ?? null });
+    // A multipart body carries the JSON in payload_json and one part per file.
+    let body: Record<string, unknown> | null = null;
+    const files: string[] = [];
+    if (typeof init?.body === 'string') body = JSON.parse(init.body) as Record<string, unknown>;
+    else if (init?.body instanceof FormData) {
+      const json = init.body.get('payload_json');
+      body = JSON.parse(typeof json === 'string' ? json : await (json as Blob).text()) as Record<string, unknown>;
+      for (const [key, value] of init.body.entries()) if (key.startsWith('files[')) files.push((value as File).name);
+    }
+    calls.push({ method, path, body, auth: headers.Authorization ?? null, files });
     if (control.hang?.test(path)) {
       return new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;
@@ -96,13 +105,18 @@ export function fakeDiscordHttp() {
     if (path === '/gateway/bot') return json({ url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 990, reset_after: 1000, max_concurrency: 1 } });
     const thread = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/);
     if (thread) return json({ id: thread[2], type: 11, parent_id: thread[1] });
-    if (/^\/channels\/\d+\/messages$/.test(path)) return json({ id: String(800000000000000000n + BigInt(calls.length)) });
+    const post = path.match(/^\/channels\/(\d+)\/messages$/);
+    if (post) return json({ id: String(800000000000000000n + BigInt(calls.length)), channel_id: post[1] });
+    const edit = method === 'PATCH' && path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
+    if (edit) return json({ id: edit[2], channel_id: edit[1] });
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
     calls, fetch, control,
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
     replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
-      .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body! })),
+      .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
+    edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
+      .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
   };
 }

@@ -109,11 +109,21 @@ export function formatBody(markdown: string, options: Pick<FormatOptions, 'bbHos
   return { parts: [[lead, opening, note].filter(Boolean).join('\n')], file: { filename: 'reply.md', text: `${full}\n` } };
 }
 
-/** The opening words of a reply as plain text, for when its first block is too long to show whole. */
+/**
+ * The opening words of a reply as plain text, for when its first block is too long to show whole.
+ * Text with no paragraph or heading, such as one long or cut-off code fence, shows its first lines.
+ */
 function firstWords(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, max = 300): string {
   const block = parseMarkdown(redact(markdown)).find(b => b.type === 'paragraph' || b.type === 'heading');
   const text = block && 'text' in block ? plainText(block.text, inlineContext(options)) : '';
-  return text ? clip(finalText(text, options), max) : '';
+  return text ? clip(finalText(text, options), max) : plainLines(markdown, options, max);
+}
+
+/** Markdown as plain lines: fence lines dropped, inline markup removed, line breaks kept. */
+function plainLines(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, max: number): string {
+  const inline = inlineContext(options);
+  const lines = redact(markdown).split(/\r?\n/).filter(line => !/^ {0,3}(?:`{3,}|~{3,})/.test(line)).map(line => plainText(line, inline));
+  return clip(finalText(lines.join('\n').replace(/\n{3,}/g, '\n\n').trim(), options), max);
 }
 
 const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
@@ -363,13 +373,16 @@ export interface AlertBody extends WebhookBody {
 /**
  * Today's alert, unchanged in what it says: the label, an optional ping of
  * the configured user, and the thread with its BB link. The detail is agent
- * text and goes through the same conversion as every other reply.
+ * text and goes through the same conversion as every other reply. When it does
+ * not fit one description whole (a long or cut-off code fence), it is shown as
+ * plain lines instead, so the question is never dropped.
  */
 export function formatAlert(event: Extract<FormatEvent, { kind: 'alert' }>, options: Pick<FormatOptions, 'bbHosts'>): AlertBody {
   const inline = inlineContext(options);
   const user = event.ping && /^\d{17,20}$/.test(event.ping.userId) ? event.ping.userId : '';
   const label = ALERT_LABELS[event.alert];
-  const detail = pack(renderMarkdown(event.detail, options, 1800), 1800)?.[0] ?? firstWords(event.detail, options, 1800);
+  const parts = pack(renderMarkdown(event.detail, options, 1800), 1800);
+  const detail = parts?.length === 1 ? parts[0]! : plainLines(event.detail, options, 1800);
   // The link is the BB thread from settings, the one BB link an alert keeps; nothing in it may carry a secret.
   const link = event.link ? settingsUrl(event.link) : null;
   return {
@@ -401,6 +414,8 @@ export function formatEvent(event: FormatEvent, options: FormatOptions): Discord
       return [payload(0, write, { embeds: fitEmbeds([statusCard(event, options)]) }, [], STATUS[event.status].emoji)];
     }
     case 'run.message': {
+      // The destination already is the run's own thread.
+      if (options.capabilities.runRoot === 'thread') return messagePayloads(event.markdown, event.screenshots, { kind: 'post' }, options);
       const threaded = options.capabilities.runRoot === 'forum-post' || options.capabilities.threadFromMessage;
       if (threaded) return messagePayloads(event.markdown, event.screenshots, { kind: 'post-in-run', runId: event.run.id }, options);
       // Without a thread the reply names its run, so the channel still reads.

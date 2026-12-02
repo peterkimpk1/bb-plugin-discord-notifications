@@ -50,16 +50,18 @@ function requestBody(body: WebhookBody, files: ResolvedFile[]): { body: BodyInit
 
 /**
  * One Discord request. Errors never carry the URL, which holds the webhook
- * token. A 429 honours `retry_after`, then `Retry-After`; a 5xx retries. A
- * throw or timeout after the request may have left is `ambiguous`.
+ * token, or a header. A 429 honours `retry_after`, then `Retry-After`; a 5xx
+ * retries. A throw or timeout after the request may have left is `ambiguous`.
+ * `auth` is the bot's Authorization header and its fetch; a webhook sends none.
  */
-export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: WebhookBody, files: ResolvedFile[], signal: AbortSignal): Promise<HttpOutcome> {
+export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: WebhookBody, files: ResolvedFile[], signal: AbortSignal,
+  auth: { headers: Record<string, string>; fetch?: typeof fetch } = { headers: {} }): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 15_000, error: 'Delivery canceled', code: null, pauseMs: 0 };
   const request = requestBody(body, files);
   const timeout = files.length > 0 ? 60_000 : 10_000;
   try {
-    const response = await fetch(url, {
-      method, headers: { 'user-agent': USER_AGENT, ...request.headers }, body: request.body, redirect: 'error',
+    const response = await (auth.fetch ?? fetch)(url, {
+      method, headers: { 'user-agent': USER_AGENT, ...auth.headers, ...request.headers }, body: request.body, redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     const pauseMs = bucketPause(response.headers);
@@ -91,7 +93,7 @@ export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: W
 
 const messageSchema = z.object({ id: z.string().regex(/^\d+$/), channel_id: z.string().regex(/^\d+$/) });
 
-function sent(outcome: HttpOutcome): TransportResult {
+export function sent(outcome: HttpOutcome): TransportResult {
   if (!outcome.ok) return outcome;
   const message = messageSchema.safeParse(outcome.json);
   // Discord accepted the request, so the message exists, but its id is unknown.

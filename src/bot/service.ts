@@ -10,7 +10,7 @@ import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { createBotIntake, TASK_KEY, type BotIntake } from './intake.ts';
 import { createRest, safeReason } from './rest.ts';
-import { createOutbound } from './seam.ts';
+import { botTransport, createOutbound, type RunFeed } from './seam.ts';
 import { createBotStore } from './store.ts';
 
 export interface BotSettings { token: string | undefined; paused: boolean; starts: boolean; owner: string; appUrl: string }
@@ -19,6 +19,8 @@ export interface BotSettings { token: string | undefined; paused: boolean; start
 export interface BotDeps {
   socket?: SocketFactory;
   fetch?: typeof fetch;
+  /** The screenshots of a run's BB task. Production reads them with the bb CLI. */
+  screenshots?: RunFeed['screenshots'];
   random?: () => number;
   backoff?: { min: number; max: number };
 }
@@ -44,6 +46,7 @@ export function createBot(
   pluginId: string,
   intake: Intake,
   settings: { current(): BotSettings },
+  feed: RunFeed,
   deps: BotDeps = {},
 ) {
   const store = createBotStore(intake.db);
@@ -118,7 +121,7 @@ export function createBot(
         restart = run;
         const rest = createRest({ token, userAgent: USER_AGENT, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         handler = createBotIntake({
-          pluginId, intake, store, rest, outbound: createOutbound(rest, bbHosts),
+          pluginId, intake, store, rest, outbound: createOutbound(rest, bbHosts), feed,
           threads: bb.sdk.threads, environments: bb.sdk.environments, hosts: bb.sdk.hosts, projects: bb.sdk.projects, system: bb.sdk.system,
           current: () => {
             const s = settings.current();
@@ -172,10 +175,22 @@ export function createBot(
         today: store.counts(startOfToday()),
       };
     },
-    async onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean, lifecycle: AbortSignal) {
+    async onRunStopped(thread: { id: string; environmentId: string | null; updatedAt?: number }, failed: boolean, lifecycle: AbortSignal) {
       if (!handler) return;
       const signals = [lifecycle, AbortSignal.timeout(IO_MS), ...(restart ? [restart.signal] : [])];
       await handler.onRunStopped(thread, failed, AbortSignal.any(signals));
+    },
+    /** A run Discord started. Its questions and stops go to its Discord thread, never to the alert webhook. */
+    owns(bbThreadId: string): boolean {
+      return store.threadByRun(bbThreadId) !== null;
+    },
+    onQuestion(bbThreadId: string, interactionId: string, detail: string) {
+      handler?.onQuestion(bbThreadId, interactionId, detail);
+    },
+    /** The queue's transport for a run's Discord thread; null while the bot is off or paused, so its sends wait. */
+    transport(destination: string) {
+      const s = settings.current();
+      return s.token && isBotToken(s.token) && !s.paused ? botTransport(s.token, destination, deps.fetch) : null;
     },
     recordTask(bbThreadId: string, key: string): boolean {
       return TASK_KEY.test(key) && store.setTask(bbThreadId, key);

@@ -145,18 +145,24 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       return added;
     },
 
-    /** The oldest due payload that heads its lane, unless Discord asked to wait. A lane is FIFO in insertion order (rowid), not by clock. */
-    next(now = Date.now()): QueuedPayload | null {
+    /**
+     * The oldest due payload that heads its lane, unless Discord asked to wait. A lane is FIFO in
+     * insertion order (rowid), not by clock. A lane whose destination cannot send now (the bot is off,
+     * the webhook is unset) waits without holding up any other lane.
+     */
+    next(now = Date.now(), ready: (destination: string) => boolean = () => true): QueuedPayload | null {
       const state = z.object({ blocked_until: z.number() }).parse(db.prepare('SELECT blocked_until FROM delivery_state WHERE id=1').get());
       if (now < state.blocked_until) return null;
-      const raw = db.prepare(`SELECT n.id,n.notice,n.attempts FROM notices n WHERE n.lane IS NOT NULL AND n.status='pending' AND n.next_at<=?
+      const heads = db.prepare(`SELECT n.id,n.notice,n.attempts FROM notices n WHERE n.lane IS NOT NULL AND n.status='pending' AND n.next_at<=?
         AND NOT EXISTS (SELECT 1 FROM notices e WHERE e.lane=n.lane AND e.status='pending'
           AND e.rowid<n.rowid)
-        ORDER BY n.created_at,n.rowid LIMIT 1`).get(now);
-      if (!raw) return null;
-      const r = z.object({ id: z.string(), notice: z.string(), attempts: z.number() }).parse(raw);
-      const row = rowSchema.parse(JSON.parse(r.notice));
-      return { id: r.id, attempts: r.attempts, destination: row.destination, payload: row.payload as unknown as DiscordPayload };
+        ORDER BY n.created_at,n.rowid LIMIT 200`).all(now);
+      for (const raw of heads) {
+        const r = z.object({ id: z.string(), notice: z.string(), attempts: z.number() }).parse(raw);
+        const row = rowSchema.parse(JSON.parse(r.notice));
+        if (ready(row.destination)) return { id: r.id, attempts: r.attempts, destination: row.destination, payload: row.payload as unknown as DiscordPayload };
+      }
+      return null;
     },
 
     run,
@@ -240,11 +246,12 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         if (result.ambiguous) return { ...result, retryMs: null, error: UNCONFIRMED_ERROR };
         db.prepare('DELETE FROM discord_runs WHERE run_id=? AND message_id=?').run(write.runId, UNCONFIRMED);
       } else {
-        // A forum post's starter message shares its id with the post's thread.
-        const forum = transport.capabilities.runRoot === 'forum-post';
+        // A forum post's starter message shares its id with the post's thread; a root posted inside an
+        // existing thread lives in that thread. Either way the replies and the root's edits go there.
+        const inThread = transport.capabilities.runRoot !== 'channel-message';
         saveRun(write.runId, {
           messageId: result.message.id, channelId: result.message.channelId,
-          threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
+          threadId: inThread ? result.message.channelId : null, rootThreadId: inThread ? result.message.channelId : null,
           threadName: write.threadName,
         }, now());
       }

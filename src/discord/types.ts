@@ -113,8 +113,12 @@ export type FormatEvent =
  * message need the Phase B bot.
  */
 export interface DeliveryCapabilities {
-  /** Where a run's root is created. `forum-post` needs a forum or media channel. */
-  runRoot: 'forum-post' | 'channel-message';
+  /**
+   * Where a run's root is created. `forum-post` needs a forum or media channel. `thread` posts the
+   * root inside the thread the destination already names (the bot's thread under a request), and
+   * replies go to that same thread.
+   */
+  runRoot: 'forum-post' | 'channel-message' | 'thread';
   /** The sender can start a thread on a channel message (bot only). */
   threadFromMessage: boolean;
   /** The sender can set a status reaction on the run's root (bot only). */

@@ -13,6 +13,8 @@ import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
 import { webhookCapabilities } from './src/discord/format.ts';
+import { LIMITS } from './src/discord/limits.ts';
+import { bbTaskImageSource, collectScreenshots } from './src/discord/screenshots.ts';
 import { webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
 
@@ -82,14 +84,16 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const outbox = createOutbox(bb);
   const bbHosts = () => [current.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
+  // A Discord-started run's thread is `bot:<thread id>`, sent with the bot's token.
   const discord = createDiscordDelivery(bb, outbox, {
     bbHosts,
-    resolve: name => (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null),
+    resolve: name => name === NOTIFICATIONS
+      ? (current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl) ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null)
+      : bot.transport(name),
   });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
-  let flushing: Promise<void> | null = null;
+  let flushing: Promise<boolean> | null = null;
 
   const intake = createIntake(bb, {
     current: () => ({
@@ -99,27 +103,35 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }),
     set: patch => settings.experimental_set(patch),
   });
-  const bot = createBot(bb, PLUGIN_ID, intake, { current: () => botSettings(current) }, deps);
+  const bot = createBot(bb, PLUGIN_ID, intake, { current: () => botSettings(current) }, {
+    post: (eventId, destination, event, images) => discord.post(eventId, destination, event, images),
+    screenshots: deps.screenshots ?? ((taskKey, signal) => collectScreenshots(bbTaskImageSource(bb), { taskKey, attestedSha256: [], maxFileBytes: LIMITS.fileBytes }, signal)),
+  }, deps);
 
-  /** The delivery service passes its own signal, so a reload never waits on a send it already gave up. */
-  async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<void> {
+  /**
+   * Sends one due alert or queued Discord message; true when it tried one. The delivery service passes
+   * its own signal, so a reload never waits on a send it already gave up.
+   */
+  async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<boolean> {
     if (flushing) return flushing;
     flushing = (async () => {
-      if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) return;
-      const item = outbox.next();
-      if (!item) {
+      // Alerts need the webhook; queued Discord messages go wherever their destination resolves, the bot included.
+      const webhook = current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl) ? current.webhookUrl : null;
+      const item = webhook ? outbox.next() : null;
+      if (!item || !webhook) {
         const sent = await discord.deliverNext(signal);
         if (sent.error) bb.log.warn(`${sent.error}; Discord message ${sent.id}`);
-        return;
+        return sent.id !== null;
       }
       const payload = makePayload(item.notice, {
         mentionUserId: current.mentionUserId,
         appUrl: current.appUrl || bb.server.experimental_appUrl || '',
       });
-      const result = await sendWebhook(current.webhookUrl, payload, signal);
-      if (signal.aborted) return;
+      const result = await sendWebhook(webhook, payload, signal);
+      if (signal.aborted) return false;
       outbox.record(item.id, item.attempts, result);
       if (!result.ok) bb.log.warn(`${result.error}; notification ${item.id}`);
+      return true;
     })().finally(() => { flushing = null; });
     return flushing;
   }
@@ -140,13 +152,18 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }
 
   bb.events.on('interaction.pending', ({ thread, interaction }) => {
-    if (!current.notifyQuestions || !eligible(thread)) return;
+    if (!current.notifyQuestions) return;
     const detail = questionDetail(interaction);
     if (detail === null) return;
+    // A run Discord started asks in its own Discord thread, with no ping and no BB link.
+    if (bot.owns(thread.id)) { bot.onQuestion(thread.id, interaction.id, detail.slice(0, 1800)); return; }
+    if (!eligible(thread)) return;
     enqueue(thread, 'question', detail, `question:${interaction.id}`);
   });
 
   async function terminal(thread: Thread, failed: boolean) {
+    // A run Discord started reports its stop in its own Discord thread (bot.onRunStopped), not here.
+    if (bot.owns(thread.id)) return;
     if (!eligible(thread) || (failed ? !current.notifyFailures : !current.notifyStops)) return;
     if (!failed) {
       try {
@@ -176,7 +193,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
-      await flushOnce(signal);
+      // A backlog drains without the pause; Discord's rate limits still hold each send.
+      if (await flushOnce(signal)) continue;
       try { await delay(1000, undefined, { signal }); }
       catch { break; }
     }
@@ -275,7 +293,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         async run(input) {
           const result = await runSample(!!input.options.again, {
             configured: () => current.enabled && !!current.webhookUrl && validateWebhook(current.webhookUrl),
-            kv: bb.storage.kv, delivery: discord, flush: flushOnce, bbHosts, id: randomUUID(),
+            kv: bb.storage.kv, delivery: discord, flush: async () => { await flushOnce(); }, bbHosts, id: randomUUID(),
           });
           return { exitCode: result.exitCode, stdout: `${JSON.stringify(result.report, null, 2)}\n` };
         },

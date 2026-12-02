@@ -24,7 +24,8 @@ import type { Intake } from '../intake/service.ts';
 import { notOwnTypedText, PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import * as say from './replies.ts';
 import { safeReason, type DiscordRest } from './rest.ts';
-import type { Outbound, RunRef } from './seam.ts';
+import { runDestination, type Outbound, type RunFeed, type RunRef } from './seam.ts';
+import type { FormatEvent, RunStatus } from '../discord/types.ts';
 import type { BotStore, BoundThread, MessageState } from './store.ts';
 
 type Sdk = BbPluginApi['sdk'];
@@ -34,6 +35,8 @@ export interface BotIntakeDeps {
   store: BotStore;
   rest: Pick<DiscordRest, 'startThread'>;
   outbound: Outbound;
+  /** Status cards, stop reports, screenshots and questions of started runs, through FV-12's queue. */
+  feed: RunFeed;
   threads: Pick<Sdk['threads'], 'spawn' | 'send'>;
   environments: Pick<Sdk['environments'], 'pullRequest'>;
   hosts: Pick<Sdk['hosts'], 'get' | 'pathsExist'>;
@@ -45,6 +48,8 @@ export interface BotIntakeDeps {
 }
 
 export type Handled = { action: MessageState; why: string };
+
+type PullRequestView = Extract<Awaited<ReturnType<Sdk['environments']['pullRequest']>>, { outcome: 'available' }>['pullRequest'];
 
 const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
 const reasoningLevel = z.enum(REASONING_LEVELS);
@@ -90,6 +95,19 @@ export function createBotIntake(d: BotIntakeDeps) {
     title: requestLabel({ channel: bound.channel, work: bound.run?.work ?? null, task: bound.taskKey, messageId: bound.originMessageId }),
     taskKey: bound.taskKey, seat: bound.run?.seat ?? null,
   });
+  /**
+   * Queues a run event for the run's own Discord thread. False when it could not be queued (the bot was
+   * paused or turned off meanwhile); the run itself is unaffected.
+   */
+  const queue = (discordThreadId: string, eventId: string, event: FormatEvent, images?: ReadonlyMap<string, Uint8Array>) => {
+    try { d.feed.post(`discord-run:${eventId}`, runDestination(discordThreadId), event, images); return true; } catch { return false; }
+  };
+  const card = (discordThreadId: string, eventId: string, run: RunRef, status: RunStatus, pr: PullRequestView | null = null) =>
+    queue(discordThreadId, eventId, {
+      kind: 'run.status', run, status, summary: null, at: now(),
+      pullRequest: pr && { number: pr.number, url: pr.url, title: pr.title },
+      checks: pr && { passed: pr.checks.passedCount, failed: pr.checks.failedCount, pending: pr.checks.pendingCount },
+    });
   const post = (thread: string, markdown: string, run?: RunRef, signal: AbortSignal = io()) => d.outbound.post(thread, run
     ? { kind: 'run.message', run, markdown, screenshots: [], at: now() }
     : { kind: 'message', title: null, markdown, screenshots: [], at: now() }, signal);
@@ -299,7 +317,10 @@ export function createBotIntake(d: BotIntakeDeps) {
       projectId: o.projectId, hostId: ready.hostId, permissionMode, pullRequest: plan.pullRequest,
     };
     d.store.setRun(at.thread, thread.id, pin, o.task);
-    await post(at.thread, say.started(o, seat, o.task, ready.name), runRef({ bbThreadId: thread.id, channel: at.channel.id, originMessageId: at.messageId, taskKey: o.task, run: pin }));
+    const ref = runRef({ bbThreadId: thread.id, channel: at.channel.id, originMessageId: at.messageId, taskKey: o.task, run: pin });
+    // The run's status card: posted once in its thread, then edited in place as the run goes on.
+    card(at.thread, `${thread.id}:started`, ref, 'started');
+    await post(at.thread, say.started(o, seat, o.task, ready.name), ref);
     return { action: 'started', why: `${o.work} → ${seat.seat} as ${thread.id}` };
   }
 
@@ -398,19 +419,46 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { action: 'continued', why: `sent to ${bound.bbThreadId}` };
   }
 
-  /** A Discord-started run went idle or failed: name its task and pull request in its Discord thread. */
-  async function onRunStopped(thread: { id: string; environmentId: string | null }, failed: boolean, signal: AbortSignal) {
+  /**
+   * A Discord-started run went idle or failed. Its status card is edited to the outcome, and its thread
+   * gets the stop report by task key and pull request number, with the screenshots attached to its BB
+   * task. All of it goes through FV-12's queue, with no ping and no BB link.
+   */
+  async function onRunStopped(thread: { id: string; environmentId: string | null; updatedAt?: number }, failed: boolean, signal: AbortSignal) {
     if (d.current().paused || signal.aborted) return;
     const bound = d.store.threadByRun(thread.id);
     if (!bound) return;
-    let pullRequest: say.RunReport['pullRequest'] = null;
+    let pr: PullRequestView | null = null;
     if (thread.environmentId) {
       const r = await d.environments.pullRequest({ environmentId: thread.environmentId }).catch(() => null);
-      if (r?.outcome === 'available') pullRequest = { number: r.pullRequest.number, state: r.pullRequest.state, checks: r.pullRequest.checks.state.replace('_', ' ') };
+      if (r?.outcome === 'available') pr = r.pullRequest;
     }
-    await post(bound.discordThreadId, say.stopped({ failed, taskKey: bound.taskKey, pullRequest }), runRef(bound), signal);
+    const prState = pr?.state ?? null;
+    const checks = pr ? String(pr.checks.state) : null;
+    const status: RunStatus = failed ? 'failed' : prState === 'merged' ? 'merged' : checks === 'failing' ? 'checks_failing' : prState === 'open' ? 'pr_ready' : 'done';
+    const none = { shots: [], images: new Map<string, Uint8Array>() };
+    const screenshots = bound.taskKey ? await d.feed.screenshots(bound.taskKey, signal).catch(() => none) : none;
+    if (signal.aborted || d.current().paused) return;
+    const stamp = `${thread.id}:${thread.updatedAt ?? now()}`;
+    const ref = runRef(bound);
+    card(bound.discordThreadId, `${stamp}:card`, ref, status, pr);
+    const report = say.stopped({ failed, taskKey: bound.taskKey, pullRequest: pr && { number: pr.number, state: pr.state, checks: String(pr.checks.state).replace('_', ' ') } });
+    queue(bound.discordThreadId, `${stamp}:stop`, { kind: 'run.message', run: ref, markdown: report, screenshots: screenshots.shots, at: now() }, screenshots.images);
   }
 
-  return { skip, onMessage, onRunStopped };
+  /**
+   * A Discord-started run asked a question in BB. Its card shows that it needs input, and its thread
+   * says so, with the question as agent text: no ping and no BB link. The answer is given in BB.
+   */
+  function onQuestion(threadId: string, interactionId: string, detail: string): void {
+    if (d.current().paused) return;
+    const bound = d.store.threadByRun(threadId);
+    if (!bound) return;
+    const ref = runRef(bound);
+    card(bound.discordThreadId, `question:${interactionId}:card`, ref, 'needs_input');
+    queue(bound.discordThreadId, `question:${interactionId}`, { kind: 'run.message', run: ref, markdown: say.runAsks(d.intake.scrub(detail)), screenshots: [], at: now() });
+  }
+
+  return { skip, onMessage, onRunStopped, onQuestion };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

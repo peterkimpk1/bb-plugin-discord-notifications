@@ -35,7 +35,7 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
     },
     /** Sends the next due payload. False when nothing was sent. */
     async deliverNext(signal: AbortSignal): Promise<{ sent: boolean; error: string | null; id: string | null }> {
-      const item = queue.next();
+      const item = queue.next(Date.now(), destination => options.resolve(destination) !== null);
       if (!item) return { sent: false, error: null, id: null };
       const transport = options.resolve(item.destination);
       if (!transport) return { sent: false, error: null, id: null };

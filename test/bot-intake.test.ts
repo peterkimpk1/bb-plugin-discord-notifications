@@ -97,7 +97,15 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     const write = fake.bb.log[level].bind(fake.bb.log);
     fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
   }
-  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5 };
+  // A task's screenshot, as the bb CLI would list it for NM-3439.
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const screenshots = async (taskKey: string) => taskKey === 'NM-3439'
+    ? { shots: [{ ref: 'attachment:a1', fileName: 'after-card.png', contentType: 'image/png', bytes: png.length, alt: 'Screenshot: after card', label: 'after' as const }], images: new Map([['attachment:a1', png]]) }
+    : { shots: [], images: new Map<string, Uint8Array>() };
+  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, screenshots };
+  // The alert webhook uses the runtime's fetch: in a test it reaches the fake, never Discord.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = http.fetch;
   await plugin(fake.bb, deps);
   let host = fake;
   const rpc = <T>(method: string, input: unknown = null) => host.harness.behavior.callRpc(method, input) as Promise<T>;
@@ -106,6 +114,7 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
   await rpc('people.save', { person: peter, expectedUpdatedAt: null });
   await rpc('people.save', { person: ak, expectedUpdatedAt: null });
   let svc = host.harness.behavior.runService('discord-bot');
+  let deliver = host.harness.behavior.runService('deliver');
   const status = async () => JSON.parse((await host.harness.behavior.runCli(['status'])).stdout) as { intake: { bot: Overview['bot'] } };
   const online = () => until(async () => (await status()).intake.bot.state === 'ready');
   if (settings.discordBotToken === undefined) await online();
@@ -138,12 +147,16 @@ async function setup(settings: Record<string, string | number | boolean> = {}, c
     world, gw, http, rpc, send, drain, repliesIn, setChannel, setPerson, status, online, logs,
     get harness() { return host.harness; },
     async restart() {
-      svc.controller.abort();
-      await svc.done;
+      for (const s of [svc, deliver]) { s.controller.abort(); await s.done; }
       host = await host.harness.lifecycle.reload((bb: BbPluginApi) => plugin(bb, deps));
       svc = host.harness.behavior.runService('discord-bot');
+      deliver = host.harness.behavior.runService('deliver');
     },
-    async stop() { svc.controller.abort(); await svc.done; await host.harness.lifecycle.dispose(); },
+    async stop() {
+      for (const s of [svc, deliver]) { s.controller.abort(); await s.done; }
+      await host.harness.lifecycle.dispose();
+      globalThis.fetch = realFetch;
+    },
   };
 }
 
@@ -438,7 +451,7 @@ test('a run goes to the sender\'s own machine or nowhere: offline, no checkout, 
   } finally { await t.stop(); }
 });
 
-test('a stopped run names its task and pull request by key and number, with no BB link', async () => {
+test('a started run keeps one status card in its thread; its stop edits the card and reports the task, pull request and screenshots', async () => {
   const t = await setup(STARTS, { mode: 'live' });
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
@@ -447,12 +460,48 @@ test('a stopped run names its task and pull request by key and number, with no B
     assert.equal(ok.exitCode, 0, ok.stderr);
     const other = await t.harness.behavior.runCli(['run-task', 'NM-1'], { threadId: 'thr_someone_else' });
     assert.equal(other.exitCode, 1, 'only a Discord-started run can name its task');
+    const cards = () => t.http.replies().filter(r => r.thread === m && Array.isArray(r.body.embeds));
+    await until(() => cards().length === 1);
+    assert.match(JSON.stringify(cards()[0]!.body.embeds), /Started/);
 
     await t.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_run1', environmentId: 'env_1', projectId: 'proj_npi' }), lastAssistantText: null } as never);
-    await until(() => t.repliesIn(m).length === 2);
-    const report = t.repliesIn(m)[1]!;
-    assert.equal(report, '**The run stopped.**\nTask NM-3439 · PR #42 (ready for review, checks passing)');
-    assert.ok(t.repliesIn(m).every(r => !/https?:\/\//.test(r)), 'no link in any reply');
+    await until(() => t.repliesIn(m).some(r => r.startsWith('**The run stopped.**')));
+    const report = t.http.replies().find(r => r.thread === m && r.content.startsWith('**The run stopped.**'))!;
+    assert.match(report.content, /^\*\*The run stopped\.\*\*\nTask NM-3439 · PR #42 \(ready for review, checks passing\)/);
+    assert.deepEqual(report.files, ['after-card.png'], 'the task\'s screenshot is uploaded into the run\'s thread');
+    assert.deepEqual(report.body.allowed_mentions, { parse: [], users: [] });
+    // The card is edited in place, never posted again.
+    await until(() => t.http.edits().length === 1);
+    const edit = t.http.edits()[0]!;
+    assert.equal(edit.thread, m);
+    assert.match(JSON.stringify(edit.body.embeds), /Pull request ready/);
+    assert.equal(cards().length, 1);
+    assert.ok(t.repliesIn(m).every(r => !/https?:\/\/(?!github\.com)/.test(r)), 'no BB link in any reply');
+    assert.equal(t.http.calls.filter(c => c.path.startsWith('/webhooks/')).length, 0, 'the alert webhook got nothing for this run');
+  } finally { await t.stop(); }
+});
+
+test('a question from a Discord-started run goes to its thread with no ping and no BB link; a BB run keeps the alert webhook', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    const ask = (threadId: string, id: string) => ({
+      id, threadId, turnId: 'turn_1', createdAt: 1000, status: 'pending', statusReason: null, resolvedAt: null, resolution: null,
+      providerId: 'claude-code', providerRequestId: id, providerThreadId: 'session_1',
+      payload: { kind: 'user_question', questions: [{ id: 'q', prompt: 'Which card layout? See https://peter.getbb.app/projects/p/threads/thr_run1 <@123456789012345678>', shortLabel: 'Layout', multiSelect: false, allowFreeText: true }] },
+    });
+    await t.harness.behavior.emitThreadEvent('interaction.pending', { thread: makeThreadResponse({ id: 'thr_run1', environmentId: 'env_1', projectId: 'proj_npi' }), interaction: ask('thr_run1', 'q1') } as never);
+    await until(() => t.repliesIn(m).some(r => r.includes('asking you something')));
+    const question = t.http.replies().find(r => r.thread === m && r.content.includes('asking you something'))!;
+    assert.match(question.content, /Which card layout\?/);
+    assert.doesNotMatch(question.content, /getbb\.app|<@\d/, 'no BB link and no ping');
+    assert.deepEqual(question.body.allowed_mentions, { parse: [], users: [] });
+    await until(() => t.http.edits().some(e => /Needs input/.test(JSON.stringify(e.body.embeds))));
+    assert.equal(t.http.calls.filter(c => c.path.startsWith('/webhooks/')).length, 0, 'nothing went to the alert webhook');
+
+    await t.harness.behavior.emitThreadEvent('interaction.pending', { thread: makeThreadResponse({ id: 'thr_bb', projectId: 'proj_npi' }), interaction: ask('thr_bb', 'q2') } as never);
+    await until(() => t.http.calls.some(c => c.path.startsWith('/webhooks/')));
   } finally { await t.stop(); }
 });
 

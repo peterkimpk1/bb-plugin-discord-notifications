@@ -272,3 +272,12 @@ test('BB and private links, credentials and home paths leave no output field, li
   // Web links are untouched.
   assert.equal(convert('[docs](https://example.com/docs?q=1) and `https://example.com/x`'), '[docs](https://example.com/docs?q=1) and `https://example.com/x`');
 });
+
+test('a status summary or a reply that is one long code fence still shows its first lines', () => {
+  const log = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n');
+  const [card] = formatEvent({ kind: 'run.status', run, status: 'failed', pullRequest: null, checks: null, summary: '```\n' + log, at: 0 }, options);
+  assert.match(card!.body.embeds![0]!.description!, /^🔴 \*\*Failed\*\*\nline 0\nline 1\n/);
+  const [only] = formatEvent(reply('```\n' + log + '\n```'), options);
+  assert.match(only!.body.content!, /^line 0\nline 1\n[\s\S]*\n-# The full reply is attached as reply\.md \(\d+ lines\)\.$/);
+  assert.equal(only!.files[0]!.filename, 'reply.md');
+});

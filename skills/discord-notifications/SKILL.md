@@ -67,7 +67,9 @@ and threads started from a message need a bot and are declared as
 `DeliveryCapabilities` (`threadFromMessage`, `reactions`).
 
 Question and stop alerts go through the same formatter. Their wording, the
-operator ping and the **Open in BB web** link are unchanged.
+operator ping and the **Open in BB web** link are unchanged. A detail that does
+not fit one embed whole, such as a long code fence cut off at 1,800
+characters, is shown as plain lines instead of being dropped.
 
 ### Delivery
 
@@ -260,8 +262,14 @@ collaborators' runs is FV-13 (NM-3452) and is not built.
   title (and so its branch), the Discord thread name and the run's title are
   built from the channel, the work type, a checked task key and the message id.
 - A run names its task with `bb discord-notifications run-task <KEY>` from its
-  own thread. When the run stops, the bot replies with the task key and the pull
-  request number. No reply carries a BB link or pings anyone.
+  own thread. A started run gets one status card in its Discord thread, posted
+  through the same queue as every formatted message and edited in place: needs
+  input, then pull request ready, checks failing, merged, done or failed. When
+  the run stops, the bot also posts the task key, the pull request number and the
+  screenshots attached to the run's BB task. A question the run asks in BB is
+  posted in that thread too. These runs never use the alert webhook, so no
+  reply carries a BB link or pings anyone. While intake is paused or the bot
+  has no token, nothing new is posted and messages already queued wait.
 
 ### Settings
 

@@ -167,6 +167,23 @@ test('completion and failure each notify on new runs; diagnostic failures do not
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('a question that is one long fenced diagnostic, clipped at 1800 characters, still shows its text', () => {
+  const log = Array.from({ length: 80 }, (_, i) => `Error: step ${i} failed in build_cache`).join('\n');
+  for (const question of ['```\n' + log, 'Which fix should I apply?\n\n```text\n' + log + '\n```', '~~~\n' + log]) {
+    // The server clips the detail before queueing, which can cut the fence off.
+    const payload = makePayload({ ...notice, detail: question.slice(0, 1800) }, { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
+    const [embed] = payload.embeds;
+    assert.match(embed!.description, /Error: step 0 failed in build_cache\nError: step 1 failed/);
+    if (question.startsWith('Which')) assert.match(embed!.description, /^Which fix should I apply\?/);
+    assert.ok(embed!.description.length <= 1800 && !embed!.description.includes('```'));
+    assert.equal(payload.content, '<@123456789012345678> Question needs your answer');
+    assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+    assert.deepEqual(embed!.fields[0], { name: 'Open thread', value: '[Open in BB web](https://peter.getbb.app/projects/proj_test/threads/thr_test)', inline: false });
+  }
+  // A detail that fits keeps its formatting.
+  assert.equal(makePayload({ ...notice, detail: 'Pick one:\n\n```\na\nb\n```' }, { mentionUserId: '', appUrl: '' }).embeds[0]!.description, 'Pick one:\n\n```\na\nb\n```');
+});
+
 test('queued alerts are stored with credentials and home paths redacted', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
   try {
