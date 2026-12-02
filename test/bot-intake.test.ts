@@ -200,10 +200,34 @@ test('a dry-run channel replies in a thread under the message with the route, or
     const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
     await until(() => t.repliesIn(q).length === 1);
     assert.match(t.repliesIn(q)[0]!, /\*\*Which is it\?\*\*[\s\S]*1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*starts nothing/);
+    const signals = async () => (await t.status() as unknown as { intake: { signals: number; labelled: number } }).intake;
+    const before = await signals();
     t.send({ content: '2', channel_id: q });
     await until(() => t.repliesIn(q).length === 2);
     assert.match(t.repliesIn(q)[1]!, /Dry run[\s\S]*Route: chore → chores-reviews/);
     assert.equal(t.world.spawns.length, 0);
+    // The pick labels the original request for learning.
+    const picked = await signals();
+    assert.equal(picked.signals, before.signals + 1);
+    assert.equal(picked.labelled, before.labelled + 1);
+    const learning = await t.rpc<{ signals: { kind: string; toWork: string | null; fromWork: string | null; text: string }[] }>('learning.get');
+    assert.deepEqual(learning.signals.map(s => [s.kind, s.fromWork, s.toWork, s.text]), [['choice', 'ui-small', 'chore', 'Fix the css cleanup on the dashboard']]);
+
+    // A `#work` reply before a start corrects the route; naming the same work records nothing.
+    const r = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(r).length === 1);
+    t.send({ content: 'Tidy it #chore', channel_id: r });
+    await until(() => t.repliesIn(r).length === 2);
+    assert.equal((await signals()).signals, picked.signals);
+    t.send({ content: 'Actually #ui-small', channel_id: r });
+    await until(() => t.repliesIn(r).length === 3);
+    assert.equal((await signals()).signals, picked.signals + 1);
+    // A forwarded answer from someone else teaches nothing.
+    const f = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(f).length === 1);
+    t.send({ content: '1', channel_id: f, message_reference: { type: 1, message_id: '1' }, message_snapshots: [{ message: { content: '1' } }] });
+    await until(() => t.repliesIn(f).length === 2);
+    assert.equal((await signals()).signals, picked.signals + 1);
   } finally { await t.stop(); }
 });
 

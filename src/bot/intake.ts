@@ -198,6 +198,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
 
     let text = m.content;
+    const typed = notOwnTypedText(m, d.current().botUserId) === null;
     if (bound.choice) {
       const n = Number(m.content.trim().replace(/[.)]$/, ''));
       const pick = Number.isInteger(n) ? bound.choice[n - 1] : undefined;
@@ -205,14 +206,32 @@ export function createBotIntake(d: BotIntakeDeps) {
         await post(bound.discordThreadId, say.pickAgain(bound.choice.length));
         return { action: 'asked', why: 'the answer was not one of the numbers' };
       }
+      if (typed) learn(bound, 'choice', pick);
       // The original request, now with the work the owner picked; routing checks it like any message.
       text = `${bound.request} #${pick}`;
     }
     const c = await classify(await d.intake.context(), {
       text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live, signal: io(),
     });
+    // A `#work` reply before any run started corrects the route the bot gave the request.
+    if (!bound.choice && typed && c.parsed.spec.work) learn(bound, 'reroute', c.parsed.spec.work);
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, parentChannelId: bound.parentChannelId, untyped: notOwnTypedText(m, d.current().botUserId) });
+  }
+
+  /**
+   * The owner said which work their earlier request was, by picking from the question or by naming it
+   * in a reply. The signal goes on that request, so learning reads it as the request's label. Only the
+   * owner's own typed answers in their own threads reach here.
+   */
+  function learn(bound: BoundThread, kind: 'choice' | 'reroute', toWork: string) {
+    const original = `discord:${bound.originMessageId}`;
+    const before = d.intake.ledger.get(original);
+    if (!before) return;
+    const o = before.outcomeValue;
+    const fromWork = o.kind === 'route' ? o.work : o.kind === 'choose' ? o.options[0]?.work ?? null : null;
+    if (kind === 'reroute' && fromWork === toWork) return;
+    d.intake.ledger.signal(original, { kind, toWork, fromWork, by: bound.authorId, at: now() });
   }
 
   async function machineNote(author: string): Promise<say.MachineNote> {
