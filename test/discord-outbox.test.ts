@@ -373,3 +373,42 @@ test('the destination is asked before every request of a row, and its answer at 
     assert.deepEqual(log.splice(0), ['a:post'], 'the root went out; the reaction did not');
   } finally { await t.dispose(); }
 });
+
+test('a one-shot claim is stored with what it queues or not at all, and outlives the rows it queued (read 3, finding 6)', async () => {
+  const t = await setup();
+  try {
+    const DAY = 24 * 60 * 60 * 1000;
+    const once = (eventId: string, at: number, again = false, inherited: { eventId: string; at: number } | null = null, key = 'k') =>
+      t.delivery.postOnce(key, again, inherited, eventId, `lane:${eventId}`, 'bot', [{
+        part: 0, write: { kind: 'thread', threadId: '3001', under: null }, body: { content: 'Once.', allowed_mentions: mentions() }, files: [], rootReaction: null,
+      }], new Map(), at);
+    const count = (table: string) => (t.db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const claims = () => t.db.prepare('SELECT key, event_id, at FROM discord_claims ORDER BY key').all();
+
+    // The claim cannot be written: the rows are not kept either. There is no queued event without a claim.
+    t.db.exec("CREATE TRIGGER claim_fails BEFORE INSERT ON discord_claims BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    assert.throws(() => once('e1', 1000), /disk full/);
+    assert.deepEqual([count('notices'), count('discord_claims')], [0, 0]);
+    t.db.exec('DROP TRIGGER claim_fails');
+
+    assert.deepEqual(once('e1', 1000), { queued: true });
+    assert.deepEqual([t.status('e1'), claims()], [['pending'], [{ key: 'k', event_id: 'e1', at: 1000 }]]);
+    assert.deepEqual(once('e2', 2000), { queued: false, previous: { eventId: 'e1', at: 1000 } });
+    assert.deepEqual(t.status('e2'), []);
+
+    // Retention removes the rows after a week. The claim is not a row of the outbox, and stays.
+    t.outbox.next(1000 + 8 * DAY);
+    assert.equal(count('notices'), 0);
+    assert.deepEqual(once('e3', 1000 + 40 * DAY), { queued: false, previous: { eventId: 'e1', at: 1000 } });
+    assert.equal(count('notices'), 0);
+
+    // `again` queues, and the claim moves to the new event.
+    assert.deepEqual(once('e4', 1000 + 40 * DAY, true), { queued: true });
+    assert.deepEqual(claims(), [{ key: 'k', event_id: 'e4', at: 1000 + 40 * DAY }]);
+
+    // A claim kept elsewhere by an earlier build is stored here the first time it is seen, and refuses.
+    assert.deepEqual(once('e5', 9000, false, { eventId: 'old', at: 5 }, 'k2'), { queued: false, previous: { eventId: 'old', at: 5 } });
+    assert.deepEqual(once('e6', 9000, false, null, 'k2'), { queued: false, previous: { eventId: 'old', at: 5 } });
+    assert.deepEqual([t.status('e5'), t.status('e6')], [[], []]);
+  } finally { await t.dispose(); }
+});

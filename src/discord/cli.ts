@@ -69,7 +69,8 @@ export async function runPreview(args: PreviewArgs, io: PreviewIo) {
 
 export interface SampleDeps {
   configured(): boolean;
-  kv: { get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void> };
+  /** Read only. Builds before the claim table kept the sample's mark here, written after the enqueue. */
+  kv: { get<T>(key: string): Promise<T | undefined> };
   delivery: DiscordDelivery;
   flush(): Promise<void>;
   seal: Sealer;
@@ -83,24 +84,33 @@ export interface SampleMark { at: string; eventId: string }
 /**
  * Posts one sample message through the plugin's own webhook setting, then
  * edits it once. Refuses a second run unless `again` is set, so a rollout
- * step cannot post twice by accident: the first sample is queued under fixed
- * row ids, so of two runs started together only one queues anything, and the
- * KV mark keeps refusing after the outbox has pruned those rows.
+ * step cannot post twice by accident. The sample is queued and its claim is
+ * written in one database transaction, so there is never a queued sample
+ * without a claim, and the claim stays after the outbox has pruned the rows.
+ * The first sample also has fixed row ids, so of two runs started together
+ * only one queues anything.
  */
 export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exitCode: number; report: Record<string, unknown> }> {
   if (!deps.configured()) {
     return { exitCode: 1, report: { error: 'Set the secret webhook URL in BB Settings > Discord Notifications and enable notifications first.' } };
   }
-  const previous = await deps.kv.get<SampleMark>(SAMPLE_MARK);
-  if (previous && !again) {
-    return { exitCode: 1, report: { error: `A sample was already queued at ${previous.at}. Pass --again to post another.`, previous: deps.delivery.queue.status(previous.eventId) } };
-  }
   const now = deps.now ?? Date.now;
+  // A sample an earlier build marked in the key-value store still counts: it becomes the claim.
+  const mark = await deps.kv.get<SampleMark>(SAMPLE_MARK);
+  const inherited = typeof mark?.eventId === 'string' ? { eventId: mark.eventId, at: Number.isFinite(Date.parse(mark.at)) ? Date.parse(mark.at) : now() } : null;
   const sample = buildSample(deps.id, now(), deps.seal, again ? undefined : FIRST_SAMPLE);
-  if (!deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images)) {
-    return { exitCode: 1, report: { error: 'A sample was already queued. Pass --again to post another.', previous: deps.delivery.queue.status(sample.eventId) } };
+  // Nothing is awaited from here until the sample is queued and claimed, in one transaction.
+  const taken = deps.delivery.postOnce(SAMPLE_MARK, again, inherited, sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images, now());
+  if (!taken.queued) {
+    const previous = taken.previous;
+    return {
+      exitCode: 1,
+      report: {
+        error: previous ? `A sample was already queued at ${new Date(previous.at).toISOString()}. Pass --again to post another.` : 'A sample was already queued. Pass --again to post another.',
+        previous: deps.delivery.queue.status(previous?.eventId ?? sample.eventId),
+      },
+    };
   }
-  await deps.kv.set(SAMPLE_MARK, { at: new Date(now()).toISOString(), eventId: sample.eventId } satisfies SampleMark);
   const wait = deps.wait ?? (ms => new Promise(r => setTimeout(r, ms)));
   const deadline = now() + 90_000;
   let rows = deps.delivery.queue.status(sample.eventId);

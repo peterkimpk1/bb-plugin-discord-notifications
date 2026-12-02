@@ -289,6 +289,66 @@ test('the sample command posts one message and edits it once, with no thread, an
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('a sample is claimed in the transaction that queues it: a process that dies right after, then retention, cannot lead to a second sample (read 3, finding 6)', async t => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(init!.method!);
+    return Response.json({ id: '424242424242424242', channel_id: '313131313131313131' });
+  });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', settings: { webhookUrl: webhook } });
+  const svc = { controller: null as AbortController | null, done: Promise.resolve() as Promise<unknown> };
+  try {
+    await plugin(bb);
+    // The claim used to be a second write, to the key-value store, after the sample was queued. Here
+    // the process is gone before any such write can happen.
+    const died = t.mock.method(bb.storage.kv, 'set', async () => { throw new Error('the process died here'); });
+    await harness.behavior.runCli(['sample', '--json']).catch(() => null);
+    died.mock.restore();
+    // The next start's delivery worker sends whatever was queued.
+    Object.assign(svc, harness.behavior.runService('deliver'));
+    for (let i = 0; i < 200 && requests.length < 2; i++) await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(requests, ['POST', 'PATCH'], 'the sample went out once');
+
+    // A week and a month later retention has removed the sample's rows and its root.
+    const db = bb.storage.database();
+    const age = () => { db.prepare("DELETE FROM notices WHERE id LIKE 'sample:%'").run(); db.prepare('DELETE FROM discord_runs').run(); };
+    age();
+    const second = await harness.behavior.runCli(['sample', '--json']);
+    assert.equal(second.exitCode, 1, second.stdout);
+    assert.match(JSON.parse(second.stdout).error, /^A sample was already queued at \d{4}-\d\d-\d\dT.*Pass --again to post another\.$/);
+    for (let i = 0; i < 30; i++) await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(requests, ['POST', 'PATCH'], 'no second sample');
+
+    // --again posts another and moves the claim to it; a plain run is refused again, also after retention.
+    const forced = await harness.behavior.runCli(['sample', '--again', '--json']);
+    assert.equal(forced.exitCode, 0, forced.stdout);
+    assert.deepEqual(requests, ['POST', 'PATCH', 'POST', 'PATCH']);
+    age();
+    assert.equal((await harness.behavior.runCli(['sample', '--json'])).exitCode, 1);
+    assert.equal(requests.length, 4);
+    assert.equal((db.prepare('SELECT count(*) AS n FROM discord_claims').get() as { n: number }).n, 1);
+  } finally {
+    svc.controller?.abort();
+    await svc.done;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test('a sample that an earlier build marked in the key-value store is not posted again: the mark becomes the claim', async t => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => { requests.push(init!.method!); return Response.json({ id: '1', channel_id: '2' }); });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', settings: { webhookUrl: webhook } });
+  try {
+    await plugin(bb);
+    await bb.storage.kv.set('discord-sample-post', { at: '2026-11-20T10:00:00.000Z', eventId: 'sample:first' });
+    const plain = await harness.behavior.runCli(['sample', '--json']);
+    assert.equal(plain.exitCode, 1);
+    assert.equal(JSON.parse(plain.stdout).error, 'A sample was already queued at 2026-11-20T10:00:00.000Z. Pass --again to post another.');
+    assert.deepEqual(requests, []);
+    assert.deepEqual(bb.storage.database().prepare('SELECT key, event_id, at FROM discord_claims').all(), [{ key: 'discord-sample-post', event_id: 'sample:first', at: Date.parse('2026-11-20T10:00:00.000Z') }]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test('a run\'s screenshots come from its task and its visual-render attestation; oversized ones are never downloaded', async () => {
   const { collectScreenshots } = await import('../src/discord/screenshots.ts');
   const { createHash } = await import('node:crypto');

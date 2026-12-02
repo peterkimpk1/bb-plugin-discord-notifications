@@ -20,6 +20,16 @@ export const DISCORD_MIGRATIONS = [
   `CREATE TABLE discord_blobs (ref TEXT PRIMARY KEY, data BLOB NOT NULL, created_at INTEGER NOT NULL)`,
 ];
 
+/**
+ * Appended last in `src/db.ts`. A claim is the record that something which may be queued only once
+ * was queued. It is written in the transaction that queues it, and nothing deletes it: `notices` and
+ * `discord_runs` are pruned by age, and a claim has to outlive both.
+ */
+export const CLAIM_MIGRATIONS = [
+  `CREATE TABLE discord_claims (key TEXT PRIMARY KEY, event_id TEXT NOT NULL, at INTEGER NOT NULL)`,
+];
+export interface Claim { eventId: string; at: number }
+
 const DAY = 24 * 60 * 60 * 1000;
 
 /** The outbox methods the queue shares with alerts. */
@@ -129,7 +139,12 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     db.prepare('DELETE FROM discord_runs WHERE updated_at<?').run(now - 30 * DAY);
   }
 
-  return {
+  const claimOf = (key: string): Claim | null => {
+    const row = db.prepare('SELECT event_id AS eventId, at FROM discord_claims WHERE key=?').get(key) as Claim | undefined;
+    return row ?? null;
+  };
+
+  const queue = {
     /**
      * Queues an event's payloads under `eventId`. A second call with the same
      * id adds nothing. Every image ref in the payloads needs its bytes in `blobs`.
@@ -154,6 +169,27 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         }
       })();
       return added;
+    },
+
+    /**
+     * Queues an event that may be queued once per `key`, and writes the claim in the same
+     * transaction: either both are stored or neither is, so a process that dies at any point leaves
+     * no queued event without its claim. With a claim already there, nothing is queued unless
+     * `again` is set, which queues and moves the claim to the new event.
+     *
+     * `inherited` is a claim an earlier build kept somewhere else. When there is none here yet it is
+     * stored first, so it refuses from then on like any other.
+     */
+    enqueueOnce(key: string, again: boolean, inherited: Claim | null, eventId: string, lane: string, destination: string, payloads: DiscordPayload[], blobs: ReadonlyMap<string, Uint8Array>, now = Date.now()): { queued: true } | { queued: false; previous: Claim | null } {
+      const put = db.prepare('INSERT INTO discord_claims(key,event_id,at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET event_id=excluded.event_id, at=excluded.at');
+      return db.transaction((): { queued: true } | { queued: false; previous: Claim | null } => {
+        let previous = claimOf(key);
+        if (!previous && inherited) { put.run(key, inherited.eventId, inherited.at); previous = inherited; }
+        if (previous && !again) return { queued: false, previous };
+        if (!queue.enqueue(eventId, lane, destination, payloads, blobs, now)) return { queued: false, previous };
+        put.run(key, eventId, now);
+        return { queued: true };
+      })();
     },
 
     /**
@@ -230,6 +266,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
           .all(`${eventId.replace(/[\\%_]/g, c => `\\${c}`)}#%`));
     },
   };
+  return queue;
 
   function files(payload: DiscordPayload): { files: ResolvedFile[]; missing: string[] } {
     const out: ResolvedFile[] = [];

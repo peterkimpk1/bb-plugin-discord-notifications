@@ -3,7 +3,7 @@ import { BOT_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
 import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
-import { DISCORD_MIGRATIONS } from './discord/queue.ts';
+import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
@@ -25,6 +25,7 @@ export const MIGRATIONS: string[] = [
   ...BOT_MIGRATIONS,
   ...PEOPLE_MIGRATIONS,
   ...LIMITER_MIGRATIONS,
+  ...CLAIM_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Sealer } from '../egress.ts';
 import { formatEvent } from './format.ts';
-import { createDiscordQueue, laneFor, type OutboxRecorder, type Resolve } from './queue.ts';
+import { createDiscordQueue, laneFor, type Claim, type OutboxRecorder, type Resolve } from './queue.ts';
 import type { DiscordPayload, FormatEvent } from './types.ts';
 
 /** The destination backed by the plugin's own webhook setting. */
@@ -33,6 +33,10 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
     /** Queues payloads that were already formatted, such as the sample post. */
     postPayloads(eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>) {
       return queue.enqueue(eventId, lane, destination, payloads, images);
+    },
+    /** `postPayloads` for something that may be queued once per `key`: see `enqueueOnce` in the queue. */
+    postOnce(key: string, again: boolean, inherited: Claim | null, eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>, now?: number) {
+      return queue.enqueueOnce(key, again, inherited, eventId, lane, destination, payloads, images, now);
     },
     /** Sends the next due payload. `id` is null when nothing was due. */
     async deliverNext(signal: AbortSignal): Promise<{ sent: boolean; error: string | null; id: string | null }> {
