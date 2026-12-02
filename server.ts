@@ -56,7 +56,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'Below it, the person picks from the two most likely routes.',
       experimental_schema: z.number().min(0.5).max(0.99) },
     ownerDiscordUserId: { type: 'string', label: 'Owner\'s Discord user ID', default: '',
-      description: 'Every other allowed person is a collaborator and runs only on a channel\'s isolated runner.',
+      description: 'In a thread the bot opened, only this person\'s typed replies are read. Everyone else gets the dry-run reply to their own channel message and nothing more.',
       experimental_schema: z.string().regex(/^(?:\d{17,20})?$/, 'Enter a Discord user ID or leave blank') },
     learningMode: { type: 'select', label: 'Learning', options: [...LEARNING_MODES], default: 'propose',
       description: 'off: record only. propose: replay changes and keep them for you to apply. apply: also apply a change that passes replay on enough Discord messages.' },
@@ -72,10 +72,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       }, 'Manage channel webhooks on the Channels page') },
     // Discord bot (FV-8 Phase B, step 1). With no token the bot stays off and nothing above changes.
     discordBotToken: { type: 'string', label: 'Discord bot token', secret: true,
-      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page and replies with the route it would take. It starts nothing.',
+      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page and replies with the route a message would take. The bot starts nothing: it cannot start a BB thread or send into one.',
       experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
-      description: 'The bot reads nothing and replies to nothing until this is off. A message that arrives while paused is never answered later.' },
+      description: 'The bot reads nothing and replies to nothing until this is off. A message that arrives while paused is never answered later, and a reply not yet sent when you pause is dropped.' },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
