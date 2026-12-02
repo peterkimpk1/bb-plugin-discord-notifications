@@ -10,9 +10,8 @@ export const botStatusSchema = z.object({
   reason: z.string().nullable(),
   user: z.string().nullable(),
   paused: z.boolean(),
-  /** The owner's "Let my Discord messages start runs" setting. Off by default. */
-  starts: z.boolean(),
-  liveChannels: z.number(),
+  /** Discord channels the bot reads. It replies in each with the route a message would take. */
+  channels: z.number(),
   today: z.record(z.string(), z.number()),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;

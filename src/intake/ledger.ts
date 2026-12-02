@@ -4,17 +4,6 @@ import type { JevAnswers, JevCache } from './jev.ts';
 import type { Parsed } from './parse.ts';
 import type { Outcome, Rule } from './route.ts';
 
-/**
- * One row per run a message started or is starting, reserved immediately before the spawn and dated
- * by the reservation, not by the message. A reservation whose spawn never reported back counts
- * against the caps: an uncertain start is a start. Appended after every earlier list (see db.ts).
- */
-export const START_MIGRATIONS = [
-  `CREATE TABLE intake_starts (message_id TEXT PRIMARY KEY, channel TEXT NOT NULL, author TEXT, reserved_at INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('reserved','spawned','released')), thread_id TEXT)`,
-  `CREATE INDEX intake_starts_day ON intake_starts(channel, reserved_at)`,
-];
-
 export const LEDGER_MIGRATIONS = [
   `CREATE TABLE intake_messages (
     id TEXT PRIMARY KEY, source TEXT NOT NULL, channel TEXT NOT NULL, author TEXT, text TEXT NOT NULL,
@@ -162,44 +151,14 @@ export function createLedger(db: Db) {
     all(limit = 5000) {
       return (db.prepare('SELECT * FROM intake_messages ORDER BY created_at DESC LIMIT ?').all(limit)).map(r => messageRow.parse(r));
     },
-    /** Runs reserved today, by reservation time. Released reservations (a spawn that definitely failed) do not count. */
+    /** Runs started today. Nothing in this plugin starts a run, so these stay at zero. */
     usageToday(channel: string, author: string | null, now = Date.now()) {
       const since = startOfLocalDay(now);
-      const until = new Date(since);
-      until.setDate(until.getDate() + 1);
       const count = (sql: string, ...args: unknown[]) => (db.prepare(sql).get(...args) as { n: number }).n;
-      const day = "state<>'released' AND reserved_at>=? AND reserved_at<?";
       return {
-        channelToday: count(`SELECT count(*) AS n FROM intake_starts WHERE channel=? AND ${day}`, channel, since, until.getTime()),
-        userToday: author === null ? 0 : count(`SELECT count(*) AS n FROM intake_starts WHERE channel=? AND author=? AND ${day}`, channel, author, since, until.getTime()),
+        channelToday: count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND spawned=1 AND created_at>=?', channel, since),
+        userToday: author === null ? 0 : count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND author=? AND spawned=1 AND created_at>=?', channel, author, since),
       };
-    },
-    /**
-     * Reserves one run against today's caps, atomically, right before a spawn. Returns why not when a
-     * cap is used up; a second reservation for the same message is refused.
-     */
-    reserve(r: { messageId: string; channel: string; author: string; perUserCap: number; channelCap: number; now?: number }): string | null {
-      const now = r.now ?? Date.now();
-      let refused: string | null = null;
-      db.transaction(() => {
-        const usage = ledger.usageToday(r.channel, r.author, now);
-        if (usage.userToday >= r.perUserCap) { refused = `today's ${r.perUserCap} runs for you here are used`; return; }
-        if (usage.channelToday >= r.channelCap) { refused = `today's ${r.channelCap} runs for this channel are used`; return; }
-        const added = db.prepare("INSERT INTO intake_starts(message_id,channel,author,reserved_at,state) VALUES(?,?,?,?,'reserved') ON CONFLICT(message_id) DO NOTHING")
-          .run(r.messageId, r.channel, r.author, now).changes === 1;
-        if (!added) refused = 'this message already started a run';
-      })();
-      return refused;
-    },
-    /** The spawn definitely failed: the reservation stops counting. */
-    release(messageId: string) {
-      db.prepare("UPDATE intake_starts SET state='released' WHERE message_id=? AND state='reserved'").run(messageId);
-    },
-    markSpawned(id: string, threadId: string) {
-      db.transaction(() => {
-        db.prepare('UPDATE intake_messages SET spawned=1, thread_id=? WHERE id=?').run(threadId, id);
-        db.prepare("UPDATE intake_starts SET state='spawned', thread_id=? WHERE message_id=?").run(threadId, id);
-      })();
     },
     counts() {
       return z.object({ messages: z.number(), labelled: z.number(), signals: z.number() }).parse(db.prepare(`SELECT

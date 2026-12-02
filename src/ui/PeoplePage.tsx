@@ -11,9 +11,8 @@ const toInput = (p: PersonView): PersonInput => ({
 const hostName = (o: Overview, id: string | null) => (id ? o.hosts.find(h => h.id === id)?.name ?? id : null);
 
 /**
- * One record per Discord sender: the one BB machine their runs use, the projects they may use and
- * their ceiling. A run never falls back to anyone else's machine. Only the owner's record starts runs
- * for now; everyone else's stays dry run.
+ * One record per Discord sender: their own BB machine, the projects they may use and their ceiling.
+ * A dry run names that machine and never anyone else's. No record starts a run: the bot starts nothing.
  */
 export function PeoplePage({ overview, people, selected, creating, onSelect, onSaved, onRemoved, onCreated, onCancelCreate }: {
   overview: Overview; people: PersonView[]; selected: string | null; creating: boolean;
@@ -49,7 +48,7 @@ export function PeoplePage({ overview, people, selected, creating, onSelect, onS
           : person ? <PersonDetail key={person.discordUserId} overview={overview} person={person} onSaved={onSaved} onRemoved={onRemoved} />
             : (
               <Card title="People" description="Each person who sends requests from Discord gets one record: their own machine, the projects they may use and a ceiling.">
-                <p className="text-sm text-muted-foreground">Without a record, a sender's dry run says they have no machine, and nothing of theirs can ever start.</p>
+                <p className="text-sm text-muted-foreground">Without a record, a sender's dry run says they have no machine.</p>
               </Card>
             )}
       </div>
@@ -72,7 +71,7 @@ function NewPerson({ people, onCreated, onCancel }: { people: PersonView[]; onCr
     if (r.ok) onCreated(r.person); else setProblems(r.problems);
   };
   return (
-    <Card title="New person" description="Starts with no machine, no projects and no seats: nothing of theirs runs until you fill them in.">
+    <Card title="New person" description="Starts with no machine, no projects and no seats. Their dry runs say so until you fill them in.">
       <Problems problems={[...problems, ...(taken ? ['This Discord user already has a record'] : [])]} />
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Discord user ID" hint="17 to 20 digits. In Discord: Developer Mode, then Copy User ID.">
@@ -118,21 +117,19 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
       <div className="min-w-0">
         <h2 className="flex flex-wrap items-center gap-2 text-xl font-semibold">
           {person.name}
-          {person.isOwner ? <Badge tone="good">Owner: can start runs</Badge> : <Badge>Dry run only</Badge>}
+          {person.isOwner && <Badge tone="good">Owner</Badge>}
         </h2>
         <p className="mt-0.5 font-mono text-xs text-muted-foreground">{person.discordUserId}</p>
       </div>
-      {!person.isOwner && (
-        <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          {person.name}'s messages get a dry run that names this machine. Starting their runs waits for FV-13.
-        </p>
-      )}
-      <Card title="Where their runs go" description="Their own machine only. If it is offline, missing the checkout or signed out, the reply says so and nothing runs anywhere else."
+      <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        {person.name}'s messages get a dry run that names this machine. The bot starts nothing.
+      </p>
+      <Card title="Their machine" description="A dry run names this machine. The bot starts nothing on it or anywhere else."
         dirty={dirty} saving={saving} onSave={() => void save()} onDiscard={() => { setDraft(saved); setProblems([]); }}>
         <Problems problems={problems} />
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Name"><TextInput value={draft.name} maxLength={60} onChange={e => set('name', e.target.value)} /></Field>
-          <Field label="Machine" hint={host ? (host.status === 'connected' ? 'Online now' : 'Offline now: runs would be refused') : 'A BB machine this person runs on'}>
+          <Field label="Machine" hint={host ? (host.status === 'connected' ? 'Online now' : 'Offline now') : 'The BB machine this person works on'}>
             <Listbox
               label="Machine"
               value={draft.hostId ?? 'none'}
@@ -154,7 +151,7 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
               })}
             </div>
           </Field>
-          <Field label="Seats they can start" wide hint="Their ceiling narrows each channel's: both must allow a seat">
+          <Field label="Seats they can be routed to" wide hint="Their ceiling narrows each channel's: both must allow a seat">
             <SeatPicker seats={overview.registry.seats} selected={c.seats}
               onToggle={seat => set('ceiling', { ...c, seats: c.seats.includes(seat) ? c.seats.filter(s => s !== seat) : [...c.seats, seat] })} />
           </Field>

@@ -91,29 +91,6 @@ export const messageSchema = z.object({
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
 
-const FORWARD = 1;
-/** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
-const QUOTE_LINE = /^\s*>{1,3}\s/m;
-const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/`[^`\n]*`/g, '');
-
-/**
- * Why a message is more than its author's own typed text, or null when it is only that. A run starts
- * (or hears a reply) only from the owner's own words: nothing forwarded, quoted, attached, embedded or
- * taken from a message someone else wrote. A reply to one of the bot's own messages is still typed text.
- */
-export function notOwnTypedText(m: DiscordMessage, botUserId: string | null): string | null {
-  if (m.attachments.length) return 'it has an attachment';
-  if (m.embeds.length) return 'it carries an embed';
-  if (m.sticker_items?.length) return 'it has a sticker';
-  if (m.message_snapshots?.length || m.message_reference?.type === FORWARD) return 'it forwards another message';
-  if (m.message_reference) {
-    const to = m.referenced_message?.author.id ?? null;
-    if (!to || to !== botUserId) return 'it replies to someone else\'s message';
-  }
-  if (QUOTE_LINE.test(stripCode(m.content))) return 'it quotes text';
-  return null;
-}
-
 export const gatewayBotSchema = z.object({
   url: z.string().url(),
   session_start_limit: z.object({

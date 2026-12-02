@@ -246,12 +246,11 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         if (result.ambiguous) return { ...result, retryMs: null, error: UNCONFIRMED_ERROR };
         db.prepare('DELETE FROM discord_runs WHERE run_id=? AND message_id=?').run(write.runId, UNCONFIRMED);
       } else {
-        // A forum post's starter message shares its id with the post's thread; a root posted inside an
-        // existing thread lives in that thread. Either way the replies and the root's edits go there.
-        const inThread = transport.capabilities.runRoot !== 'channel-message';
+        const forum = transport.capabilities.runRoot === 'forum-post';
+        // A forum post's starter message shares its id with the post's thread.
         saveRun(write.runId, {
           messageId: result.message.id, channelId: result.message.channelId,
-          threadId: inThread ? result.message.channelId : null, rootThreadId: inThread ? result.message.channelId : null,
+          threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
           threadName: write.threadName,
         }, now());
       }

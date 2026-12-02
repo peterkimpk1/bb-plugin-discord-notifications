@@ -18,7 +18,7 @@ export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
 const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
   keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
-  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, mode: c.mode, unknownSenders: c.unknownSenders,
+  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, unknownSenders: c.unknownSenders,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -49,7 +49,6 @@ export function ChannelsPage({ overview, channels, selected, onSelect, onSaved, 
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{c.name}</span>
                     {c.isDefault && <Badge>Default</Badge>}
-                    {c.mode === 'live' && <Badge tone="good">Live</Badge>}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">{summaryLine(c, overview)}</span>
                 </span>
@@ -85,7 +84,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, mode: 'dry-run', unknownSenders: 'silent',
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -93,7 +92,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
   };
   const taken = channels.some(c => c.id === id);
   return (
-    <Card title="New channel" description="It starts closed: nobody can start work until you add people and seats.">
+    <Card title="New channel" description="It starts closed: the bot answers nobody here until you add people and seats.">
       <Problems problems={problems} />
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Name" hint={id ? `Type --channel ${id} to dry-run it` : 'Lowercase letters, digits and dashes work best'} error={taken ? 'A channel with this name exists' : undefined}>
@@ -167,7 +166,7 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
           The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
         </p>
       )}
-      <ModeCard overview={overview} channel={channel} onSaved={onSaved} />
+      <RepliesCard channel={channel} onSaved={onSaved} />
       <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
       <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
       <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
@@ -199,33 +198,13 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
   );
 }
 
-const MODE = ['mode', 'unknownSenders'] as const;
-function ModeCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, MODE, onSaved);
-  const live = d.draft.mode === 'live';
-  const missing = [
-    !channel.discordChannelId && 'the Discord channel ID under Where',
-    !overview.ownerSet && 'your Discord user ID in plugin settings',
-    !overview.bot.state || overview.bot.state === 'off' ? 'the bot token in plugin settings' : null,
-    !overview.bot.starts && 'Let my Discord messages start runs in plugin settings',
-  ].filter((x): x is string => !!x);
+const REPLIES = ['unknownSenders'] as const;
+function RepliesCard({ channel, onSaved }: { channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+  const d = useDraft(channel, REPLIES, onSaved);
   return (
-    <Card title="Mode" description="Every channel starts in dry run: the bot replies in a thread with the route it would take and starts nothing."
+    <Card title="Replies" description="The bot replies in a thread under each message with the route it would take. It starts nothing."
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
-      <Field label="Mode" hint={live
-        ? 'Your own typed messages here start the run the route names, and your typed replies in its thread go to that run. The run has the same permissions as a BB thread. Everyone else stays dry run.'
-        : 'Nothing starts from this channel. Replies show the route it would take.'}>
-        <Listbox<ChannelView['mode']>
-          label="Mode"
-          value={d.draft.mode}
-          options={[{ value: 'dry-run', label: 'Dry run: reply only' }, { value: 'live', label: 'Live: my own messages start runs' }]}
-          onChange={v => d.set('mode', v)}
-        />
-      </Field>
-      {live && missing.length > 0 && (
-        <p className="mt-2 text-xs text-muted-foreground">Nothing starts until you set {missing.join(', ')}.</p>
-      )}
       <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
         <Listbox<ChannelView['unknownSenders']>
           label="People without a record"
@@ -249,10 +228,10 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Name"><TextInput value={d.draft.name} onChange={e => d.set('name', e.target.value)} /></Field>
         <Field label="Area" hint="Jev reads this as context"><TextInput value={d.draft.area} onChange={e => d.set('area', e.target.value)} placeholder="What people ask for here" /></Field>
-        <Field label="BB project" hint="Runs start here unless a message names another allowed project">
+        <Field label="BB project" hint="A route names this project unless a message names another allowed one">
           <Listbox label="BB project" value={d.draft.projectId} options={projects} onChange={v => d.set('projectId', v)} />
         </Field>
-        <Field label="Discord channel ID" hint="Phase B reads messages from this channel">
+        <Field label="Discord channel ID" hint="The bot reads messages from this channel">
           <TextInput className="font-mono" inputMode="numeric" value={d.draft.discordChannelId} onChange={e => d.set('discordChannelId', e.target.value.trim())} placeholder="Not linked" />
         </Field>
         <Field label="Other projects a message may name" wide hint="With project:<name> in the message">
@@ -313,7 +292,7 @@ function PeopleCard({ overview, channel, onSaved }: { overview: Overview; channe
     <Card title="Who can use this channel" description="The bot answers only these Discord users. Each person's machine, projects and ceiling are on the People tab."
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
-      <Field label="Allowed Discord users" wide hint={overview.ownerSet ? 'Only your own messages can start runs. Everyone else here gets a dry run.' : 'Set your Discord ID in plugin settings; until then nobody here can start a run.'}>
+      <Field label="Allowed Discord users" wide hint="Everyone here gets a dry run: the route their message would take. Nothing starts.">
         <div className="flex flex-wrap items-center gap-1.5">
           {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
           <div className="flex w-full gap-1.5 sm:w-auto">
@@ -338,7 +317,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
       <Problems problems={d.problems} />
       {!overview.registry.ok && <Problems problems={[`Registry: ${overview.registry.error ?? 'unavailable'}`]} />}
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Seats it can start" wide hint="Model and effort come from the routing registry, not from this page">
+        <Field label="Seats it can route to" wide hint="Model and effort come from the routing registry, not from this page">
           <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
         </Field>
         <Field label="Permission mode">

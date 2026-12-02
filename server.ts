@@ -8,13 +8,10 @@ import { webhookMapSchema } from './src/intake/channels.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { isBotToken } from './src/bot/discord.ts';
-import { safeReason } from './src/bot/rest.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
 import { webhookCapabilities } from './src/discord/format.ts';
-import { LIMITS } from './src/discord/limits.ts';
-import { bbTaskImageSource, collectScreenshots } from './src/discord/screenshots.ts';
 import { webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
 
@@ -62,20 +59,16 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           return parsed.success && Object.values(parsed.data).every(validateWebhook);
         } catch { return false; }
       }, 'Manage channel webhooks on the Channels page') },
-    // Discord bot (FV-8 Phase B). With no token the bot stays off and nothing above changes.
+    // Discord bot (FV-8 Phase B, step 1). With no token the bot stays off and nothing above changes.
     discordBotToken: { type: 'string', label: 'Discord bot token', secret: true,
-      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page.',
+      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page and replies with the route it would take. It starts nothing.',
       experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
-      description: 'The bot reads nothing, replies to nothing and starts nothing until this is off. Paused messages are never started later.' },
-    // Peter accepted in NM-3458 that a Discord-started run has the same permissions as a BB thread, for his own
-    // typed messages only. Nothing in the runtime enforces the pull-request limit; the brief asks for it.
-    discordStarts: { type: 'boolean', label: 'Let my Discord messages start runs', default: false,
-      description: 'Off: every reply is a dry run and nothing reaches a run. On: your own typed messages in a live channel start runs, and your typed replies in a run\'s thread reach that run. A run started this way has the same permissions as a BB thread.' },
+      description: 'The bot reads nothing and replies to nothing until this is off. A message that arrives while paused is never answered later.' },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
-    token: s.discordBotToken || undefined, paused: s.intakePaused, starts: s.discordStarts, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
+    token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
   });
   settings.onChange((next, prev) => {
     current = next;
@@ -84,12 +77,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const outbox = createOutbox(bb);
   const bbHosts = () => [current.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
-  // A Discord-started run's thread is `bot:<thread id>`, sent with the bot's token.
   const discord = createDiscordDelivery(bb, outbox, {
     bbHosts,
-    resolve: name => name === NOTIFICATIONS
-      ? (current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl) ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null)
-      : bot.transport(name),
+    resolve: name => name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null,
   });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
@@ -103,10 +94,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }),
     set: patch => settings.experimental_set(patch),
   });
-  const bot = createBot(bb, PLUGIN_ID, intake, { current: () => botSettings(current) }, {
-    post: (eventId, destination, event, images) => discord.post(eventId, destination, event, images),
-    screenshots: deps.screenshots ?? ((taskKey, signal) => collectScreenshots(bbTaskImageSource(bb), { taskKey, attestedSha256: [], maxFileBytes: LIMITS.fileBytes }, signal)),
-  }, deps);
+  const bot = createBot(bb, intake, { current: () => botSettings(current) }, deps);
 
   /**
    * Sends one due alert or queued Discord message; true when it tried one. The delivery service passes
@@ -115,7 +103,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<boolean> {
     if (flushing) return flushing;
     flushing = (async () => {
-      // Alerts need the webhook; queued Discord messages go wherever their destination resolves, the bot included.
+      // Alerts need the webhook; queued Discord messages go wherever their destination resolves.
       const webhook = current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl) ? current.webhookUrl : null;
       const item = webhook ? outbox.next() : null;
       if (!item || !webhook) {
@@ -155,15 +143,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     if (!current.notifyQuestions) return;
     const detail = questionDetail(interaction);
     if (detail === null) return;
-    // A run Discord started asks in its own Discord thread, with no ping and no BB link.
-    if (bot.owns(thread.id)) { bot.onQuestion(thread.id, interaction.id, detail.slice(0, 1800)); return; }
     if (!eligible(thread)) return;
     enqueue(thread, 'question', detail, `question:${interaction.id}`);
   });
 
   async function terminal(thread: Thread, failed: boolean) {
-    // A run Discord started reports its stop in its own Discord thread (bot.onRunStopped), not here.
-    if (bot.owns(thread.id)) return;
     if (!eligible(thread) || (failed ? !current.notifyFailures : !current.notifyStops)) return;
     if (!failed) {
       try {
@@ -188,8 +172,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
   }
-  bb.events.on('thread.idle', ({ thread }) => { terminal(thread, false); void bot.onRunStopped(thread, false, lifecycle.signal).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
-  bb.events.on('thread.failed', ({ thread }) => { terminal(thread, true); void bot.onRunStopped(thread, true, lifecycle.signal).catch(e => bb.log.warn(`discord run report failed: ${safeReason(e)}`)); });
+  bb.events.on('thread.idle', ({ thread }) => terminal(thread, false));
+  bb.events.on('thread.failed', ({ thread }) => terminal(thread, true));
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
@@ -230,10 +214,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
       mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
       intake: {
-        phase: !current.discordBotToken ? 'B: bot off (no token); reads no Discord message and starts no thread'
-          : current.intakePaused ? 'B: paused; reads nothing and starts no thread'
-            : !current.discordStarts ? 'B: the bot replies with dry runs; starting runs from Discord is off'
-              : 'B: the bot replies in configured channels; only the owner\'s own typed messages start runs, in live channels',
+        phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
+          : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
+            : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
         bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
@@ -309,16 +292,6 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         async run(input) {
           try { return { exitCode: 0, stdout: await intake.classifyCommand(input.positionals.text, input.options.channel, input.options.user ?? null, !!input.options.json) }; }
           catch (e) { return fail(e, 'classify_failed'); }
-        },
-      }),
-      'run-task': cliCommand({
-        summary: 'From a Discord-started run: name its BB task so the Discord thread can show the key',
-        positionals: [{ name: 'key', description: 'Task key such as NM-123', required: true }],
-        run(input, ctx) {
-          if (!ctx.threadId) return { exitCode: 1, stdout: '', stderr: 'Run this from the BB thread that Discord started.\n' };
-          const ok = bot.recordTask(ctx.threadId, input.positionals.key);
-          return ok ? { exitCode: 0, stdout: `Recorded ${input.positionals.key} for this run.\n` }
-            : { exitCode: 1, stdout: '', stderr: 'This thread was not started from Discord, or the key is not a task key like NM-123.\n' };
         },
       }),
       learn: cliCommand({

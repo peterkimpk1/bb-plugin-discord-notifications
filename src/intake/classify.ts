@@ -24,8 +24,7 @@ export interface IntakeContext {
   secrets: readonly string[];
 }
 
-/** `pullRequest` is the limit written into `brief`; a start compares it with the limit in force then. */
-export interface Plan { seat: SeatRoute; command: string[]; brief: string; pullRequest: Channel['ceiling']['pullRequest'] }
+export interface Plan { seat: SeatRoute; command: string[]; brief: string }
 export interface Classification {
   messageId: string | null;
   channel: { id: string; name: string };
@@ -33,7 +32,7 @@ export interface Classification {
   jev: JevAnswers | null;
   jevError: string | null;
   outcome: Outcome;
-  /** The commands Phase B would run, one per seat. Nothing here is executed. */
+  /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
 }
@@ -47,7 +46,7 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, mode: 'dry-run', unknownSenders: 'silent', isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
   };
 }
 
@@ -59,7 +58,6 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
     seat,
     command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work, task }), machine }),
     brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
-    pullRequest: channel.ceiling.pullRequest,
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
   return outcome.options.map(o => plan(o.seats[0]!, o.work, [`picked from a choice (${Math.round(o.p * 100)}%)`], outcome.projectId, outcome.task, false));
@@ -67,7 +65,7 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
 
 export async function classify(ctx: IntakeContext, input: {
   text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string; record: boolean;
-  /** Classify as a dry run whatever the message says: nothing this person sends here may start work. */
+  /** Classify as a dry run whatever the message says. The Discord bot always sets it. */
   dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
@@ -168,7 +166,7 @@ export function formatClassification(c: Classification, registry: Registry): str
     row(c.plans.length > 1 ? `Command ${i + 1}` : 'Command', `${shellQuote(p.command)} <<'BRIEF'`);
     lines.push(p.brief, 'BRIEF');
   }
-  if (c.plans.length) lines.push('', 'Nothing was started. Phase A only prints the command.');
+  if (c.plans.length) lines.push('', 'Nothing was started. This plugin only prints the command.');
   lines.push(`Learning version ${c.version}; registry v${registry.version}`);
   return lines.join('\n') + '\n';
 }

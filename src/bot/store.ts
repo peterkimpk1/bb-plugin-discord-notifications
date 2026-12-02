@@ -11,27 +11,16 @@ export const BOT_MIGRATIONS: string[] = [
   // dropped once the message is settled.
   `CREATE TABLE bot_messages (id TEXT PRIMARY KEY, discord_channel_id TEXT NOT NULL, author_id TEXT NOT NULL,
     state TEXT NOT NULL, detail TEXT, body TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  // The Discord thread the bot opened under a message, the Discord channel it was opened in, and the BB
-  // run it is bound to once one starts.
+  // The Discord thread the bot opened under a message and the Discord channel it was opened in. It is
+  // bound to no BB thread: the bot starts none.
   `CREATE TABLE bot_threads (discord_thread_id TEXT PRIMARY KEY, origin_message_id TEXT NOT NULL, channel TEXT NOT NULL,
-    parent_channel_id TEXT NOT NULL, author_id TEXT NOT NULL, request TEXT NOT NULL, choice TEXT, bb_thread_id TEXT, run TEXT,
-    task_key TEXT, created_at INTEGER NOT NULL)`,
-  `CREATE UNIQUE INDEX bot_threads_run ON bot_threads(bb_thread_id) WHERE bb_thread_id IS NOT NULL`,
+    parent_channel_id TEXT NOT NULL, author_id TEXT NOT NULL, request TEXT NOT NULL, choice TEXT, created_at INTEGER NOT NULL)`,
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
   // When the bot last sent Identify, so reconnects and restarts keep Discord's 5-second spacing.
   `CREATE TABLE bot_identify (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
 
-export type MessageState =
-  | 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'starting' | 'started' | 'continued' | 'failed';
-
-/** What a started run was pinned to, so a follow-up in its Discord thread reaches the same seat. */
-export const runPinSchema = z.object({
-  seat: z.string(), work: z.string(), provider: z.string(), effort: z.string(), effortGiven: z.boolean(),
-  projectId: z.string(), hostId: z.string(), permissionMode: z.enum(['accept-edits', 'auto', 'full']),
-  pullRequest: z.enum(['none', 'draft', 'ready']),
-});
-export type RunPin = z.infer<typeof runPinSchema>;
+export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
 
 export interface BoundThread {
   discordThreadId: string;
@@ -43,14 +32,11 @@ export interface BoundThread {
   request: string;
   /** The two work types offered when the route asked the person to pick. */
   choice: string[] | null;
-  bbThreadId: string | null;
-  run: RunPin | null;
-  taskKey: string | null;
 }
 
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
-  choice: z.string().nullable(), bb_thread_id: z.string().nullable(), run: z.string().nullable(), task_key: z.string().nullable(),
+  choice: z.string().nullable(),
 });
 const sessionSchema = z.object({
   sessionId: z.string(), resumeUrl: z.string(), seq: z.number().nullable(),
@@ -63,7 +49,6 @@ const toThread = (row: unknown): BoundThread => {
     discordThreadId: r.discord_thread_id, originMessageId: r.origin_message_id, channel: r.channel, parentChannelId: r.parent_channel_id,
     authorId: r.author_id, request: r.request,
     choice: r.choice ? z.array(z.string()).parse(JSON.parse(r.choice)) : null,
-    bbThreadId: r.bb_thread_id, run: r.run ? runPinSchema.parse(JSON.parse(r.run)) : null, taskKey: r.task_key,
   };
 };
 
@@ -89,15 +74,15 @@ export function createBotStore(db: Db) {
       return db.prepare("UPDATE bot_messages SET state='handling', updated_at=? WHERE id=? AND state='queued'").run(now, id).changes === 1;
     },
     /**
-     * Messages whose handling was cut off by a crash. Whether they replied or started a run is unknown,
-     * so they are never handled again: a message starts at most one run.
+     * Messages whose handling was cut off by a crash. Whether they were answered is unknown, so they
+     * are never handled again: a message gets at most one reply.
      */
     interrupted(now = Date.now()): number {
       return db.prepare("UPDATE bot_messages SET state='failed', detail='interrupted while it was handled; not retried', body=NULL, updated_at=? WHERE state='handling'")
         .run(now).changes;
     },
     settle(id: string, state: MessageState, detail: string | null = null, now = Date.now()) {
-      const done = state !== 'queued' && state !== 'handling' && state !== 'starting';
+      const done = state !== 'queued' && state !== 'handling';
       db.prepare(`UPDATE bot_messages SET state=?, detail=?, updated_at=?${done ? ', body=NULL' : ''} WHERE id=?`).run(state, detail?.slice(0, 500) ?? null, now, id);
     },
     stateOf(id: string): MessageState | null {
@@ -117,19 +102,8 @@ export function createBotStore(db: Db) {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);
       return row ? toThread(row) : null;
     },
-    threadByRun(bbThreadId: string): BoundThread | null {
-      const row = db.prepare('SELECT * FROM bot_threads WHERE bb_thread_id=?').get(bbThreadId);
-      return row ? toThread(row) : null;
-    },
     setChoice(discordThreadId: string, choice: string[] | null) {
       db.prepare('UPDATE bot_threads SET choice=? WHERE discord_thread_id=?').run(choice ? JSON.stringify(choice) : null, discordThreadId);
-    },
-    setRun(discordThreadId: string, bbThreadId: string, run: RunPin, taskKey: string | null) {
-      db.prepare('UPDATE bot_threads SET bb_thread_id=?, run=?, task_key=COALESCE(?, task_key), choice=NULL WHERE discord_thread_id=?')
-        .run(bbThreadId, JSON.stringify(runPinSchema.parse(run)), taskKey, discordThreadId);
-    },
-    setTask(bbThreadId: string, taskKey: string): boolean {
-      return db.prepare('UPDATE bot_threads SET task_key=? WHERE bb_thread_id=?').run(taskKey, bbThreadId).changes === 1;
     },
 
     /** The gateway session, kept only for the token that opened it. */

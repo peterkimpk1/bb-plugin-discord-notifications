@@ -415,7 +415,6 @@ export function formatEvent(event: FormatEvent, options: FormatOptions): Discord
     }
     case 'run.message': {
       // The destination already is the run's own thread.
-      if (options.capabilities.runRoot === 'thread') return messagePayloads(event.markdown, event.screenshots, { kind: 'post' }, options);
       const threaded = options.capabilities.runRoot === 'forum-post' || options.capabilities.threadFromMessage;
       if (threaded) return messagePayloads(event.markdown, event.screenshots, { kind: 'post-in-run', runId: event.run.id }, options);
       // Without a thread the reply names its run, so the channel still reads.
