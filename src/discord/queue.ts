@@ -26,6 +26,8 @@ const DAY = 24 * 60 * 60 * 1000;
 export interface OutboxRecorder {
   claim(id: string): boolean;
   record(id: string, outcome: SendOutcome, now?: number): void;
+  /** Whether this load is sending the row right now, so a sweep leaves it alone. */
+  holds?(id: string): boolean;
 }
 
 const fileSchema = z.object({
@@ -194,14 +196,15 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     },
 
     /**
-     * Run once when the plugin loads. A row left `sending` was cut off by a stop or a crash with its
-     * request possibly out. An edit of a root that exists is safe to repeat and goes back to
+     * Run when the plugin loads and whenever delivery is idle. A row left `sending` that this load is
+     * not sending was cut off by a stop or a crash with its request possibly out. An edit of a root that exists is safe to repeat and goes back to
      * `pending`; anything else becomes `unknown`. Returns how many became `unknown`.
      */
     recover(): number {
       let unknown = 0;
       const rows = db.prepare("SELECT id,notice FROM notices WHERE lane IS NOT NULL AND status='sending'").all() as { id: string; notice: string }[];
       for (const r of rows) {
+        if (outbox.holds?.(r.id)) continue;
         const row = rowSchema.safeParse(JSON.parse(r.notice));
         const write = row.success ? row.data.payload.write : null;
         if (write?.kind === 'run-root' && run(write.runId)) {

@@ -34,8 +34,10 @@ bb discord-notifications test --json
 bb plugin logs discord-notifications
 ```
 
-`test` queues a message and reports `sent`, `pending`, or `failed`. A pending
-message is awaiting the delivery worker or a retry; it does not prove delivery.
+`test` queues a message and reports `sent`, `pending`, `sending`, `failed` or
+`unknown`. A pending message is awaiting the delivery worker or a retry; it
+does not prove delivery. `unknown` means Discord may or may not have it and it
+will not be sent again; `test` exits non-zero for `failed` and `unknown`.
 Status and logs never print the webhook URL or its token.
 
 ```sh
@@ -58,7 +60,7 @@ terminal events within the same run are suppressed for seven days. A thread
 waiting on a question gets the question notification without an extra completed
 notification. A new run gets its own terminal notification.
 
-The single delivery worker uses ten-second request timeouts and waits for
+The single delivery worker uses fifteen-second request timeouts and waits for
 Discord's confirmation. Delivery is at most once. Each row is marked `sending`
 before its request leaves and settled after:
 

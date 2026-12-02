@@ -13,8 +13,12 @@ export type HttpOutcome =
   | { ok: true; json: unknown; pauseMs: number }
   | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number; ambiguous?: boolean; held?: boolean; status?: number };
 
-/** Failures that happen before a request is written, so Discord cannot have received it. */
-const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+/**
+ * Failures that happen before a request is written, so Discord cannot have received it: no address,
+ * no route, a refused or timed-out connect. `ETIMEDOUT` and `ECONNRESET` are deliberately absent:
+ * the system also reports them on a connection that had already carried the request.
+ */
+const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT']);
 
 function neverSent(error: unknown): boolean {
   const cause = (error as { cause?: { code?: unknown; errors?: unknown } } | null)?.cause;
@@ -83,7 +87,9 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH', body: 
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
   if (hold > 0) return { ok: false, retryMs: hold, error: 'Waiting for Discord\'s rate limit', code: null, pauseMs: hold, held: true };
   const request = requestBody(body, files);
-  const timeout = files.length > 0 ? 60_000 : 10_000;
+  // Longer than the runtime's own ten-second connect timeout, so a connection that never opened is
+  // reported as that (nothing was sent) and not as this deadline (something may have been).
+  const timeout = files.length > 0 ? 60_000 : 15_000;
   try {
     const response = await (sender.fetch ?? fetch)(url, {
       method, headers: { 'user-agent': USER_AGENT, ...sender.headers, ...request.headers }, ...(request.body === undefined ? {} : { body: request.body }), redirect: 'error',

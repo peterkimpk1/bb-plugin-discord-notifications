@@ -465,6 +465,16 @@ test('the webhook transport marks a create ambiguous only when Discord may have 
   assert.equal(ambiguous(await create()), false, 'a refused connection sent nothing');
   next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ENOTFOUND' })]), { code: 'ENOTFOUND' }) }); };
   assert.equal(ambiguous(await create()), false, 'no address sent nothing');
+  // The connection never opened: nothing was sent, so the row may be tried again.
+  for (const code of ['UND_ERR_CONNECT_TIMEOUT', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL', 'EAI_AGAIN']) {
+    next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code }) }); };
+    assert.equal(ambiguous(await create()), false, `${code} sent nothing`);
+  }
+  // These are also reported on a connection that had already carried the request.
+  for (const code of ['ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT']) {
+    next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code }) }); };
+    assert.equal(ambiguous(await create()), true, `${code} may follow a delivered request`);
+  }
   next = () => Response.json({ code: 50035 }, { status: 400 });
   assert.equal(ambiguous(await create()), false, 'a 4xx is a definite answer');
   // An intermediary can answer 502 after Discord accepted the POST (read 2, finding 6).

@@ -34,6 +34,19 @@ export function question(options: Candidate[], machine: MachineNote): string {
   ].join('\n');
 }
 
+/**
+ * The same two options for a sender whose answer the bot would not read: only the owner's replies in
+ * the owner's own threads are. It asks for nothing in the thread.
+ */
+export function twoRoutes(options: Candidate[], machine: MachineNote): string {
+  return [
+    `**Two possible routes.** Send it again in the channel with the one you mean, for example \`#${options[0]?.work ?? 'work'}\`.`,
+    ...options.map((c, i) => `${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`),
+    machineLine(machine),
+    `Dry run: ${NOTHING_STARTED}`,
+  ].join('\n');
+}
+
 export function refused(why: string[]): string {
   return [`**No route.** ${NOTHING_STARTED}`, bullets(why)].join('\n');
 }

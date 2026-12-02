@@ -81,7 +81,7 @@ export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
   /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
   /** `dead`: a matching request never settles at all, even when its signal aborts, like a call into code that ignores cancellation. */
-  const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall) => Response | undefined) | null } = { hang: null, dead: null, respond: null };
+  const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall) => Response | Promise<Response> | undefined) | null } = { hang: null, dead: null, respond: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');

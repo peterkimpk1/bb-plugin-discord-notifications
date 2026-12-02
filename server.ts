@@ -226,6 +226,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         break;
       }
       if (await flush) continue;
+      // Nothing is due. A row still marked `sending` that this load is not sending has no sender left
+      // (it was cut off without the chance to settle), so it is settled now instead of at the next load.
+      const orphaned = outbox.recover() + discord.queue.recover();
+      if (orphaned) bb.log.warn(`${orphaned} Discord send(s) had no sender left and may or may not have been delivered; they are not sent again`);
       // Idle: until a second passes, something is queued, or the service stops.
       const idle = new AbortController();
       wakeDelivery = () => idle.abort();

@@ -104,6 +104,10 @@ test('the ledger and the seed index store only sealed text', async () => {
     first: async () => ({ seq: 1, text: `First ${KEY} https://peter.getbb.app/t/2`, execution: null }) as never,
     latest: async () => ({ request: { seq: 2, text: '', execution: { model: 'gpt-6.2-sol', reasoningLevel: 'high' } } as never, lastSeq: 2 }),
   }, s, {});
+  // Jev's cached answers are a store like any other.
+  ledger.cache().set('k1', { model: `jev ${KEY}`, inputTokens: null });
+  assert.equal(ledger.cache().get('k1')!.model, 'jev [redacted]');
+  assert.doesNotMatch(JSON.stringify(db.prepare('SELECT * FROM jev_cache').all()), new RegExp(KEY));
   assert.equal(seedRows(db)[0]!.text, 'First [redacted] [BB link]');
   const dump = JSON.stringify(['intake_messages', 'intake_signals', 'intake_versions', 'seed_cursor'].map(table => db.prepare(`SELECT * FROM ${table}`).all()));
   assert.doesNotMatch(dump, new RegExp(`${KEY}|getbb|/tmp/x`));

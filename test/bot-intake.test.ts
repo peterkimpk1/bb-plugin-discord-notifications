@@ -284,7 +284,7 @@ test('a pause is recorded when the message arrives, before the cursor moves, and
     assert.equal(messageRow(t, paused)!.state, 'paused');
     assert.equal(t.jevCalls(), 1, 'only the sentinel was ever classified');
 
-    // 2. Paused while a message is being classified: the check at the commit settles it, with no reply and no record.
+    // 2. Paused while a message is being classified, then a reload: the message is handled again and settles as paused.
     t.http.control.hang = /systemone$/;
     const inFlight = t.send({ content: 'Fix the second dated test #chore' });
     await until(() => messageRow(t, inFlight)?.state === 'handling');
@@ -465,5 +465,171 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     assert.deepEqual([t.repliesIn(a).length, t.repliesIn(b).length], [2, 1]);
     assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'sent']);
     assert.ok(t.http.calls.every(c => c.path === '/gateway/bot' || c.auth === `Bot ${BOT_TOKEN}`));
+  } finally { await t.stop(); }
+});
+
+const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; };
+const jevDown = () => new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+
+test('a pick labels the request its question was asked about, not the thread\'s first message', async () => {
+  const t = await setup();
+  try {
+    const first = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(first).length === 1);
+    // A follow-up in that thread that the bot is unsure about: it asks, about the follow-up.
+    const followUp = t.send({ content: 'Fix the css cleanup on the dashboard', channel_id: first });
+    await until(() => t.repliesIn(first).length === 2);
+    assert.match(t.repliesIn(first)[1]!, /\*\*Which is it\?\*\*[\s\S]*1\. ui-small[\s\S]*2\. chore/);
+    t.send({ content: '1', channel_id: first });
+    await until(() => t.repliesIn(first).length === 3);
+    assert.match(t.repliesIn(first)[2]!, /Route: ui-small → ui-author/);
+    const signals = t.rows<{ message_id: string; kind: string; to_work: string }>('SELECT message_id, kind, to_work FROM intake_signals');
+    assert.deepEqual(signals, [{ message_id: `discord:${followUp}`, kind: 'choice', to_work: 'ui-small' }], 'the label is on the follow-up');
+    // What was routed is the follow-up's text with the pick, not the first message's.
+    const picked = t.rows<{ text: string }>('SELECT text FROM intake_messages ORDER BY created_at DESC, rowid DESC LIMIT 1')[0]!;
+    assert.equal(picked.text, 'Fix the css cleanup on the dashboard #ui-small');
+    assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', first), [{ choice: null }], 'the question is closed');
+  } finally { await t.stop(); }
+});
+
+test('someone whose answer would not be read is shown both routes and is not asked to reply', async () => {
+  const t = await setup();
+  try {
+    const m = t.send({ content: 'Fix the css cleanup on the dashboard', author: { id: AK } });
+    await until(() => t.repliesIn(m).length === 1);
+    const reply = t.repliesIn(m)[0]!;
+    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `#ui-small`\./);
+    assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: AK's mini[\s\S]*starts nothing/);
+    assert.doesNotMatch(reply, /Reply in this thread/);
+    assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
+    // The owner is asked, because the owner's answer is read.
+    const own = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(own).length === 1);
+    assert.match(t.repliesIn(own)[0]!, /\*\*Which is it\?\*\* Reply in this thread with the number\./);
+  } finally { await t.stop(); }
+});
+
+test('a message sent during a pause is not answered when Discord delivers it after the pause ended', async () => {
+  const t = await setup();
+  try {
+    await t.harness.behavior.setSettings({ intakePaused: true });
+    await new Promise(r => setTimeout(r, 30));
+    // Sent now, while paused, but the connection is down: the bot does not see it yet.
+    const during = t.idSentAt(0);
+    const alsoDuring = t.idSentAt(0);
+    await new Promise(r => setTimeout(r, 30));
+    await t.harness.behavior.setSettings({ intakePaused: false });
+    await new Promise(r => setTimeout(r, 30));
+    const after = t.idSentAt(0);
+    // The connection comes back and Discord delivers both.
+    t.send({ id: during, content: 'Fix the dated marketing test #chore' });
+    t.send({ id: after, content: 'Fix the second dated test #chore' });
+    assert.deepEqual(t.rows('SELECT state, detail, body FROM bot_messages WHERE id=?', during), [{ state: 'paused', detail: 'it was sent while intake was paused', body: null }]);
+    await until(() => t.repliesIn(after).length === 1);
+    await t.drain();
+    assert.deepEqual(t.repliesIn(during), []);
+    // The same holds across a reload: the pause is on record, not in memory.
+    await t.restart();
+    await t.online();
+    t.send({ id: alsoDuring, content: 'Fix the third dated test #chore' });
+    assert.equal(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', alsoDuring)[0]!.state, 'paused');
+  } finally { await t.stop(); }
+});
+
+test('a classifier that does not answer in time is cut off and the message is routed without it', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY }, {}, { classifyMs: 60 });
+  try {
+    t.http.control.dead = /systemone$/;
+    const explicit = t.send({ content: 'Fix the dated marketing test #chore' });
+    const unsure = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(explicit).length === 1 && t.repliesIn(unsure).length === 1);
+    assert.match(t.repliesIn(explicit)[0]!, /Route: chore → chores-reviews/);
+    assert.match(t.repliesIn(unsure)[0]!, /\*\*Which is it\?\*\*/);
+    assert.deepEqual([messageRow(t, explicit)!.state, messageRow(t, unsure)!.state], ['replied', 'asked']);
+    assert.equal(t.jevCalls(), 2, 'one call each; the second message did not wait on a retry of the first');
+  } finally { await t.stop(); }
+});
+
+test('a setting changed while a message is being classified applies at the commit, with no reload', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    for (const change of [
+      { name: 'paused', apply: () => t.harness.behavior.setSettings({ intakePaused: true }), undo: () => t.harness.behavior.setSettings({ intakePaused: false }), state: 'paused' },
+      { name: 'sender removed', apply: () => t.setChannel({ allowedUserIds: [AK] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), state: 'ignored' },
+    ]) {
+      const answer = deferred<Response>();
+      t.http.control.respond = call => (call.path === '/v1/systemone' ? answer.promise : undefined);
+      const m = t.send({ content: 'Fix the dated marketing test #chore' });
+      await until(() => messageRow(t, m)?.state === 'handling');
+      await change.apply();
+      // The classifier answers; nothing was stopped or reloaded in between.
+      answer.resolve(jevDown());
+      await until(() => messageRow(t, m)?.state === change.state);
+      t.http.control.respond = null;
+      await change.undo();
+      await t.drain();
+      assert.deepEqual(t.repliesIn(m), [], `${change.name}: no reply`);
+      assert.deepEqual([t.rows('SELECT id FROM intake_messages WHERE id=?', `discord:${m}`), t.rows('SELECT 1 FROM bot_threads WHERE discord_thread_id=?', m), replyRows(t, m)], [[], [], []], `${change.name}: nothing was recorded, bound or queued`);
+    }
+  } finally { await t.stop(); }
+});
+
+test('a reply is checked once more when it is sent: a sender removed, or a channel moved, after it was queued gets nothing', async () => {
+  const t = await setup();
+  try {
+    for (const change of [
+      { apply: () => t.setChannel({ allowedUserIds: [PETER] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), error: 'Not sent: the author is not on this channel\'s list' },
+      { apply: () => t.setChannel({ discordChannelId: '777777777777777777' }), undo: () => t.setChannel({ discordChannelId: CH }), error: 'Not sent: not a channel the bot reads' },
+    ]) {
+      // Discord holds the bot for a second, so the reply waits in the outbox.
+      let limited = 0;
+      t.http.control.respond = call => (call.path.endsWith('/threads') && limited++ === 0
+        ? new Response(JSON.stringify({ retry_after: 1, global: true }), { status: 429, headers: { 'content-type': 'application/json' } }) : undefined);
+      const m = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
+      await until(() => replyRows(t, m)[0]?.status === 'pending' && limited === 1);
+      await change.apply();
+      await until(() => replyRows(t, m)[0]?.status === 'failed', 4000);
+      assert.equal(replyRows(t, m)[0]!.error, change.error);
+      t.http.control.respond = null;
+      await change.undo();
+      await t.drain();
+      assert.deepEqual(t.repliesIn(m), [], 'never sent, also not after the change was undone');
+    }
+  } finally { await t.stop(); }
+});
+
+test('a log line is an exit too: a configured secret that a route reason happens to contain is not logged', async () => {
+  // The seat name stands in for a secret value that turns up in text the bot composes itself.
+  const t = await setup({ typesafeApiKey: 'chores-reviews' });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    const handled = t.logs.filter(l => l.includes(m));
+    assert.equal(handled.length, 1);
+    assert.match(handled[0]!, /replied \(would route chore → \[redacted\]\)/);
+    assert.ok(t.logs.every(l => !l.includes('chores-reviews')));
+  } finally { await t.stop(); }
+});
+
+test('work left without a holder is settled while the plugin runs, not only at the next load', async () => {
+  const t = await setup();
+  try {
+    // An inbound message marked `handling` that nobody is handling, as after a stop that could not write.
+    const now = Date.now();
+    const orphan = nextId();
+    const db = t.database();
+    db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,attempts,claim,created_at,updated_at) VALUES(?,?,?,'handling',?,1,'gone',?,?)")
+      .run(orphan, CH, PETER, JSON.stringify({ id: orphan, channelId: CH, authorId: PETER, where: 'channel', text: 'Fix the dated marketing test #chore' }), now, now);
+    // An outbound row marked `sending` that nobody is sending, ahead of another row in its lane.
+    db.prepare("INSERT INTO notices(id,notice,next_at,created_at,lane,status,attempts) VALUES('ghost#000',?,?,?,'bot:ghost','sending',1)")
+      .run(JSON.stringify({ type: 'payload', destination: 'bot', payload: { part: 0, write: { kind: 'thread', threadId: '5', under: null }, body: { content: 'x', allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null } }), now, now);
+    const before = t.http.calls.length;
+    // The next message wakes the worker, which finds the orphan and handles it; the idle sweep settles the row.
+    await t.drain();
+    await until(() => t.repliesIn(orphan).length === 1);
+    assert.deepEqual([messageRow(t, orphan)!.state, messageRow(t, orphan)!.attempts], ['replied', 2]);
+    await until(() => t.rows<{ status: string }>("SELECT status FROM notices WHERE id='ghost#000'")[0]!.status === 'unknown', 3000);
+    assert.ok(!t.http.calls.slice(before).some(c => c.path === '/channels/5/messages'), 'the row with no sender was not sent');
+    assert.ok(t.logs.some(l => /1 Discord send\(s\) had no sender left/.test(l)));
   } finally { await t.stop(); }
 });

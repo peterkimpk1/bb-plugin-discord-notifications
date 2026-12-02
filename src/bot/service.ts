@@ -30,6 +30,8 @@ export interface BotDeps {
   fetch?: typeof fetch;
   random?: () => number;
   backoff?: { min: number; max: number };
+  /** How long the classifier gets for one message. */
+  classifyMs?: number;
 }
 
 export type BotState =
@@ -55,7 +57,7 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const handler = createBotIntake({
-    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
+    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused };
@@ -67,6 +69,7 @@ export function createBot(
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
+  store.pauses.sync(settings.current().paused);
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
@@ -91,23 +94,31 @@ export function createBot(
     const signal = running;
     if (working || !signal || signal.aborted) return;
     working = true;
+    // This load is handling nothing, so a message still marked `handling` has no holder: one cut off
+    // without the chance to give it back. It did nothing; it is queued again.
+    store.recover();
     void (async () => {
       try {
         for (;;) {
           if (signal.aborted) return;
-          const next = store.queued()[0];
+          const next = store.queued(Date.now(), 1)[0];
           if (!next) return;
           const taken = store.begin(next.id);
           if (taken === null) continue;
           if (taken === 'gave-up') { bb.log.warn(`discord message ${next.id}: failed (handling was cut off too many times)`); continue; }
+          // Given back in the same turn the stop arrives, while the database is certainly still open.
+          const giveBack = () => { try { store.release(next.id, taken.claim); } catch { /* the next load requeues it */ } };
+          signal.addEventListener('abort', giveBack, { once: true });
           try {
             const h = await handler.handle(next, taken.claim, signal);
             bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
           } catch (error) {
-            if (signal.aborted) { store.release(next.id, taken.claim); return; }
+            if (signal.aborted) return;
             // Nothing was done. It is not tried again: a failure here is a defect, not a busy service.
             store.settle(next.id, taken.claim, 'failed', safeReason(error));
             bb.log.warn(line(`discord message ${next.id} failed: ${safeReason(error)}`));
+          } finally {
+            signal.removeEventListener('abort', giveBack);
           }
         }
       } catch (error) {
@@ -117,7 +128,8 @@ export function createBot(
         // The service restarted while this worker was finishing: the new run's messages still need one.
         if (running && running !== signal) kick();
       }
-    })();
+      // Nothing awaits the worker, so nothing it throws may go unhandled: after a reload even the log can fail.
+    })().catch(() => undefined);
   }
 
   /**
@@ -197,6 +209,7 @@ export function createBot(
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
+      if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       if (next.token === prev.token) return;
       restart?.abort();
       for (const wake of [...waiters]) wake();

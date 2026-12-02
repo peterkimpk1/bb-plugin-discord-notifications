@@ -64,11 +64,11 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}) =>
-  setupWith(createFakePluginHost, settings, channel);
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number } = {}) =>
+  setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>) {
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number }) {
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false } };
   const never = <T>() => new Promise<T>(() => undefined);
   const gw = new FakeGateway();
@@ -97,10 +97,11 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     const write = fake.bb.log[level].bind(fake.bb.log);
     fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
   }
-  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5 };
+  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, ...extra };
   // The alert webhook uses the runtime's fetch: in a test it reaches the fake, never Discord.
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
+  let snow = 0;
   globalThis.fetch = http.fetch;
   await plugin(fake.bb, deps);
   let host = fake;
@@ -144,6 +145,10 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     world, gw, http, rpc, send, drain, repliesIn, jevCalls,
     /** Makes the plugin's short caches of BB's project and machine lists stale, so the next message asks BB again. */
     ageCaches() { const at = Date.now(); Date.now = () => realNow() + (at - realNow()) + 120_000; },
+    /** Tells one service to stop and returns in the same turn, before anything it awaits can run. */
+    abortService(name: 'discord-bot' | 'deliver') { (name === 'deliver' ? deliver : svc).controller.abort(); },
+    /** A Discord message id for a message sent `ms` from now, the way Discord encodes the time in it. */
+    idSentAt(ms: number) { return String((BigInt(realNow() + ms - 1_420_070_400_000) << 22n) + BigInt(++snow)); },
     /** Stops one service and reports how long its `start` took to return. */
     async stopService(name: 'discord-bot' | 'deliver') {
       const s = name === 'deliver' ? deliver : svc;
@@ -158,6 +163,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       svc = host.harness.behavior.runService('discord-bot');
       deliver = host.harness.behavior.runService('deliver');
     },
+    /** The plugin's database itself, for a test that has to put it in a state only a crash leaves. */
+    database: () => host.bb.storage.database(),
     /** The plugin's database, to read what was stored. */
     rows: <T>(sql: string, ...args: unknown[]) => host.bb.storage.database().prepare(sql).all(...args) as T[],
     /** A crash: the plugin loads again while the old load's services were never told to stop. */

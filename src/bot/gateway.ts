@@ -71,7 +71,7 @@ const MAX_FAILED_RESUMES = 3;
 export const IDENTIFY_INTERVAL_MS = 5000;
 
 /** The longest the gateway lookup may take. */
-const LOOKUP_MS = 15_000;
+const LOOKUP_MS = 20_000;
 /** Discord sends Hello as soon as a connection opens. A socket silent this long is dropped and reopened. */
 export const HELLO_MS = 30_000;
 

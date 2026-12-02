@@ -17,6 +17,8 @@ const noticeSchema = z.object({
 
 export function createOutbox(bb: Pick<BbPluginApi, 'storage'>, seal: Sealer) {
   const db = openDatabase(bb);
+  /** Rows this load has taken and not yet settled. Any other `sending` row has no sender left. */
+  const mine = new Set<string>();
   return {
     /** Queues an alert. Every string in it is sealed before it is stored, and sealed again when it is sent. */
     enqueue(id: string, notice: Notice, now = Date.now()): boolean {
@@ -37,10 +39,15 @@ export function createOutbox(bb: Pick<BbPluginApi, 'storage'>, seal: Sealer) {
      * two senders never send the same row. Call it right before the request, and `record` after.
      */
     claim(id: string): boolean {
-      return db.prepare("UPDATE notices SET status='sending', attempts=attempts+1, error=NULL WHERE id=? AND status='pending'").run(id).changes === 1;
+      const taken = db.prepare("UPDATE notices SET status='sending', attempts=attempts+1, error=NULL WHERE id=? AND status='pending'").run(id).changes === 1;
+      if (taken) mine.add(id);
+      return taken;
     },
+    /** Whether this load is sending the row right now. */
+    holds(id: string): boolean { return mine.has(id); },
     /** Settles a claimed row. A confirmation also settles a row that a restart had marked `unknown`. */
     record(id: string, outcome: SendOutcome, now = Date.now()) {
+      mine.delete(id);
       if (outcome.kind === 'sent') {
         db.prepare("UPDATE notices SET status='sent', error=NULL WHERE id=? AND status IN ('sending','unknown')").run(id);
       } else if (outcome.kind === 'unknown') {
@@ -63,11 +70,18 @@ export function createOutbox(bb: Pick<BbPluginApi, 'storage'>, seal: Sealer) {
       db.prepare('DELETE FROM notices WHERE created_at<?').run(now - WEEK);
     },
     /**
-     * Run once when the plugin loads. An alert left `sending` was cut off by a stop or a crash with
-     * its request possibly out, so it becomes `unknown`. Returns how many.
+     * Run when the plugin loads and whenever delivery is idle. An alert left `sending` that this load
+     * is not sending was cut off by a stop or a crash with its request possibly out, so it becomes
+     * `unknown`. Returns how many.
      */
     recover(): number {
-      return db.prepare("UPDATE notices SET status='unknown', error=? WHERE lane IS NULL AND status='sending'").run(INTERRUPTED).changes;
+      const rows = db.prepare("SELECT id FROM notices WHERE lane IS NULL AND status='sending'").all() as { id: string }[];
+      let unknown = 0;
+      for (const r of rows) {
+        if (mine.has(r.id)) continue;
+        unknown += db.prepare("UPDATE notices SET status='unknown', error=? WHERE id=? AND status='sending'").run(INTERRUPTED, r.id).changes;
+      }
+      return unknown;
     },
     stats() {
       return z.array(z.object({ status: z.string(), count: z.number() }))

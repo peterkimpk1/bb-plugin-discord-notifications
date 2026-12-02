@@ -6,12 +6,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { messageSchema, type DiscordMessage } from '../src/bot/discord.ts';
-import { allowed, gate, type GateView } from '../src/bot/gate.ts';
+import { allowed, gate, sentAt, type GateView } from '../src/bot/gate.ts';
 import { createBotStore, MAX_HANDLING_ATTEMPTS, type BoundThread } from '../src/bot/store.ts';
 import { openDatabase } from '../src/db.ts';
 import type { Channel } from '../src/intake/channels.ts';
 import type { Person } from '../src/intake/people.ts';
-import { sealer } from './fakes/seal.ts';
+import { createBotIntake } from '../src/bot/intake.ts';
+import { createIntake } from '../src/intake/service.ts';
+import { seal, sealer } from './fakes/seal.ts';
 
 const OWNER = '111111111111111111';
 const AK = '222222222222222222';
@@ -25,14 +27,14 @@ const channel: Channel = {
   allowedUserIds: [OWNER, AK, NO_RECORD], ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
   perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
 };
-const bound: BoundThread = { discordThreadId: THREAD, originMessageId: THREAD, channel: 'factory', parentChannelId: CH, authorId: OWNER, request: 'x', choice: ['a', 'b'] };
+const bound: BoundThread = { discordThreadId: THREAD, originMessageId: THREAD, channel: 'factory', parentChannelId: CH, authorId: OWNER, request: 'x', choice: { options: ['a', 'b'], request: 'x', messageId: THREAD } };
 const person = (id: string) => ({ discordUserId: id, name: 'p' }) as unknown as Person;
 
-function view(over: Partial<{ paused: boolean; channel: Channel | null; thread: BoundThread | null; owner: string | null }> = {}): GateView {
+function view(over: Partial<{ paused: boolean; channel: Channel | null; thread: BoundThread | null; owner: string | null; pauses: [number, number][] }> = {}): GateView {
   const c = over.channel === undefined ? channel : over.channel;
   const t = over.thread === undefined ? bound : over.thread;
   return {
-    paused: over.paused ?? false, owner: over.owner === undefined ? OWNER : over.owner,
+    paused: over.paused ?? false, pausedAt: ms => (over.pauses ?? []).some(([from, to]) => from <= ms && ms <= to), owner: over.owner === undefined ? OWNER : over.owner,
     channelByDiscordId: id => (c && c.discordChannelId === id ? c : null),
     channel: id => (c && c.id === id ? c : null),
     thread: id => (t && t.discordThreadId === id ? t : null),
@@ -76,8 +78,20 @@ test('pause wins over everything the bot would otherwise record, and is never a 
     assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', notice: null });
   }
   assert.equal(kind({ channel_id: '555555555555555555' }, paused), 'skip', 'another channel is still none of the bot\'s business');
-  assert.deepEqual(allowed({ channelId: CH, authorId: OWNER }, paused), { state: 'paused', why: 'intake is paused' });
-  assert.equal(allowed({ channelId: CH, authorId: OWNER }, view()), null);
+  assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER }, paused), { state: 'paused', why: 'intake is paused' });
+  assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER }, view()), null);
+
+  // Delivered after the pause ended (the connection was down, or Discord replayed it): judged by when
+  // Discord says it was sent, which is in its id and nowhere in its text.
+  const at = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const id = (ms: number) => String(BigInt(ms - 1_420_070_400_000) << 22n);
+  assert.equal(sentAt(id(at)), at);
+  assert.equal(sentAt('175928847299117063'), 1_462_015_105_796, 'the example in Discord\'s reference');
+  const was = view({ pauses: [[at - 60_000, at + 60_000]] });
+  assert.deepEqual(gate(message({ id: id(at) }), was), { kind: 'settle', state: 'paused', why: 'it was sent while intake was paused', notice: null });
+  assert.equal(kind({ id: id(at + 60_001) }, was), 'admit', 'sent after the pause ended');
+  assert.equal(kind({ id: id(at - 60_001) }, was), 'admit', 'sent before it began');
+  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER }, was), { state: 'paused', why: 'it was sent while intake was paused' });
 });
 
 test('a reply, a forward and a quote are refused whoever they point at; a refusal never precedes the allow-list', () => {
@@ -155,10 +169,105 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     assert.equal(store.settle('3', pass.claim, 'replied', `ok ${secret}`), true);
     assert.equal(store.settle('3', pass.claim, 'failed', 'again'), false);
     assert.deepEqual(db.prepare('SELECT state, detail, body FROM bot_messages WHERE id=?').get('3'), { state: 'replied', detail: 'ok [redacted]', body: null });
-    assert.deepEqual(store.origin('3'), { channelId: CH, authorId: OWNER });
+    assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER });
+
+    // The pause record follows the setting, and a pause found open at load covers the time in between.
+    assert.equal(store.pauses.covers(500), false);
+    store.pauses.sync(true, 1000);
+    store.pauses.sync(true, 1500);
+    assert.deepEqual([999, 1000, 5000, 1e15].map(t => store.pauses.covers(t)), [false, true, true, true], 'open: everything since it began');
+    store.pauses.sync(false, 2000);
+    store.pauses.sync(false, 2500);
+    assert.deepEqual([999, 1000, 2000, 2001].map(t => store.pauses.covers(t)), [false, true, true, false]);
+    store.pauses.sync(true, 3000);
+    assert.deepEqual([2500, 3000, 4000].map(t => store.pauses.covers(t)), [false, true, true]);
+    assert.deepEqual(db.prepare('SELECT started_at, ended_at FROM bot_pauses ORDER BY started_at').all(), [{ started_at: 1000, ended_at: 2000 }, { started_at: 3000, ended_at: null }]);
     // A stored body that no longer reads is settled, not retried forever.
     db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES('4',?,?,'queued','{not json',0,0)").run(CH, OWNER);
-    assert.deepEqual(store.queued(), []);
+    store.admit({ ...envelope, id: '5' }, 10);
+    assert.deepEqual(store.queued(Date.now(), 1).map(e => e.id), ['5'], 'and does not hide the message behind it');
     assert.equal(store.stateOf('4'), 'failed');
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('everything a message does is one transaction: when the last step fails, none of it happened', async () => {
+  const sdk = { projects: { list: async () => [{ id: 'proj_npi', name: 'npi-manager' }] }, hosts: { list: async () => [] } };
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', sdk: sdk as never });
+  try {
+    const intake = createIntake(bb, {
+      current: () => ({
+        webhookUrl: undefined, typesafeApiKey: undefined, channelWebhooks: undefined, routeThreshold: 0.7, learningMode: 'off', learningMinDiscord: 100,
+        registryPath: new URL('./fixtures/registry.json', import.meta.url).pathname, ownerDiscordUserId: OWNER,
+      }),
+      set: async () => undefined,
+    }, seal);
+    const saved = await intake.saveChannel({
+      id: 'factory', name: 'factory', area: 'Factory', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
+      keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [OWNER],
+      ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
+      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run',
+    }, null);
+    assert.equal(saved.ok, true, JSON.stringify(saved));
+    const db = intake.db;
+    const store = createBotStore(db, seal);
+    // The outbox is the last thing a commit writes to. Here it can be made to fail.
+    let broken = false;
+    const queued: string[] = [];
+    const handler = createBotIntake({
+      intake, store, current: () => ({ owner: OWNER, paused: false }),
+      delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
+    });
+    const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const everything = () => ['bot_messages', 'bot_threads', 'intake_messages', 'intake_signals'].map(count);
+    const signal = new AbortController().signal;
+    /** Takes a queued message and starts handling it, as the worker does. */
+    const take = (id: string) => {
+      const envelope = store.queued().find(e => e.id === id);
+      assert.ok(envelope, `${id} is queued`);
+      const taken = store.begin(id);
+      assert.ok(taken && taken !== 'gave-up');
+      return { claim: taken.claim, done: handler.handle(envelope, taken.claim, signal) };
+    };
+    const handle = (id: string, over: Record<string, unknown> = {}) => {
+      assert.equal(handler.admit(message({ id, ...over })).kind, 'admitted');
+      return take(id);
+    };
+
+    // A good pass, to have a thread and a question to work with.
+    const asked = handle('900000000000000101', { content: 'Fix the css cleanup on the dashboard' });
+    assert.equal((await asked.done).action, 'asked');
+    assert.deepEqual(everything(), [1, 1, 1, 0]);
+    assert.deepEqual(queued, ['bot:900000000000000101']);
+
+    // 1. A new channel message: the ledger row, the binding and the settled state all roll back.
+    broken = true;
+    const before = everything();
+    const failing = handle('900000000000000102');
+    await assert.rejects(failing.done, /disk full/);
+    assert.deepEqual(everything(), [before[0]! + 1, before[1], before[2], before[3]], 'only the admitted row exists');
+    assert.equal(store.stateOf('900000000000000102'), 'handling', 'still held, exactly as before the commit');
+    assert.equal(store.thread('900000000000000102'), null);
+
+    // 2. A pick: the learning signal, the closed question and the ledger row roll back too.
+    const pick = handle('900000000000000103', { content: '2', channel_id: '900000000000000101' });
+    await assert.rejects(pick.done, /disk full/);
+    assert.equal(count('intake_signals'), 0, 'no label was recorded for a reply that was never queued');
+    assert.deepEqual(store.thread('900000000000000101')!.choice?.options, ['ui-small', 'chore'], 'the question is still open');
+    assert.equal(count('intake_messages'), before[2]);
+
+    // 3. On arrival: a refusal whose notice cannot be queued is not recorded either, so the gateway
+    //    keeps its cursor and Discord delivers the message again.
+    assert.throws(() => handler.admit(message({ id: '900000000000000104', message_snapshots: [{}] })), /disk full/);
+    assert.equal(store.stateOf('900000000000000104'), null);
+
+    // The same messages go through once the outbox works: nothing was half-done.
+    broken = false;
+    store.release('900000000000000102', failing.claim);
+    store.release('900000000000000103', pick.claim);
+    for (const id of ['900000000000000102', '900000000000000103']) await take(id).done;
+    assert.equal(handler.admit(message({ id: '900000000000000104', message_snapshots: [{}] })).kind, 'settled');
+    assert.deepEqual(queued, ['bot:900000000000000101', 'bot:900000000000000102', 'bot:900000000000000103', 'bot:900000000000000104']);
+    assert.equal(count('intake_signals'), 1);
+    assert.equal(store.thread('900000000000000101')!.choice, null);
   } finally { await harness.lifecycle.dispose(); }
 });

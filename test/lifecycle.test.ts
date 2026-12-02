@@ -301,3 +301,23 @@ test('a flush a command started cannot hold the delivery service, and a host cal
     void command;
   } finally { await t.stop(); }
 });
+
+test('a message being handled is given back in the same turn the stop arrives, uncounted', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    t.http.control.dead = /systemone$/;
+    const id = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.jevCalls() === 1);
+    assert.deepEqual(t.rows('SELECT state, attempts FROM bot_messages WHERE id=?', id), [{ state: 'handling', attempts: 1 }]);
+    t.abortService('discord-bot');
+    // No await since the abort: a host that closes the database right after stopping finds it already written.
+    assert.deepEqual(t.rows('SELECT state, attempts, claim FROM bot_messages WHERE id=?', id), [{ state: 'queued', attempts: 0, claim: null }]);
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    t.http.control.dead = null;
+    await t.reload();
+    await t.online();
+    await until(() => t.repliesIn(id).length === 1);
+    assert.deepEqual(t.rows('SELECT state, attempts FROM bot_messages WHERE id=?', id), [{ state: 'replied', attempts: 1 }]);
+  } finally { await t.stop(); }
+});

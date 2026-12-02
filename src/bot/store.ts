@@ -19,6 +19,9 @@ export const BOT_MIGRATIONS: string[] = [
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
   // When the bot last sent Identify, so reconnects and restarts keep Discord's 5-second spacing.
   `CREATE TABLE bot_identify (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
+  // When intake was paused. A message is judged by when Discord says it was sent, so one sent during a
+  // pause is not answered when it is delivered late, after the pause ended.
+  `CREATE TABLE bot_pauses (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
 ];
 
 /**
@@ -47,9 +50,21 @@ export interface BoundThread {
   parentChannelId: string;
   authorId: string;
   request: string;
-  /** The two work types offered when the route asked the person to pick. */
-  choice: string[] | null;
+  /** The question open in the thread, when the route asked the owner to pick. */
+  choice: OpenChoice | null;
 }
+
+/**
+ * A question the bot asked: the work types on offer, and the request they were offered for. A
+ * thread can hold a follow-up as well as its first message, so the question names its own request;
+ * a pick is applied to that one and labels that one.
+ */
+export interface OpenChoice { options: string[]; request: string; messageId: string }
+const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/) });
+const toChoice = (stored: string | null): OpenChoice | null => {
+  if (!stored) return null;
+  try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
+};
 
 const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string() });
 const threadRow = z.object({
@@ -66,7 +81,7 @@ const toThread = (row: unknown): BoundThread => {
   return {
     discordThreadId: r.discord_thread_id, originMessageId: r.origin_message_id, channel: r.channel, parentChannelId: r.parent_channel_id,
     authorId: r.author_id, request: r.request,
-    choice: r.choice ? z.array(z.string()).parse(JSON.parse(r.choice)) : null,
+    choice: toChoice(r.choice),
   };
 };
 
@@ -95,16 +110,23 @@ export function createBotStore(db: Db, seal: Sealer) {
       return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now).changes === 1;
     },
-    /** Admitted messages not yet handled, oldest first. A stored body that no longer parses is settled as failed. */
-    queued(now = Date.now()): Envelope[] {
-      const rows = db.prepare("SELECT id, body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid").all() as { id: string; body: string | null }[];
-      return rows.flatMap(r => {
-        let parsed: ReturnType<typeof envelopeSchema.safeParse>;
-        try { parsed = envelopeSchema.safeParse(JSON.parse(r.body ?? 'null')); } catch { parsed = envelopeSchema.safeParse(null); }
-        if (parsed.success && parsed.data.id === r.id) return [parsed.data];
-        db.prepare("UPDATE bot_messages SET state='failed', detail='its stored form could not be read', body=NULL, updated_at=? WHERE id=? AND state='queued'").run(now, r.id);
-        return [];
-      });
+    /**
+     * Up to `limit` admitted messages not yet handled, oldest first. A stored body that no longer
+     * parses is settled as failed and skipped, so one bad row never hides the messages behind it.
+     */
+    queued(now = Date.now(), limit = 1000): Envelope[] {
+      for (;;) {
+        const rows = db.prepare("SELECT id, body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid LIMIT ?").all(limit) as { id: string; body: string | null }[];
+        const readable = rows.flatMap(r => {
+          let parsed: ReturnType<typeof envelopeSchema.safeParse>;
+          try { parsed = envelopeSchema.safeParse(JSON.parse(r.body ?? 'null')); } catch { parsed = envelopeSchema.safeParse(null); }
+          if (parsed.success && parsed.data.id === r.id) return [parsed.data];
+          db.prepare("UPDATE bot_messages SET state='failed', detail='its stored form could not be read', body=NULL, updated_at=? WHERE id=?").run(now, r.id);
+          return [];
+        });
+        // Every unreadable row just left the queue, so asking again makes progress.
+        if (readable.length > 0 || rows.length === 0) return readable;
+      }
     },
     /**
      * Takes a queued message to handle and counts the attempt. Null when another pass already took
@@ -139,8 +161,8 @@ export function createBotStore(db: Db, seal: Sealer) {
         .run(state, seal.text(detail).slice(0, 500), now, id, claim).changes === 1;
     },
     /** Where a recorded message came from, for the check made again when its reply is sent. */
-    origin(id: string): { channelId: string; authorId: string } | null {
-      const row = db.prepare('SELECT discord_channel_id AS channelId, author_id AS authorId FROM bot_messages WHERE id=?').get(id) as { channelId: string; authorId: string } | undefined;
+    origin(id: string): { id: string; channelId: string; authorId: string } | null {
+      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string } | undefined;
       return row ?? null;
     },
     stateOf(id: string): MessageState | null {
@@ -160,8 +182,26 @@ export function createBotStore(db: Db, seal: Sealer) {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);
       return row ? toThread(row) : null;
     },
-    setChoice(discordThreadId: string, choice: string[] | null) {
+    setChoice(discordThreadId: string, choice: OpenChoice | null) {
       db.prepare('UPDATE bot_threads SET choice=? WHERE discord_thread_id=?').run(choice ? JSON.stringify(open(seal.data(choice))) : null, discordThreadId);
+    },
+
+    pauses: {
+      /**
+       * Brings the record in line with the pause setting. Called when the plugin loads and when the
+       * setting changes. A pause found still open at load ends then: the time the plugin was not
+       * running counts as paused.
+       */
+      sync(paused: boolean, now = Date.now()) {
+        const open = db.prepare('SELECT started_at FROM bot_pauses WHERE ended_at IS NULL').get();
+        if (paused && !open) db.prepare('INSERT OR IGNORE INTO bot_pauses(started_at,ended_at) VALUES(?,NULL)').run(now);
+        if (!paused && open) db.prepare('UPDATE bot_pauses SET ended_at=? WHERE ended_at IS NULL').run(now);
+        db.prepare('DELETE FROM bot_pauses WHERE ended_at<?').run(now - 30 * 24 * 60 * 60 * 1000);
+      },
+      /** Whether intake was paused at `at`. */
+      covers(at: number): boolean {
+        return !!db.prepare('SELECT 1 FROM bot_pauses WHERE started_at<=? AND (ended_at IS NULL OR ended_at>=?) LIMIT 1').get(at, at);
+      },
     },
 
     /** The gateway session, kept only for the token that opened it. */

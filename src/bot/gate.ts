@@ -26,6 +26,8 @@ export interface Envelope {
 
 export interface GateView {
   paused: boolean;
+  /** Whether intake was paused at that moment (epoch ms). */
+  pausedAt(ms: number): boolean;
   owner: string | null;
   channelByDiscordId(id: string): Channel | null;
   channel(id: string): Channel | null;
@@ -51,12 +53,19 @@ const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').re
 const DEFAULT_TYPE = 0;
 const FORWARD = 1;
 
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+/** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
+export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
+
 /**
  * Whether this sender may be answered in this place right now. Null when they may. Reads settings
- * only, so it gives the same answer for a message at admission and for its envelope at commit.
+ * and the message's id only, so it gives the same answer for a message at admission, for its
+ * envelope at the commit and for its reply row when that is sent.
  */
-export function allowed(at: { channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
+export function allowed(at: { id: string; channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
   if (view.paused) return { state: 'paused', why: 'intake is paused' };
+  // Delivered late (the connection was down, or Discord replayed it): judged by when it was sent.
+  if (view.pausedAt(sentAt(at.id))) return { state: 'paused', why: 'it was sent while intake was paused' };
   const direct = view.channelByDiscordId(at.channelId);
   const bound = direct ? null : view.thread(at.channelId);
   const channel = direct ?? (bound ? view.channel(bound.channel) : null);
@@ -82,7 +91,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, notice });
-  const no = allowed({ channelId: m.channel_id, authorId: m.author.id }, view);
+  const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, view);
   if (no) return settle(no.state, no.why);
   if (m.edited_timestamp) return settle('ignored', 'it was edited');
 

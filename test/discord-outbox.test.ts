@@ -14,6 +14,7 @@ import type { DeliveryCapabilities, DiscordPayload, DiscordTransport } from '../
 import { botScope, botTransport, webhookTransport } from '../src/discord/webhook.ts';
 import { runSample } from '../src/discord/cli.ts';
 import { createOutbox } from '../src/outbox.ts';
+import { createSealer } from '../src/egress.ts';
 import { seal } from './fakes/seal.ts';
 
 const TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAKE1.bot-token-value-for-tests-only-0123';
@@ -231,5 +232,28 @@ test('a sample Discord accepted but an intermediary answered 502 for is never po
     assert.equal((await runSample(false, deps('b'))).exitCode, 1);
     assert.equal(createDiscordDelivery(bb, createOutbox(bb, seal), { resolve: () => transport, seal }).queue.recover(), 0);
     assert.deepEqual(posts, ['POST'], 'one create left, and nothing after the 502');
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('a queued message is sealed again as it leaves: a secret configured after it was stored is still removed', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+  try {
+    const secrets: string[] = [];
+    const live = createSealer(() => ({ secrets, bbHosts: [] }));
+    const sent: string[] = [];
+    const fetch = (async (_url: string | URL, init?: RequestInit) => { sent.push(String(init?.body)); return Response.json({ id: '1', channel_id: '2' }); }) as typeof globalThis.fetch;
+    const bot = botTransport({ token: TOKEN, capabilities: BOT, limiter: createLimiter(openDatabase(bb)), fetch });
+    const delivery = createDiscordDelivery(bb, createOutbox(bb, live), { resolve: () => bot, seal: live });
+    const value = 'rotated-key-value-0123456789';
+    delivery.postPayloads('bot:9001', 'bot:9001', 'bot', [{
+      part: 0, write: { kind: 'thread', threadId: '9001', under: null }, body: { content: `The key is ${value}.`, allowed_mentions: mentions() }, files: [], rootReaction: null,
+    }], new Map());
+    // Stored before the value was a secret, so the row still holds it.
+    assert.match(JSON.stringify(bb.storage.database().prepare("SELECT notice FROM notices WHERE id='bot:9001#000'").get()), new RegExp(value));
+    secrets.push(value);
+    assert.equal((await delivery.deliverNext(new AbortController().signal)).sent, true);
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(sent[0]!, new RegExp(value));
+    assert.match(sent[0]!, /The key is \[redacted\]\./);
   } finally { await harness.lifecycle.dispose(); }
 });
