@@ -321,3 +321,55 @@ test('a sweep for sends with no sender leaves alone the ones this load is making
     assert.equal(t.calls.filter(c => c.method === 'POST').length, 1, 'nothing was sent a second time');
   } finally { await t.dispose(); }
 });
+
+test('the destination is asked before every request of a row, and its answer at that moment is the one used (read 3, finding 18)', async () => {
+  const t = await setup();
+  try {
+    const log: string[] = [];
+    const ok = { ok: true as const, message: { id: '9', channelId: '42' }, pauseMs: 0 };
+    /** A destination whose first request can be held open, to change things while it is out. */
+    const transport = (name: string, hold?: Promise<void>): DiscordTransport => ({
+      capabilities: { ...BOT, reactions: true },
+      async create() { log.push(`${name}:post`); return ok; },
+      async edit() { log.push(`${name}:edit`); return ok; },
+      async startThread() { log.push(`${name}:thread`); await hold; return ok; },
+      async react() { log.push(`${name}:react`); return ok; },
+    });
+    const run = async (id: string, answers: (DiscordTransport | { refuse: string } | null)[]) => {
+      let asked = 0;
+      const first = answers[0] as DiscordTransport;
+      await t.delivery.queue.deliver(t.delivery.queue.next(Date.now())!, first, t.signal, Date.now, () => answers[Math.min(asked++, answers.length - 1)]!);
+      return { asked, status: t.status(id) };
+    };
+    const a = transport('a');
+
+    // 1. Refused after the thread was started: the post is not made and the row is not tried again.
+    t.queue('p', '2001');
+    assert.deepEqual(await run('p', [a, { refuse: 'Not sent: intake is paused' }]), { asked: 2, status: ['failed'] });
+    assert.deepEqual(log.splice(0), ['a:thread']);
+    assert.equal(t.delivery.queue.status('p')[0]!.error, 'Not sent: intake is paused');
+
+    // 2. The destination is gone after the thread was started.
+    t.queue('q', '2002');
+    assert.deepEqual(await run('q', [a, null]), { asked: 2, status: ['failed'] });
+    assert.deepEqual(log.splice(0), ['a:thread']);
+    assert.equal(t.delivery.queue.status('q')[0]!.error, 'Not sent: the destination is no longer set');
+
+    // 3. Another sender by then (the token was replaced): the post goes out as that one, not as the first.
+    t.queue('r', '2003');
+    assert.deepEqual(await run('r', [a, transport('b')]), { asked: 2, status: ['sent'] });
+    assert.deepEqual(log.splice(0), ['a:thread', 'b:post']);
+
+    // 4. Refused before the first request: nothing is sent at all.
+    t.queue('s', '2004');
+    assert.deepEqual(await run('s', [{ refuse: 'Not sent: intake is paused' }]), { asked: 1, status: ['failed'] });
+    assert.deepEqual(log.splice(0), []);
+
+    // 5. A root with a reaction: the reaction is a request of its own, asked for after the root is out.
+    t.delivery.postPayloads('u', 'run:u', 'bot', [{
+      part: 0, write: { kind: 'run-root', runId: 'u', threadName: 'Run u' }, body: { content: 'Root.', allowed_mentions: mentions() }, files: [], rootReaction: '✅',
+    }], new Map());
+    assert.deepEqual(await run('u', [a, { refuse: 'Not sent: intake is paused' }]), { asked: 2, status: ['sent'] });
+    assert.deepEqual(log.splice(0), ['a:post'], 'the root went out; the reaction did not');
+  } finally { await t.dispose(); }
+});

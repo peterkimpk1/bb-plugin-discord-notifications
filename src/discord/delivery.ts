@@ -48,7 +48,8 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
         queue.refuse(item.id, target.refuse);
         return { sent: false, error: target.refuse, id: item.id };
       }
-      const result = await queue.deliver(item, target, signal);
+      // Asked again before every request the row makes: see `deliver`.
+      const result = await queue.deliver(item, target, signal, Date.now, () => options.resolve(item.destination, item.id));
       return { sent: result.ok, error: result.ok ? null : result.error, id: item.id };
     },
   };

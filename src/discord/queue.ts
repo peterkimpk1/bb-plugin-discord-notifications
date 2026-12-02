@@ -84,6 +84,9 @@ export function rowId(eventId: string, part: number): string {
  * waiting to go out later (the bot while intake is paused, or with its token removed).
  */
 export type Resolve = (destination: string, rowId?: string) => DiscordTransport | { refuse: string } | null;
+/** A row's destination as it stands at the moment of asking: the transport to use, or why the row may not go. */
+export type Current = () => DiscordTransport | { refuse: string } | null;
+const NO_DESTINATION = 'Not sent: the destination is no longer set';
 
 /**
  * A `discord_runs` row with an empty `message_id` marks a root create that was sent and never
@@ -178,11 +181,15 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
      * Sends one queued payload: takes the row (`sending`) before the request leaves and settles it
      * after, whatever happened, including a stop mid-request. A result that cannot rule out delivery
      * settles as `unknown` unless repeating the request is harmless.
+     *
+     * `current` is asked immediately before every request the row makes. A row can make more than
+     * one (start a thread, then post in it), and whoever may send it can change while the first is
+     * out. Without `current`, `transport` is used for each.
      */
-    async deliver(item: QueuedPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number = Date.now): Promise<TransportResult> {
+    async deliver(item: QueuedPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number = Date.now, current: Current = () => transport): Promise<TransportResult> {
       if (!outbox.claim(item.id)) return { ok: false, retryMs: null, error: 'Another sender already took this message', code: null };
       let sent: { result: TransportResult; repeatable: boolean };
-      try { sent = await send(item.payload, transport, signal, now); }
+      try { sent = await send(item.payload, current, signal, now); }
       // A throw past this point is a bug or a stored row that no longer parses; the request may be out.
       catch { sent = { result: { ok: false, retryMs: null, error: 'The send stopped unexpectedly', code: null, ambiguous: true }, repeatable: false }; }
       outbox.record(item.id, outcomeOf(sent.result, sent.repeatable), now());
@@ -245,7 +252,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * `repeatable` says whether making the same request again could deliver it twice. It is true for
    * an edit and for a step that ended before any message was created.
    */
-  async function send(payload: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
+  async function send(payload: DiscordPayload, current: Current, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
     // A row is sealed again as it leaves, so a secret configured after it was stored is removed too:
     // every transport call below seals what it hands over (the transport refuses anything else), and
     // `files` seals a text attachment before it becomes bytes.
@@ -258,39 +265,58 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       const note = `-# ${resolved.missing.length} screenshot(s) were no longer available.`;
       body.content = body.content ? `${body.content}\n${note}`.slice(0, 2000) : note;
     }
-    const create = async (threadId: string | null, threadName: string | null) =>
-      ({ result: await transport.create(seal.data({ body, files: resolved.files, threadId, threadName }, keep), signal), repeatable: false });
+    /**
+     * The destination, asked immediately before each request below: nothing is awaited between the
+     * answer and the request. Intake may have been paused, the sender removed or the token changed
+     * while an earlier request of this row was out.
+     */
+    const destination = (): DiscordTransport | { refuse: string } => current() ?? { refuse: NO_DESTINATION };
+    /** The destination refuses the row now. This request is not made, and the row is not tried again. */
+    const stop = (reason: string) => ({ result: { ok: false as const, retryMs: null, error: reason, code: null }, repeatable: false });
+    const create = async (to: DiscordTransport, threadId: string | null, threadName: string | null) =>
+      ({ result: await to.create(seal.data({ body, files: resolved.files, threadId, threadName }, keep), signal), repeatable: false });
     const no = (error: string, retryMs: number | null = null) => ({ result: { ok: false as const, retryMs, error, code: null }, repeatable: true });
     const write = payload.write;
-    if (write.kind === 'post') return create(null, null);
+    if (write.kind === 'post') {
+      const to = destination();
+      return 'refuse' in to ? stop(to.refuse) : create(to, null, null);
+    }
     if (write.kind === 'thread') {
       if (write.under) {
-        if (!transport.startThread) return no('This destination cannot start a thread on a message');
+        const first = destination();
+        if ('refuse' in first) return stop(first.refuse);
+        if (!first.startThread) return no('This destination cannot start a thread on a message');
         // A message has one thread at most, so starting it again after an unknown outcome is harmless.
-        const started = await transport.startThread(seal.data({ channelId: write.under.channelId, messageId: write.threadId, name: write.under.name }), signal);
+        const started = await first.startThread(seal.data({ channelId: write.under.channelId, messageId: write.threadId, name: write.under.name }), signal);
         if (!started.ok) return { result: started, repeatable: true };
       }
-      return create(write.threadId, null);
+      const to = destination();
+      return 'refuse' in to ? stop(to.refuse) : create(to, write.threadId, null);
     }
     if (write.kind === 'post-in-run') {
       const root = run(write.runId);
       if (!root) return no(unconfirmed(write.runId) ? UNCONFIRMED_ERROR : 'The run has no root message');
       let threadId = root.threadId;
       if (!threadId) {
-        if (!transport.capabilities.threadFromMessage || !transport.startThread) return no('This destination cannot thread replies under a run');
-        const started = await transport.startThread(seal.data({ channelId: root.channelId, messageId: root.messageId, name: root.threadName }), signal);
+        const first = destination();
+        if ('refuse' in first) return stop(first.refuse);
+        if (!first.capabilities.threadFromMessage || !first.startThread) return no('This destination cannot thread replies under a run');
+        const started = await first.startThread(seal.data({ channelId: root.channelId, messageId: root.messageId, name: root.threadName }), signal);
         if (!started.ok) return { result: started, repeatable: true };
         threadId = started.message.channelId;
         saveRun(write.runId, { ...root, threadId }, now());
       }
-      return create(threadId, null);
+      const to = destination();
+      return 'refuse' in to ? stop(to.refuse) : create(to, threadId, null);
     }
     const root = run(write.runId);
     if (!root && unconfirmed(write.runId)) return no(UNCONFIRMED_ERROR);
     if (!root && write.editOnly) return no('The run has no root message to edit');
+    const to = destination();
+    if ('refuse' in to) return stop(to.refuse);
     let result: TransportResult;
     if (root) {
-      result = await transport.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body }, keep), signal);
+      result = await to.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body }, keep), signal);
       if (!result.ok && result.code === DISCORD_ERRORS.unknownMessage) {
         return { result: { ...result, error: 'The run\'s root message was deleted in Discord' }, repeatable: true };
       }
@@ -298,7 +324,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       saveRun(write.runId, root, now());
     } else {
       if (!claimCreate(write.runId, write.threadName, now())) return no('Another send is creating the run\'s root', 1000);
-      result = await transport.create(seal.data({ body, files: resolved.files, threadId: null, threadName: write.threadName }, keep), signal);
+      result = await to.create(seal.data({ body, files: resolved.files, threadId: null, threadName: write.threadName }, keep), signal);
       if (!result.ok) {
         // A definite failure posted nothing, so a retry may create. An unknown outcome keeps the claim:
         // Discord may already show the root, so the run gets no other.
@@ -306,7 +332,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         db.prepare('DELETE FROM discord_runs WHERE run_id=? AND message_id=?').run(write.runId, UNCONFIRMED);
         return { result, repeatable: false };
       }
-      const forum = transport.capabilities.runRoot === 'forum-post';
+      const forum = to.capabilities.runRoot === 'forum-post';
       // A forum post's starter message shares its id with the post's thread.
       saveRun(write.runId, {
         messageId: result.message.id, channelId: result.message.channelId,
@@ -314,9 +340,13 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         threadName: write.threadName,
       }, now());
     }
-    if (payload.rootReaction && transport.capabilities.reactions && transport.react) {
-      const saved = run(write.runId)!;
-      await transport.react(seal.data({ channelId: saved.channelId, messageId: saved.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
+    if (payload.rootReaction) {
+      // The root is out. Its reaction is one more request, so the destination is asked once more.
+      const last = destination();
+      if (!('refuse' in last) && last.capabilities.reactions && last.react) {
+        const saved = run(write.runId)!;
+        await last.react(seal.data({ channelId: saved.channelId, messageId: saved.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
+      }
     }
     return { result, repeatable: false };
   }

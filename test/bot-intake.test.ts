@@ -635,3 +635,30 @@ test('work left without a holder is settled while the plugin runs, not only at t
     assert.ok(t.logs.some(l => /1 Discord send\(s\) had no sender left/.test(l)));
   } finally { await t.stop(); }
 });
+
+test('a reply is checked again before every request it makes: a pause or a removal while Discord is creating the thread stops the post (read 3, finding 18)', async () => {
+  const t = await setup();
+  try {
+    for (const change of [
+      { name: 'paused', apply: () => t.harness.behavior.setSettings({ intakePaused: true }), undo: () => t.harness.behavior.setSettings({ intakePaused: false }), error: 'Not sent: intake is paused' },
+      { name: 'sender removed', apply: () => t.setChannel({ allowedUserIds: [PETER] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), error: 'Not sent: the author is not on this channel\'s list' },
+      { name: 'channel moved', apply: () => t.setChannel({ discordChannelId: '777777777777777777' }), undo: () => t.setChannel({ discordChannelId: CH }), error: 'Not sent: not a channel the bot reads' },
+    ]) {
+      // The reply's first request, the thread, is out and Discord has not answered.
+      const thread = deferred<Response>();
+      t.http.control.respond = call => (call.path.endsWith('/threads') ? thread.promise : undefined);
+      const m = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
+      await until(() => t.http.threads().some(c => c.path === `/channels/${CH}/messages/${m}/threads`));
+      assert.deepEqual(replyRows(t, m).map(r => r.status), ['sending'], change.name);
+      await change.apply();
+      // Discord answers: the thread exists. The post that would follow is a second request.
+      thread.resolve(Response.json({ id: m, type: 11, parent_id: CH }));
+      await until(() => replyRows(t, m)[0]?.status === 'failed');
+      assert.equal(replyRows(t, m)[0]!.error, change.error);
+      t.http.control.respond = null;
+      await change.undo();
+      await t.drain();
+      assert.deepEqual(t.repliesIn(m), [], `${change.name}: nothing was posted into the thread, then or later`);
+    }
+  } finally { await t.stop(); }
+});
