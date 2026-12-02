@@ -35,6 +35,8 @@ export interface Classification {
   /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
+  /** The ledger row not yet written, when the caller asked to record it later. */
+  row: MessageRecord | null;
 }
 
 export const examplesOf = (learned: Learned) =>
@@ -64,7 +66,12 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
 }
 
 export async function classify(ctx: IntakeContext, input: {
-  text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string; record: boolean;
+  text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string;
+  /**
+   * `true` writes the message to the ledger here. `'later'` writes nothing and returns the row as
+   * `Classification.row`, for a caller that records it in a transaction with its other effects.
+   */
+  record: boolean | 'later';
   /** Classify as a dry run whatever the message says. The Discord bot always sets it. */
   dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
@@ -101,16 +108,18 @@ export async function classify(ctx: IntakeContext, input: {
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
+  let row: MessageRecord | null = null;
   if (input.record) {
     messageId = input.id ?? `${input.source}:${randomUUID()}`;
-    ledger.record({
+    row = {
       id: messageId, source: input.source, channel: channel.id, author: input.author, text,
       createdAt: input.createdAt ?? Date.now(), parsed, jev, outcome, version: version.id,
       labelWork: input.label?.work ?? null, labelSource: input.label?.source ?? null, ran: input.ran ?? null,
       threadId: input.threadId ?? null, title: input.title ?? null,
-    });
+    };
+    if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id };
+  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id, row: input.record === 'later' ? row : null };
 }
 
 /**

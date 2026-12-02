@@ -1,17 +1,25 @@
 /**
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
- * token it keeps one gateway connection, reads only MESSAGE_CREATE, and hands each message, one at a
- * time, to the intake handler, which replies with the route the message would take. It starts no BB
- * thread and sends into none. A token change restarts it; a fatal close stops it until the token
- * changes.
+ * token it keeps one gateway connection and reads only MESSAGE_CREATE. Each message goes through the
+ * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
+ * with the route they would take, through the outbox. The bot starts no BB thread and sends into
+ * none. A token change restarts the gateway; a fatal close stops it until the token changes.
+ *
+ * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
+ * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
+ * before its commit) and is handled on the next start.
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { DiscordDelivery } from '../discord/delivery.ts';
+import type { Limiter } from '../discord/limiter.ts';
+import type { DiscordTransport } from '../discord/types.ts';
+import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
-import { createBotIntake, type BotIntake } from './intake.ts';
+import { createBotIntake } from './intake.ts';
 import { createRest, safeReason } from './rest.ts';
-import { createOutbound } from './seam.ts';
+import { BOT_CAPABILITIES } from './seam.ts';
 import { createBotStore } from './store.ts';
 
 export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string }
@@ -31,8 +39,6 @@ export type BotState =
   | { kind: 'waiting'; reason: string; until: number }
   | { kind: 'stopped'; reason: string };
 
-const USER_AGENT = 'DiscordBot (https://getbb.app, 0.2.0)';
-
 const runtimeSocket: SocketFactory = url => {
   if (typeof WebSocket === 'undefined') throw new Error('This runtime has no WebSocket');
   return new WebSocket(url) as unknown as SocketLike;
@@ -43,15 +49,27 @@ const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); retur
 export function createBot(
   bb: Pick<BbPluginApi, 'background' | 'log'>,
   intake: Intake,
+  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
 ) {
-  const store = createBotStore(intake.db);
+  const store = createBotStore(intake.db, intake.seal);
+  const handler = createBotIntake({
+    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
+    current: () => {
+      const s = settings.current();
+      return { owner: s.owner || null, paused: s.paused };
+    },
+  });
+  /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
+  const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
-  let handler: BotIntake | null = null;
-  let queue: Promise<void> = Promise.resolve();
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
+
+  // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
+  const requeued = store.recover();
+  if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
 
   function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -61,37 +79,67 @@ export function createBot(
     });
   }
 
+  /** The running service's stop signal; null while the service is not running. */
+  let running: AbortSignal | null = null;
+  let working = false;
+
   /**
-   * Called for each gateway event before the gateway saves its sequence number. A relevant message is
-   * stored first, so a message the cursor has passed is never lost, then handled in order.
+   * Starts the one worker when none is running. It handles queued messages oldest first until none
+   * are left or the service stops. Nothing awaits it: a stop is seen by every wait inside `handle`.
    */
-  function dispatch(type: string, data: unknown, signal: AbortSignal) {
-    // Only new messages. MESSAGE_UPDATE is an edit, and an edited message starts nothing.
-    if (type !== 'MESSAGE_CREATE') return;
-    const parsed = messageSchema.safeParse(data);
-    if (!parsed.success || !handler || handler.skip(parsed.data)) return;
-    // A duplicate delivery or a resume replay finds the row and adds nothing.
-    if (store.admit(parsed.data)) drain(signal);
+  function kick() {
+    const signal = running;
+    if (working || !signal || signal.aborted) return;
+    working = true;
+    void (async () => {
+      try {
+        for (;;) {
+          if (signal.aborted) return;
+          const next = store.queued()[0];
+          if (!next) return;
+          const taken = store.begin(next.id);
+          if (taken === null) continue;
+          if (taken === 'gave-up') { bb.log.warn(`discord message ${next.id}: failed (handling was cut off too many times)`); continue; }
+          try {
+            const h = await handler.handle(next, taken.claim, signal);
+            bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
+          } catch (error) {
+            if (signal.aborted) { store.release(next.id, taken.claim); return; }
+            // Nothing was done. It is not tried again: a failure here is a defect, not a busy service.
+            store.settle(next.id, taken.claim, 'failed', safeReason(error));
+            bb.log.warn(line(`discord message ${next.id} failed: ${safeReason(error)}`));
+          }
+        }
+      } catch (error) {
+        bb.log.warn(line(`discord worker stopped: ${safeReason(error)}`));
+      } finally {
+        working = false;
+        // The service restarted while this worker was finishing: the new run's messages still need one.
+        if (running && running !== signal) kick();
+      }
+    })();
   }
 
-  /** Handles admitted messages one at a time. A stopping bot leaves the rest queued for the next start. */
-  function drain(signal: AbortSignal) {
-    const current = handler;
-    if (!current) return;
-    queue = queue.then(async () => {
-      for (const m of store.queued()) {
-        if (signal.aborted) return;
-        if (!store.begin(m.id)) continue;
-        await current.onMessage(m, signal).then(
-          h => { bb.log.info(`discord message ${m.id}: ${h.action} (${h.why})`); },
-          e => { bb.log.warn(`discord message ${m.id} failed: ${safeReason(e)}`); },
-        );
-      }
-    });
+  /**
+   * Called for each gateway event before the gateway saves its sequence number. The gate's answer is
+   * stored here, synchronously, so a message the cursor has passed is either queued or settled for
+   * good. A duplicate delivery or a resume replay finds its record and adds nothing.
+   */
+  function dispatch(type: string, data: unknown) {
+    // Only new messages. MESSAGE_UPDATE is an edit, and an edited message is not read.
+    if (type !== 'MESSAGE_CREATE') return;
+    const parsed = messageSchema.safeParse(data);
+    if (!parsed.success) return;
+    const result = handler.admit(parsed.data);
+    if (result.kind === 'admitted') kick();
+    else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
   }
 
   bb.background.service('discord-bot', {
     async start(signal) {
+      running = signal;
+      signal.addEventListener('abort', () => { if (running === signal) running = null; }, { once: true });
+      kick();
       while (!signal.aborted) {
         const token = settings.current().token;
         if (!token) {
@@ -108,29 +156,16 @@ export function createBot(
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
-        const rest = createRest({ token, userAgent: USER_AGENT, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
-        handler = createBotIntake({
-          intake, store, rest, outbound: createOutbound(rest, intake.seal),
-          current: () => {
-            const s = settings.current();
-            return { owner: s.owner || null, paused: s.paused };
-          },
-        });
-        // A message whose handling a crash cut off is settled, never retried; anything still queued runs now.
-        const cut = store.interrupted();
-        if (cut) bb.log.warn(`discord: ${cut} message(s) were interrupted while handled and will not be retried`);
-        drain(run.signal);
+        const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
-          onDispatch: (type, data) => dispatch(type, data, run.signal),
+          onDispatch: dispatch,
           onState: s => { state = s; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         signal.removeEventListener('abort', stop);
         restart = null;
-        await queue;
-        handler = null;
         if (signal.aborted) break;
         if (reason) {
           state = { kind: 'stopped', reason };
@@ -142,8 +177,24 @@ export function createBot(
     },
   });
 
+  let sender: { token: string; transport: DiscordTransport } | null = null;
+
   return {
     store,
+    /**
+     * The outbox's sender for the bot's replies, asked each time a row is about to go out. A reply
+     * queued before intake was paused, the token was removed, or its sender lost access is refused:
+     * the row fails and is never sent later. `rowId` is the row about to be sent.
+     */
+    outbound(rowId?: string): DiscordTransport | { refuse: string } {
+      const s = settings.current();
+      if (!s.token || !isBotToken(s.token)) return { refuse: 'Not sent: the bot has no usable token' };
+      if (s.paused) return { refuse: 'Not sent: intake is paused' };
+      const no = rowId === undefined ? null : handler.refusal(rowId);
+      if (no) return { refuse: no };
+      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      return sender.transport;
+    },
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.token === prev.token) return;

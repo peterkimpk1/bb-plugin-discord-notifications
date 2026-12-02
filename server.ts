@@ -11,6 +11,8 @@ import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
+import { BOT } from './src/bot/seam.ts';
+import { untilStopped } from './src/lifecycle.ts';
 import { isBotToken } from './src/bot/discord.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
@@ -24,6 +26,9 @@ export { rpcContract };
 export const PLUGIN_ID = 'discord-notifications';
 
 /** `deps` is for tests only: a fake gateway socket and a fake Discord transport. */
+/** How long a stopping delivery service lets the one request already out settle. Never longer. */
+const SETTLE_MS = 500;
+
 export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
     webhookUrl: { type: 'string', label: 'Discord webhook URL', secret: true,
@@ -96,12 +101,15 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
-    resolve: name => name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
+    resolve: (name, rowId) => name === BOT ? bot.outbound(rowId)
+      : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+        ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
   });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<boolean> | null = null;
+  /** Ends the delivery service's idle wait, so a reply queued now is sent now. */
+  let wakeDelivery: (() => void) | null = null;
 
   const intake = createIntake(bb, {
     current: () => ({
@@ -111,7 +119,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }),
     set: patch => settings.experimental_set(patch),
   }, seal);
-  const bot = createBot(bb, intake, { current: () => botSettings(current) }, deps);
+  const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps);
 
   // Whatever an earlier load left mid-send may have reached Discord: it is marked unknown, never sent again.
   const interrupted = outbox.recover() + discord.queue.recover();
@@ -202,9 +210,19 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
       // A backlog drains without the pause; Discord's rate limits still hold each send.
-      if (await flushOnce(signal)) continue;
-      try { await delay(1000, undefined, { signal }); }
-      catch { break; }
+      const flush = flushOnce(signal).catch(() => false);
+      if (!await untilStopped(flush, signal)) {
+        // The stop has reached the request. It gets a moment to settle its row with what it knows; a
+        // send that still has not returned is left `sending`, which the next load reads as unknown.
+        await Promise.race([flush, delay(SETTLE_MS, undefined, { ref: false })]);
+        break;
+      }
+      if (await flush) continue;
+      // Idle: until a second passes, something is queued, or the service stops.
+      const idle = new AbortController();
+      wakeDelivery = () => idle.abort();
+      await delay(1000, undefined, { signal: AbortSignal.any([signal, idle.signal]) }).catch(() => undefined);
+      wakeDelivery = null;
     }
   } });
 

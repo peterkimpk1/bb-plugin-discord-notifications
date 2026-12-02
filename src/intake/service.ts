@@ -16,6 +16,7 @@ import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, RegistryError, type Registry } from './registry.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
+import { bounded, Stopped } from '../lifecycle.ts';
 
 export interface IntakeSettings {
   webhookUrl: string | undefined;
@@ -55,30 +56,42 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   }
 
   let projectCache: { at: number; list: { id: string; name: string }[] } | null = null;
-  async function projects() {
+  /**
+   * The host's SDK calls take no signal. Each is bounded here, so a host that never answers costs a
+   * caller ten seconds at most and a stopping service nothing: the wait ends with the stop signal.
+   */
+  const HOST_MS = 10_000;
+  const stopping = (e: unknown) => e instanceof Stopped && e.reason === 'stopped';
+  async function projects(signal?: AbortSignal) {
     if (projectCache && Date.now() - projectCache.at < 60_000) return projectCache.list;
     try {
-      const result = await bb.sdk.projects.list();
+      const result = await bounded(bb.sdk.projects.list(), signal, HOST_MS);
       projectCache = { at: Date.now(), list: result.map(p => ({ id: p.id, name: p.name })) };
-    } catch { projectCache = { at: Date.now(), list: projectCache?.list ?? [] }; }
+    } catch (e) {
+      if (stopping(e)) throw e;
+      projectCache = { at: Date.now(), list: projectCache?.list ?? [] };
+    }
     return projectCache.list;
   }
 
   let hostCache: { at: number; list: { id: string; name: string; status: 'connected' | 'disconnected' }[] } | null = null;
-  async function hosts() {
+  async function hosts(signal?: AbortSignal) {
     if (hostCache && Date.now() - hostCache.at < 30_000) return hostCache.list;
     try {
-      const result = await bb.sdk.hosts.list();
+      const result = await bounded(bb.sdk.hosts.list(), signal, HOST_MS);
       hostCache = { at: Date.now(), list: result.map(h => ({ id: h.id, name: h.name, status: h.status })) };
-    } catch { hostCache = { at: Date.now(), list: hostCache?.list ?? [] }; }
+    } catch (e) {
+      if (stopping(e)) throw e;
+      hostCache = { at: Date.now(), list: hostCache?.list ?? [] };
+    }
     return hostCache.list;
   }
 
-  async function context(): Promise<IntakeContext> {
+  async function context(signal?: AbortSignal): Promise<IntakeContext> {
     const s = settings.current();
     return {
       seal,
-      registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
+      registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
     };

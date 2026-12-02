@@ -81,7 +81,7 @@ export function rowId(eventId: string, part: number): string {
  * destination will not send what is queued for it, so each row fails with that reason instead of
  * waiting to go out later (the bot while intake is paused, or with its token removed).
  */
-export type Resolve = (destination: string) => DiscordTransport | { refuse: string } | null;
+export type Resolve = (destination: string, rowId?: string) => DiscordTransport | { refuse: string } | null;
 
 /**
  * A `discord_runs` row with an empty `message_id` marks a root create that was sent and never

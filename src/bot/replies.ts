@@ -41,3 +41,5 @@ export function refused(why: string[]): string {
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 /** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */
 export const setupUnavailable = `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`;
+/** A reply, a forward or a quote may carry someone else's words. Fixed text: nothing of the message is repeated. */
+export const typedOnly = `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_STARTED}`;

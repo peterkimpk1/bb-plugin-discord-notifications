@@ -108,8 +108,10 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       } catch (error) {
         if (signal.aborted) return null;
         if (error instanceof DiscordHttpError && error.status === 401) return 'Discord rejected the bot token';
-        o.onState({ kind: 'waiting', reason: `Could not reach Discord: ${safeReason(error)}`, until: now() + delay });
-        if (!await pause(delay)) return null;
+        // A rate limit names its own wait; the lookup is not tried again before it is over.
+        const hold = Math.max(delay, error instanceof DiscordHttpError ? error.retryMs ?? 0 : 0);
+        o.onState({ kind: 'waiting', reason: `Could not reach Discord: ${safeReason(error)}`, until: now() + hold });
+        if (!await pause(hold)) return null;
         delay = Math.min(delay * 2, max);
         continue;
       }

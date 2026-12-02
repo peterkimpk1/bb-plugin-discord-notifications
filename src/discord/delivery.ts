@@ -41,7 +41,8 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
         return target !== null && ('refuse' in target || (target.blockedMs?.() ?? 0) === 0);
       });
       if (!item) return { sent: false, error: null, id: null };
-      const target = options.resolve(item.destination);
+      // Asked again for this row: its destination may refuse it for a reason of its own.
+      const target = options.resolve(item.destination, item.id);
       if (!target) return { sent: false, error: null, id: null };
       if ('refuse' in target) {
         queue.refuse(item.id, target.refuse);

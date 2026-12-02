@@ -81,12 +81,10 @@ export const messageSchema = z.object({
   content: z.string(),
   timestamp: z.string().optional(),
   edited_timestamp: z.string().nullable().optional(),
-  attachments: z.array(z.unknown()).default([]),
-  embeds: z.array(z.unknown()).default([]),
-  sticker_items: z.array(z.unknown()).optional(),
   /** A reply (`type` 0) or a forward (`type` 1) points at another message. */
   message_reference: z.object({ type: z.number().int().optional(), message_id: snowflake.optional() }).optional(),
-  referenced_message: z.object({ author: z.object({ id: snowflake }) }).nullable().optional(),
+  /** Present on a Discord reply. Only its presence is read; nothing inside it is. */
+  referenced_message: z.unknown().optional(),
   message_snapshots: z.array(z.unknown()).optional(),
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
@@ -97,6 +95,3 @@ export const gatewayBotSchema = z.object({
     total: z.number(), remaining: z.number(), reset_after: z.number(), max_concurrency: z.number(),
   }),
 });
-
-export const errorBodySchema = z.object({ code: z.number().optional(), message: z.string().optional() }).passthrough();
-export const rateLimitBodySchema = z.object({ retry_after: z.number().optional(), global: z.boolean().optional() }).passthrough();

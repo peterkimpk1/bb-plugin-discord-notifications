@@ -1,18 +1,19 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
-import { messageSchema, type DiscordMessage } from './discord.ts';
+import { open, type Sealer } from '../egress.ts';
+import type { Envelope } from './gate.ts';
 import type { Session } from './gateway.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
 export const BOT_MIGRATIONS: string[] = [
-  // One row per Discord message id, admitted with its body before the gateway's resume cursor moves past
-  // it: a message is handled once, and one that was admitted is handled even after a crash. The body is
-  // dropped once the message is settled.
+  // One row per Discord message id the gate recorded, written before the gateway's resume cursor moves
+  // past the message. `state` is the inbound state machine below. `body` is the sealed envelope of a
+  // message still waiting to be handled; a settled message has none.
   `CREATE TABLE bot_messages (id TEXT PRIMARY KEY, discord_channel_id TEXT NOT NULL, author_id TEXT NOT NULL,
-    state TEXT NOT NULL, detail TEXT, body TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  // The Discord thread the bot opened under a message and the Discord channel it was opened in. It is
-  // bound to no BB thread: the bot starts none.
+    state TEXT NOT NULL, detail TEXT, body TEXT, attempts INTEGER NOT NULL DEFAULT 0, claim TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  // The Discord thread under a message the bot answered, and the Discord channel it is in. Its id is
+  // the message's id. It is bound to no BB thread: the bot starts none.
   `CREATE TABLE bot_threads (discord_thread_id TEXT PRIMARY KEY, origin_message_id TEXT NOT NULL, channel TEXT NOT NULL,
     parent_channel_id TEXT NOT NULL, author_id TEXT NOT NULL, request TEXT NOT NULL, choice TEXT, created_at INTEGER NOT NULL)`,
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
@@ -20,7 +21,23 @@ export const BOT_MIGRATIONS: string[] = [
   `CREATE TABLE bot_identify (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
 
+/**
+ * Every inbound message moves through one state machine and is answered at most once:
+ *
+ *   (arrives) ──▶ paused | ignored | refused         settled by the gate on arrival, for good
+ *            └──▶ queued ──▶ handling ──▶ replied | asked | refused | ignored | paused | failed
+ *                    ▲           │
+ *                    └───────────┘   a stop or a crash before the commit: nothing was done yet
+ *
+ * Everything a handled message does (its reply rows in the outbox, its thread binding, its learning
+ * signal and its own settled state) is written in one transaction. So `handling` always means "no
+ * effect yet", and such a message can safely be handled again after a stop or a crash.
+ */
 export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
+export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
+
+/** A message whose handling was cut off this many times is not tried again. */
+export const MAX_HANDLING_ATTEMPTS = 3;
 
 export interface BoundThread {
   discordThreadId: string;
@@ -34,6 +51,7 @@ export interface BoundThread {
   choice: string[] | null;
 }
 
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),
@@ -54,36 +72,76 @@ const toThread = (row: unknown): BoundThread => {
 
 export const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex').slice(0, 16);
 
-export function createBotStore(db: Db) {
+/** Every write seals its text first (`src/egress.ts`): the envelope, the bound request and each detail. */
+export function createBotStore(db: Db, seal: Sealer) {
   return {
+    /** Runs `work` in one database transaction; a throw undoes all of it. */
+    transaction<T>(work: () => T): T { return db.transaction(work)(); },
+
     /**
-     * Stores a new message before the gateway's resume cursor passes it. True only the first time a
-     * message id arrives, across duplicates, resumes and restarts.
+     * Stores an admitted message, sealed, to be handled. True only the first time a message id is
+     * recorded, across duplicates, resumes and restarts.
      */
-    admit(m: DiscordMessage, now = Date.now()): boolean {
+    admit(given: Envelope, now = Date.now()): boolean {
+      const e = open(seal.data(given));
       return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channel_id, m.author.id, JSON.stringify(m), now, now).changes === 1;
-    },
-    /** Admitted messages not yet handled, oldest first. */
-    queued(): DiscordMessage[] {
-      const rows = db.prepare("SELECT body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid").all() as { body: string | null }[];
-      return rows.flatMap(r => { const m = messageSchema.safeParse(JSON.parse(r.body ?? 'null')); return m.success ? [m.data] : []; });
-    },
-    /** Takes a queued message to handle. False when another pass already took it. */
-    begin(id: string, now = Date.now()): boolean {
-      return db.prepare("UPDATE bot_messages SET state='handling', updated_at=? WHERE id=? AND state='queued'").run(now, id).changes === 1;
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now).changes === 1;
     },
     /**
-     * Messages whose handling was cut off by a crash. Whether they were answered is unknown, so they
-     * are never handled again: a message gets at most one reply.
+     * Records a message the gate settled on arrival. Nothing of its content is stored. True only the
+     * first time, so a duplicate delivery cannot tell its sender twice.
      */
-    interrupted(now = Date.now()): number {
-      return db.prepare("UPDATE bot_messages SET state='failed', detail='interrupted while it was handled; not retried', body=NULL, updated_at=? WHERE state='handling'")
-        .run(now).changes;
+    dispose(m: { id: string; channelId: string; authorId: string }, state: Settled, why: string, now = Date.now()): boolean {
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now).changes === 1;
     },
-    settle(id: string, state: MessageState, detail: string | null = null, now = Date.now()) {
-      const done = state !== 'queued' && state !== 'handling';
-      db.prepare(`UPDATE bot_messages SET state=?, detail=?, updated_at=?${done ? ', body=NULL' : ''} WHERE id=?`).run(state, detail?.slice(0, 500) ?? null, now, id);
+    /** Admitted messages not yet handled, oldest first. A stored body that no longer parses is settled as failed. */
+    queued(now = Date.now()): Envelope[] {
+      const rows = db.prepare("SELECT id, body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid").all() as { id: string; body: string | null }[];
+      return rows.flatMap(r => {
+        let parsed: ReturnType<typeof envelopeSchema.safeParse>;
+        try { parsed = envelopeSchema.safeParse(JSON.parse(r.body ?? 'null')); } catch { parsed = envelopeSchema.safeParse(null); }
+        if (parsed.success && parsed.data.id === r.id) return [parsed.data];
+        db.prepare("UPDATE bot_messages SET state='failed', detail='its stored form could not be read', body=NULL, updated_at=? WHERE id=? AND state='queued'").run(now, r.id);
+        return [];
+      });
+    },
+    /**
+     * Takes a queued message to handle and counts the attempt. Null when another pass already took
+     * it. The claim it returns is what `settle` and `release` must present, so a pass that lost the
+     * message (a reload took it over) can no longer change it. A message taken too many times without
+     * ever committing is settled as failed instead.
+     */
+    begin(id: string, now = Date.now()): { claim: string } | 'gave-up' | null {
+      const claim = randomUUID();
+      const taken = db.prepare("UPDATE bot_messages SET state='handling', attempts=attempts+1, claim=?, updated_at=? WHERE id=? AND state='queued'").run(claim, now, id).changes === 1;
+      if (!taken) return null;
+      const { attempts } = db.prepare('SELECT attempts FROM bot_messages WHERE id=?').get(id) as { attempts: number };
+      if (attempts <= MAX_HANDLING_ATTEMPTS) return { claim };
+      db.prepare("UPDATE bot_messages SET state='failed', detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=?")
+        .run(`handling was cut off ${MAX_HANDLING_ATTEMPTS} times; it is not tried again`, now, id);
+      return 'gave-up';
+    },
+    /** A stop cut the handling off before its commit: nothing was done, so the message waits for the next start. */
+    release(id: string, claim: string, now = Date.now()) {
+      db.prepare("UPDATE bot_messages SET state='queued', attempts=max(attempts-1,0), claim=NULL, updated_at=? WHERE id=? AND state='handling' AND claim=?").run(now, id, claim);
+    },
+    /**
+     * Run once when the plugin loads. A message left `handling` by a crash did nothing yet (see
+     * `MessageState`), so it is queued again. Returns how many.
+     */
+    recover(now = Date.now()): number {
+      return db.prepare("UPDATE bot_messages SET state='queued', claim=NULL, updated_at=? WHERE state='handling'").run(now).changes;
+    },
+    /** Settles a message being handled, and drops its body. False when this claim no longer holds it. */
+    settle(id: string, claim: string, state: Settled, detail: string, now = Date.now()): boolean {
+      return db.prepare("UPDATE bot_messages SET state=?, detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=? AND state='handling' AND claim=?")
+        .run(state, seal.text(detail).slice(0, 500), now, id, claim).changes === 1;
+    },
+    /** Where a recorded message came from, for the check made again when its reply is sent. */
+    origin(id: string): { channelId: string; authorId: string } | null {
+      const row = db.prepare('SELECT discord_channel_id AS channelId, author_id AS authorId FROM bot_messages WHERE id=?').get(id) as { channelId: string; authorId: string } | undefined;
+      return row ?? null;
     },
     stateOf(id: string): MessageState | null {
       const row = db.prepare('SELECT state FROM bot_messages WHERE id=?').get(id) as { state: MessageState } | undefined;
@@ -96,14 +154,14 @@ export function createBotStore(db: Db) {
 
     bind(t: { discordThreadId: string; originMessageId: string; channel: string; parentChannelId: string; authorId: string; request: string }, now = Date.now()) {
       db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,parent_channel_id,author_id,request,created_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.parentChannelId, t.authorId, t.request, now);
+        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.parentChannelId, t.authorId, seal.text(t.request), now);
     },
     thread(discordThreadId: string): BoundThread | null {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);
       return row ? toThread(row) : null;
     },
     setChoice(discordThreadId: string, choice: string[] | null) {
-      db.prepare('UPDATE bot_threads SET choice=? WHERE discord_thread_id=?').run(choice ? JSON.stringify(choice) : null, discordThreadId);
+      db.prepare('UPDATE bot_threads SET choice=? WHERE discord_thread_id=?').run(choice ? JSON.stringify(open(seal.data(choice))) : null, discordThreadId);
     },
 
     /** The gateway session, kept only for the token that opened it. */

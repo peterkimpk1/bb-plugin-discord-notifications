@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
-import { API, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
+import { API, gatewayBotSchema, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
@@ -11,7 +11,7 @@ const USER_AGENT = 'DiscordBot (https://getbb.app, 0.1.0)';
 
 export type HttpOutcome =
   | { ok: true; json: unknown; pauseMs: number }
-  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number; ambiguous?: boolean; held?: boolean };
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number; ambiguous?: boolean; held?: boolean; status?: number };
 
 /** Failures that happen before a request is written, so Discord cannot have received it. */
 const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
@@ -44,7 +44,8 @@ function bucketPause(headers: Headers): number {
   return Number.isFinite(after) && after > 0 ? Math.ceil(after * 1000) : 0;
 }
 
-function requestBody(body: object, files: ResolvedFile[]): { body: BodyInit; headers: Record<string, string> } {
+function requestBody(body: object | null, files: ResolvedFile[]): { body?: BodyInit; headers: Record<string, string> } {
+  if (body === null) return { headers: {} };
   if (files.length === 0) return { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } };
   const form = new FormData();
   form.append('payload_json', new Blob([JSON.stringify(body)], { type: 'application/json' }));
@@ -77,7 +78,7 @@ interface Sender {
  * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
  * those takes a `Sealed` request.
  */
-async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: object, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
+async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
   if (hold > 0) return { ok: false, retryMs: hold, error: 'Waiting for Discord\'s rate limit', code: null, pauseMs: hold, held: true };
@@ -85,7 +86,7 @@ async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: object, 
   const timeout = files.length > 0 ? 60_000 : 10_000;
   try {
     const response = await (sender.fetch ?? fetch)(url, {
-      method, headers: { 'user-agent': USER_AGENT, ...sender.headers, ...request.headers }, body: request.body, redirect: 'error',
+      method, headers: { 'user-agent': USER_AGENT, ...sender.headers, ...request.headers }, ...(request.body === undefined ? {} : { body: request.body }), redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     const pauseMs = bucketPause(response.headers);
@@ -96,11 +97,11 @@ async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: object, 
     const retryMs = sender.limiter.note(sender.scope, sender.route, response, json);
     if (response.ok) return { ok: true, json, pauseMs };
     const code = z.object({ code: z.number().int() }).safeParse(json);
-    if (retryMs !== null) return { ok: false, retryMs, error: 'Discord HTTP 429', code: code.success ? code.data.code : null, pauseMs };
+    if (retryMs !== null) return { ok: false, retryMs, error: 'Discord HTTP 429', code: code.success ? code.data.code : null, pauseMs, status: 429 };
     return {
       ok: false, retryMs: response.status >= 500 ? 15_000 : null,
       error: `Discord HTTP ${response.status}${code.success ? ` (code ${code.data.code})` : ''}`,
-      code: code.success ? code.data.code : null, pauseMs,
+      code: code.success ? code.data.code : null, pauseMs, status: response.status,
       // An intermediary can answer 502 or 504 after Discord accepted the request.
       ...(response.status >= 500 ? { ambiguous: true } : {}),
     };
@@ -114,8 +115,14 @@ async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: object, 
 
 const messageSchema = z.object({ id: z.string().regex(/^\d+$/), channel_id: z.string().regex(/^\d+$/) });
 
+/** A failed request as a transport reports it. The HTTP status stays in this file; the error text already names it. */
+function failed(outcome: Extract<HttpOutcome, { ok: false }>): TransportResult {
+  const { status: _status, ...result } = outcome;
+  return result;
+}
+
 export function sent(outcome: HttpOutcome): TransportResult {
-  if (!outcome.ok) return outcome;
+  if (!outcome.ok) return failed(outcome);
   const message = messageSchema.safeParse(outcome.json);
   // Discord accepted the request, so the message exists, but its id is unknown.
   if (!message.success) return { ok: false, retryMs: null, error: 'Discord did not return the message', code: null, pauseMs: outcome.pauseMs, ambiguous: true };
@@ -195,9 +202,29 @@ export function botTransport(options: { token: string; capabilities: DeliveryCap
         { name, auto_archive_duration: THREAD_ARCHIVE_MINUTES }, [], signal, sender(`threads:${channelId}`));
       // A message has at most one thread and its id is the message's id, so "already exists" is success.
       if (outcome.ok || outcome.code === THREAD_ALREADY_EXISTS) return { ok: true, message: { id: messageId, channelId: messageId }, pauseMs: outcome.pauseMs };
-      return outcome;
+      return failed(outcome);
     },
   };
+}
+
+/** Where the bot connects, and how many session starts Discord still allows it today. */
+export type GatewayLookup =
+  | { ok: true; url: string; remaining: number; resetAfterMs: number }
+  | { ok: false; status: number | null; retryMs: number | null; error: string };
+
+/**
+ * `GET /gateway/bot`. A read with no body, on the bot's own limiter scope: a limit Discord put on
+ * the bot's sends holds this too, and the other way round. It never sleeps and never retries.
+ */
+export async function botGateway(options: { token: string; limiter: Limiter; fetch?: typeof fetch }, signal: AbortSignal): Promise<GatewayLookup> {
+  const outcome = await discordRequest(new URL(`${API}/gateway/bot`), 'GET', null, [], signal, {
+    limiter: options.limiter, scope: botScope(options.token), route: 'gateway/bot',
+    headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
+  });
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error };
+  const parsed = gatewayBotSchema.safeParse(outcome.json);
+  if (!parsed.success) return { ok: false, status: null, retryMs: null, error: 'Discord returned no gateway address' };
+  return { ok: true, url: parsed.data.url, remaining: parsed.data.session_start_limit.remaining, resetAfterMs: parsed.data.session_start_limit.reset_after };
 }
 
 export function validateWebhook(value: string): boolean {

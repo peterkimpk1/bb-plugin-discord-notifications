@@ -78,7 +78,7 @@ export interface DiscordCall { method: string; path: string; body: Record<string
 export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
   /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
-  const control: { hang: RegExp | null } = { hang: null };
+  const control: { hang: RegExp | null; respond: ((call: DiscordCall) => Response | undefined) | null } = { hang: null, respond: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');
@@ -102,6 +102,8 @@ export function fakeDiscordHttp() {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     }
+    const scripted = control.respond?.(calls.at(-1)!);
+    if (scripted) return scripted;
     if (path === '/gateway/bot') return json({ url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 990, reset_after: 1000, max_concurrency: 1 } });
     const thread = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/);
     if (thread) return json({ id: thread[2], type: 11, parent_id: thread[1] });

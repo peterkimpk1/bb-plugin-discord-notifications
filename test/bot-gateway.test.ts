@@ -4,7 +4,12 @@ import { INTENTS } from '../src/bot/discord.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { IDENTIFY_INTERVAL_MS, runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
 import { createRest, DiscordHttpError } from '../src/bot/rest.ts';
+import { BOT_CAPABILITIES } from '../src/bot/seam.ts';
+import { botTransport } from '../src/discord/webhook.ts';
 import { FakeGateway } from './fakes/discord.ts';
+import { freshLimiter } from './fakes/limiter.ts';
+
+const TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAKE1.bot-token-value-for-tests-only-0123';
 
 function options(gw: FakeGateway, over: Partial<GatewayOptions> = {}) {
   let session: Session | null = null;
@@ -90,7 +95,7 @@ test('a bad token and a missing Message Content intent stop the bot instead of r
   assert.match(await run ?? '', /Message Content intent is not enabled/);
   assert.equal(gw.sockets.length, 1, 'no reconnect after a fatal close');
 
-  const fresh = options(new FakeGateway(), { gatewayBot: async () => { throw new DiscordHttpError(401, 0, 'Unauthorized'); } });
+  const fresh = options(new FakeGateway(), { gatewayBot: async () => { throw new DiscordHttpError(401, 'Discord HTTP 401'); } });
   const rejected = await runGateway(fresh.o, new AbortController().signal);
   assert.equal(rejected, 'Discord rejected the bot token');
 });
@@ -109,32 +114,42 @@ test('identify waits when Discord says few session starts remain, so the token i
   assert.ok(states.includes('waiting'));
 });
 
-test('REST waits out a 429 and an empty bucket, and a second thread on a message reuses the first', async () => {
-  let now = 0;
-  const waited: number[] = [];
+test('the gateway lookup shares the bot\'s rate limit with its sends, never sleeps, and waits out a limit it is given', async () => {
+  const limiter = freshLimiter();
   const calls: string[] = [];
   const responses = [
-    new Response(JSON.stringify({ message: 'slow down', retry_after: 1.5, global: false }), { status: 429 }),
-    new Response(JSON.stringify({ id: 'm1' }), { status: 200, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '2' } }),
-    new Response(JSON.stringify({ id: 'm2' }), { status: 200 }),
-    new Response(JSON.stringify({ code: 160004, message: 'A thread has already been created for this message' }), { status: 400 }),
+    new Response(JSON.stringify({ message: 'slow down', retry_after: 7, global: true }), { status: 429 }),
   ];
-  const rest = createRest({
-    token: 't', userAgent: 'DiscordBot (https://getbb.app, 0.2.0)', now: () => now,
-    wait: async ms => { waited.push(ms); now += ms; },
-    fetch: (async (url: string, init: RequestInit) => { calls.push(`${init.method} ${url}`); return responses.shift()!; }) as typeof fetch,
+  const fetch = (async (url: string, init: RequestInit) => {
+    calls.push(`${init.method} ${url} ${(init.headers as Record<string, string>).Authorization}`);
+    return responses.shift() ?? Response.json({ url: 'wss://gateway.test', session_start_limit: { total: 1000, remaining: 990, reset_after: 5, max_concurrency: 1 } });
+  }) as typeof globalThis.fetch;
+  const rest = createRest({ token: TOKEN, limiter, fetch });
+  const signal = new AbortController().signal;
+  await assert.rejects(rest.gatewayBot(signal), (e: unknown) => e instanceof DiscordHttpError && e.status === 429 && e.retryMs === 7000);
+  assert.deepEqual(calls, [`GET https://discord.com/api/v10/gateway/bot Bot ${TOKEN}`]);
+  // The limit is global to the bot: its sends are held too, and the lookup makes no request until it is over.
+  const bot = botTransport({ token: TOKEN, capabilities: BOT_CAPABILITIES, limiter, fetch });
+  assert.ok(bot.blockedMs!() > 6000);
+  await assert.rejects(rest.gatewayBot(signal), (e: unknown) => e instanceof DiscordHttpError && e.retryMs! > 6000);
+  assert.equal(calls.length, 1, 'held: no second request');
+
+  // The gateway waits as long as Discord asked, not its own shorter backoff.
+  const waits: number[] = [];
+  const ac = new AbortController();
+  const { o } = options(new FakeGateway(), {
+    gatewayBot: s => rest.gatewayBot(s),
+    wait: async ms => { waits.push(ms); ac.abort(); throw new Error('aborted'); },
   });
-  assert.deepEqual(await rest.createMessage('123', { content: 'hi', allowed_mentions: { parse: [] } }), { id: 'm1' });
-  assert.deepEqual(waited, [1500]);
-  assert.deepEqual(await rest.createMessage('123', { content: 'again', allowed_mentions: { parse: [] } }), { id: 'm2' });
-  assert.deepEqual(waited, [1500, 2000], 'the empty bucket is waited out before the next call');
-  assert.deepEqual(await rest.startThread('123', '456', 'title'), { id: '456' });
-  assert.equal(calls[0], 'POST https://discord.com/api/v10/channels/123/messages');
-  assert.equal(calls[3], 'POST https://discord.com/api/v10/channels/123/messages/456/threads');
+  assert.equal(await runGateway(o, ac.signal), null);
+  assert.ok(waits[0]! > 6000 && waits[0]! <= 7000);
+
+  const other = createRest({ token: TOKEN, limiter: freshLimiter(), fetch });
+  assert.deepEqual(await other.gatewayBot(signal), { url: 'wss://gateway.test', remaining: 990, resetAfterMs: 5 });
 });
 
 test('a runtime error that quotes the token never reaches a status reason or an error message', async () => {
-  const leaky = new TypeError('Headers.append: "Bot secret-token-value\nX" is an invalid header value.');
+  const leaky = new TypeError(`Headers.append: "Bot ${TOKEN}\nX" is an invalid header value.`);
   const reasons: string[] = [];
   const ac = new AbortController();
   const { o } = options(new FakeGateway(), {
@@ -144,15 +159,14 @@ test('a runtime error that quotes the token never reaches a status reason or an 
   await runGateway(o, ac.signal);
   assert.deepEqual(reasons, ['Could not reach Discord: TypeError']);
 
-  const rest = createRest({ token: 't', userAgent: 'DiscordBot (https://getbb.app, 0.2.0)', fetch: (async () => { throw leaky; }) as typeof fetch });
-  await assert.rejects(rest.createMessage('123', { content: 'x', allowed_mentions: { parse: [] } }), (e: unknown) => {
-    assert.ok(e instanceof DiscordHttpError);
-    assert.equal(e.message, 'Could not reach Discord on POST messages:123');
-    assert.equal(e.ambiguous, true, 'a POST that failed in flight may have landed');
-    return true;
-  });
-  const refused = createRest({ token: 't', userAgent: 'x', fetch: (async () => new Response(JSON.stringify({ code: 50001, message: 'Missing Access: Bot secret-token-value' }), { status: 403 })) as typeof fetch });
-  await assert.rejects(refused.createMessage('123', { content: 'x', allowed_mentions: { parse: [] } }), /^DiscordHttpError: Discord 403 on POST messages:123 \(code 50001\)$/);
+  const signal = new AbortController().signal;
+  const rest = createRest({ token: TOKEN, limiter: freshLimiter(), fetch: (async () => { throw leaky; }) as typeof fetch });
+  await assert.rejects(rest.gatewayBot(signal), /^DiscordHttpError: Discord connection failed or timed out$/);
+  const refused = createRest({ token: TOKEN, limiter: freshLimiter(), fetch: (async () => Response.json({ code: 50001, message: `Missing Access: Bot ${TOKEN}` }, { status: 403 })) as typeof fetch });
+  await assert.rejects(refused.gatewayBot(signal), /^DiscordHttpError: Discord HTTP 403 \(code 50001\)$/);
+  const unauthorized = createRest({ token: TOKEN, limiter: freshLimiter(), fetch: (async () => Response.json({ code: 0, message: '401: Unauthorized' }, { status: 401 })) as typeof fetch });
+  const { o: fresh } = options(new FakeGateway(), { gatewayBot: s => unauthorized.gatewayBot(s) });
+  assert.equal(await runGateway(fresh, signal), 'Discord rejected the bot token');
 });
 
 test('the resume cursor moves only after the event was stored; a failed store resumes and replays it', async () => {
