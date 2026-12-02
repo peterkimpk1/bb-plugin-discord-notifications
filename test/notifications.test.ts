@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
 import { makePayload as sealedPayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
 import { createOutbox, outcomeOf } from '../src/outbox.ts';
+import { MIGRATIONS } from '../src/db.ts';
 import plugin from '../server.ts';
 
 const webhook = 'https://discord.com/api/webhooks/123456789012345678/fake-token';
@@ -169,6 +170,34 @@ test('harness events dedupe questions, suppress hidden workers and idle awaiting
     assert.match(delivered[0]!, /Question needs your answer/);
     assert.match(delivered[1]!, /Thread stopped/);
     assert.ok(delivered.every(d => d.includes('peter.getbb.app/projects/proj_test/threads/thr_test')));
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('the plugin loads on the database the installed build created: its three statements are kept character for character', async () => {
+  // Verbatim from the installed build (da9239f, src/outbox.ts), indentation included. The host stores a
+  // hash of each statement it applied and refuses a plugin whose statement at that index differs.
+  const installed = [
+    `CREATE TABLE notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
+    `CREATE INDEX notices_due ON notices(status, next_at)`,
+    `CREATE TABLE delivery_state (id INTEGER PRIMARY KEY CHECK(id=1), blocked_until INTEGER NOT NULL);
+     INSERT INTO delivery_state VALUES(1,0)`,
+  ];
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', settings: { webhookUrl: webhook } });
+  try {
+    const db = bb.storage.database();
+    bb.storage.migrate(db, installed);
+    // The hashes the installed plugin's database holds, read from it on 2026-12-02.
+    const hashes = () => (db.prepare('SELECT substr(statement_hash, 1, 16) AS h FROM _bb_migrations ORDER BY id LIMIT 3').all() as { h: string }[]).map(r => r.h);
+    assert.deepEqual(hashes(), ['f35fc41d29d52786', 'b0b735285f1d2b7e', '8dd5c5a31095fb5d']);
+    db.prepare("INSERT INTO notices(id,notice,status,next_at,created_at) VALUES('terminal:thr_1:1','{}','sent',0,?)").run(Date.now());
+
+    await plugin(bb);
+    assert.deepEqual(MIGRATIONS.slice(0, 3), installed);
+    assert.deepEqual(hashes(), ['f35fc41d29d52786', 'b0b735285f1d2b7e', '8dd5c5a31095fb5d']);
+    assert.equal((db.prepare('SELECT count(*) AS n FROM _bb_migrations').get() as { n: number }).n, MIGRATIONS.length, 'the later statements were applied on top');
+    const status = JSON.parse((await harness.behavior.runCli(['status', '--json'])).stdout);
+    assert.deepEqual([status.configured, status.deliveries, status.intake.bot.state], [true, [{ status: 'sent', count: 1 }], 'off']);
   } finally { await harness.lifecycle.dispose(); }
 });
 

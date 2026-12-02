@@ -14,11 +14,14 @@ export type Db = ReturnType<BbPluginApi['storage']['database']>;
  * so every store must share it. Never reorder or edit a shipped statement.
  */
 export const MIGRATIONS: string[] = [
+  // The first three are the installed plugin's (da9239f), character for character, line breaks and
+  // indentation included: the host records a hash of each statement's text and refuses to load a
+  // plugin whose statement differs from the one it applied. Do not reformat them.
   `CREATE TABLE notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-    attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
+      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
   `CREATE INDEX notices_due ON notices(status, next_at)`,
   `CREATE TABLE delivery_state (id INTEGER PRIMARY KEY CHECK(id=1), blocked_until INTEGER NOT NULL);
-   INSERT INTO delivery_state VALUES(1,0)`,
+     INSERT INTO delivery_state VALUES(1,0)`,
   ...CHANNEL_MIGRATIONS,
   ...LEDGER_MIGRATIONS,
   ...DISCORD_MIGRATIONS,
