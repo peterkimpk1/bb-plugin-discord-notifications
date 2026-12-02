@@ -27,7 +27,7 @@ import { BASE_CRITERIA, createJevClient, JEV_MODEL } from '../src/intake/jev.ts'
 import { createLedger } from '../src/intake/ledger.ts';
 import { loadRegistry } from '../src/intake/registry.ts';
 import { accuracyReport, renderReportHtml } from '../src/intake/report.ts';
-import { configuredSecrets } from '../src/intake/secrets.ts';
+import { configuredSecrets, secretValue } from '../src/intake/secrets.ts';
 import { cliSource, indexThreads, seedRows } from '../src/intake/seed.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,7 +52,8 @@ db.pragma('journal_mode = WAL');
 migrateLocal(db);
 // The one secret this script holds is the classifier key it reads. Its sealer is given that value
 // before anything is stored or sent, so a history message that quotes the key leaves without it.
-const key = apiKey();
+// `key` is the one form of it: the header below and the sealer use this same value.
+const key = secretValue(apiKey());
 const seal = createSealer(() => ({ secrets: configuredSecrets([key]), bbHosts: [] }));
 const ledger = createLedger(db, seal);
 const channels = createChannelStore(db);

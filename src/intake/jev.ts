@@ -2,6 +2,7 @@ import { open, type Sealed, type Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { secretValue } from './secrets.ts';
 import baseCriteria from '../../routing/work-criteria.json' with { type: 'json' };
 
 /**
@@ -122,10 +123,12 @@ export function cacheKey(model: string, state: unknown, questions: unknown) {
 export function createJevClient(options: { apiKey: string; seal: Sealer; fetch?: typeof fetch; cache?: JevCache; model?: string; retries?: number }): JevClient {
   const request = options.fetch ?? fetch;
   const model = options.model ?? JEV_MODEL;
+  // The same form the sealer removes from text (`configuredSecrets`).
+  const apiKey = secretValue(options.apiKey);
   return {
     async ask(input, signal) {
       const { state, questions } = open(input);
-      if (!options.apiKey.trim()) throw new JevError('Set the TypeSafe API key to classify with Jev', 'no-key');
+      if (!apiKey) throw new JevError('Set the TypeSafe API key to classify with Jev', 'no-key');
       const key = cacheKey(model, state, questions);
       const hit = options.cache?.get(key);
       if (hit) return { ...hit, cached: true };
@@ -135,7 +138,7 @@ export function createJevClient(options: { apiKey: string; seal: Sealer; fetch?:
         try {
           response = await request(JEV_URL, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${options.apiKey}`, 'Content-Type': 'application/json' },
+            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify(open(options.seal.data({ model, state, questions }))),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
           });

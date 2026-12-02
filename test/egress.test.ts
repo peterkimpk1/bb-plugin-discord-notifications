@@ -9,9 +9,10 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import { migrateLocal } from '../src/db.ts';
 import { formatEvent, webhookCapabilities } from '../src/discord/format.ts';
 import { sendWebhook, webhookTransport } from '../src/discord/webhook.ts';
-import { isSealed, open } from '../src/egress.ts';
+import { createSealer, isSealed, open } from '../src/egress.ts';
 import { BASE_CRITERIA, buildQuestions, createJevClient } from '../src/intake/jev.ts';
 import { createLedger } from '../src/intake/ledger.ts';
+import { configuredSecrets } from '../src/intake/secrets.ts';
 import { indexThreads, seedRows } from '../src/intake/seed.ts';
 import plugin from '../server.ts';
 import { seal, sealer } from './fakes/seal.ts';
@@ -160,4 +161,28 @@ test('the classifier client seals each attempt as it is sent: a secret configure
   assert.match(bodies[0]!, new RegExp(value), 'not a secret yet when the first attempt left');
   assert.doesNotMatch(bodies[1]!, new RegExp(value));
   assert.match(bodies[1]!, /The key is \[redacted\]\./);
+});
+
+test('a configured secret has one form: what the plugin sends as the key is what its sealer removes (read 4, finding 13)', async () => {
+  // As the plugin builds them: the sealer from `configuredSecrets`, the client from the same setting.
+  for (const setting of [`${KEY} `, ` ${KEY}`, `${KEY}\r\n`]) {
+    const s = createSealer(() => ({ secrets: configuredSecrets([setting]), bbHosts: [] }));
+    assert.equal(s.text(`The key is ${KEY}.`), 'The key is [redacted].');
+    const sent: { auth: string; body: string }[] = [];
+    const fetch = (async (_url: string | URL, init?: RequestInit) => {
+      sent.push({ auth: (init!.headers as Record<string, string>).Authorization!, body: String(init!.body) });
+      return new Response('{}', { status: 404 });
+    }) as typeof globalThis.fetch;
+    const client = createJevClient({ apiKey: setting, seal: s, fetch, retries: 0 });
+    await assert.rejects(client.ask(s.data({ state: { message: `The key is ${KEY}.`, channel: { name: 'factory', area: 'Factory' }, keyword_hints: [] }, questions: {} })));
+    assert.deepEqual(sent, [{ auth: `Bearer ${KEY}`, body: sent[0]!.body }]);
+    assert.doesNotMatch(sent[0]!.body, new RegExp(KEY));
+  }
+  // The other secrets are redacted in that same form, and a webhook's token alone in any form of its URL.
+  const hook = 'https://discord.com/api/webhooks/123456789012345678/fake-token-for-tests';
+  assert.deepEqual(configuredSecrets([` ${hook}\n`, undefined, '  ', 'short ']), [hook, 'fake-token-for-tests']);
+  const s = createSealer(() => ({ secrets: configuredSecrets([`${hook} `]), bbHosts: [] }));
+  for (const form of [hook, `${hook}/`, hook.replace('/api/', '/api/v10/'), `${hook}?wait=true&thread_id=5`, hook.replace('discord.com', 'discordapp.com'), 'fake%2Dtoken%2Dfor%2Dtests']) {
+    assert.doesNotMatch(s.text(`Posted to ${form} today`), /fake-token-for-tests|fake%2Dtoken/, form);
+  }
 });
