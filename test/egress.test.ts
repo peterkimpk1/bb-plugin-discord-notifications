@@ -75,7 +75,7 @@ test('every network exit refuses anything the sealer did not make', async t => {
   await assert.rejects(transport.create(forged as never, signal), /Unsealed text reached an exit/);
   await assert.rejects(transport.edit({ value: { messageId: '1', threadId: null, body }, keep: [] } as never, signal), /Unsealed/);
   await assert.rejects(sendWebhook(webhook, { value: body, keep: [] } as never, signal, freshLimiter()), /Unsealed/);
-  await assert.rejects(createJevClient({ apiKey: 'k'.repeat(20) }).ask({ value: { state: {}, questions: {} }, keep: [] } as never), /Unsealed/);
+  await assert.rejects(createJevClient({ apiKey: 'k'.repeat(20), seal }).ask({ value: { state: {}, questions: {} }, keep: [] } as never), /Unsealed/);
   assert.equal(fetches.mock.callCount(), 0, 'nothing was sent');
   assert.equal(isSealed(forged), false);
   assert.equal(isSealed(seal.data(body)), true);
@@ -138,4 +138,26 @@ test('a BB question holding a bare configured classifier key is stored and sent 
     assert.match(delivered[0]!, /Is \[redacted\] the right key\? See \[local file\] and \[redacted\]/);
     assert.match(delivered[0]!, /peter\.getbb\.app\/projects\/proj_test\/threads\/thr_test/, 'the alert keeps its own BB link');
   } finally { await harness.lifecycle.dispose(); }
+});
+
+test('the classifier client seals each attempt as it is sent: a secret configured while it waited to retry is not in the retry (read 4, finding 8)', async () => {
+  const secrets: string[] = [];
+  const live = sealer([], secrets);
+  const value = 'rotated-key-value-0123456789';
+  const bodies: string[] = [];
+  const fetch = (async (_url: string | URL, init?: RequestInit) => {
+    bodies.push(String(init?.body));
+    if (bodies.length === 1) {
+      // The first attempt is answered "try again shortly", and the value becomes a secret meanwhile.
+      secrets.push(value);
+      return new Response('{}', { status: 503, headers: { 'retry-after': '0.01' } });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof globalThis.fetch;
+  const client = createJevClient({ apiKey: 'k'.repeat(20), seal: live, fetch, retries: 1 });
+  await assert.rejects(client.ask(live.data({ state: { message: `The key is ${value}.`, channel: { name: 'factory', area: 'Factory' }, keyword_hints: [] }, questions: {} })), /HTTP 404/);
+  assert.equal(bodies.length, 2);
+  assert.match(bodies[0]!, new RegExp(value), 'not a secret yet when the first attempt left');
+  assert.doesNotMatch(bodies[1]!, new RegExp(value));
+  assert.match(bodies[1]!, /The key is \[redacted\]\./);
 });

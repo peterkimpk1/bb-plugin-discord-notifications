@@ -14,7 +14,7 @@ import type { DeliveryCapabilities, DiscordPayload, DiscordTransport } from '../
 import { botScope, botTransport, webhookTransport } from '../src/discord/webhook.ts';
 import { runSample } from '../src/discord/cli.ts';
 import { createOutbox } from '../src/outbox.ts';
-import { createSealer } from '../src/egress.ts';
+import { createSealer, open } from '../src/egress.ts';
 import { seal } from './fakes/seal.ts';
 
 const TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAKE1.bot-token-value-for-tests-only-0123';
@@ -411,4 +411,52 @@ test('a one-shot claim is stored with what it queues or not at all, and outlives
     assert.deepEqual(once('e6', 9000, false, null, 'k2'), { queued: false, previous: { eventId: 'old', at: 5 } });
     assert.deepEqual([t.status('e5'), t.status('e6')], [[], []]);
   } finally { await t.dispose(); }
+});
+
+test('a request is built when it is sent: a secret configured while the row\'s thread was being created is in neither the body nor reply.md (read 4, finding 8)', async () => {
+  const value = 'rotated-key-value-0123456789';
+  const file = { index: 0, filename: 'reply.md', description: 'The full reply', contentType: 'text/markdown', source: { kind: 'text' as const, text: `# Reply\n\nThe key is ${value}.\n` } };
+  const body = { content: `The key is ${value}.`, allowed_mentions: mentions(), attachments: [{ id: 0, filename: 'reply.md', description: 'The full reply' }] };
+  // Both ways a row starts a thread and then posts: under a channel message, and under a run's root.
+  for (const branch of ['thread', 'post-in-run'] as const) {
+    const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+    try {
+      const secrets: string[] = [];
+      const live = createSealer(() => ({ secrets, bbHosts: [] }));
+      let release!: () => void;
+      const creating = new Promise<void>(resolve => { release = resolve; });
+      const threads: string[] = [];
+      const posts: { content: string; file: string | null }[] = [];
+      const transport: DiscordTransport = {
+        capabilities: { ...BOT, runRoot: 'channel-message' },
+        async create(request) {
+          const r = open(request);
+          posts.push({ content: String(r.body.content), file: r.files[0] ? new TextDecoder().decode(r.files[0].data) : null });
+          return { ok: true, message: { id: '77', channelId: '500' } };
+        },
+        async edit() { return { ok: true, message: { id: '77', channelId: '500' } }; },
+        async startThread(request) { threads.push(open(request).messageId); await creating; return { ok: true, message: { id: '88', channelId: '88' } }; },
+      };
+      const delivery = createDiscordDelivery(bb, createOutbox(bb, live), { resolve: () => transport, seal: live });
+      const signal = new AbortController().signal;
+      if (branch === 'post-in-run') {
+        delivery.postPayloads('root', 'run:r', 'bot', [{ part: 0, write: { kind: 'run-root', runId: 'r', threadName: 'Run r' }, body: { content: 'Root.', allowed_mentions: mentions() }, files: [], rootReaction: null }], new Map());
+        assert.equal((await delivery.deliverNext(signal)).sent, true);
+        posts.length = 0;
+      }
+      delivery.postPayloads('reply', 'run:r', 'bot', [{
+        part: 0, write: branch === 'thread' ? { kind: 'thread', threadId: '9003', under: { channelId: '500', name: 'A thread' } } : { kind: 'post-in-run', runId: 'r' },
+        body, files: [file], rootReaction: null,
+      }], new Map());
+      const sending = delivery.deliverNext(signal);
+      await new Promise(r => setTimeout(r, 5));
+      assert.equal(threads.length, 1, `${branch}: the thread request is out`);
+      assert.deepEqual(posts, []);
+      // The value becomes a configured secret while Discord is still creating the thread.
+      secrets.push(value);
+      release();
+      assert.equal((await sending).sent, true);
+      assert.deepEqual(posts, [{ content: 'The key is [redacted].', file: '# Reply\n\nThe key is [redacted].\n' }], branch);
+    } finally { await harness.lifecycle.dispose(); }
+  }
 });

@@ -192,7 +192,7 @@ test('the Jev client sends typed questions, caches answers, maps errors without 
     }, usage: { input_tokens: 321, output_tokens: 0 } });
   });
   const ledger = fresh();
-  const client = createJevClient({ apiKey: 'sk-secret-test', cache: ledger.cache(), retries: 2 });
+  const client = createJevClient({ apiKey: 'sk-secret-test', seal, cache: ledger.cache(), retries: 2 });
   const state = { message: 'x', channel: { name: 'a', area: '' }, keyword_hints: [] };
   const first = await client.ask(seal.data({ state, questions: { q: 1 } }));
   assert.equal(calls.length, 2, 'one retry after 529');
@@ -211,11 +211,11 @@ test('the Jev client sends typed questions, caches answers, maps errors without 
     assert.ok(!String(err.message).includes('sk-secret'));
   }
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('connect failed https://api.typesafe.ai?key=sk-secret-test'); });
-  const down = await createJevClient({ apiKey: 'sk-secret-test', retries: 0 }).ask(seal.data({ state, questions: {} })).then(() => null, e => e as JevError);
+  const down = await createJevClient({ apiKey: 'sk-secret-test', seal, retries: 0 }).ask(seal.data({ state, questions: {} })).then(() => null, e => e as JevError);
   assert.ok(down instanceof JevError);
   assert.equal(down.code, 'unavailable');
   assert.ok(!down.message.includes('sk-secret'));
-  await assert.rejects(createJevClient({ apiKey: ' ' }).ask(seal.data({ state, questions: {} })), /Set the TypeSafe API key/);
+  await assert.rejects(createJevClient({ apiKey: ' ', seal }).ask(seal.data({ state, questions: {} })), /Set the TypeSafe API key/);
 });
 
 test('a Jev outage still records the message and refuses instead of guessing', async () => {

@@ -65,7 +65,7 @@ const projects = (() => {
 })();
 const ctx: IntakeContext = {
   registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null, personOf: () => null, seal,
-  jev: key ? createJevClient({ apiKey: key, cache: ledger.cache() }) : null,
+  jev: key ? createJevClient({ apiKey: key, seal, cache: ledger.cache() }) : null,
 };
 const history = { ...historyChannel(registry), projectId: projects[0]?.id ?? 'proj_history' };
 

@@ -273,8 +273,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     const missing: string[] = [];
     for (const f of payload.files) {
       if (f.source.kind === 'text') {
-        // Sealed here, as text, because bytes are opaque to the seal on the transport call. A secret
-        // configured after the row was stored is removed from the attachment as it is from the body.
+        // Sealed here, as text, because bytes are opaque to the seal on the transport call. `send`
+        // calls this when it builds the request, not before, so the seal is the one of that moment.
         out.push({ index: f.index, filename: f.filename, contentType: f.contentType, data: new TextEncoder().encode(seal.text(f.source.text)) });
         continue;
       }
@@ -290,18 +290,26 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * an edit and for a step that ended before any message was created.
    */
   async function send(payload: DiscordPayload, current: Current, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
-    // A row is sealed again as it leaves, so a secret configured after it was stored is removed too:
-    // every transport call below seals what it hands over (the transport refuses anything else), and
-    // `files` seals a text attachment before it becomes bytes.
     const keep = payload.keep ?? [];
-    const resolved = files(payload);
-    const body = { ...payload.body };
-    if (resolved.missing.length > 0) {
-      // An image that left the store is dropped with a note rather than holding the run's lane.
-      body.attachments = (body.attachments ?? []).filter(a => !resolved.missing.includes(a.filename));
-      const note = `-# ${resolved.missing.length} screenshot(s) were no longer available.`;
-      body.content = body.content ? `${body.content}\n${note}`.slice(0, 2000) : note;
-    }
+    /**
+     * What a create or an edit hands over, built from the stored row at the moment it is handed over:
+     * each call below is `to.create(seal.data(outgoing(), …))` or the same for an edit, with nothing
+     * awaited between building, sealing and the request. A row is therefore sealed with the settings
+     * of that moment, so a secret configured after it was stored, or while an earlier request of the
+     * row (starting its thread) was out, is removed from the body and from a text attachment alike.
+     * `files` seals attachment text before it becomes bytes, which no later seal can read.
+     */
+    const outgoing = () => {
+      const resolved = files(payload);
+      const body = { ...payload.body };
+      if (resolved.missing.length > 0) {
+        // An image that left the store is dropped with a note rather than holding the run's lane.
+        body.attachments = (body.attachments ?? []).filter(a => !resolved.missing.includes(a.filename));
+        const note = `-# ${resolved.missing.length} screenshot(s) were no longer available.`;
+        body.content = body.content ? `${body.content}\n${note}`.slice(0, 2000) : note;
+      }
+      return { body, files: resolved.files };
+    };
     /**
      * The destination, asked immediately before each request below: nothing is awaited between the
      * answer and the request. Intake may have been paused, the sender removed or the token changed
@@ -311,7 +319,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     /** The destination refuses the row now. This request is not made, and the row is not tried again. */
     const stop = (reason: string) => ({ result: { ok: false as const, retryMs: null, error: reason, code: null }, repeatable: false });
     const create = async (to: DiscordTransport, threadId: string | null, threadName: string | null) =>
-      ({ result: await to.create(seal.data({ body, files: resolved.files, threadId, threadName }, keep), signal), repeatable: false });
+      ({ result: await to.create(seal.data({ ...outgoing(), threadId, threadName }, keep), signal), repeatable: false });
     const no = (error: string, retryMs: number | null = null) => ({ result: { ok: false as const, retryMs, error, code: null }, repeatable: true });
     const write = payload.write;
     if (write.kind === 'post') {
@@ -353,7 +361,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     if ('refuse' in to) return stop(to.refuse);
     let result: TransportResult;
     if (root) {
-      result = await to.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body }, keep), signal);
+      result = await to.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body: outgoing().body }, keep), signal);
       if (!result.ok && result.code === DISCORD_ERRORS.unknownMessage) {
         return { result: { ...result, error: 'The run\'s root message was deleted in Discord' }, repeatable: true };
       }
@@ -361,7 +369,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       saveRun(write.runId, root, now());
     } else {
       if (!claimCreate(write.runId, write.threadName, now())) return no('Another send is creating the run\'s root', 1000);
-      result = await to.create(seal.data({ body, files: resolved.files, threadId: null, threadName: write.threadName }, keep), signal);
+      result = await to.create(seal.data({ ...outgoing(), threadId: null, threadName: write.threadName }, keep), signal);
       if (!result.ok) {
         // A definite failure posted nothing, so a retry may create. An unknown outcome keeps the claim:
         // Discord may already show the root, so the run gets no other.

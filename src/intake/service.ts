@@ -93,7 +93,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       seal,
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
-      jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
+      jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, seal, cache: ledger.cache() }) : null,
     };
   }
 

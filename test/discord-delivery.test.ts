@@ -1,4 +1,4 @@
-import { open } from '../src/egress.ts';
+import { createSealer, open } from '../src/egress.ts';
 import { seal } from './fakes/seal.ts';
 import { freshLimiter } from './fakes/limiter.ts';
 import { test } from 'node:test';
@@ -244,6 +244,23 @@ test('preview writes the payload JSON and one self-contained page, and posts not
   assert.match(html, /Skipped gone\.png: the image could not be read\./);
   const json = JSON.parse(written.get('/w/ui-discord-preview/payloads.json')!);
   assert.equal(json.operations[1].payload.files[0].description, 'Before the change');
+});
+
+test('preview builds each file as it writes it: a secret configured while the first was being written is not in the second (read 4, finding 8)', async () => {
+  const secrets: string[] = [];
+  const live = createSealer(() => ({ secrets, bbHosts: [] }));
+  const value = 'rotated-key-value-0123456789';
+  const written = new Map<string, string>();
+  const io: PreviewIo = {
+    resolve: p => (p.startsWith('/') ? p : `/w/${p}`),
+    read: async p => (p === '/w/reply.md' ? new TextEncoder().encode(`The key is ${value}.\n`) : null),
+    write: async (p, text) => { written.set(p, text); secrets.push(value); },
+  };
+  await runPreview({ file: 'reply.md', event: 'reply', images: [], out: undefined, channel: 'text', seal: live, at: 0 }, io);
+  assert.deepEqual([...written.keys()], ['/w/reply-discord-preview/payloads.json', '/w/reply-discord-preview/preview.html']);
+  assert.match(written.get('/w/reply-discord-preview/payloads.json')!, new RegExp(value), 'not a secret yet when the first file was written');
+  assert.doesNotMatch(written.get('/w/reply-discord-preview/preview.html')!, new RegExp(value));
+  assert.match(written.get('/w/reply-discord-preview/preview.html')!, /The key is \[redacted\]\./);
 });
 
 test('the sample command posts one message and edits it once, with no thread, and refuses to run twice', async t => {

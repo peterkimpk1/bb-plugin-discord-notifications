@@ -1,4 +1,4 @@
-import { open, type Sealed } from '../egress.ts';
+import { open, type Sealed, type Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -114,7 +114,12 @@ export function cacheKey(model: string, state: unknown, questions: unknown) {
   return createHash('sha256').update(JSON.stringify([model, state, questions])).digest('hex');
 }
 
-export function createJevClient(options: { apiKey: string; fetch?: typeof fetch; cache?: JevCache; model?: string; retries?: number }): JevClient {
+/**
+ * `seal` is the sealer the caller sealed `ask`'s input with. A call can wait and try again, so each
+ * attempt's body is sealed again right before it is sent: a secret configured while an earlier
+ * attempt was out is not in the next one.
+ */
+export function createJevClient(options: { apiKey: string; seal: Sealer; fetch?: typeof fetch; cache?: JevCache; model?: string; retries?: number }): JevClient {
   const request = options.fetch ?? fetch;
   const model = options.model ?? JEV_MODEL;
   return {
@@ -131,7 +136,7 @@ export function createJevClient(options: { apiKey: string; fetch?: typeof fetch;
           response = await request(JEV_URL, {
             method: 'POST',
             headers: { Authorization: `Bearer ${options.apiKey}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model, state, questions }),
+            body: JSON.stringify(open(options.seal.data({ model, state, questions }))),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
           });
         } catch {

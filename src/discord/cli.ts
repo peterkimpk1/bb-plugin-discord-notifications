@@ -54,12 +54,13 @@ export async function runPreview(args: PreviewArgs, io: PreviewIo) {
     });
   }
   const out = io.resolve(args.out ?? `${dir(file)}/${base(file).replace(/\.[^.]+$/, '')}-discord-preview`);
-  const preview = buildPreview({
-    source: new TextDecoder().decode(source), kind: args.event, images, seal: args.seal, channel: args.channel, at: args.at ?? Date.now(),
-  }, `Discord preview: ${base(file)}`);
+  const input = { source: new TextDecoder().decode(source), kind: args.event, images, seal: args.seal, channel: args.channel, at: args.at ?? Date.now() };
+  const build = () => buildPreview(input, `Discord preview: ${base(file)}`);
   const jsonPath = `${out}/payloads.json`;
   const htmlPath = `${out}/preview.html`;
-  await io.write(jsonPath, preview.json);
+  await io.write(jsonPath, build().json);
+  // Built again for the second file: nothing written is text that was sealed before a wait.
+  const preview = build();
   await io.write(htmlPath, preview.html);
   return {
     payloads: jsonPath, html: htmlPath,
