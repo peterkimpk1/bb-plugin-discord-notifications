@@ -12,7 +12,7 @@ import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { BOT } from './src/bot/seam.ts';
-import { untilStopped } from './src/lifecycle.ts';
+import { bounded, untilStopped } from './src/lifecycle.ts';
 import { isBotToken } from './src/bot/discord.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
@@ -28,6 +28,8 @@ export const PLUGIN_ID = 'discord-notifications';
 /** `deps` is for tests only: a fake gateway socket and a fake Discord transport. */
 /** How long a stopping delivery service lets the one request already out settle. Never longer. */
 const SETTLE_MS = 500;
+/** The longest an event handler waits on one call to the host. */
+const HOST_MS = 10_000;
 
 export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
@@ -183,23 +185,29 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     if (!eligible(thread) || (failed ? !current.notifyFailures : !current.notifyStops)) return;
     if (!failed) {
       try {
-        const interactions = await bb.sdk.threads.interactions.list({ threadId: thread.id });
+        // The host's calls take no signal; each is bounded so an event handler never outlives the plugin.
+        const interactions = await bounded(bb.sdk.threads.interactions.list({ threadId: thread.id }), lifecycle.signal, HOST_MS);
         if (interactions.some(i => i.status === 'pending' || i.status === 'resolving')) return;
       } catch {
+        if (lifecycle.signal.aborted) return;
         bb.log.warn(`Could not inspect pending interactions for ${thread.id}`);
       }
     }
     let runSeq: number = thread.updatedAt;
     let kind: NoticeKind = failed ? 'failed' : 'stopped';
     try {
-      const events = await bb.sdk.threads.events.list({
+      const events = await bounded(bb.sdk.threads.events.list({
         threadId: thread.id, order: 'desc', limit: '1',
         types: ['client/turn/requested', 'turn/started', 'system/thread/interrupted'],
-      });
+      }), lifecycle.signal, HOST_MS);
       const latest = events[0];
       runSeq = latest?.seq ?? runSeq;
       kind = failed ? 'failed' : latest?.type === 'system/thread/interrupted' ? 'stopped' : 'completed';
-    } catch { bb.log.warn(`Could not inspect stop reason for ${thread.id}`); }
+    } catch {
+      // The plugin is going away: an alert queued now would be decided on a guess.
+      if (lifecycle.signal.aborted) return;
+      bb.log.warn(`Could not inspect stop reason for ${thread.id}`);
+    }
     const descriptions = { failed: 'The thread failed. Open BB to inspect the error.',
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);

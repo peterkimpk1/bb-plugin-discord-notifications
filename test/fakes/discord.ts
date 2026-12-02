@@ -18,7 +18,7 @@ export class FakeSocket implements SocketLike {
   constructor(url: string, gw: FakeGateway) {
     this.url = url;
     this.gw = gw;
-    queueMicrotask(() => this.push({ op: 10, d: { heartbeat_interval: gw.heartbeatMs } }));
+    if (gw.hello) queueMicrotask(() => this.push({ op: 10, d: { heartbeat_interval: gw.heartbeatMs } }));
   }
   send(data: string) { const p = JSON.parse(data) as Payload; this.sent.push(p); this.gw.received(this, p); }
   close(code?: number) {
@@ -35,6 +35,8 @@ export class FakeGateway {
   seq = 0;
   ack = true;
   heartbeatMs = 60_000;
+  /** False: a new connection opens and says nothing. */
+  hello = true;
   /** Every dispatch so far, so a resume can replay the ones after the client's sequence. */
   readonly log: { s: number; t: string; d: unknown }[] = [];
   /** A resume replays events from here on, to model a restart that missed them. */
@@ -78,7 +80,8 @@ export interface DiscordCall { method: string; path: string; body: Record<string
 export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
   /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
-  const control: { hang: RegExp | null; respond: ((call: DiscordCall) => Response | undefined) | null } = { hang: null, respond: null };
+  /** `dead`: a matching request never settles at all, even when its signal aborts, like a call into code that ignores cancellation. */
+  const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall) => Response | undefined) | null } = { hang: null, dead: null, respond: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');
@@ -94,6 +97,7 @@ export function fakeDiscordHttp() {
       for (const [key, value] of init.body.entries()) if (key.startsWith('files[')) files.push((value as File).name);
     }
     calls.push({ method, path, body, auth: headers.Authorization ?? null, files });
+    if (control.dead?.test(path)) return new Promise<Response>(() => undefined);
     if (control.hang?.test(path)) {
       return new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;

@@ -1,143 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { BOT_USER } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { ChannelInput } from '../src/intake/channels.ts';
-import type { PersonInput } from '../src/intake/people.ts';
-import type { ChannelView, Overview } from '../src/rpc.ts';
-import plugin from '../server.ts';
-import { BOT_USER, FakeGateway, fakeDiscordHttp } from './fakes/discord.ts';
+import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
-const registryPath = new URL('./fixtures/registry.json', import.meta.url).pathname;
-const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
-const JEV_KEY = 'tsk-jev-key-for-tests-0123456789abcdef';
-const BOT_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAKE1.bot-token-value-for-tests-only-0123';
-const PETER = '111111111111111111';
-const AK = '222222222222222222';
-const STRANGER = '333333333333333333';
-const NO_RECORD = '444444444444444444';
-const CH = '123456789012345678';
-const factory: ChannelInput = {
-  id: 'factory', name: 'factory', area: 'Factory views', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
-  keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [PETER, AK, NO_RECORD],
-  ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent',
-};
-const ceiling = { seats: ['ui-author', 'chores-reviews', 'hard-backend'], permissionMode: 'full', pullRequest: 'ready' } as const;
-const peter: PersonInput = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
-const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
-
-/** Every call that would start or reach a BB thread. The bot makes none, and `stop()` asserts it. */
-interface World { spawns: unknown[]; sends: unknown[] }
-
-const pick = (p: PersonInput): PersonInput => ({ discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling });
-
-let ids = 0;
-const nextId = () => String(900000000000000000n + BigInt(++ids));
-
-async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
-  const end = Date.now() + ms;
-  while (!(await cond())) {
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise(r => setTimeout(r, 3));
-  }
-}
-
-async function setup(settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}) {
-  const world: World = { spawns: [], sends: [] };
-  const gw = new FakeGateway();
-  const http = fakeDiscordHttp();
-  const hosts = () => [
-    { id: 'host_peter', name: 'Peter\'s mini', status: 'connected', maxPermissionMode: 'full' },
-    { id: 'host_ak', name: 'AK\'s mini', status: 'connected', maxPermissionMode: 'full' },
-  ];
-  const sdk = {
-    projects: { list: async () => [{ id: 'proj_npi', name: 'npi-manager' }] },
-    hosts: { list: async () => hosts() },
-    threads: {
-      spawn: async (args: unknown) => { world.spawns.push(args); throw new Error('the bot must never start a thread'); },
-      send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
-    },
-  };
-  const fake = createFakePluginHost({
-    pluginId: 'discord-notifications', sdk: sdk as never,
-    settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...settings },
-  });
-  // Every log line, so a test can prove a secret never reaches one.
-  const logs: string[] = [];
-  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
-    const write = fake.bb.log[level].bind(fake.bb.log);
-    fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
-  }
-  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5 };
-  // The alert webhook uses the runtime's fetch: in a test it reaches the fake, never Discord.
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = http.fetch;
-  await plugin(fake.bb, deps);
-  let host = fake;
-  const rpc = <T>(method: string, input: unknown = null) => host.harness.behavior.callRpc(method, input) as Promise<T>;
-  const saved = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...factory, ...channel }, expectedUpdatedAt: null });
-  assert.equal(saved.ok, true, saved.problems?.join('; '));
-  await rpc('people.save', { person: peter, expectedUpdatedAt: null });
-  await rpc('people.save', { person: ak, expectedUpdatedAt: null });
-  let svc = host.harness.behavior.runService('discord-bot');
-  let deliver = host.harness.behavior.runService('deliver');
-  const status = async () => JSON.parse((await host.harness.behavior.runCli(['status'])).stdout) as { intake: { bot: Overview['bot'] } };
-  const online = () => until(async () => (await status()).intake.bot.state === 'ready');
-  if (settings.discordBotToken === undefined) await online();
-
-  const send = (m: { content: string; author?: Record<string, unknown>; channel_id?: string } & Record<string, unknown>) => {
-    const id = nextId();
-    gw.message({ id, author: { id: PETER }, ...m });
-    return id;
-  };
-  /** Sequential handling means AK's dry-run reply lands only after everything sent before it. */
-  const drain = async (channel = CH) => {
-    const before = http.replies().length;
-    send({ content: 'Sentinel #chore', author: { id: AK }, channel_id: channel });
-    await until(() => http.replies().length > before);
-  };
-  const jevCalls = () => http.calls.filter(c => c.path === '/v1/systemone').length;
-  const repliesIn = (thread: string) => http.replies().filter(r => r.thread === thread).map(r => r.content);
-  const setChannel = async (patch: Partial<ChannelInput>) => {
-    const current = (await rpc<{ channels: ChannelView[] }>('channels.list')).channels.find(c => c.id === 'factory')!;
-    const { isDefault: _d, updatedAt, webhookSet: _w, stats: _s, ...input } = current;
-    const r = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, ...patch }, expectedUpdatedAt: updatedAt });
-    assert.equal(r.ok, true, r.problems?.join('; '));
-  };
-  const setPerson = async (id: string, patch: Partial<PersonInput>) => {
-    const current = (await rpc<{ people: (PersonInput & { updatedAt: number })[] }>('people.list')).people.find(p => p.discordUserId === id)!;
-    const { updatedAt, ...input } = current;
-    const r = await rpc<{ ok: boolean; problems?: string[] }>('people.save', { person: { ...pick(input), ...patch }, expectedUpdatedAt: updatedAt });
-    assert.equal(r.ok, true, r.problems?.join('; '));
-  };
-  return {
-    world, gw, http, rpc, send, drain, repliesIn, jevCalls,
-    /** The plugin's database, to read what was stored. */
-    rows: <T>(sql: string, ...args: unknown[]) => host.bb.storage.database().prepare(sql).all(...args) as T[],
-    /** A crash: the plugin loads again while the old load's services were never told to stop. */
-    async crash() {
-      const dead = [svc, deliver];
-      host = await host.harness.lifecycle.reload((bb: BbPluginApi) => plugin(bb, deps));
-      svc = host.harness.behavior.runService('discord-bot');
-      deliver = host.harness.behavior.runService('deliver');
-      return async () => { for (const s of dead) { s.controller.abort(); await s.done; } };
-    }, setChannel, setPerson, status, online, logs,
-    get harness() { return host.harness; },
-    async restart() {
-      for (const s of [svc, deliver]) { s.controller.abort(); await s.done; }
-      host = await host.harness.lifecycle.reload((bb: BbPluginApi) => plugin(bb, deps));
-      svc = host.harness.behavior.runService('discord-bot');
-      deliver = host.harness.behavior.runService('deliver');
-    },
-    async stop() {
-      for (const s of [svc, deliver]) { s.controller.abort(); await s.done; }
-      await host.harness.lifecycle.dispose();
-      globalThis.fetch = realFetch;
-      assert.deepEqual([world.spawns, world.sends], [[], []], 'the bot started nothing and sent into nothing');
-    },
-  };
-}
+const setup = hostSetup(createFakePluginHost as never);
 
 test('with no token the bot stays off and the plugin behaves as today; a token turns it on; a disabled intent stops it', async () => {
   const t = await setup({ discordBotToken: '' });
@@ -391,11 +258,11 @@ test('an unreadable routing registry gets a short fixed reply with no path, in t
   } finally { await t.stop(); }
 });
 
-const messageRow = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+const messageRow = (t: Host, id: string) =>
   t.rows<{ state: string; detail: string | null; body: string | null; attempts: number }>('SELECT state, detail, body, attempts FROM bot_messages WHERE id=?', id)[0];
-const replyRows = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+const replyRows = (t: Host, id: string) =>
   t.rows<{ status: string; error: string | null }>('SELECT status, error FROM notices WHERE id LIKE ?', `bot:${id}#%`);
-const cursor = (t: Awaited<ReturnType<typeof setup>>) =>
+const cursor = (t: Host) =>
   (JSON.parse(t.rows<{ body: string }>('SELECT body FROM bot_session')[0]!.body) as { seq: number }).seq;
 
 test('a pause is recorded when the message arrives, before the cursor moves, and holds at every later step (read 2, finding 18)', async () => {

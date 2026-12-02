@@ -274,7 +274,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     async runLearning(now = Date.now(), signal?: AbortSignal) {
       const s = settings.current();
       if (s.learningMode === 'off') return { created: [], problems: ['Learning is off. Messages and corrections are still recorded.'] };
-      const ctx = await context();
+      const ctx = await context(signal);
       const runs = await learn(ledger, createPredictor(ctx, channelFor, signal), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
       db.prepare("INSERT OR REPLACE INTO intake_kv(key,value) VALUES('lastRun',?)").run(JSON.stringify({ at: now, created: runs.length }));
       const active = ledger.activeVersion().id;
@@ -293,7 +293,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     /** Bootstrap from history through the SDK. Incremental; `limit` bounds one call. */
     async seed(limit: number, signal?: AbortSignal) {
       const index = await indexThreads(db, sdkSource(bb.sdk), seal, { limit, concurrency: 4 });
-      const ctx = await context();
+      const ctx = await context(signal);
       const known = new Set((db.prepare("SELECT id FROM intake_messages WHERE source='seed'").all() as { id: string }[]).map(r => r.id));
       const rows = seedRows(db).filter(r => !known.has(`seed:${r.threadId}`)).slice(0, limit);
       const history = { ...historyChannel(ctx.registry), projectId: ctx.projects[0]?.id ?? 'proj_history' };

@@ -3,6 +3,7 @@ import {
   FATAL_CLOSE, GATEWAY_QUERY, gatewayPayloadSchema, helloSchema, NEW_SESSION_CLOSE, OP, readySchema, RESUMABLE_CLOSE,
   type BotUser,
 } from './discord.ts';
+import { bounded } from '../lifecycle.ts';
 import { DiscordHttpError, safeReason } from './rest.ts';
 
 /** The part of the WHATWG WebSocket the gateway uses. The runtime's own `WebSocket` satisfies it. */
@@ -40,6 +41,8 @@ export interface GatewayOptions {
   now?: () => number;
   /** Reconnect delay bounds in ms. */
   backoff?: { min: number; max: number };
+  /** How long a new connection may stay silent before it is dropped. */
+  helloMs?: number;
   /**
    * Identify only while more session starts than this remain today. Discord resets the bot's token
    * when it identifies 1000 times in a day.
@@ -67,6 +70,11 @@ const MAX_FAILED_RESUMES = 3;
  */
 export const IDENTIFY_INTERVAL_MS = 5000;
 
+/** The longest the gateway lookup may take. */
+const LOOKUP_MS = 15_000;
+/** Discord sends Hello as soon as a connection opens. A socket silent this long is dropped and reopened. */
+export const HELLO_MS = 30_000;
+
 /**
  * Keeps one gateway connection alive until `signal` aborts. Resolves with the reason when Discord
  * closes with a code that reconnecting cannot fix (bad token, intent not enabled), or null on abort.
@@ -93,7 +101,8 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
     if (session) url = session.resumeUrl;
     else {
       try {
-        const bot = await o.gatewayBot(signal);
+        // Bounded here as well as in the request: a lookup that never returns cannot hold a stop.
+        const bot = await bounded(o.gatewayBot(signal), signal, LOOKUP_MS);
         if (bot.remaining <= floor) {
           o.onState({ kind: 'waiting', reason: `Discord allows ${bot.remaining} more session starts today`, until: now() + bot.resetAfterMs });
           if (!await pause(bot.resetAfterMs)) return null;
@@ -140,10 +149,13 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       let beats: ReturnType<typeof setInterval> | undefined;
       let settled = false;
       let greeted = false;
+      // A connection that never opens, or opens and says nothing, would otherwise sit in `connecting` for good.
+      const silent = setTimeout(() => drop({ kind: 'reconnect', resume: !!session, ready }), o.helloMs ?? HELLO_MS);
 
       const finish = (out: Outcome) => {
         if (settled) return;
         settled = true;
+        clearTimeout(silent);
         clearTimeout(first);
         clearInterval(beats);
         signal.removeEventListener('abort', onAbort);
@@ -180,6 +192,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
             const hello = helloSchema.safeParse(p.d);
             if (!hello.success) { drop({ kind: 'reconnect', resume: !!session, ready }); return; }
             const interval = hello.data.heartbeat_interval;
+            clearTimeout(silent);
             clearTimeout(first);
             clearInterval(beats);
             first = setTimeout(() => {
