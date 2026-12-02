@@ -229,7 +229,9 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     const missing: string[] = [];
     for (const f of payload.files) {
       if (f.source.kind === 'text') {
-        out.push({ index: f.index, filename: f.filename, contentType: f.contentType, data: new TextEncoder().encode(f.source.text) });
+        // Sealed here, as text, because bytes are opaque to the seal on the transport call. A secret
+        // configured after the row was stored is removed from the attachment as it is from the body.
+        out.push({ index: f.index, filename: f.filename, contentType: f.contentType, data: new TextEncoder().encode(seal.text(f.source.text)) });
         continue;
       }
       const blob = db.prepare('SELECT data FROM discord_blobs WHERE ref=?').get(f.source.ref) as { data: Uint8Array } | undefined;
@@ -244,8 +246,9 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * an edit and for a step that ended before any message was created.
    */
   async function send(payload: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
-    // Every transport call below seals what it hands over, and the transport refuses anything else.
-    // So a row is sealed again as it leaves: a secret configured after it was stored is removed too.
+    // A row is sealed again as it leaves, so a secret configured after it was stored is removed too:
+    // every transport call below seals what it hands over (the transport refuses anything else), and
+    // `files` seals a text attachment before it becomes bytes.
     const keep = payload.keep ?? [];
     const resolved = files(payload);
     const body = { ...payload.body };

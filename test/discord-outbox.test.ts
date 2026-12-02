@@ -258,6 +258,34 @@ test('a queued message is sealed again as it leaves: a secret configured after i
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('a text attachment is sealed as it leaves too: a secret configured after it was stored is not in the file (read 3, finding 8)', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+  try {
+    const secrets: string[] = [];
+    const live = createSealer(() => ({ secrets, bbHosts: [] }));
+    const sent: FormData[] = [];
+    const fetch = (async (_url: string | URL, init?: RequestInit) => { sent.push(init?.body as FormData); return Response.json({ id: '1', channel_id: '2' }); }) as typeof globalThis.fetch;
+    const bot = botTransport({ token: TOKEN, capabilities: BOT, limiter: createLimiter(openDatabase(bb)), fetch });
+    const delivery = createDiscordDelivery(bb, createOutbox(bb, live), { resolve: () => bot, seal: live });
+    const value = 'rotated-key-value-0123456789';
+    delivery.postPayloads('bot:9002', 'bot:9002', 'bot', [{
+      part: 0, write: { kind: 'thread', threadId: '9002', under: null },
+      body: { content: `The key is ${value}.`, allowed_mentions: mentions(), attachments: [{ id: 0, filename: 'reply.md', description: 'The full reply' }] },
+      files: [{ index: 0, filename: 'reply.md', description: 'The full reply', contentType: 'text/markdown', source: { kind: 'text', text: `# Reply\n\nThe key is ${value}.\n` } }],
+      rootReaction: null,
+    }], new Map());
+    // Stored before the value was a secret, so the row still holds it, in the body and in the file.
+    assert.equal(JSON.stringify(bb.storage.database().prepare("SELECT notice FROM notices WHERE id='bot:9002#000'").get()).split(value).length - 1, 2);
+    secrets.push(value);
+    assert.equal((await delivery.deliverNext(new AbortController().signal)).sent, true);
+    assert.equal(sent.length, 1);
+    const body = await (sent[0]!.get('payload_json') as Blob).text();
+    const file = await (sent[0]!.get('files[0]') as Blob).text();
+    assert.doesNotMatch(body, new RegExp(value));
+    assert.equal(file, '# Reply\n\nThe key is [redacted].\n', 'the attachment that left');
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test('a sweep for sends with no sender leaves alone the ones this load is making, and settles another load\'s', async () => {
   const t = await setup();
   try {
