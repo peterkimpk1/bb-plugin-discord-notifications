@@ -688,3 +688,21 @@ test('a spawn that fails releases its reservation, and the cap counts reservatio
     assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
 });
+
+test('an unreadable routing registry gets a short fixed reply with no path, in the channel and in a run\'s thread, and nothing runs', async () => {
+  const t = await setup(STARTS, { mode: 'live' });
+  try {
+    const run = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.world.spawns.length === 1);
+    await t.harness.behavior.setSettings({ registryPath: '/nonexistent/private-dir/registry.json' });
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* The bot could not read its routing setup/);
+    t.send({ content: 'Add a test too', channel_id: run });
+    await until(() => t.repliesIn(run).some(r => /could not read its routing setup/.test(r)));
+    assert.ok(t.http.replies().every(r => !/nonexistent|private-dir/.test(r.content)), 'no path in any reply');
+    assert.ok(t.logs.every(l => !/private-dir/.test(l)), 'no path in any log');
+    assert.equal(t.world.spawns.length, 1);
+    assert.equal(t.world.sends.length, 0);
+  } finally { await t.stop(); }
+});

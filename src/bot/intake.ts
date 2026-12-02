@@ -49,6 +49,8 @@ export interface BotIntakeDeps {
 
 export type Handled = { action: MessageState; why: string };
 
+const SETUP_UNAVAILABLE = 'the routing registry or the project list could not be read';
+
 type PullRequestView = Extract<Awaited<ReturnType<Sdk['environments']['pullRequest']>>, { outcome: 'available' }>['pullRequest'];
 
 const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
@@ -150,14 +152,24 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!d.intake.people.get(author) && channel.unknownSenders === 'silent') return { action: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
     const isOwner = author === owner();
     const live = channel.mode === 'live' && isOwner;
-    const c = await classify(await d.intake.context(), {
+    const opened = async (work: string | null, task: string | null) => {
+      const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }), io());
+      d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.scrub(m.content) }, now());
+      return thread;
+    };
+    const context = await readContext();
+    if (!context) {
+      // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
+      await post((await opened(null, null)).id, say.setupUnavailable);
+      return { action: 'refused', why: SETUP_UNAVAILABLE };
+    }
+    const c = await classify(context, {
       text: m.content, channel, author, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live, signal: io(),
     });
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     const work = c.outcome.kind === 'route' ? c.outcome.work : null;
     const task = c.outcome.kind === 'route' || c.outcome.kind === 'choose' ? c.outcome.task : null;
-    const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }), io());
-    d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.scrub(m.content) }, now());
+    const thread = await opened(work, task);
     return act(c, { thread: thread.id, channel, author, live, notLive: isOwner ? 'channel-dry' : 'not-owner', messageId: m.id, ledgerId: c.messageId!, parentChannelId: m.channel_id, untyped: notOwnTypedText(m, d.current().botUserId) });
   }
 
@@ -210,13 +222,23 @@ export function createBotIntake(d: BotIntakeDeps) {
       // The original request, now with the work the owner picked; routing checks it like any message.
       text = `${bound.request} #${pick}`;
     }
-    const c = await classify(await d.intake.context(), {
+    const context = await readContext();
+    if (!context) {
+      await post(bound.discordThreadId, say.setupUnavailable);
+      return { action: 'refused', why: SETUP_UNAVAILABLE };
+    }
+    const c = await classify(context, {
       text, channel, author: m.author.id, source: 'discord', id: `discord:${m.id}`, record: true, createdAt: now(), dry: !live, signal: io(),
     });
     // A `#work` reply before any run started corrects the route the bot gave the request.
     if (!bound.choice && typed && c.parsed.spec.work) learn(bound, 'reroute', c.parsed.spec.work);
     if (c.outcome.kind === 'ignore') return { action: 'ignored', why: c.outcome.why.join('; ') };
     return act(c, { thread: bound.discordThreadId, channel, author: m.author.id, live, notLive: 'channel-dry', messageId: m.id, ledgerId: c.messageId!, parentChannelId: bound.parentChannelId, untyped: notOwnTypedText(m, d.current().botUserId) });
+  }
+
+  /** The routing context, or null when the registry or BB's project list cannot be read. */
+  async function readContext() {
+    try { return await d.intake.context(); } catch { return null; }
   }
 
   /**
@@ -397,7 +419,11 @@ export function createBotIntake(d: BotIntakeDeps) {
   /** The owner's reply goes to the run already bound to this Discord thread, on the registry's current seat. */
   async function continueRun(m: DiscordMessage, bound: BoundThread): Promise<Handled & { action: MessageState }> {
     const pin = bound.run!;
-    const reg = d.intake.requireRegistry();
+    let reg: ReturnType<typeof d.intake.requireRegistry>;
+    try { reg = d.intake.requireRegistry(); } catch {
+      await post(bound.discordThreadId, say.setupUnavailable, runRef(bound));
+      return { action: 'refused', why: SETUP_UNAVAILABLE };
+    }
     const seat = reg.seats[pin.seat];
     const effort = pin.effortGiven ? pin.effort : defaultEffort(reg, pin.seat, pin.work);
     const problems = !seat ? [`seat ${pin.seat} is no longer in the registry`]

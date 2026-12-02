@@ -59,6 +59,8 @@ export function continued(seat: { model: string; effort: string }): string {
 
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 export const dryFollowUp = '**Dry run.** This channel is in dry run, so your reply did not reach the run.';
+/** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */
+export const setupUnavailable = '**Not started.** The bot could not read its routing setup, so it cannot route this. Nothing ran. The owner can check the routing registry path in the plugin settings, then send it again.';
 export const dryReply = '**Dry run.** #dry was given, so your reply did not reach the run.';
 export const startsOffFollowUp = '**Not sent.** Starting runs from Discord is off in the plugin settings, so your reply did not reach the run.';
 export const notTyped = (why: string) => `**Not started.** Discord starts a run only from your own typed text, and ${why}. Type the request as plain text.`;
