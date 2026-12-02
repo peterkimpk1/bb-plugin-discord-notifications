@@ -50,7 +50,7 @@ const personResult = z.discriminatedUnion('ok', [
 ]);
 
 const scoreSchema = z.object({ total: z.number(), correct: z.number(), wrong: z.number(), asked: z.number(), byWork: z.record(z.string(), z.object({ total: z.number(), correct: z.number() })) });
-const replaySchema = z.object({ before: z.object({ discord: scoreSchema, seed: scoreSchema }), after: z.object({ discord: scoreSchema, seed: scoreSchema }), gate: z.enum(['discord', 'seed-only']), reason: z.string() });
+const replaySchema = z.object({ before: z.object({ discord: scoreSchema, seed: scoreSchema }), after: z.object({ discord: scoreSchema, seed: scoreSchema }), gate: z.enum(['discord', 'seed-only']), reason: z.string(), heldOut: z.boolean().optional() });
 export const versionViewSchema = z.object({
   id: z.number(), parent: z.number().nullable(), createdAt: z.number(), kind: z.enum(['base', 'rules', 'examples', 'revert']),
   status: z.enum(['active', 'retired', 'proposed', 'rejected']), summary: z.string(), replay: replaySchema.nullable(), stale: z.boolean(),
@@ -60,11 +60,19 @@ export const versionViewSchema = z.object({
 export type VersionView = z.infer<typeof versionViewSchema>;
 export const signalViewSchema = z.object({
   id: z.number(), kind: z.enum(['override', 'reroute', 'escalation', 'choice']), at: z.number(), text: z.string(),
-  fromWork: z.string().nullable(), toWork: z.string().nullable(), fromSeat: z.string().nullable(), toSeat: z.string().nullable(), teaches: z.boolean(),
+  fromWork: z.string().nullable(), toWork: z.string().nullable(), fromSeat: z.string().nullable(), toSeat: z.string().nullable(),
+  /** Made by the owner, in BB or on Discord. Only the owner's corrections teach. */
+  byOwner: z.boolean(), teaches: z.boolean(),
+});
+/** A Discord request waiting for a label. `pick` is the work it was routed to, else Jev's first choice. */
+const queueItemSchema = z.object({
+  id: z.string(), text: z.string(), at: z.number(), pick: z.string().nullable(), asked: z.boolean(),
+  options: z.array(z.object({ work: z.string(), p: z.number() })),
 });
 const bucketSchema = z.object({ total: z.number(), correct: z.number(), asked: z.number() });
 export const learningSchema = z.object({
-  mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number(), threshold: z.number(),
+  mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number(), threshold: z.number(), works: z.array(z.string()),
+  queue: z.object({ total: z.number(), items: z.array(queueItemSchema) }),
   counts: z.object({ messages: z.number(), labelled: z.number(), discordLabelled: z.number(), seedLabelled: z.number(), signals: z.number() }),
   activeId: z.number(), versions: z.array(versionViewSchema), signals: z.array(signalViewSchema),
   /** Discord and history seed are scored apart: briefs read differently from chat. */
@@ -102,5 +110,6 @@ export const rpcContract = defineRpcContract({
   'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },
   'learning.apply': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
   'learning.revert': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
+  'learning.label': { input: z.object({ id: z.string().max(200), work: z.string().max(80) }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },
 });
 export type RpcContract = typeof rpcContract;

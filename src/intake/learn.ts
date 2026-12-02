@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EXAMPLE_LIMIT } from './jev.ts';
 import type { Learned, LabelledMessage, Ledger, Replay, ReplayScore, Score, Version } from './ledger.ts';
 import { proseOf, phraseIn } from './parse.ts';
@@ -17,6 +18,16 @@ export const LEARNING_MODES = ['off', 'propose', 'apply'] as const;
 export type LearningMode = typeof LEARNING_MODES[number];
 export interface Prediction { work: string; p: number }
 export type Predictor = (message: LabelledMessage, learned: Learned) => Promise<Prediction | null>;
+
+/**
+ * One labelled message in four, chosen by a hash of its id, is held out: learning never proposes from it,
+ * and every proposal is scored on held-out messages only. A keyword rule fires only on messages with its
+ * phrase, and every training message with that phrase helped choose it, so scoring on them would grade
+ * the rule on its own evidence. The split is stable: a message stays on its side as more are labelled.
+ */
+export function isHeldOut(id: string): boolean {
+  return createHash('sha256').update(id).digest()[0]! % 4 === 0;
+}
 
 export const LEARNING_DEFAULTS = {
   minSupport: 3, minConsistency: 0.9, minPrecision: 0.9, maxNewRules: 5, examplesPerWork: 6,
@@ -60,20 +71,27 @@ export const noWorse = (before: Score, after: Score) =>
 
 export interface Gate { minDiscord: number; mode: LearningMode }
 
-/** Decide what a proposal becomes. Only Discord messages can let a change apply by itself. */
-export function judge(before: ReplayScore, after: ReplayScore, gate: Gate): { status: 'active' | 'proposed' | 'rejected'; replay: Replay } {
-  const enoughDiscord = before.discord.total >= gate.minDiscord;
+/**
+ * Decide what a proposal becomes. Only Discord messages can let a change apply by itself, once
+ * `discordLabelled` (every labelled Discord message, held out or not) reaches the gate. The scores are
+ * on held-out messages; with none held out yet, nothing can be judged and the proposal is rejected.
+ * An ask is neither right nor wrong: a change may turn wrong answers into asks, never right ones.
+ */
+export function judge(before: ReplayScore, after: ReplayScore, gate: Gate, discordLabelled = before.discord.total): { status: 'active' | 'proposed' | 'rejected'; replay: Replay } {
+  const scored = after.discord.total + after.seed.total;
+  if (scored === 0) return { status: 'rejected', replay: { before, after, gate: 'seed-only', heldOut: true, reason: 'no held-out labelled message to score it on yet' } };
   const discordOk = noWorse(before.discord, after.discord);
   const seedOk = noWorse(before.seed, after.seed);
-  if (enoughDiscord) {
-    const replay: Replay = { before, after, gate: 'discord', reason: discordOk ? `no worse on ${after.discord.total} Discord messages` : `worse on Discord messages` };
+  if (discordLabelled >= gate.minDiscord) {
+    const replay: Replay = { before, after, gate: 'discord', heldOut: true, reason: discordOk ? `no worse on ${after.discord.total} held-out Discord messages` : 'worse on held-out Discord messages' };
     if (!discordOk) return { status: 'rejected', replay };
     return { status: gate.mode === 'apply' ? 'active' : 'proposed', replay };
   }
   const ok = discordOk && seedOk;
   const replay: Replay = {
-    before, after, gate: 'seed-only',
-    reason: ok ? `no worse, but only ${before.discord.total} of ${gate.minDiscord} Discord messages are labelled; checked mostly on seeded briefs` : `worse on ${!discordOk ? 'Discord messages' : 'seeded briefs'}`,
+    before, after, gate: 'seed-only', heldOut: true,
+    reason: ok ? `no worse on ${scored} held-out messages, ${after.discord.total} from Discord; only ${discordLabelled} of ${gate.minDiscord} Discord messages are labelled`
+      : `worse on held-out ${!discordOk ? 'Discord messages' : 'seeded briefs'}`,
   };
   return { status: ok ? 'proposed' : 'rejected', replay };
 }
@@ -122,19 +140,29 @@ export function proposeExamples(messages: LabelledMessage[], current: Learned, o
 
 export interface LearnRun { kind: 'rules' | 'examples'; version: Version }
 
-export async function learn(ledger: Ledger, predict: Predictor, options: { threshold: number; gate: Gate; now?: number }): Promise<LearnRun[]> {
+/**
+ * `owner` is the owner's Discord user id: only their corrections teach (see `Ledger.labelled`).
+ * `holdOut` picks the held-out messages; tests name them, production hashes the id.
+ */
+export async function learn(ledger: Ledger, predict: Predictor, options: {
+  threshold: number; gate: Gate; now?: number; owner?: string | null; holdOut?: (id: string) => boolean;
+}): Promise<LearnRun[]> {
   if (options.gate.mode === 'off') return [];
   const now = options.now ?? Date.now();
-  const messages = ledger.labelled();
+  const all = ledger.labelled(options.owner ?? null);
+  const held = options.holdOut ?? isHeldOut;
+  const messages = all.filter(m => !held(m.id));
+  const test = all.filter(m => held(m.id));
+  const discordLabelled = all.filter(m => m.source === 'discord').length;
   const runs: LearnRun[] = [];
 
   const base = ledger.activeVersion();
   const rules = proposeRules(messages, base.content);
   if (rules.length) {
     const candidate: Learned = { ...base.content, rules: [...base.content.rules, ...rules] };
-    const before = await replay(messages, base.content, predict, options.threshold);
-    const after = await replay(messages, candidate, predict, options.threshold);
-    const { status, replay: r } = judge(before, after, options.gate);
+    const before = await replay(test, base.content, predict, options.threshold);
+    const after = await replay(test, candidate, predict, options.threshold);
+    const { status, replay: r } = judge(before, after, options.gate, discordLabelled);
     const summary = `+${rules.length} rule${rules.length === 1 ? '' : 's'}: ${rules.map(x => `"${x.phrase}" → ${x.work}`).join(', ')}`;
     runs.push({ kind: 'rules', version: ledger.addVersion({ kind: 'rules', status, summary, content: candidate, replay: r, now }) });
   }
@@ -144,12 +172,12 @@ export async function learn(ledger: Ledger, predict: Predictor, options: { thres
   const examples = proposeExamples(messages, current.content);
   if (examples) {
     const candidate: Learned = { ...current.content, examples };
-    // A message cannot grade an example made from itself.
+    // A message cannot grade an example made from itself, including one chosen before the split existed.
     const used = new Set([...Object.values(examples).flat(), ...Object.values(current.content.examples).flat()].map(e => e.id));
-    const heldOut = messages.filter(m => !used.has(m.id));
-    const before = await replay(heldOut, current.content, predict, options.threshold);
-    const after = await replay(heldOut, candidate, predict, options.threshold);
-    const { status, replay: r } = judge(before, after, options.gate);
+    const graded = test.filter(m => !used.has(m.id));
+    const before = await replay(graded, current.content, predict, options.threshold);
+    const after = await replay(graded, candidate, predict, options.threshold);
+    const { status, replay: r } = judge(before, after, options.gate, discordLabelled);
     const added = Object.values(examples).flat().length - Object.values(current.content.examples).flat().length;
     const works = Object.keys(examples).filter(w => examples[w]!.some(e => !current.content.examples[w]?.some(c => c.id === e.id)));
     const summary = `+${Math.max(added, 0)} example${added === 1 ? '' : 's'} for ${works.join(', ')}`;

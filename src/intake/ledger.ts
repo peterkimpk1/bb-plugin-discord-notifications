@@ -45,7 +45,8 @@ const learnedSchema = z.object({
 export interface Score { total: number; correct: number; wrong: number; asked: number; byWork: Record<string, { total: number; correct: number }> }
 /** Discord messages and seeded thread briefs read differently, so they are scored apart. Only Discord gates an automatic change. */
 export interface ReplayScore { discord: Score; seed: Score }
-export interface Replay { before: ReplayScore; after: ReplayScore; gate: 'discord' | 'seed-only'; reason: string }
+/** `heldOut` is true when the scores are on held-out messages only; versions made before the split lack it. */
+export interface Replay { before: ReplayScore; after: ReplayScore; gate: 'discord' | 'seed-only'; reason: string; heldOut?: boolean }
 export type VersionStatus = 'active' | 'retired' | 'proposed' | 'rejected';
 export interface Version {
   id: number; parent: number | null; createdAt: number; kind: 'base' | 'rules' | 'examples' | 'revert';
@@ -75,6 +76,13 @@ const versionRow = z.object({
   id: z.number(), parent: z.number().nullable(), created_at: z.number(), kind: z.enum(['base', 'rules', 'examples', 'revert']),
   status: z.enum(['active', 'retired', 'proposed', 'rejected']), summary: z.string(), content: z.string(), replay: z.string().nullable(),
 });
+
+/**
+ * A signal that teaches: it names a work type, it is not an escalation, and the owner made it, either in
+ * BB (`by` is null; only the owner uses BB) or as `owner` on Discord. Another person's correction is
+ * recorded but teaches nothing until the owner lets it. Binds `@owner`: the owner's Discord id.
+ */
+const TEACHES = "s.kind<>'escalation' AND s.to_work IS NOT NULL AND (s.by IS NULL OR s.by=@owner)";
 
 function startOfLocalDay(now: number) { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); }
 
@@ -132,10 +140,10 @@ export function createLedger(db: Db, seal: Sealer) {
      * Messages with a known work type. A signal wins over a seeded label because it is what a person said later.
      * Messages routed by an explicit specifier are left out: nothing was classified.
      */
-    labelled(): LabelledMessage[] {
-      const rows = db.prepare(`SELECT m.*, (SELECT to_work FROM intake_signals s WHERE s.message_id=m.id AND s.kind<>'escalation' AND s.to_work IS NOT NULL
+    labelled(owner: string | null = null): LabelledMessage[] {
+      const rows = db.prepare(`SELECT m.*, (SELECT to_work FROM intake_signals s WHERE s.message_id=m.id AND ${TEACHES}
           ORDER BY at DESC, id DESC LIMIT 1) AS signal_work
-        FROM intake_messages m ORDER BY m.created_at, m.id`).all() as (z.infer<typeof messageRow> & { signal_work: string | null })[];
+        FROM intake_messages m ORDER BY m.created_at, m.id`).all({ owner }) as (z.infer<typeof messageRow> & { signal_work: string | null })[];
       const out: LabelledMessage[] = [];
       for (const raw of rows) {
         const r = messageRow.parse(raw);
@@ -164,11 +172,29 @@ export function createLedger(db: Db, seal: Sealer) {
         userToday: author === null ? 0 : count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND author=? AND spawned=1 AND created_at>=?', channel, author, since),
       };
     },
-    counts() {
+    counts(owner: string | null = null) {
       return z.object({ messages: z.number(), labelled: z.number(), signals: z.number() }).parse(db.prepare(`SELECT
         (SELECT count(*) FROM intake_messages) AS messages,
-        (SELECT count(*) FROM intake_messages WHERE label_work IS NOT NULL OR id IN (SELECT message_id FROM intake_signals WHERE to_work IS NOT NULL AND kind<>'escalation')) AS labelled,
-        (SELECT count(*) FROM intake_signals) AS signals`).get());
+        (SELECT count(*) FROM intake_messages WHERE label_work IS NOT NULL OR id IN (SELECT message_id FROM intake_signals s WHERE ${TEACHES})) AS labelled,
+        (SELECT count(*) FROM intake_signals) AS signals`).get({ owner }));
+    },
+    /**
+     * Discord requests still waiting for a label, newest first: classified (not routed by an explicit
+     * `work:`, `seat:` or `model:`), routed or asked about, and with no label and no correction that teaches.
+     */
+    unlabelled(owner: string | null, limit: number) {
+      const rows = db.prepare(`SELECT m.* FROM intake_messages m WHERE m.source='discord' AND m.label_work IS NULL
+          AND NOT EXISTS (SELECT 1 FROM intake_signals s WHERE s.message_id=m.id AND ${TEACHES})
+        ORDER BY m.created_at DESC, m.id DESC`).all({ owner });
+      const out: { id: string; text: string; createdAt: number; jev: JevAnswers | null; outcome: Outcome }[] = [];
+      for (const raw of rows) {
+        const r = messageRow.parse(raw);
+        const parsed = JSON.parse(r.parse) as Parsed;
+        const outcome = JSON.parse(r.outcome) as Outcome;
+        if (parsed.spec.work || parsed.spec.seat || parsed.spec.model || (outcome.kind !== 'route' && outcome.kind !== 'choose')) continue;
+        out.push({ id: r.id, text: r.text, createdAt: r.created_at, jev: r.jev ? JSON.parse(r.jev) as JevAnswers : null, outcome });
+      }
+      return { total: out.length, items: out.slice(0, limit) };
     },
 
     activeVersion(): Version {

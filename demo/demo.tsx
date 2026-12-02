@@ -106,18 +106,20 @@ function simulatedJev(text: string): JevAnswers {
 const daysAgo = (d: number) => NOW - d * 24 * HOUR;
 const score = (total: number, correct: number) => ({ total, correct, wrong: Math.round((total - correct) * 0.4), asked: total - correct - Math.round((total - correct) * 0.4), byWork: {} });
 const replay = (d: [number, number, number], s: [number, number, number], gate: 'discord' | 'seed-only', reason: string) => ({
-  before: { discord: score(d[0], d[1]), seed: score(s[0], s[1]) }, after: { discord: score(d[0], d[2]), seed: score(s[0], s[2]) }, gate, reason,
+  before: { discord: score(d[0], d[1]), seed: score(s[0], s[1]) }, after: { discord: score(d[0], d[2]), seed: score(s[0], s[2]) }, gate, reason, heldOut: true,
 });
+/** One labelled message in four is held out, so a replay rests on about a quarter of the labels. */
+const held = (n: number, discord: number, of: number) => `no worse on ${n} held-out messages, ${discord} from Discord; only ${of} of 100 Discord messages are labelled`;
 let versions: VersionView[] = [
   { id: 0, parent: null, createdAt: daysAgo(21), kind: 'base', status: 'retired', summary: 'Base: work criteria only, no learned rules or examples', replay: null, stale: false, rules: [], examples: [] },
   {
     id: 1, parent: 0, createdAt: daysAgo(12), kind: 'rules', status: 'retired', summary: '+2 rules: "pre-push" → review, "flaky" → chore',
-    replay: replay([22, 14, 16], [96, 71, 73], 'seed-only', 'no worse, but only 22 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    replay: replay([6, 4, 5], [24, 17, 18], 'seed-only', held(30, 6, 22)),
     stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }], examples: [],
   },
   {
     id: 2, parent: 1, createdAt: daysAgo(6), kind: 'examples', status: 'active', summary: '+4 examples for ui-small, triage',
-    replay: replay([31, 21, 23], [96, 73, 74], 'seed-only', 'no worse, but only 31 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    replay: replay([8, 5, 6], [24, 18, 18], 'seed-only', held(32, 8, 31)),
     stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }],
     examples: [
       { work: 'ui-small', text: 'make the price column right aligned on the variants table' },
@@ -128,12 +130,12 @@ let versions: VersionView[] = [
   },
   {
     id: 3, parent: 2, createdAt: daysAgo(3), kind: 'rules', status: 'rejected', summary: '+1 rule: "table" → ui',
-    replay: replay([35, 25, 23], [96, 74, 74], 'seed-only', 'worse on Discord messages'),
+    replay: replay([9, 6, 5], [24, 18, 18], 'seed-only', 'worse on held-out Discord messages'),
     stale: false, rules: [{ phrase: 'table', work: 'ui', support: 4, precision: 0.92 }], examples: [],
   },
   {
     id: 4, parent: 2, createdAt: daysAgo(1), kind: 'examples', status: 'proposed', summary: '+3 examples for complex-backend',
-    replay: replay([38, 27, 29], [96, 74, 76], 'seed-only', 'no worse, but only 38 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
+    replay: replay([9, 6, 7], [24, 18, 19], 'seed-only', held(33, 9, 38)),
     stale: false, rules: [{ phrase: 'pre-push', work: 'review', support: 9, precision: 1 }, { phrase: 'flaky', work: 'chore', support: 5, precision: 1 }],
     examples: [
       { work: 'complex-backend', text: 'the ledger total drifts when two returns post at once' },
@@ -144,16 +146,30 @@ let versions: VersionView[] = [
 ];
 let activeId = 2;
 
+/** Discord requests nobody labelled yet; the demo labels them in memory. */
+let queue: LearningView['queue']['items'] = [
+  { id: 'discord:q1', text: 'the low stock badge is the wrong orange on the variants table', at: NOW - 40 * 60_000, pick: 'ui-small', asked: false, options: [{ work: 'ui-small', p: 0.81 }, { work: 'ui', p: 0.12 }, { work: 'chore', p: 0.04 }] },
+  { id: 'discord:q2', text: 'why did the nightly inventory sync skip two stores', at: NOW - 3 * HOUR, pick: 'triage', asked: false, options: [{ work: 'triage', p: 0.74 }, { work: 'complex-backend', p: 0.19 }, { work: 'chore', p: 0.04 }] },
+  { id: 'discord:q3', text: 'rework the receiving screen so counts save as you go', at: NOW - 6 * HOUR, pick: null, asked: true, options: [{ work: 'ui', p: 0.52 }, { work: 'complex-backend', p: 0.38 }, { work: 'ui-small', p: 0.06 }] },
+  { id: 'discord:q4', text: 'bump the image library and fix what breaks', at: NOW - 20 * HOUR, pick: 'chore', asked: false, options: [{ work: 'chore', p: 0.88 }, { work: 'complex-backend', p: 0.07 }, { work: 'review', p: 0.03 }] },
+];
+let labelledHere = 0;
+
 const learning = (): LearningView => ({
   mode: 'propose', minDiscord: 100, threshold: 0.7,
-  counts: { messages: 408, labelled: 134, discordLabelled: 38, seedLabelled: 96, signals: 29 },
+  works: ['ui', 'ui-small', 'complex-backend', 'chore', 'triage', 'review', 'planning'],
+  queue: { total: queue.length + 78, items: queue },
+  counts: { messages: 408, labelled: 134 + labelledHere, discordLabelled: 38 + labelledHere, seedLabelled: 96, signals: 32 },
   activeId, versions: versions.map(v => ({ ...v, stale: v.status === 'proposed' && v.parent !== activeId })).reverse(),
   signals: [
-    { id: 9, kind: 'override', at: NOW - 2 * HOUR, text: 'the refund total on the order page is off by tax', fromWork: 'ui-small', toWork: 'complex-backend', fromSeat: null, toSeat: null, teaches: true },
-    { id: 8, kind: 'choice', at: NOW - 5 * HOUR, text: 'make the shipping banner less shouty', fromWork: null, toWork: 'ui-small', fromSeat: null, toSeat: null, teaches: true },
-    { id: 7, kind: 'escalation', at: NOW - 26 * HOUR, text: 'rebuild the bundle builder page', fromWork: null, toWork: null, fromSeat: 'light', toSeat: 'ui-author', teaches: false },
-    { id: 6, kind: 'reroute', at: NOW - 30 * HOUR, text: 'tidy up the old promo code paths', fromWork: 'planning', toWork: 'chore', fromSeat: null, toSeat: null, teaches: true },
-    { id: 5, kind: 'override', at: NOW - 50 * HOUR, text: 'check whether the nightly inventory sync ran', fromWork: 'complex-backend', toWork: 'triage', fromSeat: null, toSeat: null, teaches: true },
+    { id: 12, kind: 'override', at: NOW - 1 * HOUR, text: 'move the export button next to the filters', fromWork: 'ui', toWork: 'ui-small', fromSeat: null, toSeat: null, byOwner: false, teaches: false },
+    { id: 11, kind: 'override', at: NOW - 1.5 * HOUR, text: 'the banner text wraps badly on phones', fromWork: 'ui', toWork: 'ui-small', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
+    { id: 10, kind: 'choice', at: NOW - 1.8 * HOUR, text: 'the promo banner on checkout is too loud', fromWork: 'ui', toWork: 'ui-small', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
+    { id: 9, kind: 'override', at: NOW - 2 * HOUR, text: 'the refund total on the order page is off by tax', fromWork: 'ui-small', toWork: 'complex-backend', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
+    { id: 8, kind: 'choice', at: NOW - 5 * HOUR, text: 'make the shipping banner less shouty', fromWork: null, toWork: 'ui-small', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
+    { id: 7, kind: 'escalation', at: NOW - 26 * HOUR, text: 'rebuild the bundle builder page', fromWork: null, toWork: null, fromSeat: 'light', toSeat: 'ui-author', byOwner: true, teaches: false },
+    { id: 6, kind: 'reroute', at: NOW - 30 * HOUR, text: 'tidy up the old promo code paths', fromWork: 'planning', toWork: 'chore', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
+    { id: 5, kind: 'override', at: NOW - 50 * HOUR, text: 'check whether the nightly inventory sync ran', fromWork: 'complex-backend', toWork: 'triage', fromSeat: null, toSeat: null, byOwner: true, teaches: true },
   ],
   byWork: [
     { work: 'ui-small', discord: { total: 11, correct: 8, asked: 2 }, seed: { total: 6, correct: 4, asked: 1 } },
@@ -259,11 +275,16 @@ const api: Api = {
         const id = Math.max(...versions.map(v => v.id)) + 1;
         const v: VersionView = {
           id, parent: activeId, createdAt: Date.now(), kind: 'rules', status: 'proposed', summary: '+1 rule: "banner" → ui-small',
-          replay: replay([38, 29, 30], [96, 76, 76], 'seed-only', 'no worse, but only 38 of 100 Discord messages are labelled; checked mostly on seeded briefs'),
-          stale: false, rules: [...versions.find(x => x.id === activeId)!.rules, { phrase: 'banner', work: 'ui-small', support: 4, precision: 1 }], examples: versions.find(x => x.id === activeId)!.examples,
+          replay: replay([9, 6, 7], [24, 18, 18], 'seed-only', held(33, 9, 38)),
+          stale: false, rules: [...versions.find(x => x.id === activeId)!.rules, { phrase: 'banner', work: 'ui-small', support: 3, precision: 1 }], examples: versions.find(x => x.id === activeId)!.examples,
         };
         versions = [...versions, v];
         return { created: [v], problems: [] };
+      }
+      case 'learning.label': {
+        queue = queue.filter(m => m.id !== i.id);
+        labelledHere++;
+        return { ok: true, problems: [] };
       }
       case 'learning.apply': {
         const v = versions.find(x => x.id === i.id);

@@ -258,11 +258,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
     'learning.revert': ({ id }) => intake.revertVersion(id),
+    'learning.label': ({ id, work }) => intake.labelMessage(id, work),
   });
 
   function status(test: { status: string; error: string | null } | null) {
     const r = intake.registry();
-    const counts = intake.ledger.counts();
+    const counts = intake.ledger.counts(current.ownerDiscordUserId || null);
     return {
       enabled: current.enabled, configured: !!current.webhookUrl && validateWebhook(current.webhookUrl),
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,

@@ -306,12 +306,28 @@ notifications are unchanged.
 
 Every classified message is recorded with its keywords, Jev's probabilities,
 the route and later corrections. Corrections teach the work type only; a
-changed seat (an escalation) is recorded but never teaches. A change, whether
-keyword rules or examples sent to Jev, is replayed first. It is kept only when
-it scores no worse, and every version can be reverted. Until
-`learningMinDiscord` Discord messages are labelled, a change is judged on
-history alone and can only be proposed. Learning runs on a nightly schedule,
-never as an agent turn.
+changed seat (an escalation) is recorded but never teaches. Only the owner's
+corrections teach: one made in BB, or on Discord by `ownerDiscordUserId`.
+Anyone else's is recorded and shown, but is never a label.
+
+A change, whether keyword rules or examples sent to Jev, is replayed first. One
+labelled message in four, chosen by a hash of its id, is held out: learning
+never proposes from it, and every change is scored on held-out messages only.
+A keyword rule therefore never grades itself on the corrections it came from.
+With no held-out message yet, a change is rejected rather than scored. A rule
+needs three agreeing corrections, 90% consistency and 90% precision. A change is
+kept only when it scores no worse: no fewer right answers and no more wrong
+ones. An ask is neither: a change may turn wrong answers into asks, never right
+ones. Every version records the version it was built on. A proposal built on a
+version that is no longer active is out of date and cannot be applied. Every
+version can be reverted. Until `learningMinDiscord` Discord messages are
+labelled (held out or not), a change can only be proposed. Learning runs on a
+nightly schedule, never as an agent turn.
+
+The Learning page shows each replay as messages gained or lost, with the count
+it rests on, and greys any score under 10 messages. Its "Waiting for a label"
+list shows Discord requests nobody labelled yet. One tap confirms the route; a
+different work type is a correction that teaches.
 
 ### Safety
 

@@ -31,6 +31,9 @@ export interface IntakeSettings {
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
 
+/** How many waiting requests the Learning page shows at once. */
+const QUEUE_SIZE = 10;
+
 export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }, seal: Sealer) {
   const db = openDatabase(bb);
   const channels = createChannelStore(db);
@@ -246,8 +249,9 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
     learningView(): LearningView {
       const s = settings.current();
+      const owner = s.ownerDiscordUserId || null;
       const active = ledger.activeVersion().id;
-      const labelled = ledger.labelled();
+      const labelled = ledger.labelled(owner);
       const blank = () => ({ total: 0, correct: 0, asked: 0 });
       const byWork = new Map<string, LearningView['byWork'][number]>();
       for (const m of labelled) {
@@ -258,13 +262,27 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         if (m.outcome.kind === 'choose') b.asked++;
         byWork.set(m.label, row);
       }
-      const counts = ledger.counts();
+      const counts = ledger.counts(owner);
+      const reg = registry();
+      const works = reg instanceof Error ? [] : Object.keys(reg.work);
+      const waiting = ledger.unlabelled(owner, QUEUE_SIZE);
       return {
-        mode: s.learningMode, minDiscord: s.learningMinDiscord, threshold: s.routeThreshold,
+        mode: s.learningMode, minDiscord: s.learningMinDiscord, threshold: s.routeThreshold, works,
+        queue: {
+          total: waiting.total,
+          items: waiting.items.map(m => {
+            const top = ranked(m.jev?.work).filter(r => works.includes(r.option)).slice(0, 3);
+            const routed = m.outcome.kind === 'route' ? m.outcome.work : null;
+            return { id: m.id, text: m.text.slice(0, 280), at: m.createdAt, pick: routed ?? top[0]?.option ?? null, asked: m.outcome.kind === 'choose', options: top.map(r => ({ work: r.option, p: r.p })) };
+          }),
+        },
         counts: { ...counts, discordLabelled: labelled.filter(m => m.source === 'discord').length, seedLabelled: labelled.filter(m => m.source !== 'discord').length },
         activeId: active,
         versions: ledger.versions().map(v => versionView(v, active)),
-        signals: ledger.signals(30).map(x => ({ id: x.id, kind: x.kind, at: x.at, text: x.text.slice(0, 200), fromWork: x.from_work, toWork: x.to_work, fromSeat: x.from_seat, toSeat: x.to_seat, teaches: x.kind !== 'escalation' && !!x.to_work })),
+        signals: ledger.signals(30).map(x => {
+          const byOwner = x.by === null || x.by === owner;
+          return { id: x.id, kind: x.kind, at: x.at, text: x.text.slice(0, 200), fromWork: x.from_work, toWork: x.to_work, fromSeat: x.from_seat, toSeat: x.to_seat, byOwner, teaches: byOwner && x.kind !== 'escalation' && !!x.to_work };
+        }),
         byWork: [...byWork.values()].sort((a, b) => b.discord.total + b.seed.total - a.discord.total - a.seed.total),
         lastRun: lastRun(),
       };
@@ -275,10 +293,28 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       const s = settings.current();
       if (s.learningMode === 'off') return { created: [], problems: ['Learning is off. Messages and corrections are still recorded.'] };
       const ctx = await context(signal);
-      const runs = await learn(ledger, createPredictor(ctx, channelFor, signal), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
+      const runs = await learn(ledger, createPredictor(ctx, channelFor, signal), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now, owner: s.ownerDiscordUserId || null });
       db.prepare("INSERT OR REPLACE INTO intake_kv(key,value) VALUES('lastRun',?)").run(JSON.stringify({ at: now, created: runs.length }));
       const active = ledger.activeVersion().id;
       return { created: runs.map(r => versionView(r.version, active)), problems: [] };
+    },
+
+    /**
+     * The owner labels a waiting Discord request from the Learning page. Agreeing with the route is a
+     * label; a different work type is an override that teaches, as a correction on Discord does. Made in
+     * BB, so `by` is null: only the owner uses BB.
+     */
+    labelMessage(id: string, work: string) {
+      const reg = registry();
+      if (reg instanceof Error) return { ok: false as const, problems: ['The routing registry cannot be read, so no work type can be checked.'] };
+      if (!reg.work[work]) return { ok: false as const, problems: [`${work} is not a work type in the registry`] };
+      const owner = settings.current().ownerDiscordUserId || null;
+      const m = ledger.unlabelled(owner, Number.MAX_SAFE_INTEGER).items.find(x => x.id === id);
+      if (!m) return { ok: false as const, problems: ['That request is already labelled or is not waiting for a label.'] };
+      const routed = m.outcome.kind === 'route' ? m.outcome.work : null;
+      if (work === routed) ledger.setLabel(id, work, 'hand');
+      else ledger.signal(id, { kind: 'override', fromWork: routed ?? m.jev?.work?.choice ?? null, toWork: work, by: null });
+      return { ok: true as const, problems: [] };
     },
 
     applyVersion(id: number) {

@@ -7,7 +7,9 @@ import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
 import { classify, createPredictor, historyChannel, type IntakeContext } from '../src/intake/classify.ts';
 import { BASE_CRITERIA, cacheKey, createJevClient, JEV_URL, JevError, type JevAnswers, type JevClient } from '../src/intake/jev.ts';
-import { learn, proposeRules, type Predictor } from '../src/intake/learn.ts';
+import { isHeldOut, learn, proposeRules, type Predictor } from '../src/intake/learn.ts';
+import { createIntake } from '../src/intake/service.ts';
+import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { createLedger, type Learned, type Ledger } from '../src/intake/ledger.ts';
 import { parseMessage } from '../src/intake/parse.ts';
 import { parseRegistry } from '../src/intake/registry.ts';
@@ -107,10 +109,14 @@ test('consistent corrections become a rule; it is proposed, not applied, until e
   await record(ledger, jev, 'other', 'Rename the vendor column');
   ledger.setLabel('other', 'chore', 'hand');
 
-  const proposed = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode: 'apply', minDiscord: 100 } });
+  // m3 and `other` are held out: the rule comes from m0 to m2 and is scored on the two it never saw.
+  const proposed = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode: 'apply', minDiscord: 100 }, holdOut: id => id === 'm3' || id === 'other' });
   const rules = proposed.find(r => r.kind === 'rules')!.version;
   assert.equal(rules.status, 'proposed');
   assert.equal(rules.replay!.gate, 'seed-only');
+  assert.equal(rules.replay!.heldOut, true);
+  assert.equal(rules.replay!.after.discord.total, 2);
+  assert.deepEqual(rules.content.rules.map(r => r.support), [3]);
   assert.deepEqual(rules.content.rules.map(r => [r.phrase, r.work]), [['metrc', 'complex-backend']]);
   assert.equal(ledger.activeVersion().id, 0);
 
@@ -127,11 +133,12 @@ test('with enough labelled Discord messages, apply mode applies a change that is
   for (const mode of ['apply', 'propose'] as const) {
     const ledger = fresh();
     const jev = scripted({});
-    for (const [i, text] of ['METRC package sync drops tags', 'Fix the METRC push', 'METRC manifests miss a lot id'].entries()) {
+    for (const [i, text] of ['METRC package sync drops tags', 'Fix the METRC push', 'METRC manifests miss a lot id', 'METRC lot ids drift'].entries()) {
       await record(ledger, jev, `m${i}`, text);
       ledger.signal(`m${i}`, { kind: 'override', toWork: 'complex-backend' });
     }
-    const runs = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode, minDiscord: 3 } });
+    // The gate counts every labelled Discord message (4); the score is on the held-out one.
+    const runs = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode, minDiscord: 3 }, holdOut: id => id === 'm3' });
     const rules = runs.find(r => r.kind === 'rules')!.version;
     assert.equal(rules.replay!.gate, 'discord');
     assert.equal(rules.status, mode === 'apply' ? 'active' : 'proposed');
@@ -167,7 +174,7 @@ test('corrected messages Jev got wrong become examples sent to Jev, graded only 
   const runs = await learn(ledger, async (m, learned) => {
     const a = await jev.ask(seal.data({ state: { message: m.parsed.text, channel: { name: '', area: '' }, keyword_hints: [] }, questions: learned.examples }));
     return { work: a.work!.choice, p: a.work!.confidence };
-  }, { threshold: 0.7, gate: { mode: 'propose', minDiscord: 100 } });
+  }, { threshold: 0.7, gate: { mode: 'propose', minDiscord: 100 }, holdOut: id => id === 'x2' });
   const ex = runs.find(r => r.kind === 'examples')!.version;
   assert.deepEqual(ex.content.examples.ui?.map(e => e.id), ['x1']);
   assert.equal(ex.replay!.after.discord.total, 1, 'x1 is held out of its own grading');
@@ -251,4 +258,84 @@ test('a learning pass stops when its signal does, before asking Jev again', asyn
   const predict = createPredictor(context(ledger, jev), () => historyChannel(REG), stop.signal);
   await assert.rejects(predict({ parsed: parseMessage('fix it', { workKeys: WORK, keywords: [] }), channel: 'history' } as never, { rules: [], examples: [] } as never));
   assert.equal(asked, 0);
+});
+
+test('a rule is scored only on held-out messages: with none, it is rejected, never graded on its own corrections', async () => {
+  const ledger = fresh();
+  const jev = scripted({});
+  for (const [i, text] of ['Shipping banner is too loud', 'Make the banner quieter', 'Banner overlaps the header'].entries()) {
+    await record(ledger, jev, `b${i}`, text);
+    ledger.signal(`b${i}`, { kind: 'override', toWork: 'ui-small' });
+  }
+  const none = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode: 'apply', minDiscord: 1 }, holdOut: () => false });
+  const unscored = none.find(r => r.kind === 'rules')!.version;
+  assert.equal(unscored.status, 'rejected', 'its own three corrections would have scored it 3 of 3');
+  assert.match(unscored.replay!.reason, /no held-out labelled message/);
+
+  // A held-out message with the phrase is the only fair test of the rule.
+  await record(ledger, jev, 'b3', 'The banner flickers on load');
+  ledger.signal('b3', { kind: 'override', toWork: 'ui-small' });
+  const fair = await learn(ledger, predictor(jev), { threshold: 0.7, gate: { mode: 'propose', minDiscord: 100 }, holdOut: id => id === 'b3' });
+  const rule = fair.find(r => r.kind === 'rules')!.version;
+  assert.equal(rule.replay!.after.discord.total, 1);
+  assert.equal(rule.replay!.after.discord.correct, 1);
+  assert.equal(rule.replay!.before.discord.correct, 0);
+});
+
+test('one labelled message in four is held out, by a stable hash of its id', () => {
+  const ids = Array.from({ length: 800 }, (_, i) => `discord:${100000000000000000n + BigInt(i)}`);
+  const held = ids.filter(isHeldOut);
+  assert.ok(held.length > 150 && held.length < 250, `${held.length} of 800`);
+  assert.deepEqual(ids.filter(isHeldOut), held, 'the same ids every time');
+});
+
+test('only the owner\'s corrections teach: another person\'s is recorded and counted as a signal, never as a label', async () => {
+  const ledger = fresh();
+  const jev = scripted({});
+  await record(ledger, jev, 'o1', 'Tidy the receiving copy');
+  ledger.signal('o1', { kind: 'override', toWork: 'ui-small', by: '222222222222222222' });
+  assert.deepEqual(ledger.labelled('111111111111111111'), []);
+  assert.equal(ledger.counts('111111111111111111').labelled, 0);
+  assert.equal(ledger.counts('111111111111111111').signals, 1);
+  ledger.signal('o1', { kind: 'override', toWork: 'chore', by: '111111111111111111' });
+  assert.deepEqual(ledger.labelled('111111111111111111').map(m => m.label), ['chore']);
+  // A correction made in BB has no Discord author: only the owner uses BB, so it teaches.
+  await record(ledger, jev, 'o2', 'Rename the vendor column');
+  ledger.signal('o2', { kind: 'override', toWork: 'chore' });
+  assert.equal(ledger.labelled('111111111111111111').length, 2);
+});
+
+test('the labelling queue lists unlabelled Discord requests; agreeing labels one, a different work type corrects it', async () => {
+  const OWNER = '111111111111111111';
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', sdk: { projects: { list: async () => [{ id: 'proj_npi', name: 'npi-manager' }] } } as never });
+  try {
+    const intake = createIntake(bb, {
+      current: () => ({
+        webhookUrl: undefined, typesafeApiKey: undefined, channelWebhooks: undefined, routeThreshold: 0.7, learningMode: 'propose', learningMinDiscord: 100,
+        registryPath: new URL('./fixtures/registry.json', import.meta.url).pathname, ownerDiscordUserId: OWNER,
+      }),
+      set: async () => undefined,
+    }, seal);
+    const jev = scripted({ banner: 'ui-small', column: 'chore' });
+    const ctx = context(intake.ledger, jev);
+    const add = (id: string, text: string, createdAt: number, source: 'discord' | 'seed' = 'discord') =>
+      classify(ctx, { text, channel: { ...historyChannel(REG), perUserDailyCap: 5, channelDailyCap: 10 }, author: null, source, id, record: true, createdAt });
+    await add('discord:1', 'Make the shipping banner quieter', 1000);
+    await add('discord:2', 'Rename the vendor column', 2000);
+    await add('discord:3', 'Rename it #chore', 3000);
+    await add('seed:1', 'Rename the vendor column', 4000, 'seed');
+    const view = intake.learningView();
+    assert.deepEqual(view.queue.items.map(i => [i.id, i.pick]), [['discord:2', 'chore'], ['discord:1', 'ui-small']], 'Discord only, no explicit #work, newest first');
+    assert.equal(view.queue.total, 2);
+    assert.ok(view.works.includes('ui-small'));
+
+    assert.deepEqual(intake.labelMessage('discord:2', 'chore'), { ok: true, problems: [] });
+    assert.deepEqual(intake.labelMessage('discord:1', 'complex-backend'), { ok: true, problems: [] });
+    const after = intake.learningView();
+    assert.equal(after.queue.total, 0);
+    assert.equal(after.counts.discordLabelled, 2);
+    assert.deepEqual(after.signals.map(s => [s.kind, s.fromWork, s.toWork, s.byOwner, s.teaches]), [['override', 'ui-small', 'complex-backend', true, true]], 'agreeing adds a label, not a correction');
+    assert.match(intake.labelMessage('discord:2', 'chore').problems.join(), /already labelled/);
+    assert.match(intake.labelMessage('discord:9', 'nope').problems.join(), /not a work type/);
+  } finally { await harness.lifecycle.dispose(); }
 });
