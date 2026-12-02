@@ -138,7 +138,13 @@ export type PayloadWrite =
    * comes back `ambiguous` is never repeated: the run's root stays unconfirmed
    * and every later write for that run fails instead of posting a second root.
    */
-  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean };
+  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean }
+  /**
+   * A new message in the thread `threadId` (bot only). With `under`, the thread is the one on the
+   * channel message with that same id, and it is started first when it does not exist yet. Starting
+   * it is safe to repeat: a message has at most one thread, and its id is the message's id.
+   */
+  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null };
 
 export interface EmbedField {
   name: string;
@@ -238,10 +244,12 @@ export type TransportResult =
    * destination because Discord reported its rate-limit bucket empty. `ambiguous` is true when the
    * request may have reached Discord without an answer (the connection dropped or timed out after
    * sending), so repeating a create could post it twice. A transport sets it on every such `create`,
-   * and on a success status whose body named no message; it leaves it unset for an error status and
-   * for a failure before the request left (no address, connection refused, already aborted).
+   * and on a success status whose body named no message, and on a 5xx, which an intermediary can
+   * return after Discord accepted the request. It leaves it unset for a 4xx and for a failure before
+   * the request left (no address, connection refused, already aborted). `held` is true when no
+   * request was made at all: the scope's rate limit is still running, or the sender was stopping.
    */
-  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number; ambiguous?: boolean };
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number; ambiguous?: boolean; held?: boolean };
 
 /**
  * One Discord destination. The webhook transport implements `create` and
@@ -269,6 +277,8 @@ export interface ThreadRequest { channelId: string; messageId: string; name: str
  */
 export interface DiscordTransport {
   readonly capabilities: DeliveryCapabilities;
+  /** How long this destination's whole scope is rate limited. The queue leaves its rows alone until then. */
+  blockedMs?(): number;
   create(request: Sealed<CreateRequest>, signal: AbortSignal): Promise<TransportResult>;
   edit(request: Sealed<EditRequest>, signal: AbortSignal): Promise<TransportResult>;
   react?(request: Sealed<{ channelId: string; messageId: string; emoji: string }>, signal: AbortSignal): Promise<TransportResult>;

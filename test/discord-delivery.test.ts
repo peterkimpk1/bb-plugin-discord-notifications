@@ -1,5 +1,6 @@
 import { open } from '../src/egress.ts';
 import { seal } from './fakes/seal.ts';
+import { freshLimiter } from './fakes/limiter.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -169,7 +170,7 @@ test('the webhook transport uploads multipart with wait=true, targets threads, e
     requests.push({ url: new URL(String(url)), method: init!.method!, body: init!.body, redirect: init!.redirect });
     return next();
   });
-  const forum = webhookTransport(webhook, webhookCapabilities('forum-post'))!;
+  let forum = webhookTransport(webhook, webhookCapabilities('forum-post'), freshLimiter())!;
   const signal = new AbortController().signal;
   const body: WebhookBody = { content: 'hi', allowed_mentions: { parse: [], users: [] }, attachments: [{ id: 0, filename: 'a.png', description: 'Alt' }], username: 'BB' };
   const created = await forum.create(seal.data({ body, files: [{ index: 0, filename: 'a.png', contentType: 'image/png', data: new Uint8Array([1, 2, 3]) }], threadId: null, threadName: 'Run' }), signal);
@@ -197,15 +198,23 @@ test('the webhook transport uploads multipart with wait=true, targets threads, e
   assert.deepEqual(JSON.parse(String(edit.body)), { content: 'hi', allowed_mentions: { parse: [], users: [] } }, 'an edit keeps the files and re-sends allowed_mentions');
 
   // A channel webhook whose URL names a thread posts and edits there; it never creates a forum post.
-  const inThread = webhookTransport(`${webhook}?thread_id=777`, webhookCapabilities('channel-message'))!;
+  const inThread = webhookTransport(`${webhook}?thread_id=777`, webhookCapabilities('channel-message'), freshLimiter())!;
   await inThread.create(seal.data({ body, files: [], threadId: null, threadName: 'ignored' }), signal);
   assert.equal(requests[3]!.url.searchParams.get('thread_id'), '777');
   assert.equal(JSON.parse(String(requests[3]!.body)).thread_name, undefined);
 
   next = () => new Response('{"retry_after":2.5,"global":false}', { status: 429, headers: { 'content-type': 'application/json' } });
   assert.deepEqual(await forum.create(seal.data({ body, files: [], threadId: null, threadName: null }), signal), { ok: false, retryMs: 2500, error: 'Discord HTTP 429', code: null, pauseMs: 0 });
+  // The webhook remembers the limit: until it is over, a send makes no request.
+  const count = requests.length;
+  const held = await forum.create(seal.data({ body, files: [], threadId: null, threadName: null }), signal);
+  assert.ok(!held.ok && held.held === true && held.retryMs! > 2000 && forum.blockedMs!() > 2000);
+  assert.equal(requests.length, count);
+  forum = webhookTransport(webhook, webhookCapabilities('forum-post'), freshLimiter())!;
   next = () => Response.json({ id: '1', channel_id: '2' }, { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '1.25' } });
   assert.equal((await forum.create(seal.data({ body, files: [], threadId: null, threadName: null }), signal)).pauseMs, 1250);
+  assert.ok(forum.blockedMs!() > 1000, 'an emptied bucket holds the next send too');
+  forum = webhookTransport(webhook, webhookCapabilities('forum-post'), freshLimiter())!;
   next = () => Response.json({ code: 10008, message: 'Unknown Message' }, { status: 404 });
   assert.deepEqual(await forum.edit(seal.data({ messageId: '111', threadId: null, body }), signal), { ok: false, retryMs: null, error: 'Discord HTTP 404 (code 10008)', code: 10008, pauseMs: 0 });
   next = () => { throw new Error(`connect failed ${webhook}`); };
@@ -336,9 +345,10 @@ test('a root create Discord may have received is never sent again, and later wri
       await delivery.queue.deliver(item, transport, new AbortController().signal, () => Date.now() + i * 60_000);
     }
     assert.equal(calls.length, 1, 'one create, never repeated');
-    for (const id of ['s1', 'm1', 's2']) {
-      assert.deepEqual(delivery.queue.status(id).map(r => [r.status, r.error]), [['failed', 'Discord did not confirm the run\'s root message, which may already be posted, so it is not posted again']]);
-    }
+    const unconfirmed = 'Discord did not confirm the run\'s root message, which may already be posted, so it is not posted again';
+    // The create itself is unknown, not failed; what depended on it was never sent, so it failed.
+    assert.deepEqual(delivery.queue.status('s1').map(r => [r.status, r.error]), [['unknown', unconfirmed]]);
+    for (const id of ['m1', 's2']) assert.deepEqual(delivery.queue.status(id).map(r => [r.status, r.error]), [['failed', unconfirmed]]);
     assert.equal(delivery.queue.run('run_1'), null);
   } finally { await dispose(); }
 });
@@ -377,9 +387,9 @@ test('a restart in the middle of a root create does not post the root again', as
     const delivery = createDiscordDelivery(bb, createOutbox(bb, seal), { resolve: () => transport, seal });
     delivery.post('s1', 'feed', status('started'));
     await delivery.queue.deliver(delivery.queue.next()!, transport, controller.signal);
-    assert.equal(delivery.queue.status('s1')[0]!.status, 'pending', 'an aborted send records nothing');
-    // After the restart: the claim written before the create stops a second one.
+    assert.equal(delivery.queue.status('s1')[0]!.status, 'unknown', 'a send stopped mid-request is settled as unknown at once');
     const reloaded = createDiscordDelivery(bb, createOutbox(bb, seal), { resolve: () => transport, seal });
+    assert.equal(reloaded.queue.recover(), 0);
     await drain(reloaded);
     assert.equal(calls.length, 1);
     assert.match(reloaded.queue.status('s1')[0]!.error!, /may already be posted/);
@@ -436,7 +446,7 @@ test('a sample whose post got no answer, or failed, is not posted again by its e
       assert.equal(result.exitCode, 1);
       assert.equal(calls.length, 1, `${failure.error}: one create, and the edit sends nothing`);
       const steps = (result.report.steps as { status: string; error: string | null }[]);
-      assert.deepEqual(steps.map(s => s.status), ['failed', 'failed']);
+      assert.deepEqual(steps.map(s => s.status), [failure.ambiguous ? 'unknown' : 'failed', 'failed']);
       assert.match(steps[1]!.error!, failure.ambiguous ? /may already be posted/ : /no root message to edit/);
     } finally { await dispose(); }
   }
@@ -445,7 +455,7 @@ test('a sample whose post got no answer, or failed, is not posted again by its e
 test('the webhook transport marks a create ambiguous only when Discord may have received it', async t => {
   let next: () => Response = () => Response.json({ id: '111', channel_id: '222' });
   const fetches = t.mock.method(globalThis, 'fetch', async () => next());
-  const channel = webhookTransport(webhook, webhookCapabilities('channel-message'))!;
+  const channel = webhookTransport(webhook, webhookCapabilities('channel-message'), freshLimiter())!;
   const body: WebhookBody = { content: 'hi', allowed_mentions: { parse: [], users: [] } };
   const create = (signal = new AbortController().signal) => channel.create(seal.data({ body, files: [], threadId: null, threadName: null }), signal);
   const ambiguous = (r: TransportResult) => !r.ok && r.ambiguous === true;
@@ -455,8 +465,13 @@ test('the webhook transport marks a create ambiguous only when Discord may have 
   assert.equal(ambiguous(await create()), false, 'a refused connection sent nothing');
   next = () => { throw new TypeError('fetch failed', { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ENOTFOUND' })]), { code: 'ENOTFOUND' }) }); };
   assert.equal(ambiguous(await create()), false, 'no address sent nothing');
-  next = () => new Response('oops', { status: 500 });
-  assert.equal(ambiguous(await create()), false, 'an error status is a definite answer');
+  next = () => Response.json({ code: 50035 }, { status: 400 });
+  assert.equal(ambiguous(await create()), false, 'a 4xx is a definite answer');
+  // An intermediary can answer 502 after Discord accepted the POST (read 2, finding 6).
+  for (const status of [500, 502, 504]) {
+    next = () => new Response('oops', { status });
+    assert.equal(ambiguous(await create()), true, `a ${status} may follow a delivered request`);
+  }
   next = () => new Response('not json', { status: 200 });
   assert.equal(ambiguous(await create()), true, 'Discord posted it but named no message');
   const before = fetches.mock.callCount();

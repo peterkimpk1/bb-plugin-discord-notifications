@@ -15,6 +15,7 @@ import { createLedger } from '../src/intake/ledger.ts';
 import { indexThreads, seedRows } from '../src/intake/seed.ts';
 import plugin from '../server.ts';
 import { seal, sealer } from './fakes/seal.ts';
+import { freshLimiter } from './fakes/limiter.ts';
 
 const webhook = 'https://discord.com/api/webhooks/123456789012345678/fake-token-for-tests';
 /** A configured key in no known credential shape: only the configured value identifies it. */
@@ -70,10 +71,10 @@ test('every network exit refuses anything the sealer did not make', async t => {
   const signal = new AbortController().signal;
   const body = { content: 'hi', allowed_mentions: { parse: [] as [], users: [] } };
   const forged = { value: { body, files: [], threadId: null, threadName: null }, keep: [] };
-  const transport = webhookTransport(webhook, webhookCapabilities('channel-message'))!;
+  const transport = webhookTransport(webhook, webhookCapabilities('channel-message'), freshLimiter())!;
   await assert.rejects(transport.create(forged as never, signal), /Unsealed text reached an exit/);
   await assert.rejects(transport.edit({ value: { messageId: '1', threadId: null, body }, keep: [] } as never, signal), /Unsealed/);
-  await assert.rejects(sendWebhook(webhook, { value: body, keep: [] } as never, signal), /Unsealed/);
+  await assert.rejects(sendWebhook(webhook, { value: body, keep: [] } as never, signal, freshLimiter()), /Unsealed/);
   await assert.rejects(createJevClient({ apiKey: 'k'.repeat(20) }).ask({ value: { state: {}, questions: {} }, keep: [] } as never), /Unsealed/);
   assert.equal(fetches.mock.callCount(), 0, 'nothing was sent');
   assert.equal(isSealed(forged), false);

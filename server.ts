@@ -3,8 +3,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { createSealer } from './src/egress.ts';
-import { createOutbox } from './src/outbox.ts';
-import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
+import { createOutbox, outcomeOf } from './src/outbox.ts';
+import { openDatabase } from './src/db.ts';
+import { createLimiter } from './src/discord/limiter.ts';
+import { makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
 import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
@@ -89,11 +91,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     bot.settingsChanged(botSettings(next), botSettings(prev));
   });
   const outbox = createOutbox(bb, seal);
+  /** Discord's rate limits, shared by every sender in this plugin and kept across reloads. */
+  const limiter = createLimiter(openDatabase(bb));
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
     resolve: name => name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null,
+      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
   });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
@@ -109,9 +113,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }, seal);
   const bot = createBot(bb, intake, { current: () => botSettings(current) }, deps);
 
+  // Whatever an earlier load left mid-send may have reached Discord: it is marked unknown, never sent again.
+  const interrupted = outbox.recover() + discord.queue.recover();
+  if (interrupted) bb.log.warn(`${interrupted} Discord send(s) were interrupted and may or may not have been delivered; they are not sent again`);
+
   /**
-   * Sends one due alert or queued Discord message; true when it tried one. The delivery service passes
-   * its own signal, so a reload never waits on a send it already gave up.
+   * Sends one due alert or queued Discord message; true when it tried one. Each row is taken before
+   * its request leaves and settled after, even when `signal` aborts mid-request. The delivery
+   * service passes its own signal, so a reload never waits on a send.
    */
   async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<boolean> {
     if (flushing) return flushing;
@@ -124,14 +133,16 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         if (sent.error) bb.log.warn(`${sent.error}; Discord message ${sent.id}`);
         return sent.id !== null;
       }
+      // Built before the row is taken: a payload that cannot be built has sent nothing.
       const payload = makePayload(item.notice, {
         mentionUserId: current.mentionUserId,
         appUrl: current.appUrl || bb.server.experimental_appUrl || '', seal,
       });
-      const result = await sendWebhook(webhook, payload, signal);
-      if (signal.aborted) return false;
-      outbox.record(item.id, item.attempts, result);
-      if (!result.ok) bb.log.warn(`${result.error}; notification ${item.id}`);
+      if (!outbox.claim(item.id)) return true;
+      const result = await sendWebhook(webhook, payload, signal, limiter)
+        .catch((): Delivery => ({ ok: false, retryMs: null, error: 'The send stopped unexpectedly', ambiguous: true }));
+      outbox.record(item.id, outcomeOf(result));
+      if (!result.ok && !result.held) bb.log.warn(`${result.error}; notification ${item.id}`);
       return true;
     })().finally(() => { flushing = null; });
     return flushing;
@@ -262,7 +273,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           });
           await flushOnce();
           const test = outbox.status(id);
-          return { exitCode: test.status === 'failed' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
+          // `unknown`: Discord may or may not show the ping, and it is not sent again.
+          return { exitCode: test.status === 'failed' || test.status === 'unknown' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
         },
       }),
       preview: cliCommand({

@@ -1,16 +1,16 @@
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { open, type Sealer } from '../egress.ts';
-import type { Delivery } from '../notification.ts';
+import { INTERRUPTED, outcomeOf, type SendOutcome } from './outcome.ts';
 import { DISCORD_ERRORS } from './limits.ts';
 import type { DiscordPayload, DiscordTransport, FormatEvent, ResolvedFile, TransportResult } from './types.ts';
 
 /**
  * Formatted payloads go through the plugin's existing outbox: one row per
- * payload in the `notices` table, the same retry policy and the same
- * rate-limit gate as today's alerts. Rows in one lane (a run, or one event)
- * are sent strictly in order, so a retry resumes at the failed payload and
- * never resends a part Discord already accepted.
+ * payload in the `notices` table, in the same state machine as today's alerts
+ * (`src/outbox.ts`). Rows in one lane (a run, or one event) are sent strictly
+ * in order, so a retry resumes at the payload that was not delivered and never
+ * resends a part Discord already accepted, or may have accepted.
  */
 export const DISCORD_MIGRATIONS = [
   `ALTER TABLE notices ADD COLUMN lane TEXT`,
@@ -24,7 +24,8 @@ const DAY = 24 * 60 * 60 * 1000;
 
 /** The outbox methods the queue shares with alerts. */
 export interface OutboxRecorder {
-  record(id: string, attempts: number, result: Delivery, now?: number): void;
+  claim(id: string): boolean;
+  record(id: string, outcome: SendOutcome, now?: number): void;
 }
 
 const fileSchema = z.object({
@@ -38,6 +39,7 @@ const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('post') }),
   z.object({ kind: z.literal('post-in-run'), runId: z.string() }),
   z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional() }),
+  z.object({ kind: z.literal('thread'), threadId: z.string(), under: z.object({ channelId: z.string(), name: z.string() }).nullable() }),
 ]);
 const rowSchema = z.object({
   type: z.literal('payload'),
@@ -74,7 +76,12 @@ export function rowId(eventId: string, part: number): string {
   return `${eventId}#${String(part).padStart(3, '0')}`;
 }
 
-export type Resolve = (destination: string) => DiscordTransport | null;
+/**
+ * A destination's sender right now. Null: not configured, so its rows wait. `refuse`: this
+ * destination will not send what is queued for it, so each row fails with that reason instead of
+ * waiting to go out later (the bot while intake is paused, or with its token removed).
+ */
+export type Resolve = (destination: string) => DiscordTransport | { refuse: string } | null;
 
 /**
  * A `discord_runs` row with an empty `message_id` marks a root create that was sent and never
@@ -117,10 +124,6 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     db.prepare('DELETE FROM discord_runs WHERE updated_at<?').run(now - 30 * DAY);
   }
 
-  function pause(ms: number | undefined, now: number) {
-    if (ms && ms > 0) db.prepare('UPDATE delivery_state SET blocked_until=max(blocked_until,?) WHERE id=1').run(now + ms);
-  }
-
   return {
     /**
      * Queues an event's payloads under `eventId`. A second call with the same
@@ -149,15 +152,14 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     },
 
     /**
-     * The oldest due payload that heads its lane, unless Discord asked to wait. A lane is FIFO in
-     * insertion order (rowid), not by clock. A lane whose destination cannot send now (the bot is off,
-     * the webhook is unset) waits without holding up any other lane.
+     * The oldest due payload that heads its lane. A lane is FIFO in insertion order (rowid), not by
+     * clock: a row waits while an earlier row of its lane is pending or being sent. A lane whose
+     * destination cannot send now (the webhook is unset, or its rate limit is running) waits without
+     * holding up any other lane.
      */
     next(now = Date.now(), ready: (destination: string) => boolean = () => true): QueuedPayload | null {
-      const state = z.object({ blocked_until: z.number() }).parse(db.prepare('SELECT blocked_until FROM delivery_state WHERE id=1').get());
-      if (now < state.blocked_until) return null;
       const heads = db.prepare(`SELECT n.id,n.notice,n.attempts FROM notices n WHERE n.lane IS NOT NULL AND n.status='pending' AND n.next_at<=?
-        AND NOT EXISTS (SELECT 1 FROM notices e WHERE e.lane=n.lane AND e.status='pending'
+        AND NOT EXISTS (SELECT 1 FROM notices e WHERE e.lane=n.lane AND e.status IN ('pending','sending')
           AND e.rowid<n.rowid)
         ORDER BY n.created_at,n.rowid LIMIT 200`).all(now);
       for (const raw of heads) {
@@ -170,14 +172,45 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
 
     run,
 
-    /** Sends one queued payload and records the outcome in the outbox. */
+    /**
+     * Sends one queued payload: takes the row (`sending`) before the request leaves and settles it
+     * after, whatever happened, including a stop mid-request. A result that cannot rule out delivery
+     * settles as `unknown` unless repeating the request is harmless.
+     */
     async deliver(item: QueuedPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number = Date.now): Promise<TransportResult> {
-      const result = await send(item.payload, transport, signal, now);
-      if (signal.aborted) return result;
-      pause(result.pauseMs, now());
-      outbox.record(item.id, item.attempts, result.ok ? { ok: true } : { ok: false, retryMs: result.retryMs, error: result.error }, now());
+      if (!outbox.claim(item.id)) return { ok: false, retryMs: null, error: 'Another sender already took this message', code: null };
+      let sent: { result: TransportResult; repeatable: boolean };
+      try { sent = await send(item.payload, transport, signal, now); }
+      // A throw past this point is a bug or a stored row that no longer parses; the request may be out.
+      catch { sent = { result: { ok: false, retryMs: null, error: 'The send stopped unexpectedly', code: null, ambiguous: true }, repeatable: false }; }
+      outbox.record(item.id, outcomeOf(sent.result, sent.repeatable), now());
       prune(now());
-      return result;
+      return sent.result;
+    },
+
+    /** Fails a pending row whose destination refuses to send it. It was never sent. */
+    refuse(id: string, reason: string) {
+      db.prepare("UPDATE notices SET status='failed', error=? WHERE id=? AND status='pending' AND lane IS NOT NULL").run(reason, id);
+    },
+
+    /**
+     * Run once when the plugin loads. A row left `sending` was cut off by a stop or a crash with its
+     * request possibly out. An edit of a root that exists is safe to repeat and goes back to
+     * `pending`; anything else becomes `unknown`. Returns how many became `unknown`.
+     */
+    recover(): number {
+      let unknown = 0;
+      const rows = db.prepare("SELECT id,notice FROM notices WHERE lane IS NOT NULL AND status='sending'").all() as { id: string; notice: string }[];
+      for (const r of rows) {
+        const row = rowSchema.safeParse(JSON.parse(r.notice));
+        const write = row.success ? row.data.payload.write : null;
+        if (write?.kind === 'run-root' && run(write.runId)) {
+          db.prepare("UPDATE notices SET status='pending', attempts=max(attempts-1,0) WHERE id=? AND status='sending'").run(r.id);
+        } else {
+          unknown += db.prepare("UPDATE notices SET status='unknown', error=? WHERE id=? AND status='sending'").run(INTERRUPTED, r.id).changes;
+        }
+      }
+      return unknown;
     },
 
     /** Each row of an event, in order, for a command that reports what happened. */
@@ -203,7 +236,11 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     return { files: out, missing };
   }
 
-  async function send(stored: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<TransportResult> {
+  /**
+   * `repeatable` says whether making the same request again could deliver it twice. It is true for
+   * an edit and for a step that ended before any message was created.
+   */
+  async function send(stored: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
     // Sealed again on the way out: a secret configured after the row was stored is removed too.
     const payload = open(seal.data(stored, stored.keep));
     const keep = payload.keep ?? [];
@@ -215,57 +252,67 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       const note = `-# ${resolved.missing.length} screenshot(s) were no longer available.`;
       body.content = body.content ? `${body.content}\n${note}`.slice(0, 2000) : note;
     }
+    const create = async (threadId: string | null, threadName: string | null) =>
+      ({ result: await transport.create(seal.data({ body, files: resolved.files, threadId, threadName }, keep), signal), repeatable: false });
+    const no = (error: string, retryMs: number | null = null) => ({ result: { ok: false as const, retryMs, error, code: null }, repeatable: true });
     const write = payload.write;
-    if (write.kind === 'post') {
-      return transport.create(seal.data({ body, files: resolved.files, threadId: null, threadName: null }, keep), signal);
+    if (write.kind === 'post') return create(null, null);
+    if (write.kind === 'thread') {
+      if (write.under) {
+        if (!transport.startThread) return no('This destination cannot start a thread on a message');
+        // A message has one thread at most, so starting it again after an unknown outcome is harmless.
+        const started = await transport.startThread(seal.data({ channelId: write.under.channelId, messageId: write.threadId, name: write.under.name }), signal);
+        if (!started.ok) return { result: started, repeatable: true };
+      }
+      return create(write.threadId, null);
     }
     if (write.kind === 'post-in-run') {
       const root = run(write.runId);
-      if (!root) return { ok: false, retryMs: null, error: unconfirmed(write.runId) ? UNCONFIRMED_ERROR : 'The run has no root message', code: null };
+      if (!root) return no(unconfirmed(write.runId) ? UNCONFIRMED_ERROR : 'The run has no root message');
       let threadId = root.threadId;
       if (!threadId) {
-        if (!transport.capabilities.threadFromMessage || !transport.startThread) {
-          return { ok: false, retryMs: null, error: 'This destination cannot thread replies under a run', code: null };
-        }
+        if (!transport.capabilities.threadFromMessage || !transport.startThread) return no('This destination cannot thread replies under a run');
         const started = await transport.startThread(seal.data({ channelId: root.channelId, messageId: root.messageId, name: root.threadName }), signal);
-        if (!started.ok) return started;
+        if (!started.ok) return { result: started, repeatable: true };
         threadId = started.message.channelId;
         saveRun(write.runId, { ...root, threadId }, now());
       }
-      return transport.create(seal.data({ body, files: resolved.files, threadId, threadName: null }, keep), signal);
+      return create(threadId, null);
     }
     const root = run(write.runId);
-    if (!root && unconfirmed(write.runId)) return { ok: false, retryMs: null, error: UNCONFIRMED_ERROR, code: null };
-    if (!root && write.editOnly) return { ok: false, retryMs: null, error: 'The run has no root message to edit', code: null };
+    if (!root && unconfirmed(write.runId)) return no(UNCONFIRMED_ERROR);
+    if (!root && write.editOnly) return no('The run has no root message to edit');
     let result: TransportResult;
     if (root) {
       result = await transport.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body }, keep), signal);
       if (!result.ok && result.code === DISCORD_ERRORS.unknownMessage) {
-        return { ...result, error: 'The run\'s root message was deleted in Discord' };
+        return { result: { ...result, error: 'The run\'s root message was deleted in Discord' }, repeatable: true };
       }
-      if (result.ok) saveRun(write.runId, root, now());
+      if (!result.ok) return { result, repeatable: true };
+      saveRun(write.runId, root, now());
     } else {
-      if (!claimCreate(write.runId, write.threadName, now())) return { ok: false, retryMs: 1000, error: 'Another send is creating the run\'s root', code: null };
+      if (!claimCreate(write.runId, write.threadName, now())) return no('Another send is creating the run\'s root', 1000);
       result = await transport.create(seal.data({ body, files: resolved.files, threadId: null, threadName: write.threadName }, keep), signal);
       if (!result.ok) {
-        // A definite failure posted nothing, so a retry may create; an ambiguous one keeps the claim.
-        if (result.ambiguous) return { ...result, retryMs: null, error: UNCONFIRMED_ERROR };
+        // A definite failure posted nothing, so a retry may create. An unknown outcome keeps the claim:
+        // Discord may already show the root, so the run gets no other.
+        if (result.ambiguous) return { result: { ...result, retryMs: null, error: UNCONFIRMED_ERROR }, repeatable: false };
         db.prepare('DELETE FROM discord_runs WHERE run_id=? AND message_id=?').run(write.runId, UNCONFIRMED);
-      } else {
-        const forum = transport.capabilities.runRoot === 'forum-post';
-        // A forum post's starter message shares its id with the post's thread.
-        saveRun(write.runId, {
-          messageId: result.message.id, channelId: result.message.channelId,
-          threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
-          threadName: write.threadName,
-        }, now());
+        return { result, repeatable: false };
       }
+      const forum = transport.capabilities.runRoot === 'forum-post';
+      // A forum post's starter message shares its id with the post's thread.
+      saveRun(write.runId, {
+        messageId: result.message.id, channelId: result.message.channelId,
+        threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
+        threadName: write.threadName,
+      }, now());
     }
-    if (result.ok && payload.rootReaction && transport.capabilities.reactions && transport.react) {
-      const root2 = run(write.runId)!;
-      await transport.react(seal.data({ channelId: root2.channelId, messageId: root2.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
+    if (payload.rootReaction && transport.capabilities.reactions && transport.react) {
+      const saved = run(write.runId)!;
+      await transport.react(seal.data({ channelId: saved.channelId, messageId: saved.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
     }
-    return result;
+    return { result, repeatable: false };
   }
 }
 
