@@ -1,3 +1,4 @@
+import type { Sealer } from '../egress.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { Db } from '../db.ts';
@@ -113,7 +114,7 @@ export function sdkSource(sdk: BbPluginApi['sdk']): ThreadSource {
 
 export interface SeedRow { threadId: string; kind: 'root' | 'child'; text: string; title: string | null; provider: string; model: string; effort: string; createdAt: number }
 
-export async function indexThreads(db: Db, source: ThreadSource, options: { now?: number; limit?: number; concurrency?: number; onProgress?: (done: number, total: number) => void; onError?: (threadId: string, error: unknown) => void } = {}) {
+export async function indexThreads(db: Db, source: ThreadSource, seal: Sealer, options: { now?: number; limit?: number; concurrency?: number; onProgress?: (done: number, total: number) => void; onError?: (threadId: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now();
   const threads = (await source.threads()).filter(t => t.visibility !== 'hidden').sort((a, b) => a.createdAt - b.createdAt);
   const cursorOf = db.prepare('SELECT last_seq, first_text, updated_at, model, effort, first_seq FROM seed_cursor WHERE thread_id=?');
@@ -143,9 +144,9 @@ export async function indexThreads(db: Db, source: ThreadSource, options: { now?
       }
       const { request, lastSeq } = latest;
       upsert.run({
-        id: t.id, lastSeq, kind: t.parentThreadId ? 'child' : 'root', firstSeq: first?.seq ?? null, firstText: first?.text ?? null,
+        id: t.id, lastSeq, kind: t.parentThreadId ? 'child' : 'root', firstSeq: first?.seq ?? null, firstText: first?.text == null ? null : seal.text(first.text),
         provider: t.providerId, model: request?.execution?.model ?? null, effort: request?.execution?.reasoningLevel ?? null,
-        title: t.title, createdAt: t.createdAt, updatedAt: Math.max(t.updatedAt, 0) || now,
+        title: t.title == null ? null : seal.text(t.title), createdAt: t.createdAt, updatedAt: Math.max(t.updatedAt, 0) || now,
       });
       read++;
       options.onProgress?.(read, todo.length);

@@ -6,6 +6,7 @@
  * destination: only `PayloadWrite` does, and the formatter builds that from
  * typed ids, never from text.
  */
+import type { Sealed, Sealer } from '../egress.ts';
 
 /** Where a run stands. The status card's colour and label come from this. */
 export type RunStatus =
@@ -132,9 +133,18 @@ export type PayloadWrite =
   /**
    * The run's root. Edited in place when it exists; otherwise created as a
    * forum post named `threadName` (when `capabilities.runRoot` is
-   * `forum-post`) or as a channel message, and its id stored.
+   * `forum-post`) or as a channel message, and its id stored. With `editOnly`
+   * it never creates: a run with no stored root fails the write. A create that
+   * comes back `ambiguous` is never repeated: the run's root stays unconfirmed
+   * and every later write for that run fails instead of posting a second root.
    */
-  | { kind: 'run-root'; runId: string; threadName: string };
+  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean }
+  /**
+   * A new message in the thread `threadId` (bot only). With `under`, the thread is the one on the
+   * channel message with that same id, and it is started first when it does not exist yet. Starting
+   * it is safe to repeat: a message has at most one thread, and its id is the message's id.
+   */
+  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null };
 
 export interface EmbedField {
   name: string;
@@ -196,12 +206,21 @@ export interface DiscordPayload {
   files: DiscordFile[];
   /** Emoji for the run's root when the sender has `reactions`; a webhook ignores it. */
   rootReaction: string | null;
+  /**
+   * Strings the sealer keeps exactly as they are. Only the formatter sets it, and only to the BB
+   * thread link an alert shows on purpose, which is built from settings and typed ids.
+   */
+  keep?: string[];
 }
 
 export interface FormatOptions {
   capabilities: DeliveryCapabilities;
-  /** Hosts whose links need BB to open and become plain labels, such as the BB Connect host. */
-  bbHosts: readonly string[];
+  /**
+   * The plugin's one sealer (`src/egress.ts`). The formatter's last pass on every string is
+   * `seal.text`, so what it measures is what is sent; `seal.bbHosts()` names the hosts whose links
+   * need BB to open and become plain labels.
+   */
+  seal: Sealer;
 }
 
 /** A message Discord confirmed. For a new forum post, `channelId` is the post's thread id. */
@@ -222,30 +241,46 @@ export type TransportResult =
   /**
    * `retryMs` null means retrying cannot help. `code` is Discord's JSON error
    * code when it sent one. `pauseMs`, when set, holds every send to this
-   * destination because Discord reported its rate-limit bucket empty.
+   * destination because Discord reported its rate-limit bucket empty. `ambiguous` is true when the
+   * request may have reached Discord without an answer (the connection dropped or timed out after
+   * sending), so repeating a create could post it twice. A transport sets it on every such `create`,
+   * and on a success status whose body named no message, and on a 5xx, which an intermediary can
+   * return after Discord accepted the request. It leaves it unset for a 4xx and for a failure before
+   * the request left (no address, connection refused, already aborted). `held` is true when no
+   * request was made at all: the scope's rate limit is still running, or the sender was stopping.
    */
-  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number };
+  | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs?: number; ambiguous?: boolean; held?: boolean };
 
 /**
  * One Discord destination. The webhook transport implements `create` and
  * `edit`; the Phase B bot adds `react` and `startThread` and sets the matching
  * capabilities.
  */
+export interface CreateRequest {
+  body: WebhookBody;
+  files: ResolvedFile[];
+  /** Post inside this thread; null posts where the destination points. */
+  threadId: string | null;
+  /** Create a forum post with this name; only with `runRoot: 'forum-post'`. */
+  threadName: string | null;
+}
+export interface EditRequest {
+  messageId: string;
+  threadId: string | null;
+  body: WebhookBody;
+}
+export interface ThreadRequest { channelId: string; messageId: string; name: string }
+
+/**
+ * Every request is `Sealed`: a transport sends nothing the sealer did not clean, and it opens the
+ * seal with `open`, which throws for anything else.
+ */
 export interface DiscordTransport {
   readonly capabilities: DeliveryCapabilities;
-  create(request: {
-    body: WebhookBody;
-    files: ResolvedFile[];
-    /** Post inside this thread; null posts where the destination points. */
-    threadId: string | null;
-    /** Create a forum post with this name; only with `runRoot: 'forum-post'`. */
-    threadName: string | null;
-  }, signal: AbortSignal): Promise<TransportResult>;
-  edit(request: {
-    messageId: string;
-    threadId: string | null;
-    body: WebhookBody;
-  }, signal: AbortSignal): Promise<TransportResult>;
-  react?(request: { channelId: string; messageId: string; emoji: string }, signal: AbortSignal): Promise<TransportResult>;
-  startThread?(request: { channelId: string; messageId: string; name: string }, signal: AbortSignal): Promise<TransportResult>;
+  /** How long this destination's whole scope is rate limited. The queue leaves its rows alone until then. */
+  blockedMs?(): number;
+  create(request: Sealed<CreateRequest>, signal: AbortSignal): Promise<TransportResult>;
+  edit(request: Sealed<EditRequest>, signal: AbortSignal): Promise<TransportResult>;
+  react?(request: Sealed<{ channelId: string; messageId: string; emoji: string }>, signal: AbortSignal): Promise<TransportResult>;
+  startThread?(request: Sealed<ThreadRequest>, signal: AbortSignal): Promise<TransportResult>;
 }

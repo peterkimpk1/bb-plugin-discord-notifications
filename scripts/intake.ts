@@ -13,6 +13,7 @@
  *
  * The TypeSafe key is read from TYPESAFE_API_KEY or the worktree's .env, and never printed.
  */
+import { createSealer } from '../src/egress.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -26,6 +27,7 @@ import { BASE_CRITERIA, createJevClient, JEV_MODEL } from '../src/intake/jev.ts'
 import { createLedger } from '../src/intake/ledger.ts';
 import { loadRegistry } from '../src/intake/registry.ts';
 import { accuracyReport, renderReportHtml } from '../src/intake/report.ts';
+import { configuredSecrets, secretValue } from '../src/intake/secrets.ts';
 import { cliSource, indexThreads, seedRows } from '../src/intake/seed.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -48,10 +50,14 @@ mkdirSync(resolve(root, '.intake'), { recursive: true });
 const db = new Database(flag('db') ?? resolve(root, '.intake/ledger.db'));
 db.pragma('journal_mode = WAL');
 migrateLocal(db);
-const ledger = createLedger(db);
+// The one secret this script holds is the classifier key it reads. Its sealer is given that value
+// before anything is stored or sent, so a history message that quotes the key leaves without it.
+// `key` is the one form of it: the header below and the sealer use this same value.
+const key = secretValue(apiKey());
+const seal = createSealer(() => ({ secrets: configuredSecrets([key]), bbHosts: [] }));
+const ledger = createLedger(db, seal);
 const channels = createChannelStore(db);
 const registry = loadRegistry(flag('registry') ?? resolve(root, 'test/fixtures/registry.json'));
-const key = apiKey();
 const projects = (() => {
   try {
     const out = JSON.parse(execFileSync('bb', ['project', 'list', '--json'], { encoding: 'utf8' })) as { projects?: { id: string; name: string }[] } | { id: string; name: string }[];
@@ -59,8 +65,8 @@ const projects = (() => {
   } catch { return []; }
 })();
 const ctx: IntakeContext = {
-  registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null,
-  jev: key ? createJevClient({ apiKey: key, cache: ledger.cache() }) : null,
+  registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null, personOf: () => null, seal,
+  jev: key ? createJevClient({ apiKey: key, seal, cache: ledger.cache() }) : null,
 };
 const history = { ...historyChannel(registry), projectId: projects[0]?.id ?? 'proj_history' };
 
@@ -84,7 +90,7 @@ switch (command) {
   }
   case 'index': {
     const started = Date.now();
-    const result = await indexThreads(db, cliSource(), {
+    const result = await indexThreads(db, cliSource(), seal, {
       limit: flag('limit') ? Number(flag('limit')) : undefined, concurrency: Number(flag('concurrency') ?? 6),
       onProgress: (done, total) => { if (done % 25 === 0 || done === total) process.stderr.write(`indexed ${done}/${total}\n`); },
       onError: (id, e) => process.stderr.write(`skipped ${id}: ${(e as Error).message.split('\n')[1] ?? (e as Error).message}\n`),

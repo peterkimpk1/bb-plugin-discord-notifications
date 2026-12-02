@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "Discord Notifications",
-    "description": "Discord pings for user questions, completed or stopped threads, and failures, plus Discord request intake: channels, routing through the BB routing registry, and a learning ledger.",
+    "description": "Discord pings for user questions, completed or stopped threads, and failures, plus a Discord intake bot: channels, people, routing through the BB routing registry, and a learning ledger.",
     "branding": {
       "icon": "Bell"
     },
@@ -30,7 +30,7 @@
   "scripts": {
     "build": "bb plugin build .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-timeout=120000 test/*.test.ts",
     "preview": "node scripts/discord-preview.ts"
   }
 }

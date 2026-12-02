@@ -1,11 +1,17 @@
+import { open } from '../src/egress.ts';
+import { seal } from './fakes/seal.ts';
+import { freshLimiter } from './fakes/limiter.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
-import { makePayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
-import { createOutbox } from '../src/outbox.ts';
+import { makePayload as sealedPayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
+import { createOutbox, outcomeOf } from '../src/outbox.ts';
+import { MIGRATIONS } from '../src/db.ts';
 import plugin from '../server.ts';
 
 const webhook = 'https://discord.com/api/webhooks/123456789012345678/fake-token';
+/** The alert body as Discord receives it: `makePayload` returns it sealed, and the webhook opens it. */
+const makePayload = (n: Notice, o: { mentionUserId: string; appUrl: string }) => open(sealedPayload(n, { ...o, seal }));
 const notice: Notice = { kind: 'question', threadId: 'thr_test', projectId: 'proj_test',
   title: 'Question', detail: 'Choose a destination', occurredAt: 1000 };
 
@@ -58,38 +64,78 @@ test('payload keeps question content bounded, only permits the configured mentio
   assert.ok(!JSON.stringify(payload).includes('fake-token'));
 });
 
-test('Discord confirms delivery; rate limits retry; errors never expose the webhook token', async t => {
-  const payload = makePayload(notice, { mentionUserId: '', appUrl: '' });
-  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+test('Discord confirms delivery; a rate limit holds the next send; errors never expose the webhook token', async t => {
+  const payload = sealedPayload(notice, { mentionUserId: '', appUrl: '', seal });
+  const signal = new AbortController().signal;
+  const fetches = t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
     assert.equal(new URL(String(url)).searchParams.get('wait'), 'true');
     assert.equal(init?.redirect, 'error');
     return new Response('{}', { status: 200 });
   });
-  assert.deepEqual(await sendWebhook(webhook, payload, new AbortController().signal), { ok: true });
+  assert.deepEqual(await sendWebhook(webhook, payload, signal, freshLimiter()), { ok: true });
+  const limiter = freshLimiter();
   t.mock.method(globalThis, 'fetch', async () => new Response('{"retry_after":2.5}', { status: 429 }));
-  assert.deepEqual(await sendWebhook(webhook, payload, new AbortController().signal), { ok: false, retryMs: 2500, error: 'Discord HTTP 429' });
+  assert.deepEqual(await sendWebhook(webhook, payload, signal, limiter), { ok: false, retryMs: 2500, error: 'Discord HTTP 429' });
+  // The limit is remembered: the next send to this webhook makes no request at all until it is over.
+  const before = fetches.mock.callCount();
+  const held = await sendWebhook(webhook, payload, signal, limiter);
+  assert.ok(!held.ok && held.held === true && held.retryMs! > 2000 && held.retryMs! <= 2500);
+  assert.ok(!(await sendWebhook('https://discord.com/api/webhooks/999999999999999999/other-token', payload, signal, limiter)).ok, 'another webhook is not held by this one');
   t.mock.method(globalThis, 'fetch', async () => { throw new Error(`failed ${webhook}`); });
-  const result = await sendWebhook(webhook, payload, new AbortController().signal);
+  const result = await sendWebhook(webhook, payload, signal, freshLimiter());
   assert.ok(!JSON.stringify(result).includes('fake-token'));
+  assert.ok(!result.ok && result.ambiguous === true, 'a connection that dropped may have delivered');
+  assert.ok(before >= 1);
 });
 
-test('outbox persists duplicate markers, delays all messages on 429, and caps retries', async () => {
+test('the outbox takes a row before it is sent, backs off, caps retries, and never resends an unknown outcome', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
   try {
-    const outbox = createOutbox(bb);
+    const outbox = createOutbox(bb, seal);
     assert.equal(outbox.enqueue('q1', notice, 1000), true);
     assert.equal(outbox.enqueue('q1', notice, 1000), false);
     outbox.enqueue('q2', notice, 1001);
-    outbox.record('q1', 0, { ok: false, retryMs: 2500, error: 'Discord HTTP 429' }, 1000);
-    assert.equal(outbox.next(3499), null);
+    outbox.enqueue('q3', notice, 1002);
+    outbox.enqueue('q4', notice, 1003);
+    // Taken once: a second sender finds nothing to take, and the row is not offered while it is out.
+    assert.equal(outbox.claim('q1'), true);
+    assert.equal(outbox.claim('q1'), false);
+    assert.equal(outbox.status('q1').status, 'sending');
+    assert.equal(outbox.next(1001)?.id, 'q2');
+    // A 429 is a definite "not delivered": it goes back, due when Discord said.
+    outbox.record('q1', { kind: 'not-sent', retryMs: 2500, error: 'Discord HTTP 429' }, 1000);
+    assert.equal(outbox.next(3499)?.id, 'q2');
+    assert.equal(outbox.claim('q2'), true);
+    // A lost answer, a 5xx or a stop mid-request is unknown: never sent again, never counted as failed.
+    outbox.record('q2', outcomeOf({ ok: false, retryMs: 15_000, error: 'Discord HTTP 502', ambiguous: true }), 1000);
+    assert.deepEqual(outbox.status('q2'), { status: 'unknown', error: 'Discord HTTP 502' });
+    assert.equal(outbox.claim('q2'), false);
     assert.equal(outbox.next(3500)?.id, 'q1');
-    outbox.record('q1', 1, { ok: true }, 3500);
-    assert.equal(outbox.next(3500)?.id, 'q2');
-    outbox.record('q2', 4, { ok: false, retryMs: 15000, error: 'Discord HTTP 500' }, 3500);
-    assert.equal(outbox.next(20000), null);
-    assert.equal(outbox.status('q2').status, 'failed');
-    // Reopen the store against the same real SQLite database, like a reload.
-    assert.equal(createOutbox(bb).enqueue('q1', notice, 4000), false);
+    assert.equal(outbox.claim('q1'), true);
+    outbox.record('q1', { kind: 'sent' }, 3500);
+    assert.equal(outbox.status('q1').status, 'sent');
+    // A hold makes no request and uses up no attempt.
+    for (let i = 0; i < 8; i++) {
+      assert.equal(outbox.claim('q3'), true);
+      outbox.record('q3', outcomeOf({ ok: false, retryMs: 10, error: 'Waiting', held: true }), 5000);
+    }
+    assert.equal(outbox.status('q3').status, 'pending');
+    // Five real attempts that were each definitely not delivered, then it fails.
+    for (let i = 0; i < 5; i++) {
+      assert.equal(outbox.status('q4').status, 'pending', `attempt ${i + 1}`);
+      assert.equal(outbox.claim('q4'), true);
+      outbox.record('q4', { kind: 'not-sent', retryMs: 1, error: 'Discord HTTP 429' }, 9000);
+    }
+    assert.equal(outbox.status('q4').status, 'failed');
+    // A crash or reload with a request out: the row is unknown afterwards. A late confirmation settles it.
+    assert.equal(outbox.claim('q3'), true);
+    const reloaded = createOutbox(bb, seal);
+    assert.equal(reloaded.recover(), 1);
+    assert.equal(reloaded.status('q3').status, 'unknown');
+    assert.equal(reloaded.next(100_000), null, 'nothing unknown, sent or failed is ever offered again');
+    outbox.record('q3', { kind: 'sent' }, 9000);
+    assert.equal(reloaded.status('q3').status, 'sent');
+    assert.equal(reloaded.enqueue('q1', notice, 4000), false);
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -127,6 +173,34 @@ test('harness events dedupe questions, suppress hidden workers and idle awaiting
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('the plugin loads on the database the installed build created: its three statements are kept character for character', async () => {
+  // Verbatim from the installed build (da9239f, src/outbox.ts), indentation included. The host stores a
+  // hash of each statement it applied and refuses a plugin whose statement at that index differs.
+  const installed = [
+    `CREATE TABLE notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, error TEXT)`,
+    `CREATE INDEX notices_due ON notices(status, next_at)`,
+    `CREATE TABLE delivery_state (id INTEGER PRIMARY KEY CHECK(id=1), blocked_until INTEGER NOT NULL);
+     INSERT INTO delivery_state VALUES(1,0)`,
+  ];
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications', settings: { webhookUrl: webhook } });
+  try {
+    const db = bb.storage.database();
+    bb.storage.migrate(db, installed);
+    // The hashes the installed plugin's database holds, read from it on 2026-12-02.
+    const hashes = () => (db.prepare('SELECT substr(statement_hash, 1, 16) AS h FROM _bb_migrations ORDER BY id LIMIT 3').all() as { h: string }[]).map(r => r.h);
+    assert.deepEqual(hashes(), ['f35fc41d29d52786', 'b0b735285f1d2b7e', '8dd5c5a31095fb5d']);
+    db.prepare("INSERT INTO notices(id,notice,status,next_at,created_at) VALUES('terminal:thr_1:1','{}','sent',0,?)").run(Date.now());
+
+    await plugin(bb);
+    assert.deepEqual(MIGRATIONS.slice(0, 3), installed);
+    assert.deepEqual(hashes(), ['f35fc41d29d52786', 'b0b735285f1d2b7e', '8dd5c5a31095fb5d']);
+    assert.equal((db.prepare('SELECT count(*) AS n FROM _bb_migrations').get() as { n: number }).n, MIGRATIONS.length, 'the later statements were applied on top');
+    const status = JSON.parse((await harness.behavior.runCli(['status', '--json'])).stdout);
+    assert.deepEqual([status.configured, status.deliveries, status.intake.bot.state], [true, [{ status: 'sent', count: 1 }], 'off']);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test('plugin uses only public SDK and package-local imports', async () => {
   const result = await experimental_scanPublicSdkOnly(new URL('..', import.meta.url).pathname);
   // The Phase A script and the tests open a local SQLite file; plugin code only uses bb.storage.
@@ -152,17 +226,45 @@ test('completion and failure each notify on new runs; diagnostic failures do not
   try {
     await plugin(bb);
     const thread = makeThreadResponse({ id: 'thr_test' });
-    const outbox = createOutbox(bb);
+    const outbox = createOutbox(bb, seal);
     await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: 'done' });
     assert.equal(outbox.next()?.notice.kind, 'completed');
-    outbox.record(`terminal:thr_test:${runSeq}`, 0, { ok: true });
+    outbox.claim(`terminal:thr_test:${runSeq}`); outbox.record(`terminal:thr_test:${runSeq}`, { kind: 'sent' });
     runSeq++;
     await harness.behavior.emitThreadEvent('thread.failed', { thread, error: 'private error details' });
     assert.equal(outbox.next()?.notice.kind, 'failed');
     assert.ok(!outbox.next()?.notice.detail.includes('private error details'));
-    outbox.record(`terminal:thr_test:${runSeq}`, 0, { ok: true });
+    outbox.claim(`terminal:thr_test:${runSeq}`); outbox.record(`terminal:thr_test:${runSeq}`, { kind: 'sent' });
     diagnosticsFail = true;
     await harness.behavior.emitThreadEvent('thread.failed', { thread: { ...thread, updatedAt: thread.updatedAt + 1000 }, error: null });
     assert.equal(outbox.next()?.notice.kind, 'failed');
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('a question that is one long fenced diagnostic, clipped at 1800 characters, still shows its text', () => {
+  const log = Array.from({ length: 80 }, (_, i) => `Error: step ${i} failed in build_cache`).join('\n');
+  for (const question of ['```\n' + log, 'Which fix should I apply?\n\n```text\n' + log + '\n```', '~~~\n' + log]) {
+    // The server clips the detail before queueing, which can cut the fence off.
+    const payload = makePayload({ ...notice, detail: question.slice(0, 1800) }, { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
+    const [embed] = payload.embeds;
+    assert.match(embed!.description, /Error: step 0 failed in build_cache\nError: step 1 failed/);
+    if (question.startsWith('Which')) assert.match(embed!.description, /^Which fix should I apply\?/);
+    assert.ok(embed!.description.length <= 1800 && !embed!.description.includes('```'));
+    assert.equal(payload.content, '<@123456789012345678> Question needs your answer');
+    assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+    assert.deepEqual(embed!.fields[0], { name: 'Open thread', value: '[Open in BB web](https://peter.getbb.app/projects/proj_test/threads/thr_test)', inline: false });
+  }
+  // A detail that fits keeps its formatting.
+  assert.equal(makePayload({ ...notice, detail: 'Pick one:\n\n```\na\nb\n```' }, { mentionUserId: '', appUrl: '' }).embeds[0]!.description, 'Pick one:\n\n```\na\nb\n```');
+});
+
+test('queued alerts are stored with credentials and home paths redacted', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
+  try {
+    const outbox = createOutbox(bb, seal);
+    outbox.enqueue('q1', { ...notice, title: 'Key ghp_0123456789abcdefghijklmnopqrstuvwxyzAB', detail: 'Read /Users/someone/.env, token=abc123secret' }, 1000);
+    const stored = outbox.next(1000)!.notice;
+    assert.equal(stored.title, 'Key [redacted]');
+    assert.equal(stored.detail, 'Read ~/.env, token=[redacted]');
   } finally { await harness.lifecycle.dispose(); }
 });

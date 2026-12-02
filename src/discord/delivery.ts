@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { Sealer } from '../egress.ts';
 import { formatEvent } from './format.ts';
-import { createDiscordQueue, laneFor, type OutboxRecorder, type Resolve } from './queue.ts';
+import { createDiscordQueue, laneFor, type Claim, type OutboxRecorder, type Resolve } from './queue.ts';
 import type { DiscordPayload, FormatEvent } from './types.ts';
 
 /** The destination backed by the plugin's own webhook setting. */
@@ -14,9 +15,9 @@ export const NOTIFICATIONS = 'notifications';
  */
 export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder, options: {
   resolve: Resolve;
-  bbHosts: () => readonly string[];
+  seal: Sealer;
 }) {
-  const queue = createDiscordQueue(bb, outbox);
+  const queue = createDiscordQueue(bb, outbox, options.seal);
   return {
     queue,
     /**
@@ -25,21 +26,34 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
      */
     post(eventId: string, destination: string, event: FormatEvent, images: ReadonlyMap<string, Uint8Array> = new Map()): { added: boolean; payloads: DiscordPayload[] } {
       const transport = options.resolve(destination);
-      if (!transport) throw new Error(`Discord destination "${destination}" is not configured`);
-      const payloads = formatEvent(event, { capabilities: transport.capabilities, bbHosts: options.bbHosts() });
+      if (!transport || 'refuse' in transport) throw new Error(`Discord destination "${destination}" is not configured`);
+      const payloads = formatEvent(event, { capabilities: transport.capabilities, seal: options.seal });
       return { added: queue.enqueue(eventId, laneFor(event, eventId), destination, payloads, images), payloads };
     },
     /** Queues payloads that were already formatted, such as the sample post. */
     postPayloads(eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>) {
       return queue.enqueue(eventId, lane, destination, payloads, images);
     },
-    /** Sends the next due payload. False when nothing was sent. */
+    /** `postPayloads` for something that may be queued once per `key`: see `enqueueOnce` in the queue. */
+    postOnce(key: string, again: boolean, inherited: Claim | null, eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>, now?: number) {
+      return queue.enqueueOnce(key, again, inherited, eventId, lane, destination, payloads, images, now);
+    },
+    /** Sends the next due payload. `id` is null when nothing was due. */
     async deliverNext(signal: AbortSignal): Promise<{ sent: boolean; error: string | null; id: string | null }> {
-      const item = queue.next();
+      const item = queue.next(Date.now(), destination => {
+        const target = options.resolve(destination);
+        return target !== null && ('refuse' in target || (target.blockedMs?.() ?? 0) === 0);
+      });
       if (!item) return { sent: false, error: null, id: null };
-      const transport = options.resolve(item.destination);
-      if (!transport) return { sent: false, error: null, id: null };
-      const result = await queue.deliver(item, transport, signal);
+      // Asked again for this row: its destination may refuse it for a reason of its own.
+      const target = options.resolve(item.destination, item.id);
+      if (!target) return { sent: false, error: null, id: null };
+      if ('refuse' in target) {
+        queue.refuse(item.id, target.refuse);
+        return { sent: false, error: target.refuse, id: item.id };
+      }
+      // Asked again before every request the row makes: see `deliver`.
+      const result = await queue.deliver(item, target, signal, Date.now, () => options.resolve(item.destination, item.id));
       return { sent: result.ok, error: result.ok ? null : result.error, id: item.id };
     },
   };

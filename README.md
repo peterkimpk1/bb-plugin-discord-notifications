@@ -34,8 +34,10 @@ bb discord-notifications test --json
 bb plugin logs discord-notifications
 ```
 
-`test` queues a message and reports `sent`, `pending`, or `failed`. A pending
-message is awaiting the delivery worker or a retry; it does not prove delivery.
+`test` queues a message and reports `sent`, `pending`, `sending`, `failed` or
+`unknown`. A pending message is awaiting the delivery worker or a retry; it
+does not prove delivery. `unknown` means Discord may or may not have it and it
+will not be sent again; `test` exits non-zero for `failed` and `unknown`.
 Status and logs never print the webhook URL or its token.
 
 ```sh
@@ -58,24 +60,55 @@ terminal events within the same run are suppressed for seven days. A thread
 waiting on a question gets the question notification without an extra completed
 notification. A new run gets its own terminal notification.
 
-The single delivery worker uses ten-second request timeouts, waits for Discord
-confirmation, respects webhook rate limits across the queue, and retries network
-and server errors up to five attempts. Other HTTP errors fail immediately and
-remain visible in delivery counts and logs. Pending notifications expire after
-seven days. Delivery is at least once: a connection loss after Discord accepted a
-message can result in a duplicate on retry. Events while BB is offline are not
-replayed. Question text and thread titles are shared with the configured channel;
+The single delivery worker uses fifteen-second request timeouts and waits for
+Discord's confirmation. Delivery is at most once. Each row is marked `sending`
+before its request leaves and settled after:
+
+- `sent`: Discord confirmed it.
+- back to `pending`: Discord is known not to have received it (a 429, a
+  connection that never opened, a rate-limit hold). It is tried again, up to
+  five real attempts.
+- `failed`: Discord refused it with another 4xx, or the attempts ran out.
+- `unknown`: Discord may have received it. A 5xx, a timeout or a dropped
+  connection after the request left, or a stop or crash mid-request. It is
+  never sent again and never counted as failed; `status` and the log show it.
+
+Rate limits are kept in the plugin database, per webhook and per bot, and
+survive a reload. Pending notifications expire after seven days. Events while
+BB is offline are not replayed. Question text and thread titles are shared with the configured channel;
 failure logs and complete assistant messages are not sent.
 
-## Discord intake (Phase A)
+## Discord intake
 
-The **Discord intake** page manages channels (name, area, BB project, Discord
-channel, keywords, allowed Discord users, ceiling, collaborator runner, daily
-caps, outbound webhook) and shows the learning ledger: versions with their
-replay scores, apply and revert, accuracy by work type, and recent
-corrections. Phase A classifies and records only. It reads no Discord message,
-posts nothing and starts no thread. The message grammar, commands, settings
-and safety rules are in `skills/discord-notifications/SKILL.md`.
+The **Discord intake** page manages channels (name, area, BB project,
+Discord channel, keywords, allowed Discord users, ceiling, daily caps,
+outbound webhook), people (each sender's own machine, projects and ceiling)
+and the learning ledger: versions with their replay scores, apply and revert,
+accuracy by work type, and recent corrections.
+
+With no `discordBotToken` the bot is off and the plugin behaves as before. With
+one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
+reads only configured channels and replies in a thread under each message
+with the route the message would take. **The bot starts nothing.** This
+plugin has no code that starts a BB thread or sends into one from Discord, and
+no setting that turns that on. The message grammar, commands, settings and
+safety rules are in `skills/discord-notifications/SKILL.md`.
+
+Three rules hold the bot together, each in one place:
+
+- One gate in (`src/bot/gate.ts`). Whether a message is read is decided from
+  gateway fields and settings when it arrives, and recorded before the
+  gateway's resume cursor moves past it.
+- At most once (`src/bot/store.ts`, `src/discord/outcome.ts`). An inbound
+  message and an outbound send each move through one durable state machine.
+  Everything a handled message does is one database transaction.
+- One way out (`src/egress.ts`). Every string that leaves for Discord, the
+  classifier or the plugin's own tables passes through one sealer.
+
+The bot makes no Discord request of its own: its replies are rows in the same
+outbox as every other message, formatted by the shared formatter (FV-12)
+through `src/bot/seam.ts`. A background service returns from `start` as soon
+as its signal aborts (`src/lifecycle.ts`).
 
 Classification uses TypeSafe's Jev (`jev-1.14.0`) through plain `fetch`, with
 answers cached in the plugin database. Routing reads the routing skill's
@@ -108,7 +141,10 @@ bb plugin build .
 
 Tests drive harness lifecycle events against real temporary SQLite and exercise
 question recognition, hidden-thread filtering, duplicates, stop detection,
-thread routes, mention restrictions, destination validation, and delivery retries.
+thread routes, mention restrictions, destination validation, and at-most-once
+delivery. Bot tests run against a fake gateway and a fake Discord HTTP side:
+the gate, the inbound state machine, crash and reload recovery, and a stop
+during each kind of pending call.
 Intake tests cover the grammar, refusals of models and efforts the registry
 does not allow, parity with `check_routing.py`, allow-lists and ceilings, the
 confidence gate, replay rejection of a worse learned change, the AE-1 test set

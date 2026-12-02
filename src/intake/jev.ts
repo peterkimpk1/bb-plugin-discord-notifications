@@ -1,6 +1,8 @@
+import { open, type Sealed, type Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { secretValue } from './secrets.ts';
 import baseCriteria from '../../routing/work-criteria.json' with { type: 'json' };
 
 /**
@@ -105,18 +107,28 @@ export class JevError extends Error {
 }
 
 export interface JevCache { get(key: string): JevAnswers | undefined; set(key: string, value: JevAnswers): void }
-export interface JevClient { ask(state: JevState, questions: object, signal?: AbortSignal): Promise<JevAnswers & { cached: boolean }> }
+export interface JevAsk { state: JevState; questions: object }
+/** The classifier is an exit: it is asked only with a sealed state and questions (`src/egress.ts`). */
+export interface JevClient { ask(input: Sealed<JevAsk>, signal?: AbortSignal): Promise<JevAnswers & { cached: boolean }> }
 
 export function cacheKey(model: string, state: unknown, questions: unknown) {
   return createHash('sha256').update(JSON.stringify([model, state, questions])).digest('hex');
 }
 
-export function createJevClient(options: { apiKey: string; fetch?: typeof fetch; cache?: JevCache; model?: string; retries?: number }): JevClient {
+/**
+ * `seal` is the sealer the caller sealed `ask`'s input with. A call can wait and try again, so each
+ * attempt's body is sealed again right before it is sent: a secret configured while an earlier
+ * attempt was out is not in the next one.
+ */
+export function createJevClient(options: { apiKey: string; seal: Sealer; fetch?: typeof fetch; cache?: JevCache; model?: string; retries?: number }): JevClient {
   const request = options.fetch ?? fetch;
   const model = options.model ?? JEV_MODEL;
+  // The same form the sealer removes from text (`configuredSecrets`).
+  const apiKey = secretValue(options.apiKey);
   return {
-    async ask(state, questions, signal) {
-      if (!options.apiKey.trim()) throw new JevError('Set the TypeSafe API key to classify with Jev', 'no-key');
+    async ask(input, signal) {
+      const { state, questions } = open(input);
+      if (!apiKey) throw new JevError('Set the TypeSafe API key to classify with Jev', 'no-key');
       const key = cacheKey(model, state, questions);
       const hit = options.cache?.get(key);
       if (hit) return { ...hit, cached: true };
@@ -126,8 +138,8 @@ export function createJevClient(options: { apiKey: string; fetch?: typeof fetch;
         try {
           response = await request(JEV_URL, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${options.apiKey}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model, state, questions }),
+            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(open(options.seal.data({ model, state, questions }))),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
           });
         } catch {

@@ -1,3 +1,4 @@
+import { open, type Sealer } from '../egress.ts';
 import type { Db } from '../db.ts';
 import { z } from 'zod';
 import type { JevAnswers, JevCache } from './jev.ts';
@@ -77,7 +78,8 @@ const versionRow = z.object({
 
 function startOfLocalDay(now: number) { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); }
 
-export function createLedger(db: Db) {
+/** Every write seals its text first (`src/egress.ts`), so nothing a message carried is stored as it arrived. */
+export function createLedger(db: Db, seal: Sealer) {
   const toVersion = (raw: unknown): Version => {
     const r = versionRow.parse(raw);
     return {
@@ -87,7 +89,8 @@ export function createLedger(db: Db) {
   };
   const ledger = {
     db,
-    record(m: MessageRecord) {
+    record(given: MessageRecord) {
+      const m = open(seal.data(given));
       db.prepare(`INSERT INTO intake_messages(id,source,channel,author,text,created_at,parse,jev,outcome,version,label_work,label_source,ran_provider,ran_model,ran_effort,thread_id,title)
         VALUES(@id,@source,@channel,@author,@text,@createdAt,@parse,@jev,@outcome,@version,@labelWork,@labelSource,@ranProvider,@ranModel,@ranEffort,@threadId,@title)
         ON CONFLICT(id) DO UPDATE SET parse=excluded.parse, jev=excluded.jev, outcome=excluded.outcome, version=excluded.version,
@@ -102,14 +105,15 @@ export function createLedger(db: Db) {
         });
     },
     setLabel(id: string, work: string, source: LabelSource) {
-      return db.prepare('UPDATE intake_messages SET label_work=?, label_source=? WHERE id=?').run(work, source, id).changes > 0;
+      return db.prepare('UPDATE intake_messages SET label_work=?, label_source=? WHERE id=?').run(seal.text(work), source, id).changes > 0;
     },
     /**
      * A later signal: a person's override, a re-route, a pick from a choice, or an escalation to a stronger seat.
      * Only a signal that names a work type teaches the classifier. An escalation moves the seat, which the
      * registry owns, so it is recorded but never becomes a label.
      */
-    signal(messageId: string, s: { kind: SignalKind; toWork?: string | null; fromWork?: string | null; toSeat?: string | null; fromSeat?: string | null; by?: string | null; note?: string | null; at?: number }) {
+    signal(messageId: string, given: { kind: SignalKind; toWork?: string | null; fromWork?: string | null; toSeat?: string | null; fromSeat?: string | null; by?: string | null; note?: string | null; at?: number }) {
+      const s = open(seal.data(given));
       if (s.kind !== 'escalation' && !s.toWork && !s.toSeat) throw new Error('A signal names the work type or the seat it moved to');
       db.prepare('INSERT INTO intake_signals(message_id,kind,from_work,to_work,from_seat,to_seat,at,by,note) VALUES(?,?,?,?,?,?,?,?,?)')
         .run(messageId, s.kind, s.fromWork ?? null, s.kind === 'escalation' ? null : (s.toWork ?? null), s.fromSeat ?? null, s.toSeat ?? null, s.at ?? Date.now(), s.by ?? null, s.note ?? null);
@@ -151,7 +155,7 @@ export function createLedger(db: Db) {
     all(limit = 5000) {
       return (db.prepare('SELECT * FROM intake_messages ORDER BY created_at DESC LIMIT ?').all(limit)).map(r => messageRow.parse(r));
     },
-    /** Runs started today: Phase A starts none, so these stay at zero until Phase B marks a spawn. */
+    /** Runs started today. Nothing in this plugin starts a run, so these stay at zero. */
     usageToday(channel: string, author: string | null, now = Date.now()) {
       const since = startOfLocalDay(now);
       const count = (sql: string, ...args: unknown[]) => (db.prepare(sql).get(...args) as { n: number }).n;
@@ -159,9 +163,6 @@ export function createLedger(db: Db) {
         channelToday: count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND spawned=1 AND created_at>=?', channel, since),
         userToday: author === null ? 0 : count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND author=? AND spawned=1 AND created_at>=?', channel, author, since),
       };
-    },
-    markSpawned(id: string, threadId: string) {
-      db.prepare('UPDATE intake_messages SET spawned=1, thread_id=? WHERE id=?').run(threadId, id);
     },
     counts() {
       return z.object({ messages: z.number(), labelled: z.number(), signals: z.number() }).parse(db.prepare(`SELECT
@@ -181,7 +182,8 @@ export function createLedger(db: Db) {
       return row ? toVersion(row) : null;
     },
     /** Add a version. An active one retires the previous active version in the same transaction. */
-    addVersion(v: { kind: Version['kind']; status: 'active' | 'proposed' | 'rejected'; summary: string; content: Learned; replay: Replay | null; now?: number }): Version {
+    addVersion(given: { kind: Version['kind']; status: 'active' | 'proposed' | 'rejected'; summary: string; content: Learned; replay: Replay | null; now?: number }): Version {
+      const v = open(seal.data(given));
       let id = 0;
       db.transaction(() => {
         const parent = ledger.activeVersion().id;
@@ -223,7 +225,7 @@ export function createLedger(db: Db) {
           return row ? JSON.parse(row.answers) as JevAnswers : undefined;
         },
         set(key, value) {
-          db.prepare('INSERT OR REPLACE INTO jev_cache(key,answers,at) VALUES(?,?,?)').run(key, JSON.stringify(value), Date.now());
+          db.prepare('INSERT OR REPLACE INTO jev_cache(key,answers,at) VALUES(?,?,?)').run(key, JSON.stringify(open(seal.data(value))), Date.now());
         },
       };
     },

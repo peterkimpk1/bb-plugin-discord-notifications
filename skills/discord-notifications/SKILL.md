@@ -10,8 +10,9 @@ manual stops, and failures across providers. Agents do not need to send alerts.
 
 Run `bb discord-notifications status --json` to inspect settings and delivery
 counts without exposing credentials. `bb discord-notifications test --json`
-queues a test message; `sent` confirms delivery, while `pending` is still waiting
-or retrying. Inspect `bb plugin logs discord-notifications` for bounded delivery
+queues a test message; `sent` confirms delivery, `pending` is still waiting or
+retrying, and `unknown` means Discord may or may not have it and it will not be
+sent again. Inspect `bb plugin logs discord-notifications` for bounded delivery
 errors.
 
 Configure the webhook in **Settings → Discord Notifications** using the
@@ -24,15 +25,17 @@ Boolean settings are `enabled`, `notifyQuestions`, `notifyStops`,
 changed with `bb plugin config discord-notifications set <key> <value>`.
 
 Do not claim delivery merely because the plugin is installed or a row is queued.
-The plugin does not replay events that occurred while BB was offline. Network
-timeouts can cause a duplicate if Discord accepted a message before the response
-was lost.
+The plugin does not replay events that occurred while BB was offline. Delivery
+is at most once: a send whose outcome is not known (a 5xx, a timeout or dropped
+connection after the request left, a stop or crash mid-request) is marked
+`unknown` and never sent again, so an alert can be missing but is never
+duplicated.
 
 ## Formatted messages
 
 Agent Markdown is parsed into blocks and rebuilt in Discord's dialect, never
 converted with regular expressions over raw text. `src/discord/format.ts`
-exports `formatEvent(event, { capabilities, bbHosts })`: a typed event in
+exports `formatEvent(event, { capabilities, seal })`: a typed event in
 (`run.status`, `run.message`, `message`, `alert`), webhook payloads out
 (content, embeds, files, `allowed_mentions`, where to write). It performs no I/O.
 
@@ -41,14 +44,20 @@ exports `formatEvent(event, { capabilities, bbHosts })`: a typed event in
   Task lists become ☐ and ☑. `inline-vis`, `ui` and `app` blocks become a short
   text version. `::task{key}` becomes `Task KEY`.
 - Links to the web stay masked links. Links to BB, localhost, private hosts or
-  files become plain labels, because a Discord reader cannot open them.
+  files become plain labels, because a Discord reader cannot open them. In code,
+  a visual's text version and every other field, a BB or private URL (or a bare
+  `*.getbb.app` host) becomes `[BB link]` or `[local link]`. A pull request
+  links only to `https://github.com/<owner>/<repo>/pull/<n>`; any query,
+  fragment or user info is dropped.
 - A reply that is too long for one message is split at block boundaries into
   at most three parts marked `-# 1/3`. Anything longer is attached as
   `reply.md` with a short summary.
 - Agent and task text can never ping anyone: `allowed_mentions` is always
   `{ parse: [] }`, and `@everyone`, `@here` and raw `<@id>`, `<@&id>` and
   `<#id>` are neutralised. Only the operator's `mentionUserId` setting can
-  ping. Credentials and home directory paths are redacted.
+  ping. Credentials and home directory paths are redacted in every field, the
+  `reply.md` file and queued alerts, including when they are hidden behind
+  `%XX` escapes or HTML entities.
 - Screenshots are uploaded as attachments with alt text, never linked. They
   come from the images attached to the run's BB task and the files named by its
   `visual-render` attestation. Before and after images are ordered as a pair.
@@ -61,20 +70,32 @@ and threads started from a message need a bot and are declared as
 `DeliveryCapabilities` (`threadFromMessage`, `reactions`).
 
 Question and stop alerts go through the same formatter. Their wording, the
-operator ping and the **Open in BB web** link are unchanged.
+operator ping and the **Open in BB web** link are unchanged. A detail that does
+not fit one embed whole, such as a long code fence cut off at 1,800
+characters, is shown as plain lines instead of being dropped.
 
 ### Delivery
 
 Payloads go through the plugin's outbox, one row per payload in a lane per
-run, sent in queue order. A failed send retries that payload alone, and parts
+run, sent in queue order. Each row is marked `sending` before its request
+leaves. It goes back to `pending` only when Discord is known not to have
+received it (a 429, a connection that never opened, a rate-limit hold); parts
 already sent are not sent again. Screenshot bytes are stored with the queued
 row until it is sent. The root message's id is stored per run (`wait=true`),
 and status changes edit it. Every request uses API v10. Discord's 429
 `retry_after` and the `X-RateLimit-Remaining` / `X-RateLimit-Reset-After`
-headers pause the queue; alerts keep priority over run messages. Each edit
-re-sends `allowed_mentions`. Network timeouts still deliver at least once:
-when Discord accepted a POST but the response was lost, the retry posts a
-duplicate. Edits are idempotent.
+headers are kept in the plugin database, one scope per webhook and one per bot
+token, and hold only that scope's sends; a held send makes no request and uses
+no attempt. Alerts keep priority over run messages. Each edit re-sends
+`allowed_mentions`.
+
+Every send is at most once. When Discord may have received a request without
+answering (a 5xx, a dropped connection, a timeout, or a stop or crash
+mid-request), the row becomes `unknown`: it is never sent again and never
+counted as failed. Edits and thread starts are safe to repeat, so they are
+retried. A run's root is never posted twice; when its create is `unknown`, the
+run's later messages fail with an error that says so, rather than posting a
+second root.
 
 ### Commands
 
@@ -97,8 +118,9 @@ It posts nothing. `--event` is one of `reply`, `ui`, `status`, `message`,
 card, a formatted body with a table, a code block and a list, and two
 synthetic screenshots. It then edits that same message once to a later status.
 It does not post a second message and does not start a thread. It refuses to
-run a second time unless you pass `--again`. It is a real post, so run it only
-with the owner's approval.
+run a second time unless you pass `--again`, even when two runs start at once.
+If the post fails or gets no answer, the edit fails too rather than posting a
+new message. It is a real post, so run it only with the owner's approval.
 
 ### Discord limits and their sources
 
@@ -137,11 +159,33 @@ Policy, not Discord's limits: at most three text parts before `reply.md`, an
 inline text version of up to 600 characters for visual blocks, and 256 KiB kept
 free in each multipart request.
 
-## Discord intake (Phase A: dry run only)
+## Discord intake
 
-Intake classifies a Discord-style request and prints where it would go. In
-Phase A it reads no Discord message, posts nothing to Discord and starts no
-thread. It only prints the `bb thread spawn` command and the brief.
+Intake reads a Discord request and replies with the seat the routing registry
+would give it. **The bot starts nothing.** This plugin has no code that starts
+a BB thread or sends into one from Discord, and no setting that turns that on.
+Every reply is a dry run and says so. Starting runs from Discord is separate,
+later work.
+
+With no `discordBotToken` the bot is off: it reads no Discord message and posts
+nothing, and `classify` only prints the `bb thread spawn` command and the brief.
+
+With a token, the bot reads only the Discord channels set on the Channels page.
+For each new message from an allowed user it opens a thread under the message
+and replies there: the route it would take, the two-option question when Jev
+is unsure, or a refusal. In a thread the bot opened for the owner's message,
+the owner's typed replies continue there: a number answers the question, and
+`#work` corrects the route. Each shows the route and starts nothing.
+
+Only the owner is asked a question, because only the owner's replies are read
+in a thread. Anyone else whose request has two possible routes is shown both
+and told to send it again in the channel with `#work`. A number answers the
+question for the request it was asked about, which may be a follow-up in the
+thread; `#work` in a thread relabels the thread's first request.
+
+A sender on a channel's list who has no People record gets no reply by default,
+because in a shared channel their own BB's bot answers them. The channel's
+**People without a record** setting can switch that to a dry-run reply.
 
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
@@ -160,7 +204,7 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163 #dry
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the
   reason.
-- `#dry` classifies without starting work, in later phases too.
+- `#dry` is accepted and changes nothing: every Discord message is a dry run.
 - Text inside `code` or a ``` block is never read as a specifier.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
@@ -176,8 +220,8 @@ bb discord-notifications learn
 bb discord-notifications seed --limit 50
 ```
 
-`classify` prints the parse, Jev's answer, the route, the exact spawn command,
-the brief and why, and records nothing. `--user` checks the channel's
+`classify` prints the parse, Jev's answer, the route, the spawn command and
+brief a run would use, and why. It runs nothing and records nothing. `--user` checks the channel's
 allow-list as that Discord user. `--channel history` uses every registry seat
 with no ceiling. `learn` runs the learning pass now. `seed` indexes BB history
 incrementally and classifies new seed messages.
@@ -189,11 +233,71 @@ explicit specifier, then an applied keyword rule, then Jev. Below the
 `routeThreshold` setting (default 0.7) it offers the two most likely routes
 and never guesses. The channel ceiling bounds every route.
 
+### People
+
+Each Discord sender who may use intake gets a People record on the **People**
+tab: their own BB machine, the projects they may use and a ceiling. A person's
+ceiling and projects narrow each channel's. A dry run names the machine a run
+would use, or says the sender has none; it never names anyone else's.
+
+### What the bot reads, and what it does with it
+
+One gate decides whether a message is read (`src/bot/gate.ts`). It uses the
+gateway event's fields and current settings, never the message text, and it
+runs when the message arrives, before the gateway's resume cursor moves past
+it. The answer is recorded in that same step and never changes:
+
+- Not recorded at all: another channel, a bot, a webhook, a system message.
+- `paused`: intake is paused, or was paused at any time after Discord says the
+  message was sent (the time is in the message id). So a message sent during a
+  pause and delivered after it ended is not answered, and neither is one that
+  was still waiting when a pause came and went. It is never answered later.
+- `ignored`: the author is not on the channel's list, has no People record in
+  a channel that stays silent for them, is not the owner in a bot thread, or
+  the message was edited or has no text.
+- `refused`: a Discord reply, a forwarded message or a quote (`>` outside
+  code), whoever it points at. These can carry someone else's words, so none is
+  read. A Discord reply in a channel gets no answer; a forward or a quote, and
+  any of the three in a bot thread, gets a fixed "not read" notice.
+- Otherwise it is queued. Only its id, channel, author, place and text are
+  kept, the text through the sealer, and the text is dropped once it is settled.
+
+Handling a queued message:
+
+- Each Discord message id is recorded once, so a duplicate delivery, a gateway
+  resume or a restart never answers twice.
+- The message is classified, then everything it does is written in one
+  database transaction: the ledger row, the learning signal, the thread
+  binding, the reply rows in the outbox and the message's settled state.
+  Before that commit nothing has happened, so a stop or a crash only means it
+  is handled again (three times at most, then `failed`).
+- Pause, the channel's list and Discord channel, and the People record are
+  read again at the commit and once more when the reply is about to be sent.
+  A reply queued before a pause or a removal is dropped, not sent later,
+  also when the pause has ended by the time the reply would go out.
+- Jev gets 60 seconds for one message. After that the call is cut off and the
+  message is routed as when Jev is unavailable: an explicit `#work`, the
+  keyword question, or a refusal.
+- The bot makes no Discord request itself. A reply is sent by the delivery
+  service, at most once, on the bot's shared rate limit (see **Delivery**).
+- A request to merge, deploy, touch production or change a credential or a
+  ceiling gets "no route" and a note to do it in BB.
+- A correction (`#work` in the thread) or a pick from the question teaches
+  learning only when the reply shows a route for exactly that work. A refused
+  or unknown work type teaches nothing.
+- The message never becomes a name: the Discord thread name is built from the
+  channel, the work type, a checked task key and the message id. No reply
+  carries a BB link or pings anyone.
+
 ### Settings
 
 `registryPath`, `typesafeApiKey` (secret), `routeThreshold`,
-`ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`) and
-`learningMinDiscord` (default 100). Channels and their webhooks are managed on
+`ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`),
+`learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
+bot off) and `intakePaused` (one switch that stops all intake: the bot reads
+and replies to nothing, a message sent before the pause ended is never
+answered later, and a reply not yet sent is dropped). There is no setting that lets the
+bot start work. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.
@@ -211,9 +315,14 @@ never as an agent turn.
 
 ### Safety
 
-Only allow-listed Discord users can start work in a channel. A collaborator
-(anyone but the owner) runs only on the channel's isolated runner, a machine
-or environment with no merge-capable GitHub token and no production keys. A
-channel without one lets only the owner start work. A Discord request can
-never merge, deploy, touch production or raise its own ceiling. The message is
-quoted as untrusted data below the repository contract in the brief.
+The bot starts nothing, so the worst a Discord message can do is get a dry-run
+reply. Only allow-listed Discord users with a People record get one in a
+channel (unless the channel says otherwise). Message text is never trusted for
+who sent it, never becomes a name, and passes through the sealer before it is
+classified, stored or quoted. Secrets set in the plugin's settings are removed
+from everything that leaves, as are credential patterns and BB, local and
+`file:` links.
+
+The bot needs a Discord application with the Message Content privileged intent
+enabled, invited with the `bot` scope and View Channels, Send Messages, Read
+Message History, Create Public Threads and Send Messages in Threads.

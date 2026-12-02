@@ -1,4 +1,5 @@
-import { classifyLink, neutralizeMentions } from './safety.ts';
+import type { Sealer } from '../egress.ts';
+import { classifyLink, decodeEntities, neutralizeMentions } from './safety.ts';
 
 /**
  * Inline conversion from BB chat Markdown to Discord Markdown. Code spans are
@@ -11,7 +12,7 @@ import { classifyLink, neutralizeMentions } from './safety.ts';
 export type InlineMode = 'markdown' | 'plain';
 
 export interface InlineContext {
-  bbHosts: readonly string[];
+  seal: Sealer;
 }
 
 const OPEN = '';
@@ -38,22 +39,6 @@ export function plainText(text: string, ctx: InlineContext): string {
   return convertInline(text, ctx, 'plain').replace(/\s+/g, ' ').trim();
 }
 
-const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
-
-function decodeEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]+\d*);/gi, (match, name: string) => {
-    const lower = name.toLowerCase();
-    if (ENTITIES[lower] !== undefined) return ENTITIES[lower]!;
-    if (lower.startsWith('#x')) return safeCodePoint(parseInt(lower.slice(2), 16)) ?? match;
-    if (lower.startsWith('#')) return safeCodePoint(Number(lower.slice(1))) ?? match;
-    return match;
-  });
-}
-
-function safeCodePoint(n: number): string | null {
-  return Number.isInteger(n) && n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : null;
-}
-
 /** Discord masked-link targets cannot hold spaces, brackets or parentheses. */
 function encodeTarget(url: string): string {
   return url.replace(/[ ()<>[\]]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
@@ -71,7 +56,7 @@ function baseName(target: string): string {
 
 /** A link whose label is already converted. Returns final text. */
 function link(label: string, target: string, ctx: InlineContext, mode: InlineMode): string {
-  const kind = classifyLink(target, ctx.bbHosts);
+  const kind = classifyLink(target, ctx.seal.bbHosts());
   const words = label.replace(/\s+/g, ' ').trim();
   if (kind !== 'web') {
     if (words) return words;

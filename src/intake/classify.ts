@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { buildBrief, shellQuote, spawnArgs, threadTitle } from './brief.ts';
+import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
+import type { Sealer } from '../egress.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
 import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
+import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
 import type { Registry } from './registry.ts';
 
@@ -16,6 +18,10 @@ export interface IntakeContext {
   threshold: number;
   projects: { id: string; name: string }[];
   owner: string | null;
+  /** The sender's People record, by Discord user id. */
+  personOf(discordUserId: string): Person | null;
+  /** The plugin's one sealer. A request passes through it before it is read, sent to Jev or stored. */
+  seal: Sealer;
 }
 
 export interface Plan { seat: SeatRoute; command: string[]; brief: string }
@@ -26,9 +32,11 @@ export interface Classification {
   jev: JevAnswers | null;
   jevError: string | null;
   outcome: Outcome;
-  /** The commands Phase B would run, one per seat. Nothing here is executed. */
+  /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
+  /** The ledger row not yet written, when the caller asked to record it later. */
+  row: MessageRecord | null;
 }
 
 export const examplesOf = (learned: Learned) =>
@@ -40,31 +48,41 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    collaboratorRunner: null, perUserDailyCap: 0, channelDailyCap: 0, isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
   };
 }
 
-export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null): Plan[] {
-  const title = threadTitle(request);
+/** `channel` is the channel as the sender sees it: its ceiling already narrowed by theirs. */
+export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null, collaborator: boolean): Plan[] {
   if (outcome.kind !== 'route' && outcome.kind !== 'choose') return [];
-  const runner = outcome.runner;
+  const machine = outcome.machine;
   const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
     seat,
-    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title, runner }),
-    brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator: runner !== null, request }),
+    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work, task }), machine }),
+    brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
   return outcome.options.map(o => plan(o.seats[0]!, o.work, [`picked from a choice (${Math.round(o.p * 100)}%)`], outcome.projectId, outcome.task, false));
 }
 
 export async function classify(ctx: IntakeContext, input: {
-  text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string; record: boolean;
+  text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string;
+  /**
+   * `true` writes the message to the ledger here. `'later'` writes nothing and returns the row as
+   * `Classification.row`, for a caller that records it in a transaction with its other effects.
+   */
+  record: boolean | 'later';
+  /** Classify as a dry run whatever the message says. The Discord bot always sets it. */
+  dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
-  const parsed = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
+  const text = ctx.seal.text(input.text);
+  const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -73,7 +91,7 @@ export async function classify(ctx: IntakeContext, input: {
     try {
       const state = buildState(parsed.text, channel, parsed.keywordHits);
       const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
-      const { cached: _cached, ...answers } = await ctx.jev.ask(state, questions, input.signal);
+      const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), input.signal);
       jev = answers;
     } catch (error) {
       if (!(error instanceof JevError)) throw error;
@@ -81,31 +99,36 @@ export async function classify(ctx: IntakeContext, input: {
     }
   }
 
+  const person = input.author === null ? null : ctx.personOf(input.author);
   const outcome = route({
-    registry, channel, parsed, author: input.author, owner: ctx.owner, usage: ledger.usageToday(channel.id, input.author),
+    registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
     jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
     replay: input.source === 'seed',
   });
-  const plans = plansFor(outcome, channel, parsed.text, input.author);
+  const collaborator = input.author !== null && input.author !== ctx.owner;
+  const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
+  let row: MessageRecord | null = null;
   if (input.record) {
     messageId = input.id ?? `${input.source}:${randomUUID()}`;
-    ledger.record({
-      id: messageId, source: input.source, channel: channel.id, author: input.author, text: input.text,
+    row = {
+      id: messageId, source: input.source, channel: channel.id, author: input.author, text,
       createdAt: input.createdAt ?? Date.now(), parsed, jev, outcome, version: version.id,
       labelWork: input.label?.work ?? null, labelSource: input.label?.source ?? null, ran: input.ran ?? null,
       threadId: input.threadId ?? null, title: input.title ?? null,
-    });
+    };
+    if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id };
+  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id, row: input.record === 'later' ? row : null };
 }
 
 /**
  * Replays a recorded message under a learned state. A rule decides first, as in routing.
  * Jev is asked only the work question; answers are cached, so an unchanged state costs nothing.
  */
-export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel): Predictor {
+export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel, signal?: AbortSignal): Predictor {
   return async (message, learned) => {
+    signal?.throwIfAborted();
     const rule = matchRule(learned.rules, message.parsed.text);
     if (rule) return { work: rule.work, p: rule.precision };
     if (!ctx.jev) return null;
@@ -113,7 +136,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const state = buildState(message.parsed.text, channel, message.parsed.keywordHits);
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
-      const answers = await ctx.jev.ask(state, questions);
+      const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
       const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {
@@ -152,7 +175,7 @@ export function formatClassification(c: Classification, registry: Registry): str
     row(c.plans.length > 1 ? `Command ${i + 1}` : 'Command', `${shellQuote(p.command)} <<'BRIEF'`);
     lines.push(p.brief, 'BRIEF');
   }
-  if (c.plans.length) lines.push('', 'Nothing was started. Phase A only prints the command.');
+  if (c.plans.length) lines.push('', 'Nothing was started. This plugin only prints the command.');
   lines.push(`Learning version ${c.version}; registry v${registry.version}`);
   return lines.join('\n') + '\n';
 }

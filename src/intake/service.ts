@@ -3,8 +3,9 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
 import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import type { Sealer } from '../egress.ts';
 import {
-  channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS, RUNNER_KINDS,
+  channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
 } from './channels.ts';
 import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
@@ -13,7 +14,9 @@ import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, RegistryError, type Registry } from './registry.ts';
+import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
+import { bounded, Stopped } from '../lifecycle.ts';
 
 export interface IntakeSettings {
   webhookUrl: string | undefined;
@@ -28,11 +31,12 @@ export interface IntakeSettings {
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
 
-export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }) {
+export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }, seal: Sealer) {
   const db = openDatabase(bb);
   const channels = createChannelStore(db);
   channels.ensureDefault();
-  const ledger = createLedger(db);
+  const ledger = createLedger(db, seal);
+  const people = createPeopleStore(db);
 
   let cached: { path: string; mtime: number; value: Registry | RegistryError } | null = null;
   function registry(): Registry | RegistryError {
@@ -52,21 +56,44 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   }
 
   let projectCache: { at: number; list: { id: string; name: string }[] } | null = null;
-  async function projects() {
+  /**
+   * The host's SDK calls take no signal. Each is bounded here, so a host that never answers costs a
+   * caller ten seconds at most and a stopping service nothing: the wait ends with the stop signal.
+   */
+  const HOST_MS = 10_000;
+  const stopping = (e: unknown) => e instanceof Stopped && e.reason === 'stopped';
+  async function projects(signal?: AbortSignal) {
     if (projectCache && Date.now() - projectCache.at < 60_000) return projectCache.list;
     try {
-      const result = await bb.sdk.projects.list();
+      const result = await bounded(bb.sdk.projects.list(), signal, HOST_MS);
       projectCache = { at: Date.now(), list: result.map(p => ({ id: p.id, name: p.name })) };
-    } catch { projectCache = { at: Date.now(), list: projectCache?.list ?? [] }; }
+    } catch (e) {
+      if (stopping(e)) throw e;
+      projectCache = { at: Date.now(), list: projectCache?.list ?? [] };
+    }
     return projectCache.list;
   }
 
-  async function context(): Promise<IntakeContext> {
+  let hostCache: { at: number; list: { id: string; name: string; status: 'connected' | 'disconnected' }[] } | null = null;
+  async function hosts(signal?: AbortSignal) {
+    if (hostCache && Date.now() - hostCache.at < 30_000) return hostCache.list;
+    try {
+      const result = await bounded(bb.sdk.hosts.list(), signal, HOST_MS);
+      hostCache = { at: Date.now(), list: result.map(h => ({ id: h.id, name: h.name, status: h.status })) };
+    } catch (e) {
+      if (stopping(e)) throw e;
+      hostCache = { at: Date.now(), list: hostCache?.list ?? [] };
+    }
+    return hostCache.list;
+  }
+
+  async function context(signal?: AbortSignal): Promise<IntakeContext> {
     const s = settings.current();
     return {
-      registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
-      owner: s.ownerDiscordUserId || null,
-      jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
+      seal,
+      registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+      jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, seal, cache: ledger.cache() }) : null,
     };
   }
 
@@ -106,7 +133,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, registry,
+    db, ledger, channels, people, registry, requireRegistry, context, hosts, seal,
 
     async overview() {
       const r = registry();
@@ -122,11 +149,43 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         jevConfigured: !!s.typesafeApiKey, threshold: s.routeThreshold,
         learning: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, ownerSet: !!s.ownerDiscordUserId,
         projects: await projects(),
-        options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS], runnerKinds: [...RUNNER_KINDS] },
+        options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS] },
+        hosts: await hosts(),
       };
     },
 
     listChannels() { return { channels: channels.list().map(view) }; },
+
+    listPeople() {
+      const owner = settings.current().ownerDiscordUserId;
+      return { people: people.list().map(p => ({ ...p, isOwner: !!owner && p.discordUserId === owner })) };
+    },
+
+    async savePerson(input: PersonInput, expectedUpdatedAt: number | null) {
+      const parsed = personInputSchema.safeParse(input);
+      if (!parsed.success) return { ok: false as const, problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) };
+      const problems: string[] = [];
+      const r = registry();
+      if (!(r instanceof RegistryError)) {
+        for (const seat of parsed.data.ceiling.seats) if (!r.seats[seat]) problems.push(`Seat ${seat} is not in the registry`);
+      }
+      const known = new Set((await projects()).map(p => p.id));
+      for (const id of parsed.data.projectIds) if (known.size && !known.has(id)) problems.push(`Project ${id} is not a BB project`);
+      if (parsed.data.hostId && !(await hosts()).some(h => h.id === parsed.data.hostId)) problems.push(`Machine ${parsed.data.hostId} is not a BB machine`);
+      if (problems.length) return { ok: false as const, problems };
+      try {
+        const saved = people.save(parsed.data, { expectedUpdatedAt });
+        const owner = settings.current().ownerDiscordUserId;
+        return { ok: true as const, person: { ...saved, isOwner: !!owner && saved.discordUserId === owner } };
+      } catch (e) {
+        return { ok: false as const, problems: [e instanceof Error ? e.message : String(e)] };
+      }
+    },
+
+    removePerson(id: string) {
+      const removed = people.remove(id);
+      return { ok: removed, problems: removed ? [] : [`No person with Discord id ${id}`] };
+    },
 
     saveChannel(input: ChannelInput, expectedUpdatedAt: number | null) {
       const parsed = channelInputSchema.safeParse(input);
@@ -211,11 +270,12 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       };
     },
 
-    async runLearning(now = Date.now()) {
+    /** `signal` stops a pass mid-way: the plugin's lifecycle for the schedule, the caller's for a command. */
+    async runLearning(now = Date.now(), signal?: AbortSignal) {
       const s = settings.current();
       if (s.learningMode === 'off') return { created: [], problems: ['Learning is off. Messages and corrections are still recorded.'] };
-      const ctx = await context();
-      const runs = await learn(ledger, createPredictor(ctx, channelFor), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
+      const ctx = await context(signal);
+      const runs = await learn(ledger, createPredictor(ctx, channelFor, signal), { threshold: s.routeThreshold, gate: { mode: s.learningMode, minDiscord: s.learningMinDiscord }, now });
       db.prepare("INSERT OR REPLACE INTO intake_kv(key,value) VALUES('lastRun',?)").run(JSON.stringify({ at: now, created: runs.length }));
       const active = ledger.activeVersion().id;
       return { created: runs.map(r => versionView(r.version, active)), problems: [] };
@@ -232,8 +292,8 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
     /** Bootstrap from history through the SDK. Incremental; `limit` bounds one call. */
     async seed(limit: number, signal?: AbortSignal) {
-      const index = await indexThreads(db, sdkSource(bb.sdk), { limit, concurrency: 4 });
-      const ctx = await context();
+      const index = await indexThreads(db, sdkSource(bb.sdk), seal, { limit, concurrency: 4 });
+      const ctx = await context(signal);
       const known = new Set((db.prepare("SELECT id FROM intake_messages WHERE source='seed'").all() as { id: string }[]).map(r => r.id));
       const rows = seedRows(db).filter(r => !known.has(`seed:${r.threadId}`)).slice(0, limit);
       const history = { ...historyChannel(ctx.registry), projectId: ctx.projects[0]?.id ?? 'proj_history' };

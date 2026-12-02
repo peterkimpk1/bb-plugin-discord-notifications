@@ -4,21 +4,21 @@ import type { ChannelView, Overview, TryResult } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
-const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
+export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
   'accept-edits': { value: 'accept-edits', label: 'Accept edits', detail: 'Edits files; asks before other commands' },
   auto: { value: 'auto', label: 'Auto', detail: 'Runs what the provider judges safe' },
   full: { value: 'full', label: 'Full', detail: 'Runs any command without asking' },
 };
-const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
-  { value: 'none', label: 'No pull request', detail: 'Commits on the branch only' },
-  { value: 'draft', label: 'Draft pull request', detail: 'Opens a draft at most' },
-  { value: 'ready', label: 'Ready pull request', detail: 'Marks it ready at most. Never merges.' },
+export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
+  { value: 'none', label: 'No pull request', detail: 'The brief asks for commits on the branch only' },
+  { value: 'draft', label: 'Draft pull request', detail: 'The brief asks for a draft at most' },
+  { value: 'ready', label: 'Ready pull request', detail: 'The brief asks for a ready pull request at most' },
 ];
 
 const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
-  keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling, collaboratorRunner: c.collaboratorRunner,
-  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap,
+  keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
+  perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, unknownSenders: c.unknownSenders,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -84,7 +84,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, collaboratorRunner: null, perUserDailyCap: 3, channelDailyCap: 10,
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -92,7 +92,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
   };
   const taken = channels.some(c => c.id === id);
   return (
-    <Card title="New channel" description="It starts closed: nobody can start work until you add people and seats.">
+    <Card title="New channel" description="It starts closed: the bot answers nobody here until you add people and seats.">
       <Problems problems={problems} />
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Name" hint={id ? `Type --channel ${id} to dry-run it` : 'Lowercase letters, digits and dashes work best'} error={taken ? 'A channel with this name exists' : undefined}>
@@ -166,6 +166,7 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
           The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
         </p>
       )}
+      <RepliesCard channel={channel} onSaved={onSaved} />
       <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
       <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
       <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
@@ -197,6 +198,25 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
   );
 }
 
+const REPLIES = ['unknownSenders'] as const;
+function RepliesCard({ channel, onSaved }: { channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+  const d = useDraft(channel, REPLIES, onSaved);
+  return (
+    <Card title="Replies" description="The bot replies in a thread under each message with the route it would take. It starts nothing."
+      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+      <Problems problems={d.problems} />
+      <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
+        <Listbox<ChannelView['unknownSenders']>
+          label="People without a record"
+          value={d.draft.unknownSenders}
+          options={[{ value: 'silent', label: 'Stay silent' }, { value: 'dry-run', label: 'Reply with a dry run' }]}
+          onChange={v => d.set('unknownSenders', v)}
+        />
+      </Field>
+    </Card>
+  );
+}
+
 const WHERE = ['name', 'area', 'projectId', 'otherProjectIds', 'discordChannelId'] as const;
 function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, WHERE, onSaved);
@@ -208,10 +228,10 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Name"><TextInput value={d.draft.name} onChange={e => d.set('name', e.target.value)} /></Field>
         <Field label="Area" hint="Jev reads this as context"><TextInput value={d.draft.area} onChange={e => d.set('area', e.target.value)} placeholder="What people ask for here" /></Field>
-        <Field label="BB project" hint="Runs start here unless a message names another allowed project">
+        <Field label="BB project" hint="A route names this project unless a message names another allowed one">
           <Listbox label="BB project" value={d.draft.projectId} options={projects} onChange={v => d.set('projectId', v)} />
         </Field>
-        <Field label="Discord channel ID" hint="Phase B reads messages from this channel">
+        <Field label="Discord channel ID" hint="The bot reads messages from this channel">
           <TextInput className="font-mono" inputMode="numeric" value={d.draft.discordChannelId} onChange={e => d.set('discordChannelId', e.target.value.trim())} placeholder="Not linked" />
         </Field>
         <Field label="Other projects a message may name" wide hint="With project:<name> in the message">
@@ -229,6 +249,28 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
   );
 }
 
+export function SeatPicker({ seats, selected, onToggle }: { seats: Overview['registry']['seats']; selected: string[]; onToggle: (seat: string) => void }) {
+  return (
+    <div role="group" aria-label="Seats" className="grid gap-1.5 sm:grid-cols-2">
+      {seats.map(seat => {
+        const on = selected.includes(seat.name);
+        return (
+          <button key={seat.name} type="button" aria-pressed={on} onClick={() => onToggle(seat.name)}
+            className={cx('grid grid-cols-[16px_1fr] items-start gap-x-2.5 rounded-md border px-3 py-2 text-left', on ? 'border-primary/60 bg-primary/5' : 'border-border hover:bg-accent/60')}>
+            <span className={cx('mt-0.5 grid size-4 place-items-center rounded border', on ? 'border-primary bg-primary text-primary-foreground' : 'border-border')}>
+              {on && <Icon name="check" className="size-3" />}
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-medium">{seat.name}</span>
+              <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {seat.effort}</span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function Chip({ label, onRemove, mono }: { label: string; onRemove: () => void; mono?: boolean }) {
   return (
     <span className={cx('inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted/50 pl-2 pr-0.5 text-xs', mono && 'font-mono')}>
@@ -240,44 +282,26 @@ function Chip({ label, onRemove, mono }: { label: string; onRemove: () => void; 
   );
 }
 
-const PEOPLE = ['allowedUserIds', 'collaboratorRunner'] as const;
+const PEOPLE = ['allowedUserIds'] as const;
 function PeopleCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, PEOPLE, onSaved);
   const [adding, setAdding] = useState('');
   const valid = /^\d{17,20}$/.test(adding);
-  const runner = d.draft.collaboratorRunner;
   const add = () => { if (valid && !d.draft.allowedUserIds.includes(adding)) { d.set('allowedUserIds', [...d.draft.allowedUserIds, adding]); setAdding(''); } };
   return (
-    <Card title="Who can start work" description="Only these Discord users. Everyone else is ignored." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+    <Card title="Who can use this channel" description="The bot answers only these Discord users. Each person's machine, projects and ceiling are on the People tab."
+      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Allowed Discord users" wide hint={overview.ownerSet ? 'The owner is set in Settings. Everyone else here is a collaborator.' : 'Set the owner\'s Discord ID in Settings; until then everyone here is a collaborator.'}>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
-            <div className="flex w-full gap-1.5 sm:w-auto">
-              <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={adding} invalid={adding.length > 0 && !valid}
-                onChange={e => setAdding(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
-              <Button size="md" disabled={!valid} onClick={add}><Icon name="plus" className="size-3.5" />Add</Button>
-            </div>
+      <Field label="Allowed Discord users" wide hint="Everyone here gets a dry run: the route their message would take. Nothing starts.">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
+          <div className="flex w-full gap-1.5 sm:w-auto">
+            <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={adding} invalid={adding.length > 0 && !valid}
+              onChange={e => setAdding(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+            <Button size="md" disabled={!valid} onClick={add}><Icon name="plus" className="size-3.5" />Add</Button>
           </div>
-        </Field>
-        <Field label="Collaborator runner" hint="A machine or environment with no merge-capable GitHub token and no production keys">
-          <Listbox
-            label="Collaborator runner"
-            value={runner?.kind ?? 'none'}
-            options={[
-              { value: 'none', label: 'None: only the owner starts work' },
-              { value: 'machine', label: 'A BB machine' },
-              { value: 'environment-provider', label: 'An environment provider' },
-            ]}
-            onChange={v => d.set('collaboratorRunner', v === 'none' ? null : { kind: v, id: runner?.id ?? '' })}
-          />
-        </Field>
-        <Field label={runner?.kind === 'environment-provider' ? 'Environment provider ID' : 'Machine'} hint={runner ? 'As bb lists it' : 'Pick a runner kind first'}>
-          <TextInput className="font-mono" disabled={!runner} value={runner?.id ?? ''} placeholder={runner ? 'sandbox-mini' : ''}
-            onChange={e => runner && d.set('collaboratorRunner', { ...runner, id: e.target.value.trim() })} />
-        </Field>
-      </div>
+        </div>
+      </Field>
     </Card>
   );
 }
@@ -293,29 +317,13 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
       <Problems problems={d.problems} />
       {!overview.registry.ok && <Problems problems={[`Registry: ${overview.registry.error ?? 'unavailable'}`]} />}
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Seats it can start" wide hint="Model and effort come from the routing registry, not from this page">
-          <div role="group" aria-label="Seats" className="grid gap-1.5 sm:grid-cols-2">
-            {overview.registry.seats.map(seat => {
-              const on = c.seats.includes(seat.name);
-              return (
-                <button key={seat.name} type="button" aria-pressed={on} onClick={() => toggle(seat.name)}
-                  className={cx('grid grid-cols-[16px_1fr] items-start gap-x-2.5 rounded-md border px-3 py-2 text-left', on ? 'border-primary/60 bg-primary/5' : 'border-border hover:bg-accent/60')}>
-                  <span className={cx('mt-0.5 grid size-4 place-items-center rounded border', on ? 'border-primary bg-primary text-primary-foreground' : 'border-border')}>
-                    {on && <Icon name="check" className="size-3" />}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium">{seat.name}</span>
-                    <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {seat.effort}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+        <Field label="Seats it can route to" wide hint="Model and effort come from the routing registry, not from this page">
+          <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
         </Field>
         <Field label="Permission mode">
           <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => d.set('ceiling', { ...c, permissionMode: v })} />
         </Field>
-        <Field label="Pull request limit">
+        <Field label="Pull request limit" hint="Written into the run's brief. A run has the same permissions as a BB thread.">
           <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
         </Field>
         <Field label="Runs a day per person"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.perUserDailyCap} onChange={e => d.set('perUserDailyCap', num(e.target.value))} /></Field>

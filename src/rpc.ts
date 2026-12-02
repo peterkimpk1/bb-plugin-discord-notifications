@@ -1,9 +1,21 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS, RUNNER_KINDS } from './intake/channels.ts';
+import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS } from './intake/channels.ts';
+import { personInputSchema } from './intake/people.ts';
 
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
 const seatSchema = z.object({ name: z.string(), provider: z.string(), model: z.string(), effort: z.string() });
+export const botStatusSchema = z.object({
+  state: z.enum(['off', 'connecting', 'ready', 'waiting', 'stopped']),
+  reason: z.string().nullable(),
+  user: z.string().nullable(),
+  paused: z.boolean(),
+  /** Discord channels the bot reads. It replies in each with the route a message would take. */
+  channels: z.number(),
+  today: z.record(z.string(), z.number()),
+});
+export type BotStatus = z.infer<typeof botStatusSchema>;
+
 export const overviewSchema = z.object({
   registry: z.object({ ok: z.boolean(), error: z.string().nullable(), path: z.string(), version: z.number().nullable(), seats: z.array(seatSchema), work: z.array(z.object({ key: z.string(), seats: z.array(z.string()) })) }),
   jevConfigured: z.boolean(),
@@ -11,7 +23,10 @@ export const overviewSchema = z.object({
   learning: z.object({ mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number() }),
   ownerSet: z.boolean(),
   projects: z.array(z.object({ id: z.string(), name: z.string() })),
-  options: z.object({ permissionModes: z.array(z.enum(PERMISSION_MODES)), pullRequest: z.array(z.enum(PULL_REQUEST_LIMITS)), runnerKinds: z.array(z.enum(RUNNER_KINDS)) }),
+  options: z.object({ permissionModes: z.array(z.enum(PERMISSION_MODES)), pullRequest: z.array(z.enum(PULL_REQUEST_LIMITS)) }),
+  /** BB machines a People record can name. */
+  hosts: z.array(z.object({ id: z.string(), name: z.string(), status: z.enum(['connected', 'disconnected']) })),
+  bot: botStatusSchema,
 });
 
 export type Overview = z.infer<typeof overviewSchema>;
@@ -24,6 +39,13 @@ export type ChannelView = z.infer<typeof channelViewSchema>;
 
 const saveResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), channel: channelViewSchema }),
+  z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
+]);
+
+export const personViewSchema = personInputSchema.extend({ updatedAt: z.number(), isOwner: z.boolean() });
+export type PersonView = z.infer<typeof personViewSchema>;
+const personResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), person: personViewSchema }),
   z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
 ]);
 
@@ -73,6 +95,9 @@ export const rpcContract = defineRpcContract({
   /** Write-only. `null` clears it. The default channel's webhook is the existing Discord webhook URL setting. */
   'channels.setWebhook': { input: z.object({ id: z.string(), url: z.string().nullable() }).strict(), output: z.object({ ok: z.boolean(), webhookSet: z.boolean(), problems: z.array(z.string()) }) },
   'channels.try': { input: z.object({ id: z.string(), text: z.string().min(1).max(4000), user: z.string().regex(/^(?:\d{17,20})?$/) }).strict(), output: tryResultSchema },
+  'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
+  'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
+  'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },
   'learning.get': { input: z.null(), output: learningSchema },
   'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },
   'learning.apply': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },

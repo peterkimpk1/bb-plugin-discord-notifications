@@ -7,7 +7,7 @@ export type PermissionMode = typeof PERMISSION_MODES[number];
 export type PullRequestLimit = typeof PULL_REQUEST_LIMITS[number];
 
 export const DEFAULT_CHANNEL_ID = 'default';
-const discordId = z.string().regex(/^\d{17,20}$/, 'Discord ids are 17 to 20 digits');
+export const discordId = z.string().regex(/^\d{17,20}$/, 'Discord ids are 17 to 20 digits');
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/, 'Use lowercase letters, digits and dashes');
 
 export const keywordSchema = z.object({
@@ -21,14 +21,21 @@ export const ceilingSchema = z.object({
   pullRequest: z.enum(PULL_REQUEST_LIMITS),
 }).strict();
 
-/**
- * Where a collaborator's run executes. It must be a machine or environment provider with no
- * merge-capable GitHub token and no production keys: a brief cannot stop shell commands that
- * an injected message talks an agent into, so the environment has to.
- */
-export const RUNNER_KINDS = ['machine', 'environment-provider'] as const;
-export const runnerSchema = z.object({ kind: z.enum(RUNNER_KINDS), id: z.string().regex(/^[A-Za-z0-9_.:-]{1,80}$/, 'Use the id bb lists') }).strict();
-export type Runner = z.infer<typeof runnerSchema>;
+export type Ceiling = z.infer<typeof ceilingSchema>;
+
+/** The narrower of two ceilings: seats both allow, and the lower permission mode and pull request limit. */
+export function narrowCeiling(a: Ceiling, b: Ceiling): Ceiling {
+  const lower = <T extends string>(order: readonly T[], x: T, y: T) => order[Math.min(order.indexOf(x), order.indexOf(y))]!;
+  return {
+    seats: a.seats.filter(s => b.seats.includes(s)),
+    permissionMode: lower(PERMISSION_MODES, a.permissionMode, b.permissionMode),
+    pullRequest: lower(PULL_REQUEST_LIMITS, a.pullRequest, b.pullRequest),
+  };
+}
+
+/** What the bot does for an allowed sender with no People record: another person's own bot answers them. */
+export const UNKNOWN_SENDERS = ['silent', 'dry-run'] as const;
+export type UnknownSenders = typeof UNKNOWN_SENDERS[number];
 
 export const channelInputSchema = z.object({
   id: slug,
@@ -40,10 +47,9 @@ export const channelInputSchema = z.object({
   keywords: z.array(keywordSchema).max(100),
   allowedUserIds: z.array(discordId).max(50),
   ceiling: ceilingSchema,
-  /** `null` means collaborators cannot start runs in this channel; only the owner can. */
-  collaboratorRunner: runnerSchema.nullable(),
   perUserDailyCap: z.number().int().min(0).max(100),
   channelDailyCap: z.number().int().min(0).max(500),
+  unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
 }).strict();
 export type ChannelInput = z.infer<typeof channelInputSchema>;
 export type Channel = ChannelInput & { isDefault: boolean; updatedAt: number };
@@ -53,8 +59,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    collaboratorRunner: null,
-    perUserDailyCap: 3, channelDailyCap: 10,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
   };
 }
 
@@ -82,7 +87,9 @@ export function channelProblems(input: ChannelInput, known: { seats: string[]; w
 export function createChannelStore(db: Db) {
   const read = (row: unknown): Channel => {
     const r = z.object({ id: z.string(), body: z.string(), updated_at: z.number() }).parse(row);
-    const body = channelInputSchema.parse(JSON.parse(r.body));
+    // Phase A stored a channel-level runner; the machine now comes from the sender's People record.
+    const { collaboratorRunner: _moved, ...stored } = JSON.parse(r.body) as Record<string, unknown>;
+    const body = channelInputSchema.parse(stored);
     return { ...body, isDefault: r.id === DEFAULT_CHANNEL_ID, updatedAt: r.updated_at };
   };
   const store = {
@@ -93,6 +100,10 @@ export function createChannelStore(db: Db) {
     get(id: string): Channel | null {
       const row = db.prepare('SELECT id,body,updated_at FROM intake_channels WHERE id=?').get(id);
       return row ? read(row) : null;
+    },
+    /** The channel that reads this Discord channel, or null when none does. */
+    byDiscordId(discordChannelId: string): Channel | null {
+      return store.list().find(c => c.discordChannelId === discordChannelId) ?? null;
     },
     byName(name: string): Channel | null {
       const want = name.replace(/^#/, '').toLowerCase();

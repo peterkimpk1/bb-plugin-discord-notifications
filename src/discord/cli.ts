@@ -1,7 +1,8 @@
 import { isAbsolute, join } from 'node:path';
+import type { Sealer } from '../egress.ts';
 import type { BbPluginApi, PluginCliContext } from '@get-bb/plugin-sdk';
 import { buildPreview, PREVIEW_KINDS, type PreviewImage, type PreviewKind } from './preview.ts';
-import { buildSample, SAMPLE_MARK } from './sample.ts';
+import { buildSample, FIRST_SAMPLE, SAMPLE_MARK } from './sample.ts';
 import type { DiscordDelivery } from './delivery.ts';
 import { NOTIFICATIONS } from './delivery.ts';
 
@@ -32,7 +33,7 @@ export interface PreviewArgs {
   images: string[];
   out: string | undefined;
   channel: 'forum' | 'text';
-  bbHosts: readonly string[];
+  seal: Sealer;
   at?: number;
 }
 
@@ -53,12 +54,13 @@ export async function runPreview(args: PreviewArgs, io: PreviewIo) {
     });
   }
   const out = io.resolve(args.out ?? `${dir(file)}/${base(file).replace(/\.[^.]+$/, '')}-discord-preview`);
-  const preview = buildPreview({
-    source: new TextDecoder().decode(source), kind: args.event, images, bbHosts: args.bbHosts, channel: args.channel, at: args.at ?? Date.now(),
-  }, `Discord preview: ${base(file)}`);
+  const input = { source: new TextDecoder().decode(source), kind: args.event, images, seal: args.seal, channel: args.channel, at: args.at ?? Date.now() };
+  const build = () => buildPreview(input, `Discord preview: ${base(file)}`);
   const jsonPath = `${out}/payloads.json`;
   const htmlPath = `${out}/preview.html`;
-  await io.write(jsonPath, preview.json);
+  await io.write(jsonPath, build().json);
+  // Built again for the second file: nothing written is text that was sealed before a wait.
+  const preview = build();
   await io.write(htmlPath, preview.html);
   return {
     payloads: jsonPath, html: htmlPath,
@@ -68,10 +70,11 @@ export async function runPreview(args: PreviewArgs, io: PreviewIo) {
 
 export interface SampleDeps {
   configured(): boolean;
-  kv: { get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void> };
+  /** Read only. Builds before the claim table kept the sample's mark here, written after the enqueue. */
+  kv: { get<T>(key: string): Promise<T | undefined> };
   delivery: DiscordDelivery;
   flush(): Promise<void>;
-  bbHosts(): readonly string[];
+  seal: Sealer;
   now?: () => number;
   wait?: (ms: number) => Promise<void>;
   id: string;
@@ -82,20 +85,33 @@ export interface SampleMark { at: string; eventId: string }
 /**
  * Posts one sample message through the plugin's own webhook setting, then
  * edits it once. Refuses a second run unless `again` is set, so a rollout
- * step cannot post twice by accident.
+ * step cannot post twice by accident. The sample is queued and its claim is
+ * written in one database transaction, so there is never a queued sample
+ * without a claim, and the claim stays after the outbox has pruned the rows.
+ * The first sample also has fixed row ids, so of two runs started together
+ * only one queues anything.
  */
 export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exitCode: number; report: Record<string, unknown> }> {
   if (!deps.configured()) {
     return { exitCode: 1, report: { error: 'Set the secret webhook URL in BB Settings > Discord Notifications and enable notifications first.' } };
   }
-  const previous = await deps.kv.get<SampleMark>(SAMPLE_MARK);
-  if (previous && !again) {
-    return { exitCode: 1, report: { error: `A sample was already queued at ${previous.at}. Pass --again to post another.`, previous: deps.delivery.queue.status(previous.eventId) } };
-  }
   const now = deps.now ?? Date.now;
-  const sample = buildSample(deps.id, now(), deps.bbHosts());
-  await deps.kv.set(SAMPLE_MARK, { at: new Date(now()).toISOString(), eventId: sample.eventId } satisfies SampleMark);
-  deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images);
+  // A sample an earlier build marked in the key-value store still counts: it becomes the claim.
+  const mark = await deps.kv.get<SampleMark>(SAMPLE_MARK);
+  const inherited = typeof mark?.eventId === 'string' ? { eventId: mark.eventId, at: Number.isFinite(Date.parse(mark.at)) ? Date.parse(mark.at) : now() } : null;
+  const sample = buildSample(deps.id, now(), deps.seal, again ? undefined : FIRST_SAMPLE);
+  // Nothing is awaited from here until the sample is queued and claimed, in one transaction.
+  const taken = deps.delivery.postOnce(SAMPLE_MARK, again, inherited, sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images, now());
+  if (!taken.queued) {
+    const previous = taken.previous;
+    return {
+      exitCode: 1,
+      report: {
+        error: previous ? `A sample was already queued at ${new Date(previous.at).toISOString()}. Pass --again to post another.` : 'A sample was already queued. Pass --again to post another.',
+        previous: deps.delivery.queue.status(previous?.eventId ?? sample.eventId),
+      },
+    };
+  }
   const wait = deps.wait ?? (ms => new Promise(r => setTimeout(r, ms)));
   const deadline = now() + 90_000;
   let rows = deps.delivery.queue.status(sample.eventId);

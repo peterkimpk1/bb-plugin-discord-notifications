@@ -1,0 +1,110 @@
+/**
+ * The one gate in. Whether the bot reads a Discord message is decided here and nowhere else, from
+ * gateway fields and current settings only, never from the message's text. The gateway calls it when
+ * a message arrives, before its resume cursor moves past the message, and the answer is recorded
+ * then: a message that arrived while intake was paused, or from someone not allowed, is settled for
+ * good and cannot be picked up later. The handler calls `allowed` once more when it commits, so a
+ * setting changed while a message waited still applies.
+ */
+import type { Channel } from '../intake/channels.ts';
+import type { Person } from '../intake/people.ts';
+import { PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
+import type { BoundThread } from './store.ts';
+
+/**
+ * What the bot keeps of an admitted message until it is handled: who, where, and the text. The text
+ * goes through the sealer when it is stored. Nothing else of the gateway event is kept.
+ */
+export interface Envelope {
+  id: string;
+  /** The Discord channel the message is in, or the bot's thread. */
+  channelId: string;
+  authorId: string;
+  where: 'channel' | 'thread';
+  text: string;
+}
+
+export interface GateView {
+  paused: boolean;
+  /** Whether intake has been paused at any time from that moment (epoch ms) until now. */
+  pausedSince(ms: number): boolean;
+  owner: string | null;
+  channelByDiscordId(id: string): Channel | null;
+  channel(id: string): Channel | null;
+  thread(discordThreadId: string): BoundThread | null;
+  person(discordUserId: string): Person | null;
+}
+
+export type Refusal = 'paused' | 'ignored' | 'refused';
+
+export type Admission =
+  /** Not a message the bot keeps any record of: another channel, or not written by a person. */
+  | { kind: 'skip'; why: string }
+  /**
+   * Settled on arrival and never handled. `notice` is set when the sender is told, with fixed text,
+   * in `thread`; `under` is set when that thread has to be started under their message first.
+   */
+  | { kind: 'settle'; state: Refusal; why: string; notice: { threadId: string; under: { channelId: string; channel: string } | null } | null }
+  | { kind: 'admit'; envelope: Envelope };
+
+/** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
+const QUOTE_LINE = /^\s*>{1,3}\s/m;
+const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/`[^`\n]*`/g, '');
+const DEFAULT_TYPE = 0;
+const FORWARD = 1;
+
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+/** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
+export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
+
+/**
+ * Whether this sender may be answered in this place right now. Null when they may. Reads settings
+ * and the message's id only, so it gives the same answer for a message at admission, for its
+ * envelope at the commit and for its reply row when that is sent.
+ */
+export function allowed(at: { id: string; channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
+  if (view.paused) return { state: 'paused', why: 'intake is paused' };
+  // A pause is not undone by ending it. A message sent during one and delivered late (the connection
+  // was down, or Discord replayed it), or one still waiting when a pause came and went, stays unanswered.
+  if (view.pausedSince(sentAt(at.id))) return { state: 'paused', why: 'intake was paused after it was sent' };
+  const direct = view.channelByDiscordId(at.channelId);
+  const bound = direct ? null : view.thread(at.channelId);
+  const channel = direct ?? (bound ? view.channel(bound.channel) : null);
+  if (!channel) return { state: 'ignored', why: bound ? 'the thread\'s channel was removed' : 'not a channel the bot reads' };
+  // Read now, not when the thread was opened: a moved channel ends its threads.
+  if (bound && channel.discordChannelId !== bound.parentChannelId) return { state: 'ignored', why: 'the channel now points at another Discord channel' };
+  if (!channel.allowedUserIds.includes(at.authorId)) return { state: 'ignored', why: 'the author is not on this channel\'s list' };
+  if (bound) {
+    if (at.authorId !== view.owner || bound.authorId !== view.owner) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads are read' };
+    return null;
+  }
+  // In a shared channel, a sender without a People record here has their own BB, whose bot answers them.
+  if (!view.person(at.authorId) && channel.unknownSenders === 'silent') return { state: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
+  return null;
+}
+
+export function gate(m: DiscordMessage, view: GateView): Admission {
+  const channel = view.channelByDiscordId(m.channel_id);
+  const bound = channel ? null : view.thread(m.channel_id);
+  if (!channel && !bound) return { kind: 'skip', why: 'not a channel or thread the bot reads' };
+  if (m.webhook_id) return { kind: 'skip', why: 'a webhook posted it' };
+  if (m.author.bot || m.author.system) return { kind: 'skip', why: 'a bot posted it' };
+  if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
+
+  const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, notice });
+  const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, view);
+  if (no) return settle(no.state, no.why);
+  if (m.edited_timestamp) return settle('ignored', 'it was edited');
+
+  // Only a message its author typed is read. A Discord reply, a forward and a quote all carry or
+  // point at words someone else may have written, so none of them is read, whoever they point at.
+  const here = bound ? { threadId: m.channel_id, under: null } : { threadId: m.id, under: { channelId: m.channel_id, channel: channel!.name } };
+  if (m.message_snapshots?.length || m.message_reference?.type === FORWARD) return settle('refused', 'it forwards another message', here);
+  // People reply to each other in a channel all day; the bot stays out of that. In its own thread it says why.
+  // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
+  if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
+  if (QUOTE_LINE.test(stripCode(m.content))) return settle('refused', 'it quotes text', here);
+  if (!m.content.trim()) return settle('ignored', 'it has no text');
+
+  return { kind: 'admit', envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: m.content } };
+}

@@ -5,6 +5,7 @@
  *   node scripts/discord-preview.ts --file <markdown> [--event <kind>] [--image <path>[#alt]]... [--out <dir>] [--channel forum|text]
  *   node scripts/discord-preview.ts --synthetic-screenshots <dir>   write a synthetic before and after pair
  */
+import { createSealer } from '../src/egress.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -33,7 +34,7 @@ if (values.channel !== 'forum' && values.channel !== 'text') throw new Error('--
 
 const result = await runPreview({
   file: values.file, event: values.event as PreviewKind, images: values.image!, out: values.out,
-  channel: values.channel, bbHosts: values['bb-host']!, ...(values.at ? { at: Date.parse(values.at) } : {}),
+  channel: values.channel, seal: createSealer(() => ({ secrets: [], bbHosts: values['bb-host']! })), ...(values.at ? { at: Date.parse(values.at) } : {}),
 }, {
   resolve: path => resolve(path),
   async read(path) { try { return new Uint8Array(readFileSync(path)); } catch { return null; } },

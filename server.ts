@@ -2,10 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { createOutbox } from './src/outbox.ts';
-import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
-import { webhookMapSchema } from './src/intake/channels.ts';
+import { createSealer } from './src/egress.ts';
+import { createOutbox, outcomeOf } from './src/outbox.ts';
+import { openDatabase } from './src/db.ts';
+import { createLimiter } from './src/discord/limiter.ts';
+import { makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
+import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
+import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
+import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
+import { BOT } from './src/bot/seam.ts';
+import { bounded, untilStopped } from './src/lifecycle.ts';
+import { isBotToken } from './src/bot/discord.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
@@ -15,7 +23,15 @@ import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discor
 
 export { rpcContract };
 
-export default async function plugin(bb: BbPluginApi) {
+export const PLUGIN_ID = 'discord-notifications';
+
+/** `deps` is for tests only: a fake gateway socket and a fake Discord transport. */
+/** How long a stopping delivery service lets the one request already out settle. Never longer. */
+const SETTLE_MS = 500;
+/** The longest an event handler waits on one call to the host. */
+const HOST_MS = 10_000;
+
+export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
     webhookUrl: { type: 'string', label: 'Discord webhook URL', secret: true,
       experimental_schema: z.string().refine(value => value === '' || validateWebhook(value), 'Enter an HTTPS Discord webhook URL') },
@@ -32,7 +48,7 @@ export default async function plugin(bb: BbPluginApi) {
     notifyStops: { type: 'boolean', label: 'Notify when a thread completes or stops', default: true },
     notifyFailures: { type: 'boolean', label: 'Notify when a thread fails', default: true },
     includeHiddenThreads: { type: 'boolean', label: 'Include hidden worker threads', default: false },
-    // Discord intake (FV-8). Phase A reads no Discord message and starts no thread.
+    // Discord intake (FV-8): routing, channels and learning.
     registryPath: { type: 'string', label: 'Routing registry path', default: '',
       description: 'Absolute path to the routing skill\'s registry.json. It is the only source for seat, model and effort.' },
     typesafeApiKey: { type: 'string', label: 'TypeSafe API key for Jev', secret: true },
@@ -40,7 +56,7 @@ export default async function plugin(bb: BbPluginApi) {
       description: 'Below it, the person picks from the two most likely routes.',
       experimental_schema: z.number().min(0.5).max(0.99) },
     ownerDiscordUserId: { type: 'string', label: 'Owner\'s Discord user ID', default: '',
-      description: 'Every other allowed person is a collaborator and runs only on a channel\'s isolated runner.',
+      description: 'In a thread the bot opened, only this person\'s typed replies are read. Everyone else gets the dry-run reply to their own channel message and nothing more.',
       experimental_schema: z.string().regex(/^(?:\d{17,20})?$/, 'Enter a Discord user ID or leave blank') },
     learningMode: { type: 'select', label: 'Learning', options: [...LEARNING_MODES], default: 'propose',
       description: 'off: record only. propose: replay changes and keep them for you to apply. apply: also apply a change that passes replay on enough Discord messages.' },
@@ -54,20 +70,48 @@ export default async function plugin(bb: BbPluginApi) {
           return parsed.success && Object.values(parsed.data).every(validateWebhook);
         } catch { return false; }
       }, 'Manage channel webhooks on the Channels page') },
+    // Discord bot (FV-8 Phase B, step 1). With no token the bot stays off and nothing above changes.
+    discordBotToken: { type: 'string', label: 'Discord bot token', secret: true,
+      description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page and replies with the route a message would take. The bot starts nothing: it cannot start a BB thread or send into one.',
+      experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
+    intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
+      description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
   });
   let current = await settings.get();
-  settings.onChange(next => { current = next; });
-  const outbox = createOutbox(bb);
-  const bbHosts = () => [current.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
+  const botSettings = (s: typeof current): BotSettings => ({
+    token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
+  });
+  /**
+   * What the sealer removes and relabels, from the current settings: every secret this plugin holds
+   * (and the token half of each webhook URL), and the hosts that need BB to open.
+   */
+  const egressOf = (s: typeof current) => ({
+    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
+    bbHosts: [s.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } }),
+  });
+  let egress = egressOf(current);
+  /** The plugin's one way out (`src/egress.ts`). Every store, transport and the classifier client gets this one. */
+  const seal = createSealer(() => egress);
+  settings.onChange((next, prev) => {
+    current = next;
+    egress = egressOf(next);
+    bot.settingsChanged(botSettings(next), botSettings(prev));
+  });
+  const outbox = createOutbox(bb, seal);
+  /** Discord's rate limits, shared by every sender in this plugin and kept across reloads. */
+  const limiter = createLimiter(openDatabase(bb));
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
-    bbHosts,
-    resolve: name => (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-      ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null),
+    seal,
+    resolve: (name, rowId) => name === BOT ? bot.outbound(rowId)
+      : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+        ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
   });
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
-  let flushing: Promise<void> | null = null;
+  let flushing: Promise<boolean> | null = null;
+  /** Ends the delivery service's idle wait, so a reply queued now is sent now. */
+  let wakeDelivery: (() => void) | null = null;
 
   const intake = createIntake(bb, {
     current: () => ({
@@ -76,26 +120,40 @@ export default async function plugin(bb: BbPluginApi) {
       learningMode: z.enum(LEARNING_MODES).catch('propose').parse(current.learningMode), learningMinDiscord: current.learningMinDiscord,
     }),
     set: patch => settings.experimental_set(patch),
-  });
+  }, seal);
+  const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps);
 
-  async function flushOnce(): Promise<void> {
+  // Whatever an earlier load left mid-send may have reached Discord: it is marked unknown, never sent again.
+  const interrupted = outbox.recover() + discord.queue.recover();
+  if (interrupted) bb.log.warn(`${interrupted} Discord send(s) were interrupted and may or may not have been delivered; they are not sent again`);
+
+  /**
+   * Sends one due alert or queued Discord message; true when it tried one. Each row is taken before
+   * its request leaves and settled after, even when `signal` aborts mid-request. The delivery
+   * service passes its own signal, so a reload never waits on a send.
+   */
+  async function flushOnce(signal: AbortSignal = lifecycle.signal): Promise<boolean> {
     if (flushing) return flushing;
     flushing = (async () => {
-      if (!current.enabled || !current.webhookUrl || !validateWebhook(current.webhookUrl)) return;
-      const item = outbox.next();
-      if (!item) {
-        const sent = await discord.deliverNext(lifecycle.signal);
+      // Alerts need the webhook; queued Discord messages go wherever their destination resolves.
+      const webhook = current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl) ? current.webhookUrl : null;
+      const item = webhook ? outbox.next() : null;
+      if (!item || !webhook) {
+        const sent = await discord.deliverNext(signal);
         if (sent.error) bb.log.warn(`${sent.error}; Discord message ${sent.id}`);
-        return;
+        return sent.id !== null;
       }
+      // Built before the row is taken: a payload that cannot be built has sent nothing.
       const payload = makePayload(item.notice, {
         mentionUserId: current.mentionUserId,
-        appUrl: current.appUrl || bb.server.experimental_appUrl || '',
+        appUrl: current.appUrl || bb.server.experimental_appUrl || '', seal,
       });
-      const result = await sendWebhook(current.webhookUrl, payload, lifecycle.signal);
-      if (lifecycle.signal.aborted) return;
-      outbox.record(item.id, item.attempts, result);
-      if (!result.ok) bb.log.warn(`${result.error}; notification ${item.id}`);
+      if (!outbox.claim(item.id)) return true;
+      const result = await sendWebhook(webhook, payload, signal, limiter)
+        .catch((): Delivery => ({ ok: false, retryMs: null, error: 'The send stopped unexpectedly', ambiguous: true }));
+      outbox.record(item.id, outcomeOf(result));
+      if (!result.ok && !result.held) bb.log.warn(`${result.error}; notification ${item.id}`);
+      return true;
     })().finally(() => { flushing = null; });
     return flushing;
   }
@@ -116,9 +174,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on('interaction.pending', ({ thread, interaction }) => {
-    if (!current.notifyQuestions || !eligible(thread)) return;
+    if (!current.notifyQuestions) return;
     const detail = questionDetail(interaction);
     if (detail === null) return;
+    if (!eligible(thread)) return;
     enqueue(thread, 'question', detail, `question:${interaction.id}`);
   });
 
@@ -126,23 +185,29 @@ export default async function plugin(bb: BbPluginApi) {
     if (!eligible(thread) || (failed ? !current.notifyFailures : !current.notifyStops)) return;
     if (!failed) {
       try {
-        const interactions = await bb.sdk.threads.interactions.list({ threadId: thread.id });
+        // The host's calls take no signal; each is bounded so an event handler never outlives the plugin.
+        const interactions = await bounded(bb.sdk.threads.interactions.list({ threadId: thread.id }), lifecycle.signal, HOST_MS);
         if (interactions.some(i => i.status === 'pending' || i.status === 'resolving')) return;
       } catch {
+        if (lifecycle.signal.aborted) return;
         bb.log.warn(`Could not inspect pending interactions for ${thread.id}`);
       }
     }
     let runSeq: number = thread.updatedAt;
     let kind: NoticeKind = failed ? 'failed' : 'stopped';
     try {
-      const events = await bb.sdk.threads.events.list({
+      const events = await bounded(bb.sdk.threads.events.list({
         threadId: thread.id, order: 'desc', limit: '1',
         types: ['client/turn/requested', 'turn/started', 'system/thread/interrupted'],
-      });
+      }), lifecycle.signal, HOST_MS);
       const latest = events[0];
       runSeq = latest?.seq ?? runSeq;
       kind = failed ? 'failed' : latest?.type === 'system/thread/interrupted' ? 'stopped' : 'completed';
-    } catch { bb.log.warn(`Could not inspect stop reason for ${thread.id}`); }
+    } catch {
+      // The plugin is going away: an alert queued now would be decided on a guess.
+      if (lifecycle.signal.aborted) return;
+      bb.log.warn(`Could not inspect stop reason for ${thread.id}`);
+    }
     const descriptions = { failed: 'The thread failed. Open BB to inspect the error.',
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
@@ -152,25 +217,43 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {
-      await flushOnce();
-      try { await delay(1000, undefined, { signal }); }
-      catch { break; }
+      // A backlog drains without the pause; Discord's rate limits still hold each send.
+      const flush = flushOnce(signal).catch(() => false);
+      if (!await untilStopped(flush, signal)) {
+        // The stop has reached the request. It gets a moment to settle its row with what it knows; a
+        // send that still has not returned is left `sending`, which the next load reads as unknown.
+        await Promise.race([flush, delay(SETTLE_MS, undefined, { ref: false })]);
+        break;
+      }
+      if (await flush) continue;
+      // Nothing is due. A row still marked `sending` that this load is not sending has no sender left
+      // (it was cut off without the chance to settle), so it is settled now instead of at the next load.
+      const orphaned = outbox.recover() + discord.queue.recover();
+      if (orphaned) bb.log.warn(`${orphaned} Discord send(s) had no sender left and may or may not have been delivered; they are not sent again`);
+      // Idle: until a second passes, something is queued, or the service stops.
+      const idle = new AbortController();
+      wakeDelivery = () => idle.abort();
+      await delay(1000, undefined, { signal: AbortSignal.any([signal, idle.signal]) }).catch(() => undefined);
+      wakeDelivery = null;
     }
   } });
 
   // Learning is a schedule, never an agent turn. In the default `propose` mode it only proposes.
   bb.background.schedule('learn', '23 4 * * *', async () => {
-    const result = await intake.runLearning();
+    const result = await intake.runLearning(Date.now(), lifecycle.signal);
     bb.log.info(`learning: ${result.created.length} version(s) ${result.problems.join('; ')}`.trim());
   });
 
   bb.rpc.register(rpcContract, {
-    overview: () => intake.overview(),
+    overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
     'channels.list': () => intake.listChannels(),
     'channels.save': ({ channel, expectedUpdatedAt }) => intake.saveChannel(channel, expectedUpdatedAt),
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
     'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),
+    'people.list': () => intake.listPeople(),
+    'people.save': ({ person, expectedUpdatedAt }) => intake.savePerson(person, expectedUpdatedAt),
+    'people.remove': ({ id }) => intake.removePerson(id),
     'learning.get': () => intake.learningView(),
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
@@ -185,7 +268,10 @@ export default async function plugin(bb: BbPluginApi) {
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
       mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
       intake: {
-        phase: 'A: classify and record only; reads no Discord message and starts no thread',
+        phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
+          : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
+            : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
+        bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
       },
@@ -217,7 +303,8 @@ export default async function plugin(bb: BbPluginApi) {
           });
           await flushOnce();
           const test = outbox.status(id);
-          return { exitCode: test.status === 'failed' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
+          // `unknown`: Discord may or may not show the ping, and it is not sent again.
+          return { exitCode: test.status === 'failed' || test.status === 'unknown' ? 1 : 0, stdout: JSON.stringify(status(test), null, 2) + '\n' };
         },
       }),
       preview: cliCommand({
@@ -233,7 +320,7 @@ export default async function plugin(bb: BbPluginApi) {
         async run(input, ctx) {
           try {
             const result = await runPreview({ file: input.options.file, event: input.options.event, images: input.options.image ?? [],
-              out: input.options.out, channel: input.options.channel, bbHosts: bbHosts() }, await sdkPreviewIo(bb, ctx));
+              out: input.options.out, channel: input.options.channel, seal }, await sdkPreviewIo(bb, ctx));
             return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify(result, null, 2)}\n` : `Wrote ${result.payloads}\nWrote ${result.html}\n` };
           } catch (e) { return fail(e, 'preview_failed'); }
         },
@@ -244,7 +331,7 @@ export default async function plugin(bb: BbPluginApi) {
         async run(input) {
           const result = await runSample(!!input.options.again, {
             configured: () => current.enabled && !!current.webhookUrl && validateWebhook(current.webhookUrl),
-            kv: bb.storage.kv, delivery: discord, flush: flushOnce, bbHosts, id: randomUUID(),
+            kv: bb.storage.kv, delivery: discord, flush: async () => { await flushOnce(); }, seal, id: randomUUID(),
           });
           return { exitCode: result.exitCode, stdout: `${JSON.stringify(result.report, null, 2)}\n` };
         },
@@ -264,9 +351,9 @@ export default async function plugin(bb: BbPluginApi) {
       }),
       learn: cliCommand({
         summary: 'Run the learning pass now: propose, replay, and keep each change as a version', options: { json },
-        async run() {
+        async run(_input, ctx) {
           try {
-            const r = await intake.runLearning();
+            const r = await intake.runLearning(Date.now(), ctx.signal);
             const lines = r.created.map(v => `version ${v.id} ${v.status}: ${v.summary}${v.replay ? ` (${v.replay.reason})` : ''}`);
             return { exitCode: 0, stdout: `${[...r.problems, ...lines].join('\n') || 'Nothing to learn yet.'}\n` };
           } catch (e) { return fail(e, 'learn_failed'); }
