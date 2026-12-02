@@ -34,7 +34,7 @@ function view(over: Partial<{ paused: boolean; channel: Channel | null; thread: 
   const c = over.channel === undefined ? channel : over.channel;
   const t = over.thread === undefined ? bound : over.thread;
   return {
-    paused: over.paused ?? false, pausedAt: ms => (over.pauses ?? []).some(([from, to]) => from <= ms && ms <= to), owner: over.owner === undefined ? OWNER : over.owner,
+    paused: over.paused ?? false, pausedSince: ms => (over.pauses ?? []).some(([, to]) => to > ms), owner: over.owner === undefined ? OWNER : over.owner,
     channelByDiscordId: id => (c && c.discordChannelId === id ? c : null),
     channel: id => (c && c.id === id ? c : null),
     thread: id => (t && t.discordThreadId === id ? t : null),
@@ -81,17 +81,18 @@ test('pause wins over everything the bot would otherwise record, and is never a 
   assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER }, paused), { state: 'paused', why: 'intake is paused' });
   assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER }, view()), null);
 
-  // Delivered after the pause ended (the connection was down, or Discord replayed it): judged by when
-  // Discord says it was sent, which is in its id and nowhere in its text.
+  // A pause is not undone by ending it: a message is judged by when Discord says it was sent, which is
+  // in its id and nowhere in its text.
   const at = Date.UTC(2026, 11, 1, 12, 0, 0);
   const id = (ms: number) => String(BigInt(ms - 1_420_070_400_000) << 22n);
   assert.equal(sentAt(id(at)), at);
   assert.equal(sentAt('175928847299117063'), 1_462_015_105_796, 'the example in Discord\'s reference');
   const was = view({ pauses: [[at - 60_000, at + 60_000]] });
-  assert.deepEqual(gate(message({ id: id(at) }), was), { kind: 'settle', state: 'paused', why: 'it was sent while intake was paused', notice: null });
-  assert.equal(kind({ id: id(at + 60_001) }, was), 'admit', 'sent after the pause ended');
-  assert.equal(kind({ id: id(at - 60_001) }, was), 'admit', 'sent before it began');
-  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER }, was), { state: 'paused', why: 'it was sent while intake was paused' });
+  const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', notice: null };
+  assert.deepEqual(gate(message({ id: id(at) }), was), settled, 'sent during the pause, delivered after it');
+  assert.deepEqual(gate(message({ id: id(at - 120_000) }), was), settled, 'sent before it, still waiting when it came and went');
+  assert.equal(kind({ id: id(at + 60_000) }, was), 'admit', 'sent once the pause had ended');
+  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER }, was), { state: 'paused', why: 'intake was paused after it was sent' });
 });
 
 test('a reply, a forward and a quote are refused whoever they point at; a refusal never precedes the allow-list', () => {
@@ -171,16 +172,16 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     assert.deepEqual(db.prepare('SELECT state, detail, body FROM bot_messages WHERE id=?').get('3'), { state: 'replied', detail: 'ok [redacted]', body: null });
     assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER });
 
-    // The pause record follows the setting, and a pause found open at load covers the time in between.
-    assert.equal(store.pauses.covers(500), false);
+    // The pause record follows the setting. "Since" asks whether any pause was in effect from then until now.
+    assert.equal(store.pauses.since(0), false);
     store.pauses.sync(true, 1000);
     store.pauses.sync(true, 1500);
-    assert.deepEqual([999, 1000, 5000, 1e15].map(t => store.pauses.covers(t)), [false, true, true, true], 'open: everything since it began');
+    assert.deepEqual([0, 999, 5000, 1e15].map(t => store.pauses.since(t)), [true, true, true, true], 'a pause is on: nothing is answered');
     store.pauses.sync(false, 2000);
     store.pauses.sync(false, 2500);
-    assert.deepEqual([999, 1000, 2000, 2001].map(t => store.pauses.covers(t)), [false, true, true, false]);
+    assert.deepEqual([999, 1999, 2000, 2001].map(t => store.pauses.since(t)), [true, true, false, false], 'ended at 2000: only what was sent before then');
     store.pauses.sync(true, 3000);
-    assert.deepEqual([2500, 3000, 4000].map(t => store.pauses.covers(t)), [false, true, true]);
+    assert.equal(store.pauses.since(1e15), true);
     assert.deepEqual(db.prepare('SELECT started_at, ended_at FROM bot_pauses ORDER BY started_at').all(), [{ started_at: 1000, ended_at: 2000 }, { started_at: 3000, ended_at: null }]);
     // A stored body that no longer reads is settled, not retried forever.
     db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES('4',?,?,'queued','{not json',0,0)").run(CH, OWNER);

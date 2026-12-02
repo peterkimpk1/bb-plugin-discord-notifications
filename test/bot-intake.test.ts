@@ -524,7 +524,7 @@ test('a message sent during a pause is not answered when Discord delivers it aft
     // The connection comes back and Discord delivers both.
     t.send({ id: during, content: 'Fix the dated marketing test #chore' });
     t.send({ id: after, content: 'Fix the second dated test #chore' });
-    assert.deepEqual(t.rows('SELECT state, detail, body FROM bot_messages WHERE id=?', during), [{ state: 'paused', detail: 'it was sent while intake was paused', body: null }]);
+    assert.deepEqual(t.rows('SELECT state, detail, body FROM bot_messages WHERE id=?', during), [{ state: 'paused', detail: 'intake was paused after it was sent', body: null }]);
     await until(() => t.repliesIn(after).length === 1);
     await t.drain();
     assert.deepEqual(t.repliesIn(during), []);
@@ -580,6 +580,8 @@ test('a reply is checked once more when it is sent: a sender removed, or a chann
     for (const change of [
       { apply: () => t.setChannel({ allowedUserIds: [PETER] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), error: 'Not sent: the author is not on this channel\'s list' },
       { apply: () => t.setChannel({ discordChannelId: '777777777777777777' }), undo: () => t.setChannel({ discordChannelId: CH }), error: 'Not sent: not a channel the bot reads' },
+      // A pause that came and went while the reply waited: ending it does not release the reply.
+      { apply: async () => { await t.harness.behavior.setSettings({ intakePaused: true }); await t.harness.behavior.setSettings({ intakePaused: false }); }, undo: async () => undefined, error: 'Not sent: intake was paused after it was sent' },
     ]) {
       // Discord holds the bot for a second, so the reply waits in the outbox.
       let limited = 0;

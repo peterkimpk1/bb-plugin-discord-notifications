@@ -71,7 +71,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   const view = (): GateView => {
     const s = d.current();
     return {
-      paused: s.paused, owner: s.owner || null, pausedAt: ms => d.store.pauses.covers(ms),
+      paused: s.paused, owner: s.owner || null, pausedSince: ms => d.store.pauses.since(ms),
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
     };

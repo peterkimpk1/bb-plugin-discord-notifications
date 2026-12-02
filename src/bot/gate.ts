@@ -26,8 +26,8 @@ export interface Envelope {
 
 export interface GateView {
   paused: boolean;
-  /** Whether intake was paused at that moment (epoch ms). */
-  pausedAt(ms: number): boolean;
+  /** Whether intake has been paused at any time from that moment (epoch ms) until now. */
+  pausedSince(ms: number): boolean;
   owner: string | null;
   channelByDiscordId(id: string): Channel | null;
   channel(id: string): Channel | null;
@@ -64,8 +64,9 @@ export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + 
  */
 export function allowed(at: { id: string; channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
   if (view.paused) return { state: 'paused', why: 'intake is paused' };
-  // Delivered late (the connection was down, or Discord replayed it): judged by when it was sent.
-  if (view.pausedAt(sentAt(at.id))) return { state: 'paused', why: 'it was sent while intake was paused' };
+  // A pause is not undone by ending it. A message sent during one and delivered late (the connection
+  // was down, or Discord replayed it), or one still waiting when a pause came and went, stays unanswered.
+  if (view.pausedSince(sentAt(at.id))) return { state: 'paused', why: 'intake was paused after it was sent' };
   const direct = view.channelByDiscordId(at.channelId);
   const bound = direct ? null : view.thread(at.channelId);
   const channel = direct ?? (bound ? view.channel(bound.channel) : null);

@@ -19,8 +19,9 @@ export const BOT_MIGRATIONS: string[] = [
   `CREATE TABLE bot_session (id INTEGER PRIMARY KEY CHECK(id=1), token_hash TEXT NOT NULL, body TEXT NOT NULL)`,
   // When the bot last sent Identify, so reconnects and restarts keep Discord's 5-second spacing.
   `CREATE TABLE bot_identify (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
-  // When intake was paused. A message is judged by when Discord says it was sent, so one sent during a
-  // pause is not answered when it is delivered late, after the pause ended.
+  // When intake was paused. A message is answered only if no pause has been in effect since Discord
+  // says it was sent: not one sent during a pause and delivered late, and not one that was waiting
+  // (to be handled, or for its reply to go out) while a pause came and went.
   `CREATE TABLE bot_pauses (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
 ];
 
@@ -198,9 +199,9 @@ export function createBotStore(db: Db, seal: Sealer) {
         if (!paused && open) db.prepare('UPDATE bot_pauses SET ended_at=? WHERE ended_at IS NULL').run(now);
         db.prepare('DELETE FROM bot_pauses WHERE ended_at<?').run(now - 30 * 24 * 60 * 60 * 1000);
       },
-      /** Whether intake was paused at `at`. */
-      covers(at: number): boolean {
-        return !!db.prepare('SELECT 1 FROM bot_pauses WHERE started_at<=? AND (ended_at IS NULL OR ended_at>=?) LIMIT 1').get(at, at);
+      /** Whether intake has been paused at any time from `at` until now. */
+      since(at: number): boolean {
+        return !!db.prepare('SELECT 1 FROM bot_pauses WHERE ended_at IS NULL OR ended_at>? LIMIT 1').get(at);
       },
     },
 

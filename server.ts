@@ -75,7 +75,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'Turns the intake bot on. It reads only the Discord channels set on the Channels page and replies with the route a message would take. The bot starts nothing: it cannot start a BB thread or send into one.',
       experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
-      description: 'The bot reads nothing and replies to nothing until this is off. A message that arrives while paused is never answered later, and a reply not yet sent when you pause is dropped.' },
+      description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({

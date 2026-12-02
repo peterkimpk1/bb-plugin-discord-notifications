@@ -177,6 +177,12 @@ is unsure, or a refusal. In a thread the bot opened for the owner's message,
 the owner's typed replies continue there: a number answers the question, and
 `#work` corrects the route. Each shows the route and starts nothing.
 
+Only the owner is asked a question, because only the owner's replies are read
+in a thread. Anyone else whose request has two possible routes is shown both
+and told to send it again in the channel with `#work`. A number answers the
+question for the request it was asked about, which may be a follow-up in the
+thread; `#work` in a thread relabels the thread's first request.
+
 A sender on a channel's list who has no People record gets no reply by default,
 because in a shared channel their own BB's bot answers them. The channel's
 **People without a record** setting can switch that to a dry-run reply.
@@ -242,7 +248,10 @@ runs when the message arrives, before the gateway's resume cursor moves past
 it. The answer is recorded in that same step and never changes:
 
 - Not recorded at all: another channel, a bot, a webhook, a system message.
-- `paused`: intake was paused when it arrived. It is never answered later.
+- `paused`: intake is paused, or was paused at any time after Discord says the
+  message was sent (the time is in the message id). So a message sent during a
+  pause and delivered after it ended is not answered, and neither is one that
+  was still waiting when a pause came and went. It is never answered later.
 - `ignored`: the author is not on the channel's list, has no People record in
   a channel that stays silent for them, is not the owner in a bot thread, or
   the message was edited or has no text.
@@ -264,7 +273,11 @@ Handling a queued message:
   is handled again (three times at most, then `failed`).
 - Pause, the channel's list and Discord channel, and the People record are
   read again at the commit and once more when the reply is about to be sent.
-  A reply queued before a pause or a removal is dropped, not sent later.
+  A reply queued before a pause or a removal is dropped, not sent later,
+  also when the pause has ended by the time the reply would go out.
+- Jev gets 60 seconds for one message. After that the call is cut off and the
+  message is routed as when Jev is unavailable: an explicit `#work`, the
+  keyword question, or a refusal.
 - The bot makes no Discord request itself. A reply is sent by the delivery
   service, at most once, on the bot's shared rate limit (see **Delivery**).
 - A request to merge, deploy, touch production or change a credential or a
@@ -282,8 +295,8 @@ Handling a queued message:
 `ownerDiscordUserId`, `learningMode` (`off`, `propose` by default, `apply`),
 `learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
 bot off) and `intakePaused` (one switch that stops all intake: the bot reads
-and replies to nothing, a message that arrives while paused is never answered
-later, and a reply not yet sent is dropped). There is no setting that lets the
+and replies to nothing, a message sent before the pause ended is never
+answered later, and a reply not yet sent is dropped). There is no setting that lets the
 bot start work. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and

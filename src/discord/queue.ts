@@ -243,9 +243,9 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * `repeatable` says whether making the same request again could deliver it twice. It is true for
    * an edit and for a step that ended before any message was created.
    */
-  async function send(stored: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
-    // Sealed again on the way out: a secret configured after the row was stored is removed too.
-    const payload = open(seal.data(stored, stored.keep));
+  async function send(payload: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<{ result: TransportResult; repeatable: boolean }> {
+    // Every transport call below seals what it hands over, and the transport refuses anything else.
+    // So a row is sealed again as it leaves: a secret configured after it was stored is removed too.
     const keep = payload.keep ?? [];
     const resolved = files(payload);
     const body = { ...payload.body };

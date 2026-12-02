@@ -38,7 +38,8 @@ export interface World { spawns: unknown[]; sends: unknown[]; /** While set, tha
 export const pick = (p: PersonInput): PersonInput => ({ discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling });
 
 let ids = 0;
-export const nextId = () => String(900000000000000000n + BigInt(++ids));
+/** A Discord message id for a message sent now: the send time is in its top bits, as Discord encodes it. */
+export const nextId = () => String((BigInt(Date.now() - 1_420_070_400_000) << 22n) + BigInt(++ids % 4_000_000));
 
 export async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
   const end = Date.now() + ms;
@@ -148,7 +149,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     /** Tells one service to stop and returns in the same turn, before anything it awaits can run. */
     abortService(name: 'discord-bot' | 'deliver') { (name === 'deliver' ? deliver : svc).controller.abort(); },
     /** A Discord message id for a message sent `ms` from now, the way Discord encodes the time in it. */
-    idSentAt(ms: number) { return String((BigInt(realNow() + ms - 1_420_070_400_000) << 22n) + BigInt(++snow)); },
+    idSentAt(ms: number) { return String((BigInt(Date.now() + ms - 1_420_070_400_000) << 22n) + BigInt(++snow % 4_000_000)); },
     /** Stops one service and reports how long its `start` took to return. */
     async stopService(name: 'discord-bot' | 'deliver') {
       const s = name === 'deliver' ? deliver : svc;

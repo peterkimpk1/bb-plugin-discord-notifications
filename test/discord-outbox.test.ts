@@ -257,3 +257,39 @@ test('a queued message is sealed again as it leaves: a secret configured after i
     assert.match(sent[0]!, /The key is \[redacted\]\./);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test('a sweep for sends with no sender leaves alone the ones this load is making, and settles another load\'s', async () => {
+  const t = await setup();
+  try {
+    // A bot reply whose request is out: Discord has not answered yet.
+    let answer!: (r: Response) => void;
+    t.script.push(() => new Promise<Response>(resolve => { answer = resolve; }) as never);
+    t.queue('a', '1001', 'Dry run.', false);
+    const sending = t.delivery.deliverNext(t.signal);
+    await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(t.status('a'), ['sending']);
+    // A legacy alert taken the same way.
+    const alert = { kind: 'test' as const, threadId: 'thr_1', projectId: 'proj_1', title: 'Test', detail: '', occurredAt: 1 };
+    t.outbox.enqueue('alert-1', alert);
+    assert.equal(t.outbox.claim('alert-1'), true);
+
+    // The idle sweep of the same load: both have a sender, so neither is touched.
+    assert.equal(t.outbox.recover() + t.delivery.queue.recover(), 0);
+    assert.deepEqual([t.status('a'), t.outbox.status('alert-1').status], [['sending'], 'sending']);
+    // So an answer that says "not delivered, try later" still puts each back in line.
+    answer(new Response(JSON.stringify({ retry_after: 2 }), { status: 429, headers: { 'content-type': 'application/json' } }));
+    await sending;
+    t.outbox.record('alert-1', { kind: 'not-sent', error: 'HTTP 429', retryMs: 2000 });
+    assert.deepEqual([t.status('a'), t.outbox.status('alert-1').status], [['pending'], 'pending']);
+    assert.equal(t.outbox.holds('alert-1'), false, 'settled, so no longer held');
+
+    // Another load of the plugin holds neither: to it, a row left `sending` was cut off.
+    assert.equal(t.outbox.claim('alert-1'), true);
+    t.db.prepare("UPDATE notices SET status='sending' WHERE id='a#000'").run();
+    const later = createOutbox(t.bb, seal);
+    const laterDelivery = createDiscordDelivery(t.bb, later, { resolve: () => t.bot, seal });
+    assert.equal(later.recover() + laterDelivery.queue.recover(), 2);
+    assert.deepEqual([t.status('a'), later.status('alert-1').status], [['unknown'], 'unknown']);
+    assert.equal(t.calls.filter(c => c.method === 'POST').length, 1, 'nothing was sent a second time');
+  } finally { await t.dispose(); }
+});
