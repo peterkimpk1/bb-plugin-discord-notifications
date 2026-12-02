@@ -1,3 +1,4 @@
+import type { Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { formatEvent, webhookCapabilities } from './format.ts';
 import type { ChecksSummary, DiscordPayload, Embed, FormatEvent, RunRef, RunStatus, ScreenshotInput } from './types.ts';
@@ -23,7 +24,7 @@ export interface PreviewInput {
   source: string;
   kind: PreviewKind;
   images: PreviewImage[];
-  bbHosts: readonly string[];
+  seal: Sealer;
   /** `forum`: each run is a forum post. `text`: a text channel webhook, with no thread. */
   channel: 'forum' | 'text';
   at: number;
@@ -114,7 +115,7 @@ export function previewOperations(input: PreviewInput): { operations: PreviewOpe
   const roots = new Map<string, string>();
   const operations: PreviewOperation[] = [];
   events.forEach((event, step) => {
-    for (const payload of formatEvent(event, { capabilities, bbHosts: input.bbHosts })) {
+    for (const payload of formatEvent(event, { capabilities, seal: input.seal })) {
       const w = payload.write;
       if (w.kind === 'run-root') {
         const known = roots.has(w.runId);

@@ -1,3 +1,4 @@
+import { open, type Sealed } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -105,7 +106,9 @@ export class JevError extends Error {
 }
 
 export interface JevCache { get(key: string): JevAnswers | undefined; set(key: string, value: JevAnswers): void }
-export interface JevClient { ask(state: JevState, questions: object, signal?: AbortSignal): Promise<JevAnswers & { cached: boolean }> }
+export interface JevAsk { state: JevState; questions: object }
+/** The classifier is an exit: it is asked only with a sealed state and questions (`src/egress.ts`). */
+export interface JevClient { ask(input: Sealed<JevAsk>, signal?: AbortSignal): Promise<JevAnswers & { cached: boolean }> }
 
 export function cacheKey(model: string, state: unknown, questions: unknown) {
   return createHash('sha256').update(JSON.stringify([model, state, questions])).digest('hex');
@@ -115,7 +118,8 @@ export function createJevClient(options: { apiKey: string; fetch?: typeof fetch;
   const request = options.fetch ?? fetch;
   const model = options.model ?? JEV_MODEL;
   return {
-    async ask(state, questions, signal) {
+    async ask(input, signal) {
+      const { state, questions } = open(input);
       if (!options.apiKey.trim()) throw new JevError('Set the TypeSafe API key to classify with Jev', 'no-key');
       const key = cacheKey(model, state, questions);
       const hit = options.cache?.get(key);

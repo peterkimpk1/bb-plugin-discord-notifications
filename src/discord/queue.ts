@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { open, type Sealer } from '../egress.ts';
 import type { Delivery } from '../notification.ts';
 import { DISCORD_ERRORS } from './limits.ts';
 import type { DiscordPayload, DiscordTransport, FormatEvent, ResolvedFile, TransportResult } from './types.ts';
@@ -43,7 +44,7 @@ const rowSchema = z.object({
   destination: z.string(),
   payload: z.object({
     part: z.number(), write: writeSchema, files: z.array(fileSchema), rootReaction: z.string().nullable(),
-    body: z.record(z.string(), z.unknown()),
+    body: z.record(z.string(), z.unknown()), keep: z.array(z.string()).optional(),
   }),
 });
 type Row = z.infer<typeof rowSchema>;
@@ -83,7 +84,7 @@ export type Resolve = (destination: string) => DiscordTransport | null;
 const UNCONFIRMED = '';
 const UNCONFIRMED_ERROR = 'Discord did not confirm the run\'s root message, which may already be posted, so it is not posted again';
 
-export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder) {
+export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder, seal: Sealer) {
   const db = bb.storage.database();
 
   function run(runId: string): RunRoot | null {
@@ -124,6 +125,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     /**
      * Queues an event's payloads under `eventId`. A second call with the same
      * id adds nothing. Every image ref in the payloads needs its bytes in `blobs`.
+     * Every string in a payload is sealed before it is stored.
      */
     enqueue(eventId: string, lane: string, destination: string, payloads: DiscordPayload[], blobs: ReadonlyMap<string, Uint8Array>, now = Date.now()): boolean {
       for (const p of payloads) for (const f of p.files) {
@@ -131,7 +133,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
       let added = false;
       db.transaction(() => {
-        for (const p of payloads) {
+        for (const given of payloads) {
+          const p = open(seal.data(given, given.keep));
           const row: Row = { type: 'payload', destination, payload: { ...p, body: { ...p.body } } };
           added = db.prepare('INSERT OR IGNORE INTO notices(id,notice,next_at,created_at,lane) VALUES(?,?,?,?,?)')
             .run(rowId(eventId, p.part), JSON.stringify(row), now, now, lane).changes > 0 || added;
@@ -200,7 +203,10 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     return { files: out, missing };
   }
 
-  async function send(payload: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<TransportResult> {
+  async function send(stored: DiscordPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number): Promise<TransportResult> {
+    // Sealed again on the way out: a secret configured after the row was stored is removed too.
+    const payload = open(seal.data(stored, stored.keep));
+    const keep = payload.keep ?? [];
     const resolved = files(payload);
     const body = { ...payload.body };
     if (resolved.missing.length > 0) {
@@ -211,7 +217,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     }
     const write = payload.write;
     if (write.kind === 'post') {
-      return transport.create({ body, files: resolved.files, threadId: null, threadName: null }, signal);
+      return transport.create(seal.data({ body, files: resolved.files, threadId: null, threadName: null }, keep), signal);
     }
     if (write.kind === 'post-in-run') {
       const root = run(write.runId);
@@ -221,26 +227,26 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         if (!transport.capabilities.threadFromMessage || !transport.startThread) {
           return { ok: false, retryMs: null, error: 'This destination cannot thread replies under a run', code: null };
         }
-        const started = await transport.startThread({ channelId: root.channelId, messageId: root.messageId, name: root.threadName }, signal);
+        const started = await transport.startThread(seal.data({ channelId: root.channelId, messageId: root.messageId, name: root.threadName }), signal);
         if (!started.ok) return started;
         threadId = started.message.channelId;
         saveRun(write.runId, { ...root, threadId }, now());
       }
-      return transport.create({ body, files: resolved.files, threadId, threadName: null }, signal);
+      return transport.create(seal.data({ body, files: resolved.files, threadId, threadName: null }, keep), signal);
     }
     const root = run(write.runId);
     if (!root && unconfirmed(write.runId)) return { ok: false, retryMs: null, error: UNCONFIRMED_ERROR, code: null };
     if (!root && write.editOnly) return { ok: false, retryMs: null, error: 'The run has no root message to edit', code: null };
     let result: TransportResult;
     if (root) {
-      result = await transport.edit({ messageId: root.messageId, threadId: root.rootThreadId, body }, signal);
+      result = await transport.edit(seal.data({ messageId: root.messageId, threadId: root.rootThreadId, body }, keep), signal);
       if (!result.ok && result.code === DISCORD_ERRORS.unknownMessage) {
         return { ...result, error: 'The run\'s root message was deleted in Discord' };
       }
       if (result.ok) saveRun(write.runId, root, now());
     } else {
       if (!claimCreate(write.runId, write.threadName, now())) return { ok: false, retryMs: 1000, error: 'Another send is creating the run\'s root', code: null };
-      result = await transport.create({ body, files: resolved.files, threadId: null, threadName: write.threadName }, signal);
+      result = await transport.create(seal.data({ body, files: resolved.files, threadId: null, threadName: write.threadName }, keep), signal);
       if (!result.ok) {
         // A definite failure posted nothing, so a retry may create; an ambiguous one keeps the claim.
         if (result.ambiguous) return { ...result, retryMs: null, error: UNCONFIRMED_ERROR };
@@ -256,8 +262,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
     }
     if (result.ok && payload.rootReaction && transport.capabilities.reactions && transport.react) {
-      const stored = run(write.runId)!;
-      await transport.react({ channelId: stored.channelId, messageId: stored.messageId, emoji: payload.rootReaction }, signal).catch(() => undefined);
+      const root2 = run(write.runId)!;
+      await transport.react(seal.data({ channelId: root2.channelId, messageId: root2.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
     }
     return result;
   }

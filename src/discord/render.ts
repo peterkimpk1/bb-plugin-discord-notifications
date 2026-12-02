@@ -1,7 +1,6 @@
 import { convertInline, plainText, type InlineContext } from './inline.ts';
 import { POLICY } from './limits.ts';
 import type { Align, Block, ListItem } from './markdown.ts';
-import { scrub } from './safety.ts';
 
 /**
  * Renders parsed blocks as Discord Markdown units. A unit is never split: a
@@ -189,7 +188,7 @@ function visual(lang: string, source: string, ctx: RenderContext): string {
   } catch {
     words = stripTags(source).replace(/<[^>]*>/g, ' ').split('\n');
   }
-  const text = words.map(w => scrub(w.replace(/&nbsp;/g, ' '), ctx.inline.bbHosts).replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n')
+  const text = words.map(w => ctx.inline.seal.text(w.replace(/&nbsp;/g, ' ')).replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n')
     .replace(/[`*_~|<>[\]]/g, '');
   const kind = lang === 'app' ? 'an app view' : 'an interactive view';
   if (!text || text.length > POLICY.visualTextMax) return `-# ${kind[0]!.toUpperCase()}${kind.slice(1)} was left out; it only displays in BB.`;

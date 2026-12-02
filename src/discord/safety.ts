@@ -138,21 +138,30 @@ function decodeEscapes(text: string): string {
   return out;
 }
 
-const LABELS = { bb: '[BB link]', local: '[local link]' } as const;
+const LABELS = { bb: '[BB link]', local: '[local link]', file: '[local file]' } as const;
 
 /**
- * Every `http(s)://` or `ws(s)://` URL in literal text, such as code, whose host needs BB or this
- * machine's network becomes a label, and so does a bare BB Connect host name. Each scheme is checked
- * on its own, so a BB URL inside a web URL's query is caught too.
+ * Every URL in literal text, such as code, that only this machine or BB can open becomes a label:
+ * a `file:` URL, any `scheme://` URL whose host is BB's or on a private network, and a bare BB
+ * Connect host name. Each scheme is checked on its own, so a BB URL inside a web URL's query is
+ * caught too.
  */
 function unlinkPrivate(text: string, bbHosts: readonly string[]): string {
   let out = '';
   let last = 0;
-  for (const m of text.matchAll(/\b(?:https?|wss?):\/\//gi)) {
+  for (const m of text.matchAll(/(?<![a-z0-9+.-])(?:file:\/+(?=\S)|[a-z][a-z0-9+.-]{0,15}:\/\/)/gi)) {
     if (m.index < last) continue;
-    const url = /^[a-z]+:\/\/(?:[^\s/?#@()<>"'`]*@)?(?:\[[0-9a-f:.]+\])?[^\s<>"'`()[\]]*/i.exec(text.slice(m.index))![0].replace(/[.,;:!?*_~]+$/, '');
+    const rest = text.slice(m.index);
+    if (/^file:/i.test(rest)) {
+      const url = /^file:[^\s<>"'`()[\]]*/i.exec(rest)![0].replace(/[.,;:!?*_~]+$/, '');
+      out += text.slice(last, m.index) + LABELS.file;
+      last = m.index + url.length;
+      continue;
+    }
+    const url = /^[a-z][a-z0-9+.-]*:\/\/(?:[^\s/?#@()<>"'`]*@)?(?:\[[0-9a-f:.]+\])?[^\s<>"'`()[\]]*/i.exec(rest)![0].replace(/[.,;:!?*_~]+$/, '');
     let host: string;
-    try { host = new URL(url).hostname; } catch { host = /^[a-z]+:\/\/(?:[^\s/?#@]*@)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?=[:/?#]|$)/i.exec(url)?.[1] ?? ''; }
+    try { host = new URL(url).hostname; } catch { host = ''; }
+    host ||= /^[a-z][a-z0-9+.-]*:\/\/(?:[^\s/?#@]*@)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?=[:/?#]|$)/i.exec(url)?.[1] ?? '';
     // A host that is not a host name at all, such as `${host}` in a code sample, is left as it is.
     const kind = /^[a-z0-9.-]+$|^\[[0-9a-f:.]+\]$/i.test(host) ? hostKind(host, bbHosts) : 'web';
     if (kind === 'web') continue;
@@ -168,18 +177,46 @@ function unlinkPrivate(text: string, bbHosts: readonly string[]): string {
   });
 }
 
+/** Configured secret values, longest first, so a webhook URL goes before the token inside it. */
+function removeSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) if (secret.length >= 8) out = out.split(secret).join(REDACTED);
+  return out;
+}
+
+/** Configured secrets, credential shapes and home paths, in literal and in escaped text. No link rule. */
+export function redactAll(text: string, secrets: readonly string[]): string {
+  return throughEscapes(text, s => redact(removeSecrets(s, secrets)));
+}
+
 /**
- * The last pass for text leaving the formatter: credentials and home paths are redacted and BB or
- * private links become labels, in the literal text and in any run that hides them behind `%XX`
- * escapes or HTML entities. A run whose decoded form needed a change is replaced by that changed
- * decoded form, with whitespace and backticks kept escaped so it cannot break a code block.
+ * Applies `clean` to the literal text and to any run that hides something behind `%XX` escapes or
+ * HTML entities. A run whose decoded form needed a change is replaced by that cleaned decoded form,
+ * with whitespace and backticks escaped again so it cannot break a code block. Repeated until the
+ * text no longer changes, so cleaning clean text changes nothing.
  */
-export function scrub(text: string, bbHosts: readonly string[]): string {
-  const clean = (s: string) => unlinkPrivate(redact(s), bbHosts);
-  return clean(text).replace(/\S+/g, run => {
+function throughEscapes(text: string, clean: (s: string) => string): string {
+  const once = (input: string) => clean(input).replace(/\S+/g, run => {
     if (!/%[0-9A-Fa-f]{2}|&#?[0-9A-Za-z]+;/.test(run)) return run;
     const decoded = decodeEscapes(run);
-    if (clean(decoded) === decoded) return run;
-    return clean(decoded.replace(/[\s`]/g, ch => encodeURIComponent(ch)));
+    const cleaned = clean(decoded);
+    return cleaned === decoded ? run : cleaned.replace(/[\s`]/g, ch => encodeURIComponent(ch));
   });
+  let out = once(text);
+  for (let pass = 0; pass < 3; pass++) {
+    const next = once(out);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * The last pass for text that leaves the plugin: configured secret values, credentials and home
+ * paths are redacted and BB, private and `file:` links become labels, in the literal text and in
+ * any run that hides them behind `%XX` escapes or HTML entities. Call it through the sealer in
+ * `src/egress.ts`, which supplies the configured values.
+ */
+export function scrub(text: string, bbHosts: readonly string[], secrets: readonly string[] = []): string {
+  return throughEscapes(text, s => unlinkPrivate(redact(removeSecrets(s, secrets)), bbHosts));
 }

@@ -1,3 +1,4 @@
+import type { Sealer } from '../egress.ts';
 import { classifyLink, decodeEntities, neutralizeMentions } from './safety.ts';
 
 /**
@@ -11,7 +12,7 @@ import { classifyLink, decodeEntities, neutralizeMentions } from './safety.ts';
 export type InlineMode = 'markdown' | 'plain';
 
 export interface InlineContext {
-  bbHosts: readonly string[];
+  seal: Sealer;
 }
 
 const OPEN = '';
@@ -55,7 +56,7 @@ function baseName(target: string): string {
 
 /** A link whose label is already converted. Returns final text. */
 function link(label: string, target: string, ctx: InlineContext, mode: InlineMode): string {
-  const kind = classifyLink(target, ctx.bbHosts);
+  const kind = classifyLink(target, ctx.seal.bbHosts());
   const words = label.replace(/\s+/g, ' ').trim();
   if (kind !== 'web') {
     if (words) return words;

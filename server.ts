@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { createSealer } from './src/egress.ts';
 import { createOutbox } from './src/outbox.ts';
 import { makePayload, questionDetail, sendWebhook, validateWebhook, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
-import { webhookMapSchema } from './src/intake/channels.ts';
+import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
+import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { isBotToken } from './src/bot/discord.ts';
@@ -70,15 +72,26 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
   });
+  /**
+   * What the sealer removes and relabels, from the current settings: every secret this plugin holds
+   * (and the token half of each webhook URL), and the hosts that need BB to open.
+   */
+  const egressOf = (s: typeof current) => ({
+    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
+    bbHosts: [s.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } }),
+  });
+  let egress = egressOf(current);
+  /** The plugin's one way out (`src/egress.ts`). Every store, transport and the classifier client gets this one. */
+  const seal = createSealer(() => egress);
   settings.onChange((next, prev) => {
     current = next;
+    egress = egressOf(next);
     bot.settingsChanged(botSettings(next), botSettings(prev));
   });
-  const outbox = createOutbox(bb);
-  const bbHosts = () => [current.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
+  const outbox = createOutbox(bb, seal);
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
-    bbHosts,
+    seal,
     resolve: name => name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
       ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message')) : null,
   });
@@ -88,12 +101,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
 
   const intake = createIntake(bb, {
     current: () => ({
-      webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks, discordBotToken: current.discordBotToken,
+      webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks,
       registryPath: current.registryPath, routeThreshold: current.routeThreshold, ownerDiscordUserId: current.ownerDiscordUserId,
       learningMode: z.enum(LEARNING_MODES).catch('propose').parse(current.learningMode), learningMinDiscord: current.learningMinDiscord,
     }),
     set: patch => settings.experimental_set(patch),
-  });
+  }, seal);
   const bot = createBot(bb, intake, { current: () => botSettings(current) }, deps);
 
   /**
@@ -113,7 +126,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       }
       const payload = makePayload(item.notice, {
         mentionUserId: current.mentionUserId,
-        appUrl: current.appUrl || bb.server.experimental_appUrl || '',
+        appUrl: current.appUrl || bb.server.experimental_appUrl || '', seal,
       });
       const result = await sendWebhook(webhook, payload, signal);
       if (signal.aborted) return false;
@@ -265,7 +278,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         async run(input, ctx) {
           try {
             const result = await runPreview({ file: input.options.file, event: input.options.event, images: input.options.image ?? [],
-              out: input.options.out, channel: input.options.channel, bbHosts: bbHosts() }, await sdkPreviewIo(bb, ctx));
+              out: input.options.out, channel: input.options.channel, seal }, await sdkPreviewIo(bb, ctx));
             return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify(result, null, 2)}\n` : `Wrote ${result.payloads}\nWrote ${result.html}\n` };
           } catch (e) { return fail(e, 'preview_failed'); }
         },
@@ -276,7 +289,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         async run(input) {
           const result = await runSample(!!input.options.again, {
             configured: () => current.enabled && !!current.webhookUrl && validateWebhook(current.webhookUrl),
-            kv: bb.storage.kv, delivery: discord, flush: async () => { await flushOnce(); }, bbHosts, id: randomUUID(),
+            kv: bb.storage.kv, delivery: discord, flush: async () => { await flushOnce(); }, seal, id: randomUUID(),
           });
           return { exitCode: result.exitCode, stdout: `${JSON.stringify(result.report, null, 2)}\n` };
         },

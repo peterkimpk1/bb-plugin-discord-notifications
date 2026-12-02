@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { open } from '../egress.ts';
+import type { Sealed } from '../egress.ts';
 import type { DeliveryCapabilities, DiscordTransport, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
@@ -53,8 +55,11 @@ function requestBody(body: WebhookBody, files: ResolvedFile[]): { body: BodyInit
  * token, or a header. A 429 honours `retry_after`, then `Retry-After`; a 5xx
  * retries. A throw or timeout after the request may have left is `ambiguous`.
  * `auth` is the bot's Authorization header and its fetch; a webhook sends none.
+ *
+ * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
+ * those takes a `Sealed` request.
  */
-export async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: WebhookBody, files: ResolvedFile[], signal: AbortSignal,
+async function discordRequest(url: URL, method: 'POST' | 'PATCH', body: WebhookBody, files: ResolvedFile[], signal: AbortSignal,
   auth: { headers: Record<string, string>; fetch?: typeof fetch } = { headers: {} }): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 15_000, error: 'Delivery canceled', code: null, pauseMs: 0 };
   const request = requestBody(body, files);
@@ -111,7 +116,8 @@ export function webhookTransport(url: string, capabilities: DeliveryCapabilities
   if (!target) return null;
   return {
     capabilities,
-    async create({ body, files, threadId, threadName }, signal) {
+    async create(request, signal) {
+      const { body, files, threadId, threadName } = open(request);
       const endpoint = new URL(target.base);
       endpoint.searchParams.set('wait', 'true');
       const json: WebhookBody & { thread_name?: string } = { ...body };
@@ -120,7 +126,8 @@ export function webhookTransport(url: string, capabilities: DeliveryCapabilities
       else if (threadId ?? target.threadId) endpoint.searchParams.set('thread_id', (threadId ?? target.threadId)!);
       return sent(await discordRequest(endpoint, 'POST', json, files, signal));
     },
-    async edit({ messageId, threadId, body }, signal) {
+    async edit(request, signal) {
+      const { messageId, threadId, body } = open(request);
       if (!/^\d+$/.test(messageId)) return { ok: false, retryMs: null, error: 'Stored message id is invalid', code: null };
       const endpoint = new URL(`${target.base}/messages/${messageId}`);
       if (threadId ?? target.threadId) endpoint.searchParams.set('thread_id', (threadId ?? target.threadId)!);
@@ -129,4 +136,29 @@ export function webhookTransport(url: string, capabilities: DeliveryCapabilities
       return sent(await discordRequest(endpoint, 'PATCH', rest, [], signal));
     },
   };
+}
+
+export function validateWebhook(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.href === value && url.protocol === 'https:' && ['discord.com', 'discordapp.com'].includes(url.hostname)
+      && !url.username && !url.password && !url.port && !url.hash
+      && /^\/api(?:\/v\d+)?\/webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/.test(url.pathname)
+      && [...url.searchParams.keys()].every(k => ['thread_id', 'wait'].includes(k))
+      && (!url.searchParams.has('thread_id') || /^\d+$/.test(url.searchParams.get('thread_id')!));
+  } catch { return false; }
+}
+
+export type Delivery = { ok: true } | { ok: false; retryMs: number | null; error: string };
+
+/** Sends one alert to the plugin's webhook. The body is sealed by `makePayload`. */
+export async function sendWebhook(url: string, payload: Sealed<WebhookBody>, signal: AbortSignal): Promise<Delivery> {
+  const body = open(payload);
+  if (!validateWebhook(url)) return { ok: false, retryMs: null, error: 'Webhook URL is missing or invalid' };
+  const target = webhookBase(url)!;
+  const endpoint = new URL(target.base);
+  endpoint.searchParams.set('wait', 'true');
+  if (target.threadId) endpoint.searchParams.set('thread_id', target.threadId);
+  const result = await discordRequest(endpoint, 'POST', body, [], signal);
+  return result.ok ? { ok: true } : { ok: false, retryMs: result.retryMs, error: result.error };
 }

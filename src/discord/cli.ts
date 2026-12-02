@@ -1,4 +1,5 @@
 import { isAbsolute, join } from 'node:path';
+import type { Sealer } from '../egress.ts';
 import type { BbPluginApi, PluginCliContext } from '@get-bb/plugin-sdk';
 import { buildPreview, PREVIEW_KINDS, type PreviewImage, type PreviewKind } from './preview.ts';
 import { buildSample, FIRST_SAMPLE, SAMPLE_MARK } from './sample.ts';
@@ -32,7 +33,7 @@ export interface PreviewArgs {
   images: string[];
   out: string | undefined;
   channel: 'forum' | 'text';
-  bbHosts: readonly string[];
+  seal: Sealer;
   at?: number;
 }
 
@@ -54,7 +55,7 @@ export async function runPreview(args: PreviewArgs, io: PreviewIo) {
   }
   const out = io.resolve(args.out ?? `${dir(file)}/${base(file).replace(/\.[^.]+$/, '')}-discord-preview`);
   const preview = buildPreview({
-    source: new TextDecoder().decode(source), kind: args.event, images, bbHosts: args.bbHosts, channel: args.channel, at: args.at ?? Date.now(),
+    source: new TextDecoder().decode(source), kind: args.event, images, seal: args.seal, channel: args.channel, at: args.at ?? Date.now(),
   }, `Discord preview: ${base(file)}`);
   const jsonPath = `${out}/payloads.json`;
   const htmlPath = `${out}/preview.html`;
@@ -71,7 +72,7 @@ export interface SampleDeps {
   kv: { get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void> };
   delivery: DiscordDelivery;
   flush(): Promise<void>;
-  bbHosts(): readonly string[];
+  seal: Sealer;
   now?: () => number;
   wait?: (ms: number) => Promise<void>;
   id: string;
@@ -95,7 +96,7 @@ export async function runSample(again: boolean, deps: SampleDeps): Promise<{ exi
     return { exitCode: 1, report: { error: `A sample was already queued at ${previous.at}. Pass --again to post another.`, previous: deps.delivery.queue.status(previous.eventId) } };
   }
   const now = deps.now ?? Date.now;
-  const sample = buildSample(deps.id, now(), deps.bbHosts(), again ? undefined : FIRST_SAMPLE);
+  const sample = buildSample(deps.id, now(), deps.seal, again ? undefined : FIRST_SAMPLE);
   if (!deps.delivery.postPayloads(sample.eventId, sample.lane, NOTIFICATIONS, sample.payloads, sample.images)) {
     return { exitCode: 1, report: { error: 'A sample was already queued. Pass --again to post another.', previous: deps.delivery.queue.status(sample.eventId) } };
   }

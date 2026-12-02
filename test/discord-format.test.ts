@@ -1,10 +1,11 @@
+import { sealer } from './fakes/seal.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatBody, formatEvent, webhookCapabilities } from '../src/discord/format.ts';
 import { LIMITS, POLICY } from '../src/discord/limits.ts';
 import type { DiscordPayload, FormatEvent, FormatOptions, RunRef, ScreenshotInput } from '../src/discord/types.ts';
 
-const options: FormatOptions = { capabilities: webhookCapabilities('forum-post'), bbHosts: ['peter.getbb.app'] };
+const options: FormatOptions = { capabilities: webhookCapabilities('forum-post'), seal: sealer(['peter.getbb.app']) };
 const run: RunRef = { id: 'run_1', title: 'Fix the login form', taskKey: 'NM-1', seat: 'Opus 5.5 · xhigh' };
 const reply = (markdown: string, screenshots: ScreenshotInput[] = []): FormatEvent => ({ kind: 'run.message', run, markdown, screenshots, at: 0 });
 const text = (payloads: DiscordPayload[]) => payloads.map(p => p.body.content ?? '').join('\n');

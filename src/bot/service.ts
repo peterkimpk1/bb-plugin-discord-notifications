@@ -53,10 +53,6 @@ export function createBot(
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
-  const bbHosts = () => {
-    try { return settings.current().appUrl ? [new URL(settings.current().appUrl).host] : []; } catch { return []; }
-  };
-
   function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       const done = () => { waiters.delete(done); signal.removeEventListener('abort', done); resolve(); };
@@ -114,7 +110,7 @@ export function createBot(
         restart = run;
         const rest = createRest({ token, userAgent: USER_AGENT, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         handler = createBotIntake({
-          intake, store, rest, outbound: createOutbound(rest, bbHosts),
+          intake, store, rest, outbound: createOutbound(rest, intake.seal),
           current: () => {
             const s = settings.current();
             return { owner: s.owner || null, paused: s.paused };

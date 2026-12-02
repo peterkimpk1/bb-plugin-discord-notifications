@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
-import { scrub } from './secrets.ts';
+import type { Sealer } from '../egress.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
@@ -20,8 +20,8 @@ export interface IntakeContext {
   owner: string | null;
   /** The sender's People record, by Discord user id. */
   personOf(discordUserId: string): Person | null;
-  /** Secret values to scrub from every request before it is read, sent to Jev or stored. */
-  secrets: readonly string[];
+  /** The plugin's one sealer. A request passes through it before it is read, sent to Jev or stored. */
+  seal: Sealer;
 }
 
 export interface Plan { seat: SeatRoute; command: string[]; brief: string }
@@ -72,8 +72,8 @@ export async function classify(ctx: IntakeContext, input: {
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
-  // Before anything reads it: Jev, the ledger, the brief and every reply see the scrubbed text only.
-  const text = scrub(input.text, ctx.secrets);
+  // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
+  const text = ctx.seal.text(input.text);
   const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
   const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
   const version = ledger.activeVersion();
@@ -84,7 +84,7 @@ export async function classify(ctx: IntakeContext, input: {
     try {
       const state = buildState(parsed.text, channel, parsed.keywordHits);
       const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
-      const { cached: _cached, ...answers } = await ctx.jev.ask(state, questions, input.signal);
+      const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), input.signal);
       jev = answers;
     } catch (error) {
       if (!(error instanceof JevError)) throw error;
@@ -107,7 +107,7 @@ export async function classify(ctx: IntakeContext, input: {
       id: messageId, source: input.source, channel: channel.id, author: input.author, text,
       createdAt: input.createdAt ?? Date.now(), parsed, jev, outcome, version: version.id,
       labelWork: input.label?.work ?? null, labelSource: input.label?.source ?? null, ran: input.ran ?? null,
-      threadId: input.threadId ?? null, title: input.title == null ? null : scrub(input.title, ctx.secrets),
+      threadId: input.threadId ?? null, title: input.title ?? null,
     });
   }
   return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id };
@@ -127,7 +127,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const state = buildState(message.parsed.text, channel, message.parsed.keywordHits);
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
-      const answers = await ctx.jev.ask(state, questions, signal);
+      const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
       const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {

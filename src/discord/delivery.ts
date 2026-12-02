@@ -1,4 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { Sealer } from '../egress.ts';
 import { formatEvent } from './format.ts';
 import { createDiscordQueue, laneFor, type OutboxRecorder, type Resolve } from './queue.ts';
 import type { DiscordPayload, FormatEvent } from './types.ts';
@@ -14,9 +15,9 @@ export const NOTIFICATIONS = 'notifications';
  */
 export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder, options: {
   resolve: Resolve;
-  bbHosts: () => readonly string[];
+  seal: Sealer;
 }) {
-  const queue = createDiscordQueue(bb, outbox);
+  const queue = createDiscordQueue(bb, outbox, options.seal);
   return {
     queue,
     /**
@@ -26,7 +27,7 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
     post(eventId: string, destination: string, event: FormatEvent, images: ReadonlyMap<string, Uint8Array> = new Map()): { added: boolean; payloads: DiscordPayload[] } {
       const transport = options.resolve(destination);
       if (!transport) throw new Error(`Discord destination "${destination}" is not configured`);
-      const payloads = formatEvent(event, { capabilities: transport.capabilities, bbHosts: options.bbHosts() });
+      const payloads = formatEvent(event, { capabilities: transport.capabilities, seal: options.seal });
       return { added: queue.enqueue(eventId, laneFor(event, eventId), destination, payloads, images), payloads };
     },
     /** Queues payloads that were already formatted, such as the sample post. */

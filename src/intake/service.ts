@@ -3,7 +3,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
 import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
-import { configuredSecrets, scrub } from './secrets.ts';
+import type { Sealer } from '../egress.ts';
 import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
@@ -20,8 +20,6 @@ import { indexThreads, sdkSource, seedRows } from './seed.ts';
 export interface IntakeSettings {
   webhookUrl: string | undefined;
   typesafeApiKey: string | undefined;
-  /** Only so a pasted copy can be scrubbed from requests. */
-  discordBotToken: string | undefined;
   channelWebhooks: string | undefined;
   registryPath: string;
   routeThreshold: number;
@@ -32,11 +30,11 @@ export interface IntakeSettings {
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
 
-export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }) {
+export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }, seal: Sealer) {
   const db = openDatabase(bb);
   const channels = createChannelStore(db);
   channels.ensureDefault();
-  const ledger = createLedger(db);
+  const ledger = createLedger(db, seal);
   const people = createPeopleStore(db);
 
   let cached: { path: string; mtime: number; value: Registry | RegistryError } | null = null;
@@ -76,15 +74,10 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return hostCache.list;
   }
 
-  const secrets = () => {
-    const s = settings.current();
-    return configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]);
-  };
-
   async function context(): Promise<IntakeContext> {
     const s = settings.current();
     return {
-      secrets: secrets(),
+      seal,
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(),
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, cache: ledger.cache() }) : null,
@@ -127,9 +120,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, people, registry, requireRegistry, context, hosts,
-    /** A request with the plugin's secrets and known credential shapes removed. */
-    scrub: (text: string) => scrub(text, secrets()),
+    db, ledger, channels, people, registry, requireRegistry, context, hosts, seal,
 
     async overview() {
       const r = registry();
@@ -288,7 +279,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
     /** Bootstrap from history through the SDK. Incremental; `limit` bounds one call. */
     async seed(limit: number, signal?: AbortSignal) {
-      const index = await indexThreads(db, sdkSource(bb.sdk), { limit, concurrency: 4 });
+      const index = await indexThreads(db, sdkSource(bb.sdk), seal, { limit, concurrency: 4 });
       const ctx = await context();
       const known = new Set((db.prepare("SELECT id FROM intake_messages WHERE source='seed'").all() as { id: string }[]).map(r => r.id));
       const rows = seedRows(db).filter(r => !known.has(`seed:${r.threadId}`)).slice(0, limit);

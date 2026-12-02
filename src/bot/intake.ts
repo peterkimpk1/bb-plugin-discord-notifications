@@ -20,7 +20,7 @@ import type { Outbound } from './seam.ts';
 import type { BotStore, BoundThread, MessageState } from './store.ts';
 
 export interface BotIntakeDeps {
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'scrub'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal'>;
   store: BotStore;
   rest: Pick<DiscordRest, 'startThread'>;
   outbound: Outbound;
@@ -82,7 +82,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!d.intake.people.get(author) && channel.unknownSenders === 'silent') return { action: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
     const opened = async (work: string | null, task: string | null) => {
       const thread = await d.rest.startThread(m.channel_id, m.id, requestLabel({ channel: channel.name, work, task, messageId: m.id }), io());
-      d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.scrub(m.content) }, now());
+      d.store.bind({ discordThreadId: thread.id, originMessageId: m.id, channel: channel.id, parentChannelId: m.channel_id, authorId: author, request: d.intake.seal.text(m.content) }, now());
       return thread;
     };
     const context = await readContext();

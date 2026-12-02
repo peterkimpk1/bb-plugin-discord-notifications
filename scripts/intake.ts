@@ -13,6 +13,7 @@
  *
  * The TypeSafe key is read from TYPESAFE_API_KEY or the worktree's .env, and never printed.
  */
+import { createSealer } from '../src/egress.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -48,7 +49,9 @@ mkdirSync(resolve(root, '.intake'), { recursive: true });
 const db = new Database(flag('db') ?? resolve(root, '.intake/ledger.db'));
 db.pragma('journal_mode = WAL');
 migrateLocal(db);
-const ledger = createLedger(db);
+// A local script holds no plugin settings, so no configured secret; the built-in rules still apply.
+const seal = createSealer(() => ({ secrets: [], bbHosts: [] }));
+const ledger = createLedger(db, seal);
 const channels = createChannelStore(db);
 const registry = loadRegistry(flag('registry') ?? resolve(root, 'test/fixtures/registry.json'));
 const key = apiKey();
@@ -59,7 +62,7 @@ const projects = (() => {
   } catch { return []; }
 })();
 const ctx: IntakeContext = {
-  registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null, personOf: () => null, secrets: [],
+  registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null, personOf: () => null, seal,
   jev: key ? createJevClient({ apiKey: key, cache: ledger.cache() }) : null,
 };
 const history = { ...historyChannel(registry), projectId: projects[0]?.id ?? 'proj_history' };
@@ -84,7 +87,7 @@ switch (command) {
   }
   case 'index': {
     const started = Date.now();
-    const result = await indexThreads(db, cliSource(), {
+    const result = await indexThreads(db, cliSource(), seal, {
       limit: flag('limit') ? Number(flag('limit')) : undefined, concurrency: Number(flag('concurrency') ?? 6),
       onProgress: (done, total) => { if (done % 25 === 0 || done === total) process.stderr.write(`indexed ${done}/${total}\n`); },
       onError: (id, e) => process.stderr.write(`skipped ${id}: ${(e as Error).message.split('\n')[1] ?? (e as Error).message}\n`),

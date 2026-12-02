@@ -2,7 +2,8 @@ import { plainText, type InlineContext } from './inline.ts';
 import { LIMITS, POLICY, SUPPRESS_EMBEDS } from './limits.ts';
 import { parseMarkdown } from './markdown.ts';
 import { renderUnits, type Unit } from './render.ts';
-import { gitHubPullUrl, neutralizeMentions, redact, scrub, settingsUrl } from './safety.ts';
+import type { Sealer } from '../egress.ts';
+import { gitHubPullUrl, neutralizeMentions, settingsUrl } from './safety.ts';
 import type {
   AlertKind, ChecksSummary, DeliveryCapabilities, DiscordFile, DiscordPayload, Embed, FormatEvent, FormatOptions,
   PayloadWrite, PullRequestRef, RunRef, RunStatus, ScreenshotInput, WebhookBody,
@@ -32,7 +33,7 @@ const NO_MENTIONS = (): WebhookBody['allowed_mentions'] => ({ parse: [], users: 
  * pass runs again after `plainText`, which decodes entities and keeps code spans verbatim.
  */
 export function plainField(text: string, max: number, inline: InlineContext): string {
-  return clip(finalText(plainText(redact(text), inline), inline), max);
+  return clip(finalText(plainText(inline.seal.redact(text), inline), inline), max);
 }
 
 function clip(text: string, max: number): string {
@@ -42,8 +43,8 @@ function clip(text: string, max: number): string {
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-function inlineContext(options: Pick<FormatOptions, 'bbHosts'>): InlineContext {
-  return { bbHosts: options.bbHosts };
+function inlineContext(options: Pick<FormatOptions, 'seal'>): InlineContext {
+  return { seal: options.seal };
 }
 
 /**
@@ -51,8 +52,8 @@ function inlineContext(options: Pick<FormatOptions, 'bbHosts'>): InlineContext {
  * the final pass, so code blocks and code spans lose BB links too, and the packer measures the text
  * that is sent.
  */
-export function renderMarkdown(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, budget: number): Unit[] {
-  return renderUnits(parseMarkdown(redact(markdown)), { inline: inlineContext(options), budget })
+export function renderMarkdown(markdown: string, options: Pick<FormatOptions, 'seal'>, budget: number): Unit[] {
+  return renderUnits(parseMarkdown(options.seal.redact(markdown)), { inline: inlineContext(options), budget })
     .map(unit => ({ ...unit, text: finalText(unit.text, options) }));
 }
 
@@ -92,7 +93,7 @@ export interface Body {
  * when one block cannot fit a message, the reply becomes a Markdown file and
  * the message keeps a short summary.
  */
-export function formatBody(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, lead = ''): Body {
+export function formatBody(markdown: string, options: Pick<FormatOptions, 'seal'>, lead = ''): Body {
   const leadRoom = lead ? lead.length + 1 : 0;
   const budget = LIMITS.content - POLICY.partMarkerRoom - leadRoom;
   const units = renderMarkdown(markdown, options, budget);
@@ -113,16 +114,16 @@ export function formatBody(markdown: string, options: Pick<FormatOptions, 'bbHos
  * The opening words of a reply as plain text, for when its first block is too long to show whole.
  * Text with no paragraph or heading, such as one long or cut-off code fence, shows its first lines.
  */
-function firstWords(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, max = 300): string {
-  const block = parseMarkdown(redact(markdown)).find(b => b.type === 'paragraph' || b.type === 'heading');
+function firstWords(markdown: string, options: Pick<FormatOptions, 'seal'>, max = 300): string {
+  const block = parseMarkdown(options.seal.redact(markdown)).find(b => b.type === 'paragraph' || b.type === 'heading');
   const text = block && 'text' in block ? plainText(block.text, inlineContext(options)) : '';
   return text ? clip(finalText(text, options), max) : plainLines(markdown, options, max);
 }
 
 /** Markdown as plain lines: fence lines dropped, inline markup removed, line breaks kept. */
-function plainLines(markdown: string, options: Pick<FormatOptions, 'bbHosts'>, max: number): string {
+function plainLines(markdown: string, options: Pick<FormatOptions, 'seal'>, max: number): string {
   const inline = inlineContext(options);
-  const lines = redact(markdown).split(/\r?\n/).filter(line => !/^ {0,3}(?:`{3,}|~{3,})/.test(line)).map(line => plainText(line, inline));
+  const lines = options.seal.redact(markdown).split(/\r?\n/).filter(line => !/^ {0,3}(?:`{3,}|~{3,})/.test(line)).map(line => plainText(line, inline));
   return clip(finalText(lines.join('\n').replace(/\n{3,}/g, '\n\n').trim(), options), max);
 }
 
@@ -141,8 +142,8 @@ function mib(bytes: number): string {
   return `${Math.round((bytes / 1024 / 1024) * 10) / 10} MiB`;
 }
 
-function safeFileName(name: string, ext: string, used: Set<string>, prefix: string, bbHosts: readonly string[]): string {
-  const stem = scrub(name, bbHosts).replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 60) || 'screenshot';
+function safeFileName(name: string, ext: string, used: Set<string>, prefix: string, seal: Sealer): string {
+  const stem = seal.text(name).replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 60) || 'screenshot';
   let candidate = `${prefix}${stem}.${ext}`;
   for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${prefix}${stem}-${n}.${ext}`;
   used.add(candidate.toLowerCase());
@@ -154,7 +155,7 @@ function safeFileName(name: string, ext: string, used: Set<string>, prefix: stri
  * labelled and ordered before, then after. An unreadable, oversized or
  * unsupported image is skipped with a note; nothing is ever linked.
  */
-export function planScreenshots(shots: ScreenshotInput[], caps: DeliveryCapabilities, options: Pick<FormatOptions, 'bbHosts'>, firstIndex = 0): ScreenshotPlan {
+export function planScreenshots(shots: ScreenshotInput[], caps: DeliveryCapabilities, options: Pick<FormatOptions, 'seal'>, firstIndex = 0): ScreenshotPlan {
   const inline = inlineContext(options);
   const perFile = Math.min(caps.maxFileBytes, LIMITS.requestBytes - POLICY.requestHeadroom);
   const perRequest = LIMITS.requestBytes - POLICY.requestHeadroom;
@@ -190,7 +191,7 @@ export function planScreenshots(shots: ScreenshotInput[], caps: DeliveryCapabili
     }
     group.push({
       index: index++,
-      filename: safeFileName(shot.fileName, ext, used, label && !saysLabel(shot.fileName) ? `${label.toLowerCase()}-` : '', options.bbHosts),
+      filename: safeFileName(shot.fileName, ext, used, label && !saysLabel(shot.fileName) ? `${label.toLowerCase()}-` : '', options.seal),
       description,
       contentType: shot.contentType.toLowerCase(),
       source: { kind: 'image', ref: shot.ref, bytes },
@@ -285,8 +286,8 @@ function clipLines(text: string, max: number): string {
  * The last pass on every string: no credential, home path, BB or private link, or mention survives,
  * whether literal or behind `%XX` escapes or HTML entities.
  */
-export function finalText(text: string, options: Pick<FormatOptions, 'bbHosts'>): string {
-  return neutralizeMentions(scrub(text, options.bbHosts));
+export function finalText(text: string, options: Pick<FormatOptions, 'seal'>): string {
+  return neutralizeMentions(options.seal.text(text));
 }
 
 function checksLine(checks: ChecksSummary): string {
@@ -314,7 +315,7 @@ export function threadName(run: RunRef, inline: InlineContext): string {
 }
 
 /** The status card: title, status colour, task key, seat, pull request and checks. */
-export function statusCard(event: Extract<FormatEvent, { kind: 'run.status' }>, options: Pick<FormatOptions, 'bbHosts'>): Embed {
+export function statusCard(event: Extract<FormatEvent, { kind: 'run.status' }>, options: Pick<FormatOptions, 'seal'>): Embed {
   const inline = inlineContext(options);
   const status = STATUS[event.status];
   const fields: Embed['fields'] = [];
@@ -377,7 +378,7 @@ export interface AlertBody extends WebhookBody {
  * not fit one description whole (a long or cut-off code fence), it is shown as
  * plain lines instead, so the question is never dropped.
  */
-export function formatAlert(event: Extract<FormatEvent, { kind: 'alert' }>, options: Pick<FormatOptions, 'bbHosts'>): AlertBody {
+export function formatAlert(event: Extract<FormatEvent, { kind: 'alert' }>, options: Pick<FormatOptions, 'seal'>): { body: AlertBody; keep: string[] } {
   const inline = inlineContext(options);
   const user = event.ping && /^\d{17,20}$/.test(event.ping.userId) ? event.ping.userId : '';
   const label = ALERT_LABELS[event.alert];
@@ -385,7 +386,8 @@ export function formatAlert(event: Extract<FormatEvent, { kind: 'alert' }>, opti
   const detail = parts?.length === 1 ? parts[0]! : plainLines(event.detail, options, 1800);
   // The link is the BB thread from settings, the one BB link an alert keeps; nothing in it may carry a secret.
   const link = event.link ? settingsUrl(event.link) : null;
-  return {
+  const open = link ? `[Open in BB web](${link})` : null;
+  const body: AlertBody = {
     username: 'BB',
     content: user ? `<@${user}> ${label}` : label,
     allowed_mentions: { parse: [], users: user ? [user] : [] },
@@ -394,12 +396,14 @@ export function formatAlert(event: Extract<FormatEvent, { kind: 'alert' }>, opti
       description: clip(finalText(detail, options), 1800),
       ...(link ? { url: link } : {}),
       fields: [
-        ...(link ? [{ name: 'Open thread', value: `[Open in BB web](${link})`, inline: false }] : []),
+        ...(open ? [{ name: 'Open thread', value: open, inline: false }] : []),
         { name: 'Thread', value: plainField(event.threadId, 100, inline), inline: true },
       ],
       timestamp: new Date(event.at).toISOString(),
     }],
   };
+  // The sealer would turn the BB link into a label; these two strings are the ones it keeps.
+  return { body, keep: link && open ? [link, open] : [] };
 }
 
 /**
@@ -425,8 +429,8 @@ export function formatEvent(event: FormatEvent, options: FormatOptions): Discord
       return messagePayloads(event.markdown, event.screenshots, { kind: 'post' }, options, title);
     }
     case 'alert': {
-      const body = formatAlert(event, options);
-      return [{ part: 0, write: { kind: 'post' }, body, files: [], rootReaction: null }];
+      const { body, keep } = formatAlert(event, options);
+      return [{ part: 0, write: { kind: 'post' }, body, files: [], rootReaction: null, ...(keep.length ? { keep } : {}) }];
     }
   }
 }

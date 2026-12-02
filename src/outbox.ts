@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Delivery, Notice } from './notification.ts';
 import { openDatabase } from './db.ts';
-import { redact } from './discord/safety.ts';
+import { open, type Sealer } from './egress.ts';
 
 const rowSchema = z.object({ id: z.string(), notice: z.string(), attempts: z.number() });
 const noticeSchema = z.object({
@@ -10,12 +10,12 @@ const noticeSchema = z.object({
   threadId: z.string(), projectId: z.string(), title: z.string(), detail: z.string(), occurredAt: z.number(),
 });
 
-export function createOutbox(bb: Pick<BbPluginApi, 'storage'>) {
+export function createOutbox(bb: Pick<BbPluginApi, 'storage'>, seal: Sealer) {
   const db = openDatabase(bb);
   return {
-    /** Queues an alert. Its agent-written title and detail are stored with credentials and home paths already redacted. */
+    /** Queues an alert. Every string in it is sealed before it is stored, and sealed again when it is sent. */
     enqueue(id: string, notice: Notice, now = Date.now()): boolean {
-      const stored: Notice = { ...notice, title: redact(notice.title), detail: redact(notice.detail) };
+      const stored = open(seal.data(notice));
       return db.prepare('INSERT OR IGNORE INTO notices(id,notice,next_at,created_at) VALUES(?,?,?,?)')
         .run(id, JSON.stringify(stored), now, now).changes > 0;
     },

@@ -1,3 +1,4 @@
+import type { Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { finalText, formatBody, planScreenshots, statusCard, threadName, webhookCapabilities } from './format.ts';
 import { syntheticScreenshot } from './png.ts';
@@ -45,9 +46,9 @@ export interface Sample {
  * a channel message: no forum post and no thread. The edit is `editOnly`: if
  * the post never stored a root, it fails rather than posting a second message.
  */
-export function buildSample(id: string, at: number, bbHosts: readonly string[], eventId = `sample:${id}`): Sample {
+export function buildSample(id: string, at: number, seal: Sealer, eventId = `sample:${id}`): Sample {
   const caps = webhookCapabilities('channel-message');
-  const options = { capabilities: caps, bbHosts };
+  const options = { capabilities: caps, seal };
   const run: RunRef = { id: `sample:${id}`, title: 'Sample run: Discord formatting check', taskKey: 'DEMO-1', seat: 'Opus 5.5 · xhigh' };
   const images = new Map<string, Uint8Array>();
   const shots: ScreenshotInput[] = (['before', 'after'] as const).map(label => {
@@ -70,7 +71,7 @@ export function buildSample(id: string, at: number, bbHosts: readonly string[], 
     checks: later ? { passed: 3, failed: 0, pending: 0 } : { passed: 0, failed: 0, pending: 3 },
     summary: later ? 'Edited in place: this is the same message, now at a later status.' : 'Posted once; it will be edited, not posted again.',
   });
-  const write = { kind: 'run-root' as const, runId: run.id, threadName: threadName(run, { bbHosts }) };
+  const write = { kind: 'run-root' as const, runId: run.id, threadName: threadName(run, { seal }) };
   const edit = { ...write, editOnly: true };
   const mentions = (): WebhookBody['allowed_mentions'] => ({ parse: [], users: [] });
   return {

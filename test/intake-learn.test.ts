@@ -1,3 +1,5 @@
+import { open } from '../src/egress.ts';
+import { seal, sealer } from './fakes/seal.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -17,7 +19,7 @@ const WORK = Object.keys(REG.work);
 function fresh(): Ledger {
   const db = new Database(':memory:');
   migrateLocal(db);
-  return createLedger(db);
+  return createLedger(db, seal);
 }
 
 function answers(work: string, p = 0.9): JevAnswers {
@@ -33,8 +35,8 @@ function answers(work: string, p = 0.9): JevAnswers {
 /** A recorded classifier: answers by the first word it recognises, like a fixture replay. */
 function scripted(byWord: Record<string, string>): JevClient {
   return {
-    async ask(state) {
-      const text = (state as { message: string }).message.toLowerCase();
+    async ask(input) {
+      const text = open(input).state.message.toLowerCase();
       const hit = Object.entries(byWord).find(([w]) => text.includes(w));
       return { ...answers(hit?.[1] ?? 'chore', hit ? 0.9 : 0.4), cached: false };
     },
@@ -42,7 +44,7 @@ function scripted(byWord: Record<string, string>): JevClient {
 }
 
 function context(ledger: Ledger, jev: JevClient | null): IntakeContext {
-  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null, personOf: () => null, secrets: [] };
+  return { registry: REG, criteria: BASE_CRITERIA, ledger, jev, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }], owner: null, personOf: () => null, seal };
 }
 
 async function record(ledger: Ledger, jev: JevClient, id: string, text: string, source: 'discord' | 'seed' = 'discord') {
@@ -54,7 +56,7 @@ function predictor(jev: JevClient): Predictor {
   return async (m, learned: Learned) => {
     const rule = matchRule(learned.rules, m.parsed.text);
     if (rule) return { work: rule.work, p: rule.precision };
-    const a = await jev.ask({ message: m.parsed.text, channel: { name: 'x', area: '' }, keyword_hints: [] }, {});
+    const a = await jev.ask(seal.data({ state: { message: m.parsed.text, channel: { name: 'x', area: '' }, keyword_hints: [] }, questions: {} }));
     return { work: a.work!.choice, p: a.work!.confidence };
   };
 }
@@ -157,13 +159,13 @@ test('learning never moves seats: escalations are recorded but are not work-type
 test('corrected messages Jev got wrong become examples sent to Jev, graded only on held-out messages', async () => {
   const ledger = fresh();
   const seen: object[] = [];
-  const jev: JevClient = { async ask(state, questions) { seen.push(questions); return { ...answers('chore'), cached: false }; } };
+  const jev: JevClient = { async ask(input) { seen.push(open(input).questions); return { ...answers('chore'), cached: false }; } };
   await record(ledger, jev, 'x1', 'Make the receiving cards save on their own');
   ledger.signal('x1', { kind: 'choice', fromWork: 'chore', toWork: 'ui' });
   await record(ledger, jev, 'x2', 'Repair the date test');
   ledger.setLabel('x2', 'chore', 'hand');
   const runs = await learn(ledger, async (m, learned) => {
-    const a = await jev.ask({ message: m.parsed.text, channel: { name: '', area: '' }, keyword_hints: [] }, learned.examples);
+    const a = await jev.ask(seal.data({ state: { message: m.parsed.text, channel: { name: '', area: '' }, keyword_hints: [] }, questions: learned.examples }));
     return { work: a.work!.choice, p: a.work!.confidence };
   }, { threshold: 0.7, gate: { mode: 'propose', minDiscord: 100 } });
   const ex = runs.find(r => r.kind === 'examples')!.version;
@@ -192,28 +194,28 @@ test('the Jev client sends typed questions, caches answers, maps errors without 
   const ledger = fresh();
   const client = createJevClient({ apiKey: 'sk-secret-test', cache: ledger.cache(), retries: 2 });
   const state = { message: 'x', channel: { name: 'a', area: '' }, keyword_hints: [] };
-  const first = await client.ask(state, { q: 1 });
+  const first = await client.ask(seal.data({ state, questions: { q: 1 } }));
   assert.equal(calls.length, 2, 'one retry after 529');
   assert.equal(calls[1]!.url, JEV_URL);
   assert.equal(calls[1]!.body.model, 'jev-1.14.0');
   assert.equal(calls[1]!.auth, 'Bearer sk-secret-test');
   assert.deepEqual([first.work!.choice, first.needsDecision, first.production, first.inputTokens, first.cached], ['ui', 0.2, 0.01, 321, false]);
-  assert.equal((await client.ask(state, { q: 1 })).cached, true);
+  assert.equal((await client.ask(seal.data({ state, questions: { q: 1 } }))).cached, true);
   assert.equal(calls.length, 2);
   assert.ok(ledger.cache().get(cacheKey('jev-1.14.0', state, { q: 1 })));
 
   for (const [code, kind] of [[401, 'rejected'], [402, 'no-credits'], [400, 'too-long']] as const) {
     status = code;
-    const err = await client.ask({ ...state, message: String(code) }, {}).catch(e => e as JevError);
+    const err = await client.ask(seal.data({ state: { ...state, message: String(code) }, questions: {} })).catch(e => e as JevError);
     assert.ok(err instanceof JevError && err.code === kind, String(code));
     assert.ok(!String(err.message).includes('sk-secret'));
   }
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('connect failed https://api.typesafe.ai?key=sk-secret-test'); });
-  const down = await createJevClient({ apiKey: 'sk-secret-test', retries: 0 }).ask(state, {}).then(() => null, e => e as JevError);
+  const down = await createJevClient({ apiKey: 'sk-secret-test', retries: 0 }).ask(seal.data({ state, questions: {} })).then(() => null, e => e as JevError);
   assert.ok(down instanceof JevError);
   assert.equal(down.code, 'unavailable');
   assert.ok(!down.message.includes('sk-secret'));
-  await assert.rejects(createJevClient({ apiKey: ' ' }).ask(state, {}), /Set the TypeSafe API key/);
+  await assert.rejects(createJevClient({ apiKey: ' ' }).ask(seal.data({ state, questions: {} })), /Set the TypeSafe API key/);
 });
 
 test('a Jev outage still records the message and refuses instead of guessing', async () => {
@@ -231,8 +233,8 @@ test('a pasted credential is scrubbed before Jev, the ledger, the parse and the 
   const hook = 'https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789';
   const typesafe = 'ts_live_0123456789abcdefABCDEF';
   const seen: string[] = [];
-  const jev: JevClient = { async ask(state) { seen.push(JSON.stringify(state)); return { ...answers('chore'), cached: false }; } };
-  const ctx = { ...context(ledger, jev), secrets: [hook, 'abcdefghijklmnopqrstuvwxyz0123456789', typesafe] };
+  const jev: JevClient = { async ask(input) { seen.push(JSON.stringify(open(input))); return { ...answers('chore'), cached: false }; } };
+  const ctx = { ...context(ledger, jev), seal: sealer([], [hook, 'abcdefghijklmnopqrstuvwxyz0123456789', typesafe]) };
   const text = `Fix the cron that posts to ${hook} with key ${typesafe} and token ghp_${'a'.repeat(36)}; token alone: abcdefghijklmnopqrstuvwxyz0123456789`;
   const c = await classify(ctx, { text, channel: historyChannel(REG), author: null, source: 'discord', id: 'discord:1', record: true });
   const stored = JSON.stringify({ row: ledger.get('discord:1'), parsed: c.parsed, plans: c.plans, jev: seen });

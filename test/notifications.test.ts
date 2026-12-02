@@ -1,11 +1,15 @@
+import { open } from '../src/egress.ts';
+import { seal } from './fakes/seal.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
-import { makePayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
+import { makePayload as sealedPayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
 import { createOutbox } from '../src/outbox.ts';
 import plugin from '../server.ts';
 
 const webhook = 'https://discord.com/api/webhooks/123456789012345678/fake-token';
+/** The alert body as Discord receives it: `makePayload` returns it sealed, and the webhook opens it. */
+const makePayload = (n: Notice, o: { mentionUserId: string; appUrl: string }) => open(sealedPayload(n, { ...o, seal }));
 const notice: Notice = { kind: 'question', threadId: 'thr_test', projectId: 'proj_test',
   title: 'Question', detail: 'Choose a destination', occurredAt: 1000 };
 
@@ -59,7 +63,7 @@ test('payload keeps question content bounded, only permits the configured mentio
 });
 
 test('Discord confirms delivery; rate limits retry; errors never expose the webhook token', async t => {
-  const payload = makePayload(notice, { mentionUserId: '', appUrl: '' });
+  const payload = sealedPayload(notice, { mentionUserId: '', appUrl: '', seal });
   t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
     assert.equal(new URL(String(url)).searchParams.get('wait'), 'true');
     assert.equal(init?.redirect, 'error');
@@ -76,7 +80,7 @@ test('Discord confirms delivery; rate limits retry; errors never expose the webh
 test('outbox persists duplicate markers, delays all messages on 429, and caps retries', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
   try {
-    const outbox = createOutbox(bb);
+    const outbox = createOutbox(bb, seal);
     assert.equal(outbox.enqueue('q1', notice, 1000), true);
     assert.equal(outbox.enqueue('q1', notice, 1000), false);
     outbox.enqueue('q2', notice, 1001);
@@ -89,7 +93,7 @@ test('outbox persists duplicate markers, delays all messages on 429, and caps re
     assert.equal(outbox.next(20000), null);
     assert.equal(outbox.status('q2').status, 'failed');
     // Reopen the store against the same real SQLite database, like a reload.
-    assert.equal(createOutbox(bb).enqueue('q1', notice, 4000), false);
+    assert.equal(createOutbox(bb, seal).enqueue('q1', notice, 4000), false);
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -152,7 +156,7 @@ test('completion and failure each notify on new runs; diagnostic failures do not
   try {
     await plugin(bb);
     const thread = makeThreadResponse({ id: 'thr_test' });
-    const outbox = createOutbox(bb);
+    const outbox = createOutbox(bb, seal);
     await harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: 'done' });
     assert.equal(outbox.next()?.notice.kind, 'completed');
     outbox.record(`terminal:thr_test:${runSeq}`, 0, { ok: true });
@@ -187,7 +191,7 @@ test('a question that is one long fenced diagnostic, clipped at 1800 characters,
 test('queued alerts are stored with credentials and home paths redacted', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
   try {
-    const outbox = createOutbox(bb);
+    const outbox = createOutbox(bb, seal);
     outbox.enqueue('q1', { ...notice, title: 'Key ghp_0123456789abcdefghijklmnopqrstuvwxyzAB', detail: 'Read /Users/someone/.env, token=abc123secret' }, 1000);
     const stored = outbox.next(1000)!.notice;
     assert.equal(stored.title, 'Key [redacted]');
