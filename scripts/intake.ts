@@ -27,6 +27,7 @@ import { BASE_CRITERIA, createJevClient, JEV_MODEL } from '../src/intake/jev.ts'
 import { createLedger } from '../src/intake/ledger.ts';
 import { loadRegistry } from '../src/intake/registry.ts';
 import { accuracyReport, renderReportHtml } from '../src/intake/report.ts';
+import { configuredSecrets } from '../src/intake/secrets.ts';
 import { cliSource, indexThreads, seedRows } from '../src/intake/seed.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,12 +50,13 @@ mkdirSync(resolve(root, '.intake'), { recursive: true });
 const db = new Database(flag('db') ?? resolve(root, '.intake/ledger.db'));
 db.pragma('journal_mode = WAL');
 migrateLocal(db);
-// A local script holds no plugin settings, so no configured secret; the built-in rules still apply.
-const seal = createSealer(() => ({ secrets: [], bbHosts: [] }));
+// The one secret this script holds is the classifier key it reads. Its sealer is given that value
+// before anything is stored or sent, so a history message that quotes the key leaves without it.
+const key = apiKey();
+const seal = createSealer(() => ({ secrets: configuredSecrets([key]), bbHosts: [] }));
 const ledger = createLedger(db, seal);
 const channels = createChannelStore(db);
 const registry = loadRegistry(flag('registry') ?? resolve(root, 'test/fixtures/registry.json'));
-const key = apiKey();
 const projects = (() => {
   try {
     const out = JSON.parse(execFileSync('bb', ['project', 'list', '--json'], { encoding: 'utf8' })) as { projects?: { id: string; name: string }[] } | { id: string; name: string }[];
