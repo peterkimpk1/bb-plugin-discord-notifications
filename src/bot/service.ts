@@ -2,13 +2,17 @@
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
  * token it keeps one gateway connection and reads only MESSAGE_CREATE. Each message goes through the
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
- * with the route they would take, through the outbox. The bot starts no BB thread and sends into
- * none. A token change restarts the gateway; a fatal close stops it until the token changes.
+ * through the outbox. With starting runs off (the default) every answer is the route a message would
+ * take, and the bot starts no BB thread. With it on, the owner's own message can start one
+ * (`starts.ts`), and that run's results come back into its Discord thread (`runs.ts`). The bot never
+ * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
+ * changes.
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
  * before its commit) and is handled on the next start.
  */
+import { setTimeout as delay } from 'node:timers/promises';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
@@ -17,12 +21,33 @@ import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
-import { createBotIntake } from './intake.ts';
+import { createBotIntake, type StartDeps } from './intake.ts';
+import type { TaskSource } from '../intake/tasks.ts';
+import type { TaskImageSource } from '../discord/screenshots.ts';
+import { createRuns, type RunsDeps } from './runs.ts';
+import { createStartStore, startOfDay, type StartSettings } from './starts.ts';
 import { createRest, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES } from './seam.ts';
 import { createBotStore } from './store.ts';
 
-export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string }
+export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string; starts: StartSettings }
+
+/**
+ * What starting runs and bringing their results back need from BB. Every member reads BB only when
+ * called: the host's SDK is not ready while the plugin loads.
+ */
+export interface LiveDeps {
+  threads: StartDeps['threads'] & RunsDeps['threads'];
+  hosts: StartDeps['hosts'];
+  tasks: TaskSource;
+  pullRequest: RunsDeps['pullRequest'];
+  screenshots?: RunsDeps['screenshots'];
+  /** The plugin's lifecycle: event handlers stop waiting on BB when it aborts. */
+  signal: AbortSignal;
+}
+
+/** How often runs past their longest run time are stopped and unconfirmed starts are looked for. */
+export const SWEEP_MS = 30_000;
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
@@ -32,6 +57,10 @@ export interface BotDeps {
   backoff?: { min: number; max: number };
   /** How long the classifier gets for one message. */
   classifyMs?: number;
+  /** How long BB gets to answer a spawn call. */
+  spawnMs?: number;
+  /** Where a run's task screenshots are read from. Production reads them with `bb tasks attachment get`. */
+  taskImages?: TaskImageSource;
 }
 
 export type BotState =
@@ -49,20 +78,43 @@ const runtimeSocket: SocketFactory = url => {
 const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
 export function createBot(
-  bb: Pick<BbPluginApi, 'background' | 'log'>,
+  bb: Pick<BbPluginApi, 'background' | 'log' | 'events'>,
   intake: Intake,
   outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
+  live: LiveDeps | null = null,
 ) {
   const store = createBotStore(intake.db, intake.seal);
+  const starts = createStartStore(intake.db, intake.seal);
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
+    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused };
     },
+    ...(live ? { starts: { store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks } } : {}),
   });
+  if (live) {
+    const runs = createRuns({
+      starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
+      delivery: outbox.delivery, seal: intake.seal, live: () => settings.current().starts.on, queued: () => outbox.wake?.(), log: bb.log,
+    });
+    // Handlers are told after the change; each waits on BB for ten seconds at most, and none past the plugin's life.
+    bb.events.on('thread.created', ({ thread }) => runs.created(thread, live.signal));
+    bb.events.on('thread.idle', ({ thread, lastAssistantText }) => runs.ended(thread, false, lastAssistantText, live.signal));
+    bb.events.on('thread.failed', ({ thread, error }) => runs.ended(thread, true, error, live.signal));
+    bb.events.on('interaction.pending', ({ thread, interaction }) => runs.asked(thread, interaction, live.signal));
+    bb.background.service('discord-runs', {
+      async start(signal) {
+        while (!signal.aborted) {
+          await runs.sweep(signal).catch(error => { if (!signal.aborted) bb.log.warn(intake.seal.text(`discord runs sweep failed: ${safeReason(error)}`)); });
+          await delay(SWEEP_MS, undefined, { signal }).catch(() => undefined);
+        }
+      },
+    });
+  }
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
@@ -214,6 +266,14 @@ export function createBot(
       restart?.abort();
       for (const wake of [...waiters]) wake();
     },
+    /** The latest starts, newest first, without their briefs. */
+    recentStarts(limit: number) {
+      return starts.recent(limit).map(r => ({
+        requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostName: r.hostName,
+        task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail,
+        sentAt: r.sentAt, confirmedAt: r.confirmedAt, endedAt: r.endedAt, resultAt: r.resultAt,
+      }));
+    },
     status() {
       const s = settings.current();
       const shown: BotState = s.token ? state : { kind: 'off' };
@@ -222,8 +282,10 @@ export function createBot(
         reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
+        startsOn: s.starts.on,
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
+        starts: starts.counts(startOfDay(Date.now())),
       };
     },
   };

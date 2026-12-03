@@ -156,6 +156,13 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
     listChannels() { return { channels: channels.list().map(view) }; },
 
+    /** How often a channel's Discord messages got the question instead of a route. */
+    askedRate(channelId: string) {
+      const rows = db.prepare("SELECT outcome FROM intake_messages WHERE channel=? AND source='discord'").all(channelId) as { outcome: string }[];
+      const asked = rows.filter(r => (JSON.parse(r.outcome) as { kind: string }).kind === 'choose').length;
+      return { messages: rows.length, asked, rate: rows.length ? Math.round((asked / rows.length) * 100) / 100 : null };
+    },
+
     listPeople() {
       const owner = settings.current().ownerDiscordUserId;
       return { people: people.list().map(p => ({ ...p, isOwner: !!owner && p.discordUserId === owner })) };

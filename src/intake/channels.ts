@@ -50,6 +50,15 @@ export const channelInputSchema = z.object({
   perUserDailyCap: z.number().int().min(0).max(100),
   channelDailyCap: z.number().int().min(0).max(500),
   unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
+  /**
+   * The work types an owner's message here may start, when starting runs from Discord is on. Empty:
+   * this channel starts nothing. A message that reads as any other work type starts nothing either.
+   */
+  startWork: z.array(z.string().min(1).max(40)).max(30).default([]),
+  /** Runs this channel's messages may have going at once. */
+  runsAtOnce: z.number().int().min(0).max(20).default(1),
+  /** The longest a run started here may go before the plugin stops it. */
+  maxRunMinutes: z.number().int().min(5).max(1440).default(120),
 }).strict();
 export type ChannelInput = z.infer<typeof channelInputSchema>;
 export type Channel = ChannelInput & { isDefault: boolean; updatedAt: number };
@@ -59,7 +68,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
   };
 }
 
@@ -78,6 +87,8 @@ export function channelProblems(input: ChannelInput, known: { seats: string[]; w
     if (known && !known.work.includes(k.work)) out.push(`Keyword "${k.word}" points at ${k.work}, which the registry does not list`);
   }
   if (known) for (const s of input.ceiling.seats) if (!known.seats.includes(s)) out.push(`Seat ${s} is not in the registry`);
+  if (known) for (const w of input.startWork) if (!known.work.includes(w)) out.push(`Work type ${w} is not in the registry`);
+  if (new Set(input.startWork).size !== input.startWork.length) out.push('A work type to start is listed twice');
   if (new Set(input.allowedUserIds).size !== input.allowedUserIds.length) out.push('A Discord user is listed twice');
   if (input.otherProjectIds.includes(input.projectId)) out.push('The main project is also listed as another project');
   if (input.perUserDailyCap > input.channelDailyCap) out.push('A person cannot have a larger daily cap than the channel');

@@ -1,8 +1,12 @@
 /**
- * What the bot does with one Discord message. It replies with the route the message would take and
- * starts nothing: this module has no way to start a BB thread or to send into one, and makes no
- * Discord request. Only gateway fields decide who sent a message (`gate.ts`); its text is only
- * classified.
+ * What the bot does with one Discord message. Only gateway fields decide who sent a message
+ * (`gate.ts`); its text is only classified, and it never picks a machine, a permission mode or where
+ * a reply goes.
+ *
+ * With starting runs off (the default) the bot replies with the route a message would take and
+ * starts nothing, exactly as before. With it on, two messages can start one BB thread each: the
+ * owner's own typed message in a channel, and the owner's answer to a question that said its answer
+ * starts the run. Every other message gets the dry reply, which says why nothing started.
  *
  * - `admit` runs when the gateway delivers a message, before the gateway's cursor moves past it. It
  *   asks the gate, and either stores a sealed envelope to handle or settles the message for good.
@@ -10,35 +14,52 @@
  *   the ledger row, the learning signal, the thread binding, the reply rows in the outbox and the
  *   message's settled state. Before that commit nothing has happened, so a stop or a crash only
  *   means it is handled again; after it, the message is settled and its reply is queued exactly once.
- *
- * A message in a configured channel gets its reply in a thread under it: the route, the two-option
- * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
- * question, or a `#work` correction.
+ *   A start is the one effect made before the commit: its record is written under the message's
+ *   claim in the same turn as the spawn call (`starts.ts`). A message handled again finds the record
+ *   and reads BB. It never starts a second run.
  */
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import { requestLabel } from '../intake/brief.ts';
 import type { Channel } from '../intake/channels.ts';
 import { classify, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
+import type { Outcome } from '../intake/route.ts';
 import type { Intake } from '../intake/service.ts';
+import { taskKeysIn, type TaskFacts, type TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { DiscordMessage } from './discord.ts';
 import { allowed, gate, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
-import { BOT, repliedMessageId, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
+import { safeReason } from './rest.ts';
+import { BOT, repliedTo, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
+import { findRun, spawnRequest, startGate, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
+/** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
+export interface StartDeps {
+  store: StartStore;
+  /** Read on every decision, never cached. */
+  settings(): StartSettings;
+  threads: Pick<BbPluginApi['sdk']['threads'], 'spawn' | 'list' | 'getPluginMetadata'>;
+  /** BB's machines, read now; null when they could not be read. */
+  hosts(signal: AbortSignal): Promise<StartFacts['hosts']>;
+  tasks: TaskSource;
+}
+
 export interface BotIntakeDeps {
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal' | 'registry'>;
   store: BotStore;
   delivery: Pick<DiscordDelivery, 'postPayloads'>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
   /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
   current(): { owner: string | null; paused: boolean };
+  starts?: StartDeps;
   now?: () => number;
   classifyMs?: number;
+  spawnMs?: number;
 }
 
 export type Handled = { action: Settled; why: string };
@@ -50,6 +71,16 @@ const SETUP_UNAVAILABLE = 'the routing registry or the project list could not be
  * classifier were unavailable, so its sender still hears back and the next message is not held up.
  */
 export const CLASSIFY_MS = 60_000;
+/** How long BB gets to answer a spawn call. With no answer by then, the start is unknown: never repeated. */
+export const SPAWN_MS = 60_000;
+/** The longest one read of BB Tasks may take before a start is refused for want of it. */
+const TASKS_MS = 10_000;
+
+/** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
+type SpawnOutcome =
+  | { kind: 'confirmed'; run: { threadId: string; environmentId: string | null; title: string | null } }
+  | { kind: 'unknown'; detail: string }
+  | { kind: 'rejected'; detail: string };
 
 /** What a handled message will do, decided before the commit and applied inside it. */
 interface Plan {
@@ -64,10 +95,17 @@ interface Plan {
   choice?: OpenChoice | null;
   /** The owner said which work the request in message `messageId` was. */
   learn?: { messageId: string; by: string; kind: 'choice' | 'reroute'; toWork: string };
+  /**
+   * A spawn call was made for request `requestId`. The commit records the outcome, and the reply and
+   * settled state come from the record as it then stands: an event may have confirmed it meanwhile.
+   */
+  start?: { requestId: string; outcome: SpawnOutcome };
 }
 
+const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
+
 export function createBotIntake(d: BotIntakeDeps) {
-  const now = d.now ?? Date.now;
+  const now = d.now ?? (() => Date.now());
   const view = (): GateView => {
     const s = d.current();
     return {
@@ -76,6 +114,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
     };
   };
+  /** Whether starting runs is on right now. Off without the start dependencies. */
+  const live = () => !!d.starts && d.starts.settings().on;
 
   function enqueue(messageId: string, markdown: string, target: ReplyTarget) {
     d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(markdown, now(), target, d.intake.seal), new Map());
@@ -93,7 +133,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, a.state, a.why, now())) return false;
       if (a.notice) {
         const under = a.notice.under && { channelId: a.notice.under.channelId, name: requestLabel({ channel: a.notice.under.channel, work: null, task: null, messageId: m.id }) };
-        enqueue(m.id, say.typedOnly, { threadId: a.notice.threadId, under });
+        enqueue(m.id, say.typedOnly(live()), { threadId: a.notice.threadId, under });
       }
       return true;
     });
@@ -103,7 +143,8 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * Handles one admitted message the caller took with `store.begin`. Resolves once it is settled.
-   * Rejects, with nothing done, when `signal` aborts or something fails before the commit.
+   * Rejects when `signal` aborts or something fails before the commit; then nothing was done, except
+   * a start record, which the next pass finds.
    */
   async function handle(e: Envelope, claim: string, signal: AbortSignal): Promise<Handled> {
     // Asked again at the commit; asked here first so a message that no longer counts costs no outside call.
@@ -112,15 +153,16 @@ export function createBotIntake(d: BotIntakeDeps) {
     const bound = e.where === 'thread' ? d.store.thread(e.channelId) : null;
     const channel = bound ? d.intake.channels.get(bound.channel) : d.intake.channels.byDiscordId(e.channelId);
     if (!channel) return commit(e, claim, { state: 'ignored', why: 'not a channel the bot reads', reply: null, label: { work: null, task: null }, row: null });
-    const plan = await planFor(e, channel, bound, signal);
+    const plan = await planFor(e, claim, channel, bound, signal);
     if (signal.aborted) throw new Stopped('stopped');
     const done = commit(e, claim, plan);
     d.queued?.();
     return done;
   }
 
-  async function planFor(e: Envelope, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
+  async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
     const none = { work: null, task: null };
+    const on = live();
     let text = e.text;
     let pick: string | undefined;
     const asked = bound?.choice ?? null;
@@ -136,24 +178,124 @@ export function createBotIntake(d: BotIntakeDeps) {
     catch (error) {
       if (signal.aborted) throw error;
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
-      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable, label: none, row: null };
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(on), label: none, row: null };
     }
     const c = await classifyInTime(context, {
       text, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true,
     }, signal);
+    const owner = d.current().owner || null;
+    const run = bound && d.starts ? d.starts.store.forThread(bound.discordThreadId) : null;
+    // Only the owner's own channel message, or the answer to a question that promised a start, may start one.
+    const mayStart = on && e.authorId === owner && !c.askedDry && !run && (bound ? asked?.starts === true : true);
+    const why: say.DryWhy | null = !on ? null
+      : e.authorId !== owner ? 'not-owner'
+        : c.askedDry ? 'asked-dry'
+          : run ? 'thread-run'
+            : bound && !mayStart ? 'thread' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
-    const plan = await replyFor(c, e.authorId, asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id }, signal);
-    if (!bound) return plan;
-    // A correction counts only once the work it names has passed the registry and every route check:
-    // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.
-    const named = pick ?? c.parsed.spec.work;
-    if (named && c.outcome.kind === 'route' && c.outcome.work === named) {
-      // A pick labels the request its question was asked about. `#work` relabels the thread's first request.
-      plan.learn = { messageId: asked ? asked.messageId : bound.originMessageId, by: bound.authorId, kind: asked ? 'choice' : 'reroute', toWork: named };
-      // The question is answered.
-      if (asked) plan.choice = null;
+    const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
+    const plain = (work: string) => firstSentence(context.criteria.work[work]?.what ?? work);
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart, why, plain }, signal);
+    if (bound) {
+      // A correction counts only once the work it names has passed the registry and every route check:
+      // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.
+      const named = pick ?? c.parsed.spec.work;
+      if (named && c.outcome.kind === 'route' && c.outcome.work === named) {
+        // A pick labels the request its question was asked about. `#work` relabels the thread's first request.
+        plan.learn = { messageId: asked ? asked.messageId : bound.originMessageId, by: bound.authorId, kind: asked ? 'choice' : 'reroute', toWork: named };
+        // The question is answered.
+        if (asked) plan.choice = null;
+      }
     }
-    return plan;
+    if (!d.starts) return plan;
+    // A start already made for this message: an earlier pass was cut off after its spawn call. Read BB; never start again.
+    const made = d.starts.store.byVia(e.id);
+    if (made) {
+      // Whatever this pass classified, the message is about the run that exists: no new question, and a pick's question is answered.
+      return { ...plan, label: { work: made.work, task: made.task }, choice: asked ? null : undefined, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } };
+    }
+    if (!mayStart || c.outcome.kind !== 'route') return plan;
+    const ask: StartAsk = {
+      requestId: about.messageId, via: { id: e.id, channelId: e.channelId, authorId: e.authorId },
+      discordThreadId: bound ? bound.discordThreadId : e.id, channel: channel.id, request: about.request, route: c.outcome,
+      askedDry: c.askedDry, named: [],
+    };
+    return startFor(e, claim, ask, c, context, plan, signal);
+  }
+
+  /** Reads what the start gate needs from outside, then decides and makes the spawn call in one turn. */
+  async function startFor(e: Envelope, claim: string, ask: StartAsk, c: Classification, context: IntakeContext, plan: Plan, signal: AbortSignal): Promise<Plan> {
+    const s = d.starts!;
+    const route = ask.route;
+    const facts = await startFacts(route, c.parsed.text, signal);
+    ask.named = facts.named;
+    if (signal.aborted) throw new Stopped('stopped');
+    // From here to the spawn call nothing is awaited: the gate reads settings as they are now.
+    const verdict = startGate(ask, facts, {
+      settings: s.settings(), owner: d.current().owner || null, gate: view(),
+      channel: id => d.intake.channels.get(id), person: id => d.intake.people.get(id), registry: () => d.intake.registry(),
+      projectName: id => context.projects.find(p => p.id === id)?.name ?? id, starts: s.store, now: now(),
+    });
+    if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
+    if (verdict.kind === 'refused') {
+      return { ...plan, state: 'refused', why: `not started: ${verdict.why}${verdict.cap ? ` (cap: ${verdict.cap})` : ''}`, reply: say.notStarted(verdict.why, route) };
+    }
+    const reserved = s.store.reserve(verdict.plan, { messageId: e.id, claim }, now());
+    if (reserved === 'lost') throw new Error('The message is no longer this pass\'s to settle');
+    if (reserved === 'exists') {
+      const record = s.store.get(verdict.plan.requestId)!;
+      return { ...plan, start: { requestId: record.requestId, outcome: await reconcile(record, null, signal) } };
+    }
+    const call = s.threads.spawn(spawnRequest(verdict.plan));
+    const record = s.store.get(verdict.plan.requestId)!;
+    let outcome: SpawnOutcome;
+    try {
+      const t = await bounded(call, signal, d.spawnMs ?? SPAWN_MS);
+      outcome = { kind: 'confirmed', run: { threadId: t.id, environmentId: t.environmentId ?? null, title: t.title ?? null } };
+    } catch (error) {
+      // Stopping: the record stays `sent`, the message is handled again, and that pass reads BB.
+      if (signal.aborted) throw error;
+      outcome = await reconcile(record, error, signal);
+    }
+    return { ...plan, label: { work: route.work, task: verdict.plan.task }, start: { requestId: record.requestId, outcome } };
+  }
+
+  /**
+   * Settles a start whose answer this pass does not have by reading BB. `error` is what the spawn
+   * call threw, or null when an earlier pass made the call. Only an error BB returned, with no thread
+   * from the request in BB, counts as not started; no answer at all stays unknown.
+   */
+  async function reconcile(record: StartRecord, error: unknown, signal: AbortSignal): Promise<SpawnOutcome> {
+    if (record.state === 'confirmed' && record.runThreadId) {
+      return { kind: 'confirmed', run: { threadId: record.runThreadId, environmentId: record.environmentId, title: record.title } };
+    }
+    if (record.state === 'rejected') return { kind: 'rejected', detail: record.detail ?? 'BB did not start it' };
+    const found = await findRun(d.starts!.threads, record, signal);
+    if (signal.aborted) throw new Stopped('stopped');
+    if (found.kind === 'found') return { kind: 'confirmed', run: { threadId: found.threadId, environmentId: found.environmentId, title: found.title } };
+    const answered = error !== null && !(error instanceof Stopped);
+    if (found.kind === 'absent' && answered) return { kind: 'rejected', detail: `BB answered the spawn call with an error: ${safeReason(error)}` };
+    return { kind: 'unknown', detail: error === null ? 'an earlier pass was cut off after its spawn call' : `no answer from BB: ${safeReason(error)}` };
+  }
+
+  /**
+   * BB's machines and the tasks the request names, read just before the gate. A tracker list that
+   * cannot be read fails closed: every key-shaped word counts as named, and none can be checked.
+   */
+  async function startFacts(route: Extract<Outcome, { kind: 'route' }>, prose: string, signal: AbortSignal): Promise<StartFacts & { named: string[] }> {
+    const s = d.starts!;
+    const hostsRead = s.hosts(signal).catch(e => { if (signal.aborted) throw e; return null; });
+    let prefixes: readonly string[] | null;
+    try { prefixes = await bounded(s.tasks.prefixes(signal), signal, TASKS_MS); }
+    catch (e) { if (signal.aborted) throw e; prefixes = null; }
+    const named = taskKeysIn(prose, prefixes);
+    const keys = [...new Set([...(route.task ? [route.task] : []), ...named])];
+    const tasks = new Map<string, TaskFacts | null | 'unreadable'>();
+    for (const key of keys) {
+      try { tasks.set(key, await bounded(s.tasks.facts(key, signal), signal, TASKS_MS)); }
+      catch (e) { if (signal.aborted) throw e; tasks.set(key, 'unreadable'); }
+    }
+    return { hosts: await hostsRead, tasks, named };
   }
 
   /**
@@ -182,22 +324,29 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { name: host?.name ?? person.hostId };
   }
 
-  /** What the bot would say about this classification. Nothing here starts anything. */
-  async function replyFor(c: Classification, author: string, about: { request: string; messageId: string }, signal: AbortSignal): Promise<Plan> {
+  /**
+   * What the bot would say about this classification. Nothing here starts anything: a route that may
+   * start gets this dry reply first, and `startFor` replaces it.
+   */
+  async function replyFor(
+    c: Classification, author: string, about: { request: string; messageId: string },
+    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string }, signal: AbortSignal,
+  ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
-    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: say.refused(o.why), label: { work: null, task: null }, row };
+    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: say.refused(o.why, live.on), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: o.task }, row };
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
-      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, await machineNote(author, signal)) };
+      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, await machineNote(author, signal), live.on) };
+      if (live.mayStart) return { ...base, state: 'asked', reply: say.startQuestion(o.options, live.plain, await machineNote(author, signal)), choice: { options, ...about, starts: true } };
       return { ...base, state: 'asked', reply: say.question(o.options, await machineNote(author, signal)), choice: { options, ...about } };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
       state: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}`,
-      reply: say.dryRoute(o, await machineNote(author, signal)), label: { work: o.work, task: o.task }, row,
+      reply: say.dryRoute(o, await machineNote(author, signal), live.why), label: { work: o.work, task: o.task }, row,
     };
   }
 
@@ -216,19 +365,45 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
+   * Records a spawn call's outcome and returns what the message says and how it settles, from the
+   * record as it stands after: an event may have confirmed the run while this pass waited.
+   */
+  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: string } {
+    const s = d.starts!.store;
+    const o = start.outcome;
+    if (o.kind === 'confirmed') s.confirm(start.requestId, o.run, now());
+    else if (o.kind === 'unknown') s.unknown(start.requestId, o.detail);
+    else s.reject(start.requestId, o.detail);
+    const r = s.get(start.requestId);
+    if (!r) throw new Error('The start record is missing');
+    if (r.state === 'confirmed') {
+      return {
+        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostName}`,
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, machine: r.hostName, title: r.title, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
+      };
+    }
+    if (r.state === 'rejected') return { state: 'refused', why: `not started: ${r.detail ?? 'BB did not start it'}`, reply: say.bbRefused };
+    return { state: 'started', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed(r.hostName) };
+  }
+
+  /**
    * Everything a handled message does, in one transaction. The gate's settings check runs again
    * here: a pause, a removed sender or a moved channel since the message arrived settles it with no
-   * reply and no record. A throw undoes all of it and leaves the message as it was.
+   * reply and no record, unless a start was made: its run exists, so its record and reply are kept,
+   * and the reply row meets the same check again when it is sent. A throw undoes all of it and leaves
+   * the message as it was.
    */
   function commit(e: Envelope, claim: string, plan: Plan): Handled {
     return d.store.transaction(() => {
-      const revoked = allowed(e, view());
-      const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : { action: plan.state, why: plan.why };
+      const revoked = plan.start ? null : allowed(e, view());
+      const started = plan.start ? applyStart(plan.start) : null;
+      const reply = started ? started.reply : plan.reply;
+      const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : started ? { action: started.state, why: started.why } : { action: plan.state, why: plan.why };
       if (!d.store.settle(e.id, claim, done.action, done.why, now())) throw new Error('The message is no longer this pass\'s to settle');
       if (revoked) return done;
       if (plan.row) d.intake.ledger.record(plan.row);
       if (plan.learn) learn(plan.learn);
-      if (plan.reply === null) return done;
+      if (reply === null) return done;
       const channel = e.where === 'channel' ? d.intake.channels.byDiscordId(e.channelId) : null;
       const target: ReplyTarget = channel
         ? { threadId: e.id, under: { channelId: e.channelId, name: requestLabel({ channel: channel.name, ...plan.label, messageId: e.id }) } }
@@ -236,20 +411,36 @@ export function createBotIntake(d: BotIntakeDeps) {
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
       if (channel) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
-      enqueue(e.id, plan.reply, target);
+      enqueue(e.id, reply, target);
       return done;
     });
   }
 
   /**
-   * Asked when a queued reply row is about to be sent: why it must not go out now, or null. The same
-   * settings check as the gate, on the message the row answers.
+   * Asked when a queued row is about to be sent: why it must not go out now, or null. A reply meets
+   * the gate's settings check on the message it answers. A report on a run is sent only while
+   * starting runs is on, intake is not paused, and the run's owner may still be answered in the
+   * run's channel and Discord thread.
    */
   function refusal(rowId: string): string | null {
-    const id = repliedMessageId(rowId);
-    const origin = id ? d.store.origin(id) : null;
+    const r = repliedTo(rowId);
+    if (!r) return 'The message this reply answers is not recorded';
+    const v = view();
+    if (r.run) {
+      const run = d.starts?.store.get(r.messageId) ?? null;
+      if (!run) return 'The run this reports on is not recorded';
+      if (!live()) return 'Not sent: starting runs from Discord is off';
+      if (v.paused) return 'Not sent: intake is paused';
+      const channel = v.channel(run.channel);
+      const thread = v.thread(run.discordThreadId);
+      if (!channel || !thread) return 'Not sent: the run\'s channel was removed';
+      if (channel.discordChannelId !== thread.parentChannelId) return 'Not sent: the channel now points at another Discord channel';
+      if (!v.owner || run.authorId !== v.owner || !channel.allowedUserIds.includes(run.authorId)) return 'Not sent: the run\'s owner may no longer be answered here';
+      return null;
+    }
+    const origin = d.store.origin(r.messageId);
     if (!origin) return 'The message this reply answers is not recorded';
-    const no = allowed(origin, view());
+    const no = allowed(origin, v);
     return no ? `Not sent: ${no.why}` : null;
   }
 

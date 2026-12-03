@@ -34,10 +34,13 @@ export const BOT_MIGRATIONS: string[] = [
  *                    └───────────┘   a stop or a crash before the commit: nothing was done yet
  *
  * Everything a handled message does (its reply rows in the outbox, its thread binding, its learning
- * signal and its own settled state) is written in one transaction. So `handling` always means "no
- * effect yet", and such a message can safely be handled again after a stop or a crash.
+ * signal and its own settled state) is written in one transaction. So `handling` means "no effect
+ * yet", and such a message can safely be handled again after a stop or a crash, with one exception:
+ * a start. Its record (`starts.ts`) is written under the message's claim in the same turn as the
+ * spawn call, before the commit, so a message handled again finds it and reads BB instead of
+ * starting a second run.
  */
-export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
+export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'started' | 'failed';
 export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
 
 /** A message whose handling was cut off this many times is not tried again. */
@@ -60,8 +63,15 @@ export interface BoundThread {
  * thread can hold a follow-up as well as its first message, so the question names its own request;
  * a pick is applied to that one and labels that one.
  */
-export interface OpenChoice { options: string[]; request: string; messageId: string }
-const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/) });
+export interface OpenChoice {
+  options: string[]; request: string; messageId: string;
+  /**
+   * The question said the answer starts the run: decided when it was asked, for the owner's own typed
+   * request. A question that promised nothing starts nothing when answered, whatever changed since.
+   */
+  starts?: boolean;
+}
+const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/), starts: z.boolean().optional() });
 const toChoice = (stored: string | null): OpenChoice | null => {
   if (!stored) return null;
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }

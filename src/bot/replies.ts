@@ -1,11 +1,18 @@
 /**
  * The Markdown the bot says in its thread. Wording only: FV-12's formatter turns it into Discord
- * messages. Every reply is a dry run: the bot starts nothing, and each reply says so.
+ * messages.
+ *
+ * With starting runs off, every reply is the dry run it always was and says the bot starts nothing.
+ * With it on, the owner's own message can start one ordinary BB thread; every other reply says why
+ * nothing was started. No reply says a pull-request limit or any other line of the brief is
+ * enforced: the run has the permission mode it was started with, and the brief is only a brief.
  */
+import type { PullRequestLimit } from '../intake/channels.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
+const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? '' : '.'}`;
 
 /** The sender's own machine from their People record, or why they have none. */
 export type MachineNote = { name: string } | { none: 'no-record' | 'no-machine' };
@@ -15,10 +22,25 @@ function machineLine(m: MachineNote): string {
 }
 
 export const NOTHING_STARTED = 'This bot starts nothing.';
+const NOTHING_WAS_STARTED = 'Nothing was started.';
+/** What a reply says about starting, by whether starting runs from Discord is on. */
+export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_STARTED);
 
-export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote): string {
+/**
+ * Why a route was shown and not started, when starting runs is on. With it off there is no reason
+ * to give: the bot starts nothing at all.
+ */
+export type DryWhy = 'not-owner' | 'asked-dry' | 'thread' | 'thread-run';
+const DRY_WHY: Record<DryWhy, string> = {
+  'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
+  'asked-dry': '#dry was given, so nothing was started.',
+  thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
+  'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
+};
+
+export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null): string {
   return [
-    `**Dry run.** ${NOTHING_STARTED}`,
+    why ? `**Dry run.** ${DRY_WHY[why]}` : `**Dry run.** ${NOTHING_STARTED}`,
     `Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`,
     machineLine(machine),
     bullets(o.why),
@@ -35,24 +57,96 @@ export function question(options: Candidate[], machine: MachineNote): string {
 }
 
 /**
+ * The owner's question when the answer starts the run, worded for someone who does not know the
+ * work types: what each kind of work is, in plain words, and that answering starts it.
+ */
+export function startQuestion(options: Candidate[], plain: (work: string) => string, machine: MachineNote): string {
+  return [
+    '**Which kind of work is this?** I am not sure enough to pick, so I will not guess. Reply here with the number.',
+    ...options.map((c, i) => `${i + 1}. ${plain(c.work)} (${c.work})`),
+    machineLine(machine),
+    'Your answer starts the run.',
+  ].join('\n');
+}
+
+/**
  * The same two options for a sender whose answer the bot would not read: only the owner's replies in
  * the owner's own threads are. It asks for nothing in the thread.
  */
-export function twoRoutes(options: Candidate[], machine: MachineNote): string {
+export function twoRoutes(options: Candidate[], machine: MachineNote, live = false): string {
   return [
     `**Two possible routes.** Send it again in the channel with the one you mean, for example \`#${options[0]?.work ?? 'work'}\`.`,
     ...options.map((c, i) => `${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`),
     machineLine(machine),
-    `Dry run: ${NOTHING_STARTED}`,
+    live ? `Dry run: ${DRY_WHY['not-owner']}` : `Dry run: ${NOTHING_STARTED}`,
   ].join('\n');
 }
 
-export function refused(why: string[]): string {
-  return [`**No route.** ${NOTHING_STARTED}`, bullets(why)].join('\n');
+export function refused(why: string[], live = false): string {
+  return [`**No route.** ${nothing(live)}`, bullets(why)].join('\n');
 }
+
+/** A route the gate did not start. The reason first, then the route it would have taken. */
+export function notStarted(why: string, o: Extract<Outcome, { kind: 'route' }>): string {
+  return [`**Not started.** ${sentence(why)}`, `Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`].join('\n');
+}
+
+const PR_WORDS: Record<PullRequestLimit, string> = {
+  none: 'commit on its branch and open no pull request',
+  draft: 'open a draft pull request at most',
+  ready: 'open a ready pull request at most',
+};
+
+/**
+ * The run as it was started. The permission mode is the one BB runs it with. The pull-request limit
+ * is said to be what it is: a line in the brief.
+ */
+export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; title: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
+  return [
+    `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`,
+    `Thread: ${s.title}`,
+    `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
+    'Its closing reply will be posted here when it ends its turn.',
+  ].join('\n');
+}
+
+/** BB did not answer the start, and reading BB did not show the thread. */
+export const unconfirmed = (machine: string) =>
+  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again; if it did start, its result will be posted here.`;
+
+/** BB answered the start with an error, and reading BB showed no thread from this request. */
+export const bbRefused = '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.';
+
+/** A start that was not confirmed at first, found in BB later. */
+export const startedLate = (title: string, machine: string) =>
+  `**Started after all.** BB now shows the run: ${title} on ${machine}. Its closing reply will be posted here when it ends its turn.`;
+
+/** A request whose start was already made. Nothing new was started. */
+export const alreadyStarted = (title: string) => `**Already started.** This request already has its run: ${title}. Nothing new was started.`;
+
+/** Where a run stands when its turn ends. */
+export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out';
+export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
+
+/** The run's closing reply, with how it ended and its pull request. The reply is the agent's own text. */
+export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes: number; pullRequest: PullRequestNote | null }): string {
+  const head = {
+    done: '**Done.** The run ended its turn.',
+    failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
+    stopped: '**Stopped.** The run was stopped before it finished its turn.',
+    'timed-out': `**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`,
+  }[r.end];
+  const pr = r.pullRequest
+    ? `Pull request: [#${r.pullRequest.number}](${r.pullRequest.url}) (${r.pullRequest.state}${r.pullRequest.checks ? `, checks ${r.pullRequest.checks}` : ''})`
+    : 'Pull request: none yet';
+  return [head, pr, '', r.reply?.trim() ? r.reply.trim() : '_The run left no closing reply._'].join('\n');
+}
+
+/** The run asked a question in BB. `detail` is the run's own text. */
+export const runAsks = (detail: string) => ['**Waiting for you in BB.** The run asked:', '', detail.trim(), '', 'Answer it in BB. A reply here does not reach the run.'].join('\n');
 
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 /** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */
-export const setupUnavailable = `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`;
+export const setupUnavailable = (live = false) => `**No route.** The bot could not read its routing setup, so it cannot route this. ${nothing(live)} The owner can check the routing registry path in the plugin settings, then send it again.`;
 /** A reply, a forward or a quote may carry someone else's words. Fixed text: nothing of the message is repeated. */
-export const typedOnly = `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_STARTED}`;
+export const typedOnly = (live = false) => `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${nothing(live)}`;

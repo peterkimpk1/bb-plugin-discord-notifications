@@ -162,10 +162,10 @@ free in each multipart request.
 ## Discord intake
 
 Intake reads a Discord request and replies with the seat the routing registry
-would give it. **The bot starts nothing.** This plugin has no code that starts
-a BB thread or sends into one from Discord, and no setting that turns that on.
-Every reply is a dry run and says so. Starting runs from Discord is separate,
-later work.
+would give it. With the `discordStarts` setting off (the default) every reply
+is a dry run and says so: **the bot starts nothing**. With it on, the owner's
+own typed message can start one BB thread (see **Starting runs**). The bot
+never sends into a BB thread.
 
 With no `discordBotToken` the bot is off: it reads no Discord message and posts
 nothing, and `classify` only prints the `bb thread spawn` command and the brief.
@@ -175,7 +175,8 @@ For each new message from an allowed user it opens a thread under the message
 and replies there: the route it would take, the two-option question when Jev
 is unsure, or a refusal. In a thread the bot opened for the owner's message,
 the owner's typed replies continue there: a number answers the question, and
-`#work` corrects the route. Each shows the route and starts nothing.
+`#work` corrects the route. Each shows the route; only the answer to a question
+that said it would start the run can start one.
 
 Only the owner is asked a question, because only the owner's replies are read
 in a thread. Anyone else whose request has two possible routes is shown both
@@ -190,6 +191,70 @@ because in a shared channel their own BB's bot answers them. The channel's
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
 table into a message, a channel or code.
+
+### Starting runs
+
+`discordStarts` turns starting runs on. It is separate from `intakePaused`, and
+a pause still stops everything. With it on, a message starts one BB thread only
+when all of these hold, read again just before the spawn call:
+
+- The owner (`ownerDiscordUserId`) typed it as a new message in a configured
+  channel, or answered a question whose text said "Your answer starts the run".
+  A Discord reply, forward, quote, edit, webhook, bot or `#dry` starts nothing,
+  and nothing typed in a run's Discord thread reaches the run.
+- It routes to one seat, for a work type the channel lists under **Starting
+  runs** on the Channels page. A channel lists none until someone picks them.
+- The owner's People record names a connected machine and the project. The run
+  goes to that machine; the project is the channel's, or a `project:` tag among
+  the channel's; seat, model and effort are the registry's, within the ceiling.
+  Message text never picks the machine, the permission mode or where replies go.
+- A task (`task:NM-12`, or a single key in the prose) is in a project the
+  channel uses, and no working thread on it holds it. Two bare keys need a tag.
+- Caps: runs a day for the channel and per person (Ceiling card), runs at once
+  for the channel, and across channels `startsPerDay` and `startsAtOnce`.
+  A refusal names the cap. A run counts from when its start was reserved.
+
+A run started this way is an ordinary BB thread with the permission mode its
+ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
+it to stop at the channel's pull-request limit; **nothing enforces that**.
+
+Each start happens at most once. Its record is written under the message's
+claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
+so a message handled again (a duplicate, a replay, a restart, a crash after the
+call) reads BB for a thread with this plugin's metadata naming the request, and
+never calls spawn again. A start BB never answered is "not confirmed": it still
+counts, and is reported if BB shows it later. Only an error answer with no
+thread in BB counts as not started.
+
+When the run ends its turn, its closing reply goes into the request's Discord
+thread with how it ended, its pull request (through the GitHub PR status
+plugin) and screenshots that are certainly its own: from its task, in its
+project, attached to the run, added since it started. A question it asks in BB
+is relayed with "Answer it in BB". A run still going after its longest run time
+(`maxRunMinutes`, or the channel's shorter one) is stopped. Results stop when
+starting runs is off, intake is paused, or the owner or channel changed.
+Questions and failures of these runs never raise the legacy webhook alert.
+
+Where a run works: BB's own new worktree, unless `projectEnvironments` names
+a command for the project. That command runs on the run's machine, in the
+project's checkout, through the plugin's host entry, after BB creates the
+thread; it gets `BB_THREAD_ID`, `BB_TASK_KEY`, `BB_TASK_NUMBER`,
+`BB_PROJECT_ID`, `BB_PATH_KEY`, `BB_BRANCH_NAME` and `DISCORD_REQUEST_ID`, and its
+last line of output is `{"path": "/absolute/path"}`. With `"needsTask": true` a
+request without a task is not started in that project.
+
+```json
+{"proj_cfjgcdt9xc": {"command": "git fetch -q origin main && npm run -s worktree:create:external -- --head \"$(git rev-parse origin/main)\" --name \"nm-$BB_TASK_NUMBER-$BB_THREAD_ID\" --deps", "needsTask": true, "timeoutMinutes": 30}}
+```
+
+The end-to-end check is `npm run e2e:live-start -- --task <KEY>`, from a
+checkout of this repository. It works only in `factory-test` and runs only after
+review and the owner's approval. Without `--go` it prints what it would change
+and changes nothing. With `--go` it turns starts on for that channel alone. It
+then waits for the owner to type the message it prints and follows the start
+through the `starts.recent` RPC until its result is posted. Afterwards it puts
+every setting back; after an interruption, run it with `--restore`. It never
+posts to Discord itself.
 
 ### Message grammar
 
@@ -296,8 +361,10 @@ Handling a queued message:
 `learningMinDiscord` (default 100), `discordBotToken` (secret; empty keeps the
 bot off) and `intakePaused` (one switch that stops all intake: the bot reads
 and replies to nothing, a message sent before the pause ended is never
-answered later, and a reply not yet sent is dropped). There is no setting that lets the
-bot start work. Channels and their webhooks are managed on
+answered later, and a reply not yet sent is dropped). `discordStarts`
+(default off), `startsPerDay` (5), `startsAtOnce` (1), `maxRunMinutes` (120)
+and `projectEnvironments` (empty: BB's own worktree) are described under
+**Starting runs**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.
@@ -315,8 +382,10 @@ never as an agent turn.
 
 ### Safety
 
-The bot starts nothing, so the worst a Discord message can do is get a dry-run
-reply. Only allow-listed Discord users with a People record get one in a
+With starting runs off, the worst a Discord message can do is get a dry-run
+reply. With it on, only the owner's own typed message can start a run, and
+that run is an ordinary BB thread with full use of its permission mode: treat
+the owner's Discord account as able to start BB work. Only allow-listed Discord users with a People record get one in a
 channel (unless the channel says otherwise). Message text is never trusted for
 who sent it, never becomes a name, and passes through the sealer before it is
 classified, stored or quoted. Secrets set in the plugin's settings are removed

@@ -26,14 +26,52 @@ export const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
   keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [PETER, AK, NO_RECORD],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent',
+  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
 };
 export const ceiling = { seats: ['ui-author', 'chores-reviews', 'hard-backend'], permissionMode: 'full', pullRequest: 'ready' } as const;
 export const peter: PersonInput = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
 export const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
 
-/** Every call that would start or reach a BB thread. The bot makes none, and `stop()` asserts it. */
-export interface World { spawns: unknown[]; sends: unknown[]; /** While set, that BB call never returns. */ dead: { projects: boolean; hosts: boolean; interactions: boolean } }
+/**
+ * Every call that would start or reach a BB thread. With starting runs off the bot makes none, and
+ * `stop()` asserts it. With it on (`extra.live`), spawns go to the fake BB below; sends never happen.
+ */
+export interface World {
+  spawns: unknown[]; sends: unknown[];
+  /** While set, that BB call never returns. */
+  dead: { projects: boolean; hosts: boolean; interactions: boolean };
+  bb: FakeBb;
+}
+
+/** A thread the fake BB holds, in the shape the plugin reads. */
+export interface FakeThread {
+  id: string; projectId: string; title: string; createdAt: number; updatedAt: number; environmentId: string; originPluginId: string | null;
+  visibility: 'visible'; metadata: Record<string, unknown>;
+}
+export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[]; attachments: { id: string; fileName: string; mime: string; sizeBytes: number; createdAt: string; bytes: Uint8Array }[] }
+/** BB as the plugin sees it when starting runs: threads, the tasks plugin and the PR status plugin. */
+export interface FakeBb {
+  threads: FakeThread[];
+  /** What the next spawn calls do: answer; fail and create nothing; create the thread but lose the answer; create it and never answer. */
+  spawn: 'ok' | 'error' | 'lost' | 'hang';
+  /** While set, a spawn waits for it before doing anything. */
+  hold: Promise<void> | null;
+  /** While set, BB's machine list waits for it: the start's last read before its gate. */
+  hostsHold: Promise<void> | null;
+  stops: string[];
+  /** The last turn's event per thread, as `threads.events.list` reports it. */
+  turns: Record<string, { seq: number; type: string }>;
+  trackers: { id: string; prefix: string; linkedBbProjectId: string | null }[];
+  tasks: Record<string, FakeTask>;
+  /** While set, the tasks plugin's calls fail. */
+  tasksDown: boolean;
+  prs: Record<string, unknown>;
+  /** Paths that exist on a machine. */
+  paths: Set<string>;
+  hostCalls: { method: string; input: unknown; hostId: string }[];
+  /** What the host entry's `runCommand` answers. */
+  runCommand: (input: { command: string; cwd: string; env: Record<string, string> }) => { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
+}
 
 export const pick = (p: PersonInput): PersonInput => ({ discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling });
 
@@ -63,14 +101,21 @@ interface FakeHost {
     lifecycle: { reload(load: (bb: BbPluginApi) => unknown): Promise<FakeHost>; dispose(): Promise<unknown> };
   };
 }
-type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean> }) => unknown;
+type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number } = {}) =>
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; live?: boolean; spawnMs?: number } = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number }) {
-  const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false } };
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; live?: boolean; spawnMs?: number }) {
+  const bbWorld: FakeBb = {
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, stops: [], turns: {},
+    trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }],
+    tasks: {}, tasksDown: false, prs: {}, paths: new Set(), hostCalls: [],
+    runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
+  };
+  const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false }, bb: bbWorld };
+  let threadSeq = 0;
   const never = <T>() => new Promise<T>(() => undefined);
   const gw = new FakeGateway();
   const http = fakeDiscordHttp();
@@ -78,19 +123,65 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     { id: 'host_peter', name: 'Peter\'s mini', status: 'connected', maxPermissionMode: 'full' },
     { id: 'host_ak', name: 'AK\'s mini', status: 'connected', maxPermissionMode: 'full' },
   ];
+  const tasksRpc = (method: string, input: Record<string, unknown>) => {
+    if (bbWorld.tasksDown) throw new Error('the tasks plugin is not answering');
+    if (method === 'listProjects') return { projects: bbWorld.trackers };
+    if (method === 'getTaskByKey') {
+      const t = bbWorld.tasks[String(input.taskKey)];
+      return { task: t ? { id: t.id, projectId: t.tracker, key: input.taskKey } : null };
+    }
+    const task = Object.values(bbWorld.tasks).find(t => t.id === input.taskId);
+    if (method === 'listTaskThreads') return { taskThreads: task?.threads ?? [] };
+    if (method === 'listAttachments') return { attachments: (task?.attachments ?? []).map(({ bytes: _b, ...a }) => ({ ...a, isImage: true })) };
+    throw new Error(`no tasks method ${method}`);
+  };
   const sdk = {
-    projects: { list: () => (world.dead.projects ? never() : Promise.resolve([{ id: 'proj_npi', name: 'npi-manager' }])) },
-    hosts: { list: () => (world.dead.hosts ? never() : Promise.resolve(hosts())) },
+    projects: { list: () => (world.dead.projects ? never() : Promise.resolve([{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }])) },
+    hosts: {
+      list: () => (world.dead.hosts ? never() : (bbWorld.hostsHold ?? Promise.resolve()).then(hosts)),
+      pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
+    },
+    plugins: {
+      callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
+        const out = pluginId === 'tasks' ? tasksRpc(method, input)
+          : pluginId === 'bb--github-pr-status' ? Object.fromEntries((input.keys as string[]).map(k => [k, bbWorld.prs[k] ?? { outcome: 'absent' }]))
+            : (() => { throw new Error(`no plugin ${pluginId}`); })();
+        return outputSchema ? outputSchema.parse(out) : out;
+      },
+    },
     threads: {
       interactions: { list: () => (world.dead.interactions ? never() : Promise.resolve([])) },
-      events: { list: async () => [] },
-      spawn: async (args: unknown) => { world.spawns.push(args); throw new Error('the bot must never start a thread'); },
+      events: { list: async ({ threadId }: { threadId: string }) => (bbWorld.turns[threadId] ? [bbWorld.turns[threadId]] : []) },
+      spawn: async (args: { projectId: string; title: string; pluginMetadata?: Record<string, unknown> }) => {
+        world.spawns.push(args);
+        if (!extra.live) throw new Error('the bot must never start a thread');
+        if (bbWorld.hold) await bbWorld.hold;
+        const mode = bbWorld.spawn;
+        if (mode === 'error') throw new Error('BB refused the spawn');
+        const n = ++threadSeq;
+        const t: FakeThread = {
+          id: `thr_run${n}`, projectId: args.projectId, title: args.title, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_run${n}`,
+          originPluginId: 'discord-notifications', visibility: 'visible', metadata: { ...(args.pluginMetadata ?? {}) },
+        };
+        bbWorld.threads.push(t);
+        if (mode === 'lost') throw new Error('socket hang up');
+        if (mode === 'hang') return never();
+        return { id: t.id, title: t.title, environmentId: t.environmentId, projectId: t.projectId, originPluginId: t.originPluginId };
+      },
+      list: async ({ originPluginId, projectId }: { originPluginId?: string; projectId?: string } = {}) =>
+        bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId)).map(({ metadata: _m, ...t }) => t),
+      getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
+      stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); return {}; },
       send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
     },
   };
   const fake = createFakePluginHost({
     pluginId: 'discord-notifications', sdk: sdk as never,
     settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...settings },
+    experimental_callHostRpc: async (call: { method: string; input: { command: string; cwd: string; env: Record<string, string> }; hostId: string }) => {
+      bbWorld.hostCalls.push(call);
+      return bbWorld.runCommand(call.input);
+    },
   }) as FakeHost;
   // Every log line, so a test can prove a secret never reaches one.
   const logs: string[] = [];
@@ -98,7 +189,12 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     const write = fake.bb.log[level].bind(fake.bb.log);
     fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
   }
-  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, ...extra };
+  const { live: _live, ...seams } = extra;
+  const taskImages = {
+    list: async (key: string) => (bbWorld.tasks[key]?.attachments ?? []).map(({ bytes: _b, ...a }) => a),
+    read: async (id: string) => { for (const t of Object.values(bbWorld.tasks)) { const a = t.attachments.find(x => x.id === id); if (a) return a.bytes; } throw new Error('no attachment'); },
+  };
+  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, taskImages, ...seams };
   // The alert webhook uses the runtime's fetch: in a test it reaches the fake, never Discord.
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
@@ -176,6 +272,12 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       deliver = host.harness.behavior.runService('deliver');
       return async () => { for (const s of dead) { s.controller.abort(); await s.done; } };
     }, setChannel, setPerson, status, online, logs,
+    /** A BB thread event for a thread the fake BB holds, as the host delivers it. */
+    async emit(type: 'thread.created' | 'thread.idle' | 'thread.failed' | 'interaction.pending', threadId: string, rest: Record<string, unknown> = {}) {
+      const t = bbWorld.threads.find(x => x.id === threadId)!;
+      const { metadata: _m, ...thread } = t;
+      return host.harness.behavior.emitThreadEvent(type, { thread: { ...thread, titleFallback: null, status: 'idle' }, ...rest });
+    },
     get harness() { return host.harness; },
     async restart() {
       for (const s of [svc, deliver]) { s.controller.abort(); await s.done; }
@@ -188,7 +290,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       await host.harness.lifecycle.dispose();
       globalThis.fetch = realFetch;
       Date.now = realNow;
-      assert.deepEqual([world.spawns, world.sends], [[], []], 'the bot started nothing and sent into nothing');
+      if (extra.live) assert.deepEqual(world.sends, [], 'the bot sent into no BB thread');
+      else assert.deepEqual([world.spawns, world.sends], [[], []], 'the bot started nothing and sent into nothing');
     },
   };
 }

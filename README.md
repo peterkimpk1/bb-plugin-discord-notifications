@@ -89,10 +89,16 @@ accuracy by work type, and recent corrections.
 With no `discordBotToken` the bot is off and the plugin behaves as before. With
 one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
 reads only configured channels and replies in a thread under each message
-with the route the message would take. **The bot starts nothing.** This
-plugin has no code that starts a BB thread or sends into one from Discord, and
-no setting that turns that on. The message grammar, commands, settings and
-safety rules are in `skills/discord-notifications/SKILL.md`.
+with the route the message would take. With `discordStarts` off (the default)
+**the bot starts nothing**. With it on, the owner's own typed message can start
+one ordinary BB thread on the owner's machine, within the channel's work types
+and the caps, and the run's closing reply comes back into the Discord thread
+(`src/bot/starts.ts`, `src/bot/runs.ts`). The run has the permission mode its
+ceilings allow; its pull-request limit is a line in its brief, and nothing
+enforces it. The bot never sends into a BB thread. A project can name its own
+environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`).
+The message grammar, commands, settings and safety rules are in
+`skills/discord-notifications/SKILL.md`.
 
 Three rules hold the bot together, each in one place:
 

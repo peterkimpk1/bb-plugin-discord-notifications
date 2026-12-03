@@ -10,11 +10,22 @@ export const botStatusSchema = z.object({
   reason: z.string().nullable(),
   user: z.string().nullable(),
   paused: z.boolean(),
-  /** Discord channels the bot reads. It replies in each with the route a message would take. */
+  /** Starting runs from Discord. Off: the bot replies with routes only. */
+  startsOn: z.boolean(),
+  /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),
+  /** Starts tried today, by state: sent, confirmed, unknown or rejected. */
+  starts: z.record(z.string(), z.number()),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;
+
+/** One start from Discord, as the end-to-end script follows it: sent, confirmed, its turn over, its result posted. */
+export const startViewSchema = z.object({
+  requestId: z.string(), channel: z.string(), state: z.string(), title: z.string(), work: z.string(), seat: z.string(), hostName: z.string(),
+  task: z.string().nullable(), workspace: z.string(), runThreadId: z.string().nullable(), detail: z.string().nullable(),
+  sentAt: z.number(), confirmedAt: z.number().nullable(), endedAt: z.number().nullable(), resultAt: z.number().nullable(),
+});
 
 export const overviewSchema = z.object({
   registry: z.object({ ok: z.boolean(), error: z.string().nullable(), path: z.string(), version: z.number().nullable(), seats: z.array(seatSchema), work: z.array(z.object({ key: z.string(), seats: z.array(z.string()) })) }),
@@ -95,6 +106,7 @@ export const rpcContract = defineRpcContract({
   /** Write-only. `null` clears it. The default channel's webhook is the existing Discord webhook URL setting. */
   'channels.setWebhook': { input: z.object({ id: z.string(), url: z.string().nullable() }).strict(), output: z.object({ ok: z.boolean(), webhookSet: z.boolean(), problems: z.array(z.string()) }) },
   'channels.try': { input: z.object({ id: z.string(), text: z.string().min(1).max(4000), user: z.string().regex(/^(?:\d{17,20})?$/) }).strict(), output: tryResultSchema },
+  'starts.recent': { input: z.object({ limit: z.number().int().min(1).max(50) }).strict(), output: z.object({ starts: z.array(startViewSchema) }) },
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },

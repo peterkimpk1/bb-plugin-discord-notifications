@@ -26,7 +26,7 @@ const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views and dashboards', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: '123456789012345678',
   keywords: [{ word: 'migration', work: 'complex-backend' }], allowedUserIds: [PETER, FRIEND],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
+  perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
 };
 
 test('the default channel is the existing webhook, and channel webhooks are write-only', async () => {

@@ -5,7 +5,7 @@
  */
 import { formatEvent } from '../discord/format.ts';
 import { LIMITS } from '../discord/limits.ts';
-import type { DeliveryCapabilities, DiscordPayload } from '../discord/types.ts';
+import type { DeliveryCapabilities, DiscordPayload, ScreenshotInput } from '../discord/types.ts';
 import type { Sealer } from '../egress.ts';
 
 /** The outbox destination the bot's replies are queued for. */
@@ -19,11 +19,23 @@ export interface ReplyTarget { threadId: string; under: { channelId: string; nam
 
 /** One reply per Discord message id: a message handled twice still queues one. */
 export const replyEventId = (messageId: string) => `bot:${messageId}`;
+/**
+ * One message about a run started from request `requestId`: `what` names it (the turn it reports,
+ * the question it relays), so a repeated event queues nothing more.
+ */
+export const runEventId = (requestId: string, what: string) => `bot:${requestId}:${what.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)}`;
 /** Replies in one Discord thread go out in the order they were queued. */
 export const replyLane = (threadId: string) => `bot:${threadId}`;
-/** The Discord message a queued reply row answers, from the row's id. */
-export function repliedMessageId(rowId: string): string | null {
-  return /^bot:(\d{1,20})#\d+$/.exec(rowId)?.[1] ?? null;
+/** The Discord message a queued row answers or reports on, from the row's id, and whether it reports on a run. */
+export function repliedTo(rowId: string): { messageId: string; run: boolean } | null {
+  const m = /^bot:(\d{1,20})(:[A-Za-z0-9_-]+)?#\d+$/.exec(rowId);
+  return m ? { messageId: m[1]!, run: m[2] !== undefined } : null;
+}
+
+/** A run's result for the bot's thread, with the screenshots verified as that run's own. */
+export function runPayloads(markdown: string, screenshots: ScreenshotInput[], at: number, threadId: string, seal: Sealer): DiscordPayload[] {
+  return formatEvent({ kind: 'message', title: null, markdown, screenshots, at }, { capabilities: BOT_CAPABILITIES, seal })
+    .map(p => ({ ...p, write: { kind: 'thread', threadId, under: null }, rootReaction: null }));
 }
 
 /** Formats one reply for the bot's thread. Intake replies carry no screenshots, so an image file is a contract break. */

@@ -32,6 +32,8 @@ export interface Classification {
   jev: JevAnswers | null;
   jevError: string | null;
   outcome: Outcome;
+  /** The sender wrote `#dry` themselves, as opposed to the caller classifying as a dry run. */
+  askedDry: boolean;
   /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
@@ -48,7 +50,7 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, maxRunMinutes: 5, isDefault: false, updatedAt: 0,
   };
 }
 
@@ -119,7 +121,7 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, askedDry: read.spec.dry, plans, version: version.id, row: input.record === 'later' ? row : null };
 }
 
 /**

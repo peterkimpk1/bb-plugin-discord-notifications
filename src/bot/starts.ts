@@ -1,0 +1,430 @@
+/**
+ * Starting a BB thread from the owner's Discord message (FV-20, NM-3472), limited as NM-3458
+ * decided: a run started here is an ordinary BB thread with the permission mode its ceilings allow.
+ * The pull-request limit is a line in its brief, and nothing in this plugin enforces it.
+ *
+ * Three parts, each used in one place:
+ *
+ * - `startGate`: whether this request may start now, read from current settings and state only.
+ *   It is synchronous and the caller makes the spawn call in the same turn, with nothing awaited in
+ *   between, so a setting changed while the request waited applies to it.
+ * - The start record (`createStartStore`): one row per request, written under the message's claim
+ *   in the same turn as the spawn call. It is the cap reservation and the guard that makes a start
+ *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
+ *   instead of starting again.
+ * - `findRun`: the read of BB that settles a start whose answer never came. The SDK's spawn takes no
+ *   idempotency key, so a thread this plugin started is found by its plugin metadata.
+ *
+ *   (gate passes) ──▶ sent ──▶ confirmed ──▶ (turn ends) ended
+ *                       │ ╲
+ *                       │  ╲──▶ unknown ──▶ confirmed   BB showed the thread later
+ *                       ╰────▶ rejected ──▶ confirmed   only after BB said no and reading BB found nothing
+ *
+ * `sent`, `unknown` and `confirmed` count toward every cap; only `rejected` releases one.
+ */
+import { z } from 'zod';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { Db } from '../db.ts';
+import type { Sealer } from '../egress.ts';
+import { bounded } from '../lifecycle.ts';
+import { buildBrief, requestLabel, SERVICE_TIER } from '../intake/brief.ts';
+import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type Channel, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
+import { channelFor, type Person } from '../intake/people.ts';
+import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
+import type { Outcome } from '../intake/route.ts';
+import type { TaskFacts } from '../intake/tasks.ts';
+import { allowed, type GateView, type Refusal } from './gate.ts';
+import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
+
+export const PLUGIN_ID = 'discord-notifications';
+
+/** Appended to the plugin's one migration list. Never edit a shipped statement. */
+export const START_MIGRATIONS: string[] = [
+  // One row per request a start was tried for, keyed by the Discord message whose words the run
+  // gets. Written before the spawn call, in the same turn, under the message's claim.
+  `CREATE TABLE bot_starts (request_id TEXT PRIMARY KEY, via_message_id TEXT NOT NULL, discord_thread_id TEXT NOT NULL,
+    channel TEXT NOT NULL, author_id TEXT NOT NULL, state TEXT NOT NULL, project_id TEXT NOT NULL, host_id TEXT NOT NULL,
+    host_name TEXT NOT NULL, seat TEXT NOT NULL, work TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+    permission_mode TEXT NOT NULL, pull_request TEXT NOT NULL, workspace TEXT NOT NULL, task TEXT, title TEXT NOT NULL, max_run_ms INTEGER NOT NULL, run_thread_id TEXT, environment_id TEXT,
+    detail TEXT, sent_at INTEGER NOT NULL, confirmed_at INTEGER, ended_at INTEGER, stop_requested_at INTEGER, last_turn TEXT, result_at INTEGER)`,
+  `CREATE UNIQUE INDEX bot_starts_run ON bot_starts(run_thread_id) WHERE run_thread_id IS NOT NULL`,
+];
+
+export type StartState = 'sent' | 'confirmed' | 'unknown' | 'rejected';
+export const WORKSPACES = ['bb-worktree', 'project-command'] as const;
+export type Workspace = typeof WORKSPACES[number];
+
+/** BB's reasoning levels. A registry effort outside them is not started. */
+const REASONING = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
+type Reasoning = typeof REASONING[number];
+
+/** Everything a start runs with, decided by the gate from trusted fields only. */
+export interface StartPlan {
+  requestId: string;
+  viaMessageId: string;
+  discordThreadId: string;
+  channel: string;
+  authorId: string;
+  projectId: string;
+  hostId: string;
+  hostName: string;
+  seat: string;
+  work: string;
+  provider: string;
+  model: string;
+  effort: Reasoning;
+  permissionMode: PermissionMode;
+  /** What the brief asks about pull requests. Only asked: nothing enforces it. */
+  pullRequest: PullRequestLimit;
+  /** BB's own new worktree, or the project's environment command (`workspace.ts`). */
+  workspace: Workspace;
+  task: string | null;
+  title: string;
+  brief: string;
+  maxRunMs: number;
+}
+
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'effort'> {
+  effort: string;
+  state: StartState;
+  runThreadId: string | null;
+  environmentId: string | null;
+  detail: string | null;
+  sentAt: number;
+  confirmedAt: number | null;
+  endedAt: number | null;
+  stopRequestedAt: number | null;
+  lastTurn: string | null;
+  /** When the last result was queued. Screenshots after it belong to the next one. */
+  resultAt: number | null;
+}
+
+/** The settings a start reads, every time. */
+export interface StartSettings {
+  /** Starting runs from Discord. Off by default, separate from the pause switch. */
+  on: boolean;
+  perDay: number;
+  atOnce: number;
+  maxRunMinutes: number;
+  /** Each project's environment command, or an Error when the setting cannot be read. */
+  environments: ProjectEnvironments | Error;
+}
+
+/** What the owner's message asks to start: the request and where its replies go. */
+export interface StartAsk {
+  /** The message whose words the run gets: the channel message, or the one a pick answered. */
+  requestId: string;
+  /** The message that asked for the start: the request itself, or the owner's pick. */
+  via: { id: string; channelId: string; authorId: string };
+  /** The bot's Discord thread for this request, where the replies and the run's results go. */
+  discordThreadId: string;
+  channel: string;
+  /** The request text, sealed. The brief quotes it as data. */
+  request: string;
+  route: Extract<Outcome, { kind: 'route' }>;
+  askedDry: boolean;
+  /** The task keys the request names in its prose. */
+  named: string[];
+}
+
+/** What the gate needs that only an outside call can tell, read just before it runs. */
+export interface StartFacts {
+  /** BB's machines, or null when they could not be read. */
+  hosts: { id: string; name: string; status: string; maxPermissionMode: string }[] | null;
+  /** Each named task's facts; null for no such task, 'unreadable' when the tasks plugin did not answer. */
+  tasks: ReadonlyMap<string, TaskFacts | null | 'unreadable'>;
+}
+
+export interface StartView {
+  settings: StartSettings;
+  owner: string | null;
+  gate: GateView;
+  channel(id: string): Channel | null;
+  person(discordUserId: string): Person | null;
+  registry(): Registry | Error;
+  projectName(id: string): string;
+  starts: StartStore;
+  now: number;
+}
+
+export type Verdict =
+  | { kind: 'start'; plan: StartPlan }
+  /** The gate's own settings check refused it: settled with no reply, exactly as a reply would be. */
+  | { kind: 'revoked'; state: Refusal; why: string }
+  /** Not started, and the sender is told why. `cap` names the cap when a cap is what stopped it. */
+  | { kind: 'refused'; why: string; cap?: string };
+
+const DAY = 24 * 60 * 60 * 1000;
+export const startOfDay = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const listOf = (items: string[]) => items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
+const lowerMode = (a: string, b: string): PermissionMode => {
+  const rank = (m: string) => { const i = (PERMISSION_MODES as readonly string[]).indexOf(m); return i < 0 ? 0 : i; };
+  return PERMISSION_MODES[Math.min(rank(a), rank(b))]!;
+};
+
+/**
+ * Whether this request may start now, and with what. Synchronous and read from current state only,
+ * so the caller can make the spawn call in the same turn. Every refusal names its reason in words
+ * the owner can act on.
+ */
+export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdict {
+  const no = (why: string, cap?: string): Verdict => ({ kind: 'refused', why, ...(cap ? { cap } : {}) });
+  // The same settings check every reply gets: pause, channel, list, a moved channel.
+  const revoked = allowed(ask.via, v.gate);
+  if (revoked) return { kind: 'revoked', ...revoked };
+  if (!v.settings.on) return no('starting runs from Discord was turned off while this waited');
+  if (!v.owner || ask.via.authorId !== v.owner) return no('only the owner\'s messages start runs');
+  if (ask.askedDry) return no('#dry was given');
+  const channel = v.channel(ask.channel);
+  if (!channel) return no('the channel was removed');
+  if (v.starts.forThread(ask.discordThreadId)) return no('this thread already has a run; post a new message in the channel to start another');
+  const o = ask.route;
+  if (o.seats.length !== 1) return no(`${o.work} needs ${o.seats.length} seats working together; start paired work in BB`);
+  if (!channel.startWork.includes(o.work)) {
+    return no(channel.startWork.length === 0
+      ? `#${channel.name} starts no work yet; its work types are set on the Channels page`
+      : `this reads as ${o.work}, and #${channel.name} starts only ${listOf(channel.startWork)}`);
+  }
+
+  // The sender's own machine, from their People record. Never another one.
+  const person = v.person(ask.via.authorId);
+  if (!person) return no('you have no People record, so there is no machine to run on');
+  if (!person.hostId) return no('your People record names no machine');
+  if (!facts.hosts) return no('BB\'s machine list could not be read');
+  const host = facts.hosts.find(h => h.id === person.hostId);
+  if (!host) return no(`your machine ${person.hostId} is not a BB machine`);
+  if (host.status !== 'connected') return no(`${host.name} is offline`);
+
+  // The project: the channel's, or one a tag picked among the channel's; and the task's, when it names one.
+  const allowedProjects = [channel.projectId, ...channel.otherProjectIds].filter(Boolean);
+  let projectId = o.projectId;
+  if (!allowedProjects.includes(projectId)) return no(`#${channel.name} no longer uses ${v.projectName(projectId)}`);
+  let task = o.task;
+  if (!task && ask.named.length > 1) return no(`it names ${listOf(ask.named)}; add a task tag, such as task:${ask.named[0]}, for the one this run works on`);
+  task ??= ask.named[0] ?? null;
+  if (task) {
+    const t = facts.tasks.get(task);
+    if (t === undefined || t === 'unreadable') return no(`${task} could not be checked in BB Tasks`);
+    if (t === null) return no(`there is no task ${task}`);
+    if (!t.bbProjectId || !allowedProjects.includes(t.bbProjectId)) return no(`${task} is in a project #${channel.name} does not use`);
+    if (t.bbProjectId !== projectId) {
+      // A `project:` tag that disagrees with the task is a contradiction, not a choice.
+      if (o.projectId !== channel.projectId) return no(`${task} is in ${v.projectName(t.bbProjectId)}, not ${v.projectName(projectId)}`);
+      projectId = t.bbProjectId;
+    }
+    const held = t.working[0] ?? null;
+    if (held) return no(`${task} is held by the run "${held.title}", which is still working`);
+    const ours = v.starts.holder(task, v.now);
+    if (ours) return no(`${task} is held by the run "${ours.title}", which is still working`);
+  }
+  if (!person.projectIds.includes(projectId)) return no(`your People record does not include ${v.projectName(projectId)}`);
+  // Where it works: BB's own worktree, or the project's command. A setting that cannot be read starts nothing.
+  if (v.settings.environments instanceof Error) return no('the projects\' environment setting could not be read');
+  const environment = v.settings.environments[projectId] ?? null;
+  if (environment?.needsTask && !task) return no(`each worktree in ${v.projectName(projectId)} is named after its task, and this request names none; add a task tag, such as task:ABC-12`);
+
+  // The registry, read now: the seat, its model and an effort the registry still lists.
+  const reg = v.registry();
+  if (reg instanceof Error) return no('the routing registry could not be read');
+  const route = o.seats[0]!;
+  const seat = reg.seats[route.seat];
+  if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
+  if (!isEffort(reg, route.effort)) return no(`effort ${route.effort} is no longer in the registry`);
+  const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
+  if (dispatch.length) return no(dispatch.join('; '));
+  const effort = (REASONING as readonly string[]).includes(route.effort) ? route.effort as Reasoning : null;
+  if (!effort) return no(`effort ${route.effort} is not a BB reasoning level`);
+  const seen = channelFor(channel, person);
+  if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
+
+  // Caps, counted from the start records by the time each was reserved.
+  const since = startOfDay(v.now);
+  const used = v.starts.usage(channel.id, ask.via.authorId, since, v.now);
+  if (used.channelToday >= channel.channelDailyCap) return no(`#${channel.name} has used today's ${channel.channelDailyCap} runs`, 'runs a day for the channel');
+  if (used.authorToday >= channel.perUserDailyCap) return no(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`, 'runs a day per person');
+  if (used.today >= v.settings.perDay) return no(`today's ${v.settings.perDay} runs from Discord are used`, 'runs a day');
+  if (used.channelRunning >= channel.runsAtOnce) return no(`#${channel.name} already has ${used.channelRunning} run${used.channelRunning === 1 ? '' : 's'} going, its most at once`, 'runs at once for the channel');
+  if (used.running >= v.settings.atOnce) return no(`${used.running} run${used.running === 1 ? ' is' : 's are'} already going from Discord, the most at once`, 'runs at once');
+
+  const permissionMode = lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode);
+  const maxRunMs = Math.min(channel.maxRunMinutes, v.settings.maxRunMinutes) * 60_000;
+  return {
+    kind: 'start',
+    plan: {
+      requestId: ask.requestId, viaMessageId: ask.via.id, discordThreadId: ask.discordThreadId, channel: channel.id, authorId: ask.via.authorId,
+      projectId, hostId: host.id, hostName: host.name, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
+      permissionMode, pullRequest: seen.ceiling.pullRequest, workspace: environment ? 'project-command' : 'bb-worktree', task, maxRunMs,
+      title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.requestId }),
+      brief: buildBrief({
+        channel: seen, seat: route, work: o.work, why: o.why, task, needsDecision: o.needsDecision, author: ask.via.authorId,
+        collaborator: false, request: ask.request, reportsTo: 'discord',
+      }),
+    },
+  };
+}
+
+/**
+ * The spawn call's arguments. The brief is the one text input; `images` (paths on the run's
+ * machine) follow it as image inputs once intake stores them (NM-3460). The model, effort,
+ * permission mode and service tier are marked explicit, so BB keeps them instead of a default.
+ */
+export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
+export function spawnRequest(plan: StartPlan, images: readonly string[] = []): SpawnArgs {
+  return {
+    projectId: plan.projectId,
+    title: plan.title,
+    input: [
+      { type: 'text' as const, text: plan.brief, mentions: [] },
+      ...images.map(path => ({ type: 'localImage' as const, path })),
+    ],
+    environment: plan.workspace === 'project-command'
+      ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
+      : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
+    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort, serviceTier: SERVICE_TIER, permissionMode: plan.permissionMode,
+    executionInputSources: { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' } as const,
+    visibility: 'visible' as const,
+    // Seeding metadata attributes the thread to this plugin; it is how `findRun` finds it again.
+    pluginMetadata: { discordRequest: plan.requestId, discordThread: plan.discordThreadId, channel: plan.channel },
+  };
+}
+
+const recordRow = z.object({
+  request_id: z.string(), via_message_id: z.string(), discord_thread_id: z.string(), channel: z.string(), author_id: z.string(),
+  state: z.enum(['sent', 'confirmed', 'unknown', 'rejected']), project_id: z.string(), host_id: z.string(), host_name: z.string(),
+  seat: z.string(), work: z.string(), provider: z.string(), model: z.string(), effort: z.string(), permission_mode: z.enum(PERMISSION_MODES),
+  pull_request: z.enum(PULL_REQUEST_LIMITS), workspace: z.enum(WORKSPACES), task: z.string().nullable(), title: z.string(), max_run_ms: z.number(), run_thread_id: z.string().nullable(), environment_id: z.string().nullable(),
+  detail: z.string().nullable(), sent_at: z.number(), confirmed_at: z.number().nullable(), ended_at: z.number().nullable(),
+  stop_requested_at: z.number().nullable(), last_turn: z.string().nullable(), result_at: z.number().nullable(),
+});
+const toRecord = (row: unknown): StartRecord => {
+  const r = recordRow.parse(row);
+  return {
+    requestId: r.request_id, viaMessageId: r.via_message_id, discordThreadId: r.discord_thread_id, channel: r.channel, authorId: r.author_id,
+    state: r.state, projectId: r.project_id, hostId: r.host_id, hostName: r.host_name, seat: r.seat, work: r.work, provider: r.provider,
+    model: r.model, effort: r.effort, permissionMode: r.permission_mode, pullRequest: r.pull_request, workspace: r.workspace, task: r.task, title: r.title, maxRunMs: r.max_run_ms,
+    runThreadId: r.run_thread_id, environmentId: r.environment_id, detail: r.detail, sentAt: r.sent_at, confirmedAt: r.confirmed_at,
+    endedAt: r.ended_at, stopRequestedAt: r.stop_requested_at, lastTurn: r.last_turn, resultAt: r.result_at,
+  };
+};
+
+/**
+ * A run counts as going while BB has not reported its turn over. A start whose answer never came
+ * counts until its longest run time has passed: it may be running, and nothing can stop a thread
+ * this plugin cannot name.
+ */
+const GOING = `((state='confirmed' AND ended_at IS NULL) OR (state IN ('sent','unknown') AND sent_at + max_run_ms > ?))`;
+
+export function createStartStore(db: Db, seal: Sealer) {
+  const one = (sql: string, ...args: unknown[]) => { const row = db.prepare(sql).get(...args); return row ? toRecord(row) : null; };
+  const count = (sql: string, ...args: unknown[]) => (db.prepare(sql).get(...args) as { n: number }).n;
+  return {
+    /**
+     * Records that a start is about to be made, in one transaction, but only while `claim` still
+     * holds the message being handled: a pass that lost the message (a reload took it over) starts
+     * nothing. `exists` means a start was already tried for this request.
+     */
+    reserve(plan: StartPlan, claim: { messageId: string; claim: string }, now: number): 'reserved' | 'exists' | 'lost' {
+      return db.transaction((): 'reserved' | 'exists' | 'lost' => {
+        const held = db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='handling' AND claim=?").get(claim.messageId, claim.claim);
+        if (!held) return 'lost';
+        const added = db.prepare(`INSERT INTO bot_starts(request_id,via_message_id,discord_thread_id,channel,author_id,state,project_id,host_id,host_name,
+            seat,work,provider,model,effort,permission_mode,pull_request,workspace,task,title,max_run_ms,sent_at) VALUES(?,?,?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.viaMessageId, plan.discordThreadId, plan.channel, plan.authorId,
+          plan.projectId, plan.hostId, plan.hostName, plan.seat, plan.work, plan.provider, plan.model, plan.effort, plan.permissionMode,
+          plan.pullRequest, plan.workspace, plan.task, plan.title, plan.maxRunMs, now).changes === 1;
+        return added ? 'reserved' : 'exists';
+      })();
+    },
+    get(requestId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE request_id=?', requestId); },
+    byRun(threadId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE run_thread_id=?', threadId); },
+    /** The start the Discord message `messageId` asked for: the request itself, or the owner's pick. */
+    byVia(messageId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE via_message_id=?', messageId); },
+    /** The start this Discord thread already has, other than one BB refused. */
+    forThread(discordThreadId: string): StartRecord | null {
+      return one("SELECT * FROM bot_starts WHERE discord_thread_id=? AND state<>'rejected' ORDER BY sent_at LIMIT 1", discordThreadId);
+    },
+    /** BB named the thread. True when this changed the record; a confirmed record keeps its first thread. */
+    confirm(requestId: string, run: { threadId: string; environmentId: string | null; title: string | null }, now: number): boolean {
+      return db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, environment_id=?, title=COALESCE(?, title), confirmed_at=?, detail=NULL
+        WHERE request_id=? AND state<>'confirmed'`).run(run.threadId, run.environmentId, run.title === null ? null : seal.text(run.title).slice(0, 200), now, requestId).changes === 1;
+    },
+    /** No answer, and reading BB did not show the thread. It still counts, and it is never started again. */
+    unknown(requestId: string, detail: string) {
+      db.prepare("UPDATE bot_starts SET state='unknown', detail=? WHERE request_id=? AND state IN ('sent','unknown')").run(seal.text(detail).slice(0, 300), requestId);
+    },
+    /** BB answered with an error and reading BB found no thread from this request: nothing was started. */
+    reject(requestId: string, detail: string) {
+      db.prepare("UPDATE bot_starts SET state='rejected', detail=? WHERE request_id=? AND state='sent'").run(seal.text(detail).slice(0, 300), requestId);
+    },
+    /** The run's first turn is over. True only the first time. */
+    end(requestId: string, now: number): boolean {
+      return db.prepare('UPDATE bot_starts SET ended_at=? WHERE request_id=? AND ended_at IS NULL').run(now, requestId).changes === 1;
+    },
+    /** Records the turn a result was queued for. True only the first time for that turn. */
+    turn(requestId: string, turn: string, now: number): boolean {
+      return db.prepare('UPDATE bot_starts SET last_turn=?, result_at=? WHERE request_id=? AND (last_turn IS NULL OR last_turn<>?)').run(turn, now, requestId, turn).changes === 1;
+    },
+    /** True the first time; the caller asks BB to stop the run once. */
+    requestStop(requestId: string, now: number): boolean {
+      return db.prepare('UPDATE bot_starts SET stop_requested_at=? WHERE request_id=? AND stop_requested_at IS NULL').run(now, requestId).changes === 1;
+    },
+    /** Confirmed runs still going past their longest run time, not yet asked to stop. */
+    overdue(now: number): StartRecord[] {
+      return db.prepare(`SELECT * FROM bot_starts WHERE state='confirmed' AND ended_at IS NULL AND stop_requested_at IS NULL
+        AND confirmed_at + max_run_ms <= ?`).all(now).map(toRecord);
+    },
+    /** Starts whose answer is still missing, to be read in BB. */
+    unsettled(): StartRecord[] { return db.prepare("SELECT * FROM bot_starts WHERE state IN ('sent','unknown')").all().map(toRecord); },
+    /** A run from this plugin that is still going and works on `task`. */
+    holder(task: string, now: number): StartRecord | null {
+      return one(`SELECT * FROM bot_starts WHERE task=? AND ${GOING} ORDER BY sent_at LIMIT 1`, task, now);
+    },
+    usage(channel: string, author: string, since: number, now: number) {
+      const counted = "state<>'rejected' AND sent_at>=?";
+      return {
+        today: count(`SELECT count(*) AS n FROM bot_starts WHERE ${counted}`, since),
+        channelToday: count(`SELECT count(*) AS n FROM bot_starts WHERE ${counted} AND channel=?`, since, channel),
+        authorToday: count(`SELECT count(*) AS n FROM bot_starts WHERE ${counted} AND channel=? AND author_id=?`, since, channel, author),
+        running: count(`SELECT count(*) AS n FROM bot_starts WHERE ${GOING}`, now),
+        channelRunning: count(`SELECT count(*) AS n FROM bot_starts WHERE ${GOING} AND channel=?`, now, channel),
+      };
+    },
+    /** The latest starts, newest first: what the end-to-end script follows. */
+    recent(limit: number): StartRecord[] { return db.prepare('SELECT * FROM bot_starts ORDER BY sent_at DESC, request_id DESC LIMIT ?').all(limit).map(toRecord); },
+    /** Starts by state since `since`, for status. */
+    counts(since: number) {
+      const rows = db.prepare('SELECT state, count(*) AS n FROM bot_starts WHERE sent_at>=? GROUP BY state').all(since) as { state: string; n: number }[];
+      return Object.fromEntries(rows.map(r => [r.state, r.n])) as Partial<Record<StartState, number>>;
+    },
+    /** Starts older than a month that are over are dropped; their messages are long settled. */
+    prune(now: number) {
+      db.prepare("DELETE FROM bot_starts WHERE sent_at<? AND (ended_at IS NOT NULL OR state='rejected')").run(now - 30 * DAY);
+    },
+  };
+}
+export type StartStore = ReturnType<typeof createStartStore>;
+
+type Threads = Pick<BbPluginApi['sdk']['threads'], 'list' | 'getPluginMetadata'>;
+const listedSchema = z.array(z.object({ id: z.string(), createdAt: z.number(), title: z.string().nullable(), environmentId: z.string().nullable().optional() }).passthrough());
+/** The longest a read of BB may take. The host's calls take no signal. */
+const HOST_MS = 10_000;
+
+export type Found = { kind: 'found'; threadId: string; environmentId: string | null; title: string | null } | { kind: 'absent' } | { kind: 'unreadable' };
+
+/**
+ * Looks in BB for the thread a start created: a thread attributed to this plugin, in the start's
+ * project, created after the start was reserved, whose plugin metadata names the request.
+ */
+export async function findRun(threads: Threads, record: Pick<StartRecord, 'requestId' | 'projectId' | 'sentAt'>, signal: AbortSignal | undefined): Promise<Found> {
+  try {
+    const listed = listedSchema.parse(await bounded(threads.list({ originPluginId: PLUGIN_ID, projectId: record.projectId, includeHidden: true, limit: 100 }), signal, HOST_MS));
+    // A minute of slack: BB's clock and this one can differ.
+    for (const t of listed.filter(x => x.createdAt >= record.sentAt - 60_000)) {
+      const meta = await bounded(threads.getPluginMetadata({ threadId: t.id }), signal, HOST_MS);
+      if (meta?.discordRequest === record.requestId) return { kind: 'found', threadId: t.id, environmentId: t.environmentId ?? null, title: t.title };
+    }
+    return { kind: 'absent' };
+  } catch {
+    return { kind: 'unreadable' };
+  }
+}
