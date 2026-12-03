@@ -32,6 +32,7 @@
     "build": "bb plugin build .",
     "typecheck": "tsc --noEmit",
     "test": "node --test --test-timeout=120000 test/*.test.ts",
-    "preview": "node scripts/discord-preview.ts"
+    "preview": "node scripts/discord-preview.ts",
+    "e2e:live-start": "node scripts/e2e-live-start.ts"
   }
 }
