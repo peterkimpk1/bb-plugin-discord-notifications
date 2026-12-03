@@ -22,6 +22,7 @@ import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
+import type { LoginSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import type { TaskImageSource } from '../discord/screenshots.ts';
 import { createRuns, type RunsDeps } from './runs.ts';
@@ -39,6 +40,8 @@ export interface BotSettings { token: string | undefined; paused: boolean; owner
 export interface LiveDeps {
   threads: StartDeps['threads'] & RunsDeps['threads'];
   hosts: StartDeps['hosts'];
+  /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
+  logins: LoginSource;
   tasks: TaskSource;
   pullRequest: RunsDeps['pullRequest'];
   screenshots?: RunsDeps['screenshots'];
@@ -90,6 +93,7 @@ export function createBot(
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
+    ...(live ? { logins: live.logins } : {}),
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused };

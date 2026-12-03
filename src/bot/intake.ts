@@ -31,6 +31,7 @@ import { taskKeysIn, type TaskFacts, type TaskSource } from '../intake/tasks.ts'
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { DiscordMessage } from './discord.ts';
 import { allowed, gate, type Envelope, type GateView } from './gate.ts';
+import { loginProblem, type LoginSource } from './logins.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
 import { BOT, repliedTo, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
@@ -57,6 +58,8 @@ export interface BotIntakeDeps {
   /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
   current(): { owner: string | null; paused: boolean };
   starts?: StartDeps;
+  /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
+  logins?: LoginSource;
   now?: () => number;
   classifyMs?: number;
   spawnMs?: number;
@@ -227,7 +230,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function startFor(e: Envelope, claim: string, ask: StartAsk, c: Classification, context: IntakeContext, plan: Plan, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
-    const facts = await startFacts(route, c.parsed.text, signal);
+    const facts = await startFacts(route, c.parsed.text, e.authorId, signal);
     ask.named = facts.named;
     if (signal.aborted) throw new Stopped('stopped');
     // From here to the spawn call nothing is awaited: the gate reads settings as they are now.
@@ -279,12 +282,12 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
-   * BB's machines and the tasks the request names, read just before the gate. A tracker list that
-   * cannot be read fails closed: every key-shaped word counts as named, and none can be checked.
+   * The tasks the request names, then BB's machines and the provider logins on the sender's machine,
+   * read just before the gate. A tracker list that cannot be read fails closed: every key-shaped word
+   * counts as named, and none can be checked.
    */
-  async function startFacts(route: Extract<Outcome, { kind: 'route' }>, prose: string, signal: AbortSignal): Promise<StartFacts & { named: string[] }> {
+  async function startFacts(route: Extract<Outcome, { kind: 'route' }>, prose: string, author: string, signal: AbortSignal): Promise<StartFacts & { named: string[] }> {
     const s = d.starts!;
-    const hostsRead = s.hosts(signal).catch(e => { if (signal.aborted) throw e; return null; });
     let prefixes: readonly string[] | null;
     try { prefixes = await bounded(s.tasks.prefixes(signal), signal, TASKS_MS); }
     catch (e) { if (signal.aborted) throw e; prefixes = null; }
@@ -295,7 +298,13 @@ export function createBotIntake(d: BotIntakeDeps) {
       try { tasks.set(key, await bounded(s.tasks.facts(key, signal), signal, TASKS_MS)); }
       catch (e) { if (signal.aborted) throw e; tasks.set(key, 'unreadable'); }
     }
-    return { hosts: await hostsRead, tasks, named };
+    // The machines and the logins on the sender's machine come last, as close to the gate as they can.
+    const hostId = d.intake.people.get(author)?.hostId ?? null;
+    const [hosts, logins] = await Promise.all([
+      s.hosts(signal).catch(e => { if (signal.aborted) throw e; return null; }),
+      hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
+    ]);
+    return { hosts, logins, tasks, named };
   }
 
   /**
@@ -316,12 +325,20 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
   }
 
-  async function machineNote(author: string, signal: AbortSignal): Promise<say.MachineNote> {
+  /**
+   * The sender's machine, and each shown seat whose provider is not signed in there: a dry reply
+   * names the login a start would need, so it is known before starting runs is on.
+   */
+  async function machineNote(author: string, shown: { work: string; seats: { seat: string; provider: string }[] }[], signal: AbortSignal): Promise<say.MachineNote> {
     const person = d.intake.people.get(author);
     if (!person) return { none: 'no-record' };
     if (!person.hostId) return { none: 'no-machine' };
     const host = (await d.intake.hosts(signal)).find(h => h.id === person.hostId);
-    return { name: host?.name ?? person.hostId };
+    const name = host?.name ?? person.hostId;
+    if (!d.logins) return { name };
+    const logins = await d.logins(person.hostId, signal);
+    const needs = shown.flatMap(o => o.seats.map(s => loginProblem(logins, { provider: s.provider, seat: s.seat, work: o.work, machine: name })));
+    return { name, logins: [...new Set(needs.filter(n => n !== null))] };
   }
 
   /**
@@ -339,14 +356,15 @@ export function createBotIntake(d: BotIntakeDeps) {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: o.task }, row };
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
-      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, await machineNote(author, signal), live.on) };
-      if (live.mayStart) return { ...base, state: 'asked', reply: say.startQuestion(o.options, live.plain, await machineNote(author, signal)), choice: { options, ...about, starts: true } };
-      return { ...base, state: 'asked', reply: say.question(o.options, await machineNote(author, signal)), choice: { options, ...about } };
+      const machine = await machineNote(author, o.options, signal);
+      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, machine, live.on) };
+      if (live.mayStart) return { ...base, state: 'asked', reply: say.startQuestion(o.options, live.plain, machine), choice: { options, ...about, starts: true } };
+      return { ...base, state: 'asked', reply: say.question(o.options, machine), choice: { options, ...about } };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
       state: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}`,
-      reply: say.dryRoute(o, await machineNote(author, signal), live.why), label: { work: o.work, task: o.task }, row,
+      reply: say.dryRoute(o, await machineNote(author, [o], signal), live.why), label: { work: o.work, task: o.task }, row,
     };
   }
 

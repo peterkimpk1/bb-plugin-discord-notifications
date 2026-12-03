@@ -34,6 +34,7 @@ import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
 import type { Outcome } from '../intake/route.ts';
 import type { TaskFacts } from '../intake/tasks.ts';
 import { allowed, type GateView, type Refusal } from './gate.ts';
+import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
 export const PLUGIN_ID = 'discord-notifications';
@@ -133,6 +134,8 @@ export interface StartFacts {
   hosts: { id: string; name: string; status: string; maxPermissionMode: string }[] | null;
   /** Each named task's facts; null for no such task, 'unreadable' when the tasks plugin did not answer. */
   tasks: ReadonlyMap<string, TaskFacts | null | 'unreadable'>;
+  /** The providers signed in on the sender's machine, read now; `logins` is null when BB could not say. */
+  logins: { hostId: string; logins: Logins | null } | null;
 }
 
 export interface StartView {
@@ -236,6 +239,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!effort) return no(`effort ${route.effort} is not a BB reasoning level`);
   const seen = channelFor(channel, person);
   if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
+  // The seat's provider, signed in on that machine as of this read. No other seat or provider is tried.
+  if (facts.logins?.hostId !== host.id) return no('your People record named another machine while this waited');
+  const login = loginProblem(facts.logins.logins, { provider: route.provider, seat: route.seat, work: o.work, machine: host.name });
+  if (login) return no(login);
 
   // Caps, counted from the start records by the time each was reserved.
   const since = startOfDay(v.now);

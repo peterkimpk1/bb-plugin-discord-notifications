@@ -208,6 +208,14 @@ when all of these hold, read again just before the spawn call:
   goes to that machine; the project is the channel's, or a `project:` tag among
   the channel's; seat, model and effort are the registry's, within the ceiling.
   Message text never picks the machine, the permission mode or where replies go.
+- The seat's provider is signed in on that machine. This is read when the
+  start is made, from BB's per-machine provider states (`system.providerStates`).
+  `available` in `bb provider list` only means the provider is enabled. If the
+  provider is not `ready` there (signed out, expired, not installed, too old,
+  or not readable), nothing starts and the reply names the seat and the login
+  it needs. No other seat or provider is tried. A dry-run reply or question
+  adds the same `Login:` line, so a collaborator with only a Claude login hears
+  it before starting runs is on.
 - A task (`task:NM-12`, or a single key in the prose) is in a project the
   channel uses, and no working thread on it holds it. Two bare keys need a tag.
 - Caps: runs a day for the channel and per person (Ceiling card), runs at once

@@ -69,6 +69,12 @@ export interface FakeBb {
   /** Paths that exist on a machine. */
   paths: Set<string>;
   hostCalls: { method: string; input: unknown; hostId: string }[];
+  /** A provider's sign-in status on a machine, by host id then provider id; unset is `ready`. */
+  logins: Record<string, Record<string, string>>;
+  /** While set, BB's provider states cannot be read. */
+  loginsDown: boolean;
+  /** Each machine whose provider states were read, in order. */
+  loginReads: string[];
   /** What the host entry's `runCommand` answers. */
   runCommand: (input: { command: string; cwd: string; env: Record<string, string> }) => { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
 }
@@ -111,7 +117,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   const bbWorld: FakeBb = {
     threads: [], spawn: 'ok', hold: null, hostsHold: null, stops: [], turns: {},
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }],
-    tasks: {}, tasksDown: false, prs: {}, paths: new Set(), hostCalls: [],
+    tasks: {}, tasksDown: false, prs: {}, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
   };
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false }, bb: bbWorld };
@@ -140,6 +146,16 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     hosts: {
       list: () => (world.dead.hosts ? never() : (bbWorld.hostsHold ?? Promise.resolve()).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
+    },
+    system: {
+      providerStates: async ({ hostId }: { hostId: string }) => {
+        bbWorld.loginReads.push(hostId);
+        if (bbWorld.loginsDown) throw new Error('provider states are not answering');
+        return { providers: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']].map(([providerId, displayName, loginCommand]) => ({
+          providerId, displayName, loginCommand, status: bbWorld.logins[hostId]?.[providerId!] ?? 'ready',
+          accountEmail: null, canInstall: false, canUpdate: false, installedVersion: '1.0.0', minimumSupportedVersion: null, planLabel: null, statusMessage: null,
+        })) };
+      },
     },
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {

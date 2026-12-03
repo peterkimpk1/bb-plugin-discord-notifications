@@ -12,6 +12,7 @@ import { configuredSecrets } from './src/intake/secrets.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
 import { prStatusSource } from './src/bot/runs.ts';
+import { providerLoginSource } from './src/bot/logins.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
 import { bbTaskImageSource } from './src/discord/screenshots.ts';
@@ -162,6 +163,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         return null;
       }
     },
+    logins: providerLoginSource(bb),
     tasks: bbTaskSource(bb),
     pullRequest: prStatusSource(bb),
     screenshots: { tasks: bbTaskSource(bb), images: deps.taskImages ?? bbTaskImageSource(bb) },

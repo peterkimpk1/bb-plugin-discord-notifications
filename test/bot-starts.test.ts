@@ -316,6 +316,65 @@ test('an unsure reading asks the owner in plain words, and only the owner\'s ans
   } finally { await t.stop(); }
 });
 
+test('a route whose seat\'s provider is not signed in on the owner\'s machine starts nothing, and the reply names the login it needs', async () => {
+  const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5 });
+  try {
+    t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    const [reply] = t.repliesIn(m);
+    assert.match(reply!, /^\*\*Not started\.\*\* This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\./);
+    assert.deepEqual(t.world.spawns, [], 'no other seat or provider is tried');
+    assert.match(stateOf(t, m)!.detail, /needs a Codex login/);
+    // Only that provider is out: a Claude Code seat still starts.
+    const u = t.send({ content: 'Nudge the save button #ui-small' });
+    await until(() => t.repliesIn(u).length === 1);
+    assert.match(t.repliesIn(u)[0]!, /^\*\*Started\.\*\* ui-small → ui-author/);
+    // An expired login, and states BB cannot read, start nothing either.
+    t.world.bb.logins.host_peter = { codex: 'expired' };
+    const x = t.send({ content: 'Tidy the old fixtures #chore' });
+    await until(() => t.repliesIn(x).length === 1);
+    assert.match(t.repliesIn(x)[0]!, /The Codex login on your BB \(Peter's mini\) has expired, and chore work runs on the chores-reviews seat/);
+    t.world.bb.loginsDown = true;
+    const y = t.send({ content: 'Tidy the newer fixtures #chore' });
+    await until(() => t.repliesIn(y).length === 1);
+    assert.match(t.repliesIn(y)[0]!, /BB could not say whether Codex is signed in on Peter's mini/);
+    assert.equal(spawned(t).length, 1);
+  } finally { await t.stop(); }
+});
+
+test('the dry-run reply names the login a start would need, before starting runs is on', async () => {
+  const t = await setup({}, { startWork: ['chore'] });
+  try {
+    t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Dry run\.\*\* This bot starts nothing\.\nRoute: chore → chores-reviews[^\n]*\nMachine: Peter's mini\nLogin: This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat, which uses Codex\./);
+    // A question names the login for each option that needs one.
+    const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /Login: This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat/);
+    assert.doesNotMatch(t.repliesIn(q)[0]!, /Claude Code/, 'a signed-in provider is not mentioned');
+    assert.deepEqual(t.world.spawns, []);
+  } finally { await t.stop(); }
+});
+
+test('the login is read again when the start is made: one that lapses after the question refuses the answer', async () => {
+  const t = await live();
+  try {
+    const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
+    await until(() => t.repliesIn(q).length === 1);
+    assert.doesNotMatch(t.repliesIn(q)[0]!, /Login:/, 'signed in when asked');
+    t.world.bb.logins.host_peter = { codex: 'expired' };
+    const reads = t.world.bb.loginReads.length;
+    t.send({ content: '2', channel_id: q });
+    await until(() => t.repliesIn(q).length === 2);
+    assert.match(t.repliesIn(q)[1]!, /^\*\*Not started\.\*\* The Codex login on your BB \(Peter's mini\) has expired/);
+    assert.ok(t.world.bb.loginReads.length > reads, 'read again for the start');
+    assert.deepEqual(t.world.spawns, []);
+  } finally { await t.stop(); }
+});
+
 test('a question asked before starts were on cannot start a run when answered after (finding 17)', async () => {
   const t = await setup({}, { startWork: ['chore', 'ui-small'] }, { live: true });
   try {

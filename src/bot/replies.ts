@@ -14,10 +14,13 @@ const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? '' : '.'}`;
 
-/** The sender's own machine from their People record, or why they have none. */
-export type MachineNote = { name: string } | { none: 'no-record' | 'no-machine' };
+/**
+ * The sender's own machine from their People record, or why they have none; with each login a seat
+ * shown would need there.
+ */
+export type MachineNote = { name: string; logins?: string[] } | { none: 'no-record' | 'no-machine' };
 function machineLine(m: MachineNote): string {
-  if ('name' in m) return `Machine: ${m.name}`;
+  if ('name' in m) return [`Machine: ${m.name}`, ...(m.logins ?? []).map(l => `Login: ${sentence(l)}`)].join('\n');
   return m.none === 'no-record' ? 'Machine: none. You have no People record.' : 'Machine: none. Your People record names no machine.';
 }
 
