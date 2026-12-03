@@ -110,7 +110,8 @@ formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only
 requests of its own download a request's image attachments from Discord's
 attachment hosts into the plugin database (`src/bot/attachments.ts`,
 `src/intake/images.ts`): up to 10 a message, at most `intakeImageMaxMiB` each,
-named in the reply when skipped. Everything that reads a past message's
+apart from handling so a slow download holds up only its own message, and
+named in the reply when skipped. The links are held only in memory. Everything that reads a past message's
 images, including the Learning page and learning replays, reads the stored
 copy and never asks Discord. The rules are under **Images** in the skill. A background service returns from `start` as soon
 as its signal aborts (`src/lifecycle.ts`).

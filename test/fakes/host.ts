@@ -65,11 +65,11 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number } = {}) =>
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; imagesMs?: number } = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number }) {
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number }) {
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false } };
   const never = <T>() => new Promise<T>(() => undefined);
   const gw = new FakeGateway();

@@ -2,7 +2,7 @@
  * The Markdown the bot says in its thread. Wording only: FV-12's formatter turns it into Discord
  * messages. Every reply is a dry run: the bot starts nothing, and each reply says so.
  */
-import { MAX_IMAGES, type SkipReason } from '../intake/images.ts';
+import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
@@ -74,9 +74,14 @@ const MIB = 1024 * 1024;
 function skipWords(reason: SkipReason, maxBytes: number): string {
   switch (reason) {
     case 'too-large': return `too large (the limit is ${Math.floor(maxBytes / MIB)} MiB)`;
+    case 'oversize': return `too many pixels (the limit is ${MAX_PIXELS / 1_000_000} megapixels)`;
     case 'not-image': return 'not an image type (PNG, JPEG, WebP or GIF)';
     case 'failed': return 'download failed';
-    case 'too-many': return `more than ${MAX_IMAGES} images in one message`;
+    case 'lost': return 'not downloaded before the bot restarted; send it again';
+    case 'busy': return 'too many images were waiting to download; send it again later';
+    case 'no-room': return 'image storage is full';
+    case 'bad-name': return 'its name has path characters';
+    case 'too-many': return `more than ${MAX_IMAGES} files in one message`;
     case 'unread': return 'not read';
   }
 }

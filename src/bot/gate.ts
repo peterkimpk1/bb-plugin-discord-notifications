@@ -9,7 +9,7 @@
 import type { Channel } from '../intake/channels.ts';
 import type { NewImage } from '../intake/images.ts';
 import type { Person } from '../intake/people.ts';
-import { admitFiles, carriesImage } from './attachments.ts';
+import { admitFiles, carriesFile } from './attachments.ts';
 import { PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import type { BoundThread } from './store.ts';
 
@@ -48,10 +48,10 @@ export type Admission =
    */
   | { kind: 'settle'; state: Refusal; why: string; notice: { threadId: string; under: { channelId: string; channel: string } | null } | null }
   /**
-   * `files` is what is recorded for each attachment, kept apart from the sealed envelope: a pending
-   * image's signed link is a secret held until it is downloaded, not text that leaves.
+   * `files` is what is recorded for each attachment. `links` are the signed links of those that wait
+   * to be downloaded, by position: secrets the bot holds in memory until then, never stored.
    */
-  | { kind: 'admit'; envelope: Envelope; files: NewImage[] };
+  | { kind: 'admit'; envelope: Envelope; files: NewImage[]; links: Map<number, string> };
 
 /** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
 const QUOTE_LINE = /^\s*>{1,3}\s/m;
@@ -110,12 +110,12 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
   if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
   if (QUOTE_LINE.test(stripCode(m.content))) return settle('refused', 'it quotes text', here);
-  // A screenshot with no words is a request too. Anything refused above downloaded nothing.
-  if (!m.content.trim() && !carriesImage(m.attachments)) return settle('ignored', 'it has no text and no image');
+  // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
+  if (!m.content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 
   return {
     kind: 'admit',
     envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: m.content },
-    files: admitFiles(m.attachments),
+    ...admitFiles(m.attachments),
   };
 }

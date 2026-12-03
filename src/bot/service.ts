@@ -17,7 +17,7 @@ import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
-import { fetchImage } from './attachments.ts';
+import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake } from './intake.ts';
 import { createRest, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES } from './seam.ts';
@@ -37,6 +37,8 @@ export interface BotDeps {
   backoff?: { min: number; max: number };
   /** How long the classifier gets for one message. */
   classifyMs?: number;
+  /** How long one message's image downloads get together. */
+  imagesMs?: number;
 }
 
 export type BotState =
@@ -62,13 +64,14 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const handler = createBotIntake({
-    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
+    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
+    ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024 };
     },
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
-    download: (source, maxBytes, signal) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal }),
+    download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
   });
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
@@ -80,6 +83,7 @@ export function createBot(
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
+  intake.images.tidy();
 
   function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -108,7 +112,7 @@ export function createBot(
       try {
         for (;;) {
           if (signal.aborted) return;
-          const next = store.queued(Date.now(), 1)[0];
+          const next = store.queued(Date.now(), 1, 'ready')[0];
           if (!next) return;
           const taken = store.begin(next.id);
           if (taken === null) continue;
@@ -133,10 +137,40 @@ export function createBot(
       } finally {
         working = false;
         // The service restarted while this worker was finishing: the new run's messages still need one.
-        if (running && running !== signal) kick();
+        if (running && running !== signal) { kick(); fetchMore(); }
       }
       // Nothing awaits the worker, so nothing it throws may go unhandled: after a reload even the log can fail.
     })().catch(() => undefined);
+  }
+
+  /** Messages whose images are being downloaded now, each with the run of the service downloading them. */
+  const fetching = new Map<string, AbortSignal>();
+  /** Messages whose images download at once. */
+  const FETCHES_AT_ONCE = 2;
+
+  /**
+   * Downloads the images of queued messages, apart from the worker, so a slow download holds up
+   * only its own message. When a message's last image settles, the worker is woken to handle it.
+   */
+  function fetchMore() {
+    const signal = running;
+    if (!signal || signal.aborted) return;
+    const mine = () => [...fetching.values()].filter(s => s === signal).length;
+    for (const next of store.queued(Date.now(), FETCHES_AT_ONCE + fetching.size, 'fetching')) {
+      if (mine() >= FETCHES_AT_ONCE) return;
+      if (fetching.get(next.id) === signal) continue;
+      fetching.set(next.id, signal);
+      void handler.fetch(next, signal)
+        .catch(error => { if (!signal.aborted) bb.log.warn(line(`discord message ${next.id}: images not downloaded: ${safeReason(error)}`)); })
+        .finally(() => {
+          if (fetching.get(next.id) === signal) fetching.delete(next.id);
+          if (signal.aborted) return;
+          kick();
+          fetchMore();
+        })
+        // Nothing awaits a download, so nothing it throws may go unhandled: after a reload even the log can fail.
+        .catch(() => undefined);
+    }
   }
 
   /**
@@ -150,7 +184,7 @@ export function createBot(
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
     const result = handler.admit(parsed.data);
-    if (result.kind === 'admitted') kick();
+    if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
   }
 
@@ -159,6 +193,7 @@ export function createBot(
       running = signal;
       signal.addEventListener('abort', () => { if (running === signal) running = null; }, { once: true });
       kick();
+      fetchMore();
       while (!signal.aborted) {
         const token = settings.current().token;
         if (!token) {
@@ -217,6 +252,8 @@ export function createBot(
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
+      // A pause stops every download now; each is checked again before anything of it is kept.
+      if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
       restart?.abort();
       for (const wake of [...waiters]) wake();

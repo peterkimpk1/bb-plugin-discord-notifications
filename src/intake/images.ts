@@ -1,8 +1,8 @@
 /**
  * The images a Discord request carried, kept by the plugin itself. Discord's attachment links are
- * signed and expire in about a day, so each image is downloaded once, while its message is handled,
- * and every later read (a reply, a replay, the Learning page, a run) uses the stored copy and makes
- * no request to Discord.
+ * signed and expire in about a day, so each image is downloaded once, soon after its message
+ * arrives, and every later read (a reply, a replay, the Learning page, a run) uses the stored copy
+ * and makes no request to Discord.
  *
  * The copies live in the plugin's own database (`bb.storage.database()`): one row per attachment,
  * the bytes beside it. BB's plugin guide keeps plugin state in `bb.storage`, not in its data
@@ -12,14 +12,17 @@
  *
  * One row per attachment, in the order Discord listed them:
  *
- *   admitted ──▶ pending ──▶ stored ──▶ removed       retention, when the store is over its bound
- *           │           └──▶ skipped                  too large, not an image type, download failed
+ *   admitted ──▶ pending ──▶ stored ──▶ removed       to stay under the bound, oldest first
+ *           │           └──▶ skipped                  too large, not an image, failed, lost in a restart, no room
  *           │           └──▶ skipped (unread)         its message settled first: a pause, a removal, a failure
- *           └──▶ skipped                              not an image type, more than ten, a link off Discord's hosts
+ *           └──▶ skipped                              more than ten, a name with path characters, a link off
+ *                                                     Discord's hosts, too many images already waiting
  *
- * The signed link is a secret held only while its row is pending: the schema refuses a link on any
- * other state, and a trigger settles every pending image in the statement that settles its message.
- * A copy's bytes and its `stored` state are written in one transaction, so a copy is whole or absent.
+ * The signed link is never written here: there is no column for it. The bot holds it in memory
+ * until the download (`src/bot/intake.ts`). A copy's bytes and its `stored` state are written in one
+ * transaction, which first makes room for them, so a copy is whole or absent and the bound holds
+ * after every write. A message's rows go once nothing can read them again: it is settled and the
+ * learning ledger does not record it.
  *
  * The sender's file name is display text. It is sealed when stored and never becomes a key, a path
  * or an option: a copy's name is generated from the message id and its position.
@@ -32,15 +35,14 @@ import type { Sealer } from '../egress.ts';
 /** Appended to the plugin's one migration list (`src/db.ts`), after the bot's tables the trigger reads. */
 export const IMAGE_MIGRATIONS: string[] = [
   `CREATE TABLE intake_images (message_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','stored','skipped','removed')), reason TEXT, source TEXT, declared_bytes INTEGER,
-    file TEXT UNIQUE, type TEXT, bytes INTEGER, sha256 TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','stored','skipped','removed')), reason TEXT,
+    file TEXT UNIQUE, type TEXT, bytes INTEGER, width INTEGER, height INTEGER, sha256 TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     PRIMARY KEY (message_id, position),
-    CHECK(source IS NULL OR state='pending'),
-    CHECK(state NOT IN ('stored','removed') OR (file IS NOT NULL AND type IS NOT NULL AND bytes IS NOT NULL AND sha256 IS NOT NULL)))`,
+    CHECK(state NOT IN ('stored','removed') OR (file IS NOT NULL AND type IS NOT NULL AND bytes IS NOT NULL AND width IS NOT NULL AND height IS NOT NULL AND sha256 IS NOT NULL)))`,
   `CREATE TABLE intake_image_data (file TEXT PRIMARY KEY, data BLOB NOT NULL)`,
   // Whatever settles a message (its commit, a failure, giving up, an unreadable row), its images settle with it.
   `CREATE TRIGGER intake_images_unread AFTER UPDATE OF state ON bot_messages WHEN NEW.state NOT IN ('queued','handling')
-    BEGIN UPDATE intake_images SET state='skipped', reason='unread', source=NULL, updated_at=NEW.updated_at WHERE message_id=NEW.id AND state='pending'; END`,
+    BEGIN UPDATE intake_images SET state='skipped', reason='unread', updated_at=NEW.updated_at WHERE message_id=NEW.id AND state='pending'; END`,
 ];
 
 /** The four image types intake keeps, each known by its first bytes. */
@@ -54,8 +56,19 @@ export type ImageKind = keyof typeof IMAGE_TYPES;
 export type ImageMime = typeof IMAGE_TYPES[ImageKind]['mime'];
 export const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const satisfies readonly ImageMime[];
 
-/** Images read from one message. An eleventh and later are skipped and named. */
+/** Attachments read from one message. An eleventh and later are skipped and named. */
 export const MAX_IMAGES = 10;
+/**
+ * Images waiting to be downloaded, across every message. A message admitted past it has the rest
+ * skipped and named, so a burst cannot queue unbounded downloads (or links held in memory).
+ */
+export const MAX_WAITING_IMAGES = 30;
+/**
+ * The most pixels an image kept may have, read from its header. A small file can declare a huge
+ * picture; anything that shows or sends it later decodes every pixel. 40 megapixels holds an 8K
+ * screenshot (33 MP) and is 160 MB once decoded.
+ */
+export const MAX_PIXELS = 40_000_000;
 /**
  * The default for the largest image kept, in MiB: Discord's default upload limit per file
  * (20 MiB, `developers/reference.mdx`, Uploading Files), which is under the 35 MB a BB project
@@ -65,25 +78,24 @@ export const DEFAULT_IMAGE_MAX_MIB = 20;
 /** The most a setting may raise it to: under BB's 35 MB attachment cap. */
 export const IMAGE_MAX_MIB_CEILING = 33;
 /**
- * Every stored copy together stays under this. When a new copy passes it, the oldest copies whose
- * message the ledger does not record go first, then the oldest recorded ones. A removed copy keeps
- * its row, marked `removed`.
+ * Every stored copy together stays under this, after every write. To make room, the oldest copies
+ * of settled messages go first; a message still waiting or being handled keeps its own.
  */
 export const STORE_BUDGET_BYTES = 512 * 1024 * 1024;
 
-export type SkipReason = 'too-many' | 'not-image' | 'too-large' | 'failed' | 'unread';
+export type SkipReason =
+  | 'too-many' | 'bad-name' | 'busy'
+  | 'not-image' | 'too-large' | 'oversize' | 'failed' | 'lost' | 'no-room'
+  | 'unread';
+const SKIP_REASONS = ['too-many', 'bad-name', 'busy', 'not-image', 'too-large', 'oversize', 'failed', 'lost', 'no-room', 'unread'] as const satisfies readonly SkipReason[];
 export type ImageState = 'pending' | 'stored' | 'skipped' | 'removed';
 
-/** One attachment as the bot recorded it when its message was admitted. */
+/** One attachment as the bot recorded it when its message was admitted. Its link is not part of it. */
 export interface NewImage {
   position: number;
   name: string;
   state: 'pending' | 'skipped';
   reason: SkipReason | null;
-  /** The signed Discord link, only while pending. */
-  source: string | null;
-  /** The size the sender's client declared. Only the bytes received are trusted. */
-  declaredBytes: number | null;
 }
 
 export interface MessageImage {
@@ -93,16 +105,21 @@ export interface MessageImage {
   name: string;
   state: ImageState;
   reason: SkipReason | 'retention' | null;
-  /** Set once stored, and kept after a removal: the generated name, the type of its bytes, their length and SHA-256. */
+  /** Set once stored, and kept after a removal: the generated name, the type of its bytes, their length, size in pixels and SHA-256. */
   file: string | null;
   type: ImageMime | null;
   bytes: number | null;
+  width: number | null;
+  height: number | null;
   sha256: string | null;
   createdAt: number;
 }
 
 /** A routed message's stored copy, as a run takes it. */
-export interface RunImage { position: number; file: string; type: ImageMime; sha256: string; data: Uint8Array }
+export interface RunImage { position: number; file: string; type: ImageMime; width: number; height: number; sha256: string; data: Uint8Array }
+
+/** What an image's header says: its type and its size in pixels. */
+export interface ImageInfo { kind: ImageKind; width: number; height: number }
 
 /** The type of these bytes, from their signature, or null. Nothing is decoded. */
 export function sniff(b: Uint8Array): ImageKind | null {
@@ -113,6 +130,49 @@ export function sniff(b: Uint8Array): ImageKind | null {
   if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'webp';
   return null;
 }
+/** Bytes `sniff` needs to decide. A download that has this many and no signature is cut. */
+export const SNIFF_BYTES = 12;
+
+/**
+ * The type and pixel size from the header fields each format puts first (PNG IHDR, GIF logical
+ * screen, WebP VP8/VP8L/VP8X, the first JPEG frame header). No pixel data is read. Null when the
+ * header is missing or says zero.
+ */
+export function imageInfo(b: Uint8Array): ImageInfo | null {
+  const kind = sniff(b);
+  if (!kind) return null;
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const has = (n: number) => b.length >= n;
+  const ascii = (from: number, to: number) => (has(to) ? String.fromCharCode(...b.subarray(from, to)) : '');
+  const size = (width: number, height: number): ImageInfo | null => (width > 0 && height > 0 ? { kind, width, height } : null);
+  switch (kind) {
+    case 'png': return has(24) && ascii(12, 16) === 'IHDR' ? size(v.getUint32(16), v.getUint32(20)) : null;
+    case 'gif': return has(10) ? size(v.getUint16(6, true), v.getUint16(8, true)) : null;
+    case 'webp': {
+      const chunk = ascii(12, 16);
+      if (chunk === 'VP8 ' && has(30)) return size(v.getUint16(26, true) & 0x3fff, v.getUint16(28, true) & 0x3fff);
+      if (chunk === 'VP8L' && has(25) && b[20] === 0x2f) { const bits = v.getUint32(21, true); return size((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1); }
+      if (chunk === 'VP8X' && has(30)) return size(1 + (b[24]! | b[25]! << 8 | b[26]! << 16), 1 + (b[27]! | b[28]! << 8 | b[29]! << 16));
+      return null;
+    }
+    case 'jpeg': {
+      for (let at = 2; at + 4 <= b.length;) {
+        if (b[at] !== 0xff) return null;
+        const marker = b[at + 1]!;
+        if (marker === 0xff) { at++; continue; }
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { at += 2; continue; }
+        // The end, or image data before any frame header.
+        if (marker === 0xd9 || marker === 0xda) return null;
+        const length = v.getUint16(at + 2);
+        if (length < 2) return null;
+        const frame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+        if (frame) return has(at + 9) ? size(v.getUint16(at + 7), v.getUint16(at + 5)) : null;
+        at += 2 + length;
+      }
+      return null;
+    }
+  }
+}
 
 /** A stored copy's name: the message id, the position from one, and the extension of its bytes. */
 export const GENERATED_NAME = /^\d{1,20}-\d{1,3}\.(?:png|jpg|webp|gif)$/;
@@ -122,21 +182,29 @@ const generatedName = (messageId: string, position: number, kind: ImageKind) => 
 export const keptCount = (images: readonly MessageImage[]) => images.filter(i => i.state === 'stored' || i.state === 'removed').length;
 
 /** A control character becomes a space and a direction or invisible one goes: a name is one short line. */
-const cleanName = (name: string) => name.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/\s+/g, ' ').trim().slice(0, 200);
+const cleanName = (name: string) => name.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[​-‏‪-‮⁠-⁩﻿]/g, '').replace(/\s+/g, ' ').trim().slice(0, 200);
 
 const row = z.object({
   message_id: z.string(), position: z.number(), name: z.string(), state: z.enum(['pending', 'stored', 'skipped', 'removed']),
-  reason: z.enum(['too-many', 'not-image', 'too-large', 'failed', 'unread', 'retention']).nullable(),
-  file: z.string().nullable(), type: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']).nullable(),
-  bytes: z.number().nullable(), sha256: z.string().nullable(), created_at: z.number(),
+  reason: z.enum([...SKIP_REASONS, 'retention']).nullable(),
+  file: z.string().nullable(), type: z.enum(IMAGE_MIMES).nullable(),
+  bytes: z.number().nullable(), width: z.number().nullable(), height: z.number().nullable(), sha256: z.string().nullable(), created_at: z.number(),
 });
 const toImage = (raw: unknown): MessageImage => {
   const r = row.parse(raw);
-  return { messageId: r.message_id, position: r.position, name: r.name, state: r.state, reason: r.reason, file: r.file, type: r.type, bytes: r.bytes, sha256: r.sha256, createdAt: r.created_at };
+  return {
+    messageId: r.message_id, position: r.position, name: r.name, state: r.state, reason: r.reason,
+    file: r.file, type: r.type, bytes: r.bytes, width: r.width, height: r.height, sha256: r.sha256, createdAt: r.created_at,
+  };
 };
 
 /** A Discord message id, alone or as the ledger writes it (`discord:<id>`). Seeded and CLI records carry no images. */
 const DISCORD_ID = /^(?:discord:)?(\d{1,20})$/;
+
+/** A message still waiting or being handled: its copies are never removed. */
+const IN_FLIGHT = "EXISTS (SELECT 1 FROM bot_messages b WHERE b.id=i.message_id AND b.state IN ('queued','handling'))";
+/** A message the learning ledger records: the Learning page, a replay or a run may read its images. */
+const RECORDED = "EXISTS (SELECT 1 FROM intake_messages m WHERE m.id='discord:' || i.message_id)";
 
 export function createImageStore(db: Db, seal: Sealer, options: { budget?: number } = {}) {
   const budget = options.budget ?? STORE_BUDGET_BYTES;
@@ -158,82 +226,111 @@ export function createImageStore(db: Db, seal: Sealer, options: { budget?: numbe
     return r ? { type: r.type, data: r.data } : null;
   }
 
+  const storedBytes = () => (db.prepare("SELECT COALESCE(SUM(bytes),0) AS n FROM intake_images WHERE state='stored'").get() as { n: number }).n;
+
+  /**
+   * Removes the oldest copies of settled messages until `need` more bytes fit under the bound.
+   * Run inside the transaction that writes them. False when they cannot fit even then.
+   */
+  function makeRoom(need: number, now: number): boolean {
+    let total = storedBytes();
+    if (total + need <= budget) return true;
+    const candidates = db.prepare(`SELECT i.message_id AS messageId, i.position, i.file, i.bytes FROM intake_images i
+      WHERE i.state='stored' AND NOT ${IN_FLIGHT} ORDER BY ${RECORDED}, i.created_at, i.message_id, i.position`).all() as { messageId: string; position: number; file: string; bytes: number }[];
+    for (const c of candidates) {
+      if (total + need <= budget) break;
+      db.prepare('DELETE FROM intake_image_data WHERE file=?').run(c.file);
+      db.prepare("UPDATE intake_images SET state='removed', reason='retention', updated_at=? WHERE message_id=? AND position=?").run(now, c.messageId, c.position);
+      total -= c.bytes;
+    }
+    return total + need <= budget;
+  }
+
+  /** Hands freed pages back to the disk where the file allows it. */
+  function vacuum() {
+    // A plugin database BB creates uses incremental auto-vacuum (SDK guide, Storage). In an older
+    // file this does nothing, and SQLite reuses the freed pages for the next copies, so the file
+    // still never grows past the bound plus the rows.
+    db.exec('PRAGMA incremental_vacuum');
+  }
+
   return {
     of,
     read,
 
     /** Run in the transaction that admits the message, so a duplicate delivery records nothing twice. */
     record(messageId: string, files: readonly NewImage[], now = Date.now()) {
-      const insert = db.prepare(`INSERT INTO intake_images(message_id,position,name,state,reason,source,declared_bytes,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(message_id, position) DO NOTHING`);
-      for (const f of files) {
-        insert.run(messageId, f.position, seal.text(cleanName(f.name)), f.state, f.reason, f.state === 'pending' ? f.source : null, f.declaredBytes, now, now);
-      }
+      const insert = db.prepare(`INSERT INTO intake_images(message_id,position,name,state,reason,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id, position) DO NOTHING`);
+      for (const f of files) insert.run(messageId, f.position, seal.text(cleanName(f.name)), f.state, f.reason, now, now);
     },
 
-    /** The images of a message still to download, with their links. Only the pass handling the message asks. */
-    pending(messageId: string): { position: number; source: string; declaredBytes: number | null }[] {
-      return db.prepare("SELECT position, source, declared_bytes AS declaredBytes FROM intake_images WHERE message_id=? AND state='pending' AND source IS NOT NULL ORDER BY position")
-        .all(messageId) as { position: number; source: string; declaredBytes: number | null }[];
+    /** Positions of a message's images still to download. */
+    pending(messageId: string): number[] {
+      return (db.prepare("SELECT position FROM intake_images WHERE message_id=? AND state='pending' ORDER BY position").all(messageId) as { position: number }[]).map(r => r.position);
     },
 
-    /** The bytes and the `stored` state together, and the link is dropped. The caller holds the message. */
-    keep(messageId: string, position: number, data: Uint8Array, kind: ImageKind, now = Date.now()): boolean {
-      const file = generatedName(messageId, position, kind);
-      const sha256 = createHash('sha256').update(data).digest('hex');
+    /** Images waiting to be downloaded across every message. */
+    waiting(): number {
+      return (db.prepare("SELECT count(*) AS n FROM intake_images WHERE state='pending'").get() as { n: number }).n;
+    },
+
+    /**
+     * Stores one downloaded image: makes room under the bound, then writes the bytes and the
+     * `stored` state, all in one transaction. When even removing every copy it may does not make
+     * room, the image is skipped as `no-room` instead. Null when the image no longer waits.
+     */
+    keep(messageId: string, position: number, data: Uint8Array, info: ImageInfo, now = Date.now()): 'stored' | 'no-room' | null {
       return db.transaction(() => {
-        const changed = db.prepare(`UPDATE intake_images SET state='stored', reason=NULL, source=NULL, file=?, type=?, bytes=?, sha256=?, updated_at=?
-          WHERE message_id=? AND position=? AND state='pending'`).run(file, IMAGE_TYPES[kind].mime, data.byteLength, sha256, now, messageId, position).changes === 1;
-        if (changed) db.prepare('INSERT INTO intake_image_data(file,data) VALUES(?,?) ON CONFLICT(file) DO UPDATE SET data=excluded.data').run(file, data);
-        return changed;
+        if (!db.prepare("SELECT 1 FROM intake_images WHERE message_id=? AND position=? AND state='pending'").get(messageId, position)) return null;
+        if (!makeRoom(data.byteLength, now)) {
+          db.prepare("UPDATE intake_images SET state='skipped', reason='no-room', updated_at=? WHERE message_id=? AND position=?").run(now, messageId, position);
+          return 'no-room' as const;
+        }
+        const file = generatedName(messageId, position, info.kind);
+        const sha256 = createHash('sha256').update(data).digest('hex');
+        db.prepare(`UPDATE intake_images SET state='stored', reason=NULL, file=?, type=?, bytes=?, width=?, height=?, sha256=?, updated_at=?
+          WHERE message_id=? AND position=?`).run(file, IMAGE_TYPES[info.kind].mime, data.byteLength, info.width, info.height, sha256, now, messageId, position);
+        db.prepare('INSERT INTO intake_image_data(file,data) VALUES(?,?) ON CONFLICT(file) DO UPDATE SET data=excluded.data').run(file, data);
+        return 'stored' as const;
       })();
     },
 
-    /** Not kept, and the link is dropped. The caller holds the message. */
-    skip(messageId: string, position: number, reason: Exclude<SkipReason, 'unread' | 'too-many'>, now = Date.now()): boolean {
-      return db.prepare("UPDATE intake_images SET state='skipped', reason=?, source=NULL, updated_at=? WHERE message_id=? AND position=? AND state='pending'")
+    /** Not kept. False when the image no longer waits. */
+    skip(messageId: string, position: number, reason: Exclude<SkipReason, 'too-many' | 'bad-name' | 'busy' | 'no-room'>, now = Date.now()): boolean {
+      return db.prepare("UPDATE intake_images SET state='skipped', reason=?, updated_at=? WHERE message_id=? AND position=? AND state='pending'")
         .run(reason, now, messageId, position).changes === 1;
     },
 
     /**
      * For a routed message, its stored copies in the order they were attached: the bytes, their type
-     * and their generated name. Slice 2 uploads each with `bb.sdk.projects.attachments.upload` to the
-     * run's project and passes the returned path as a `localImage` input. A removed copy is left out.
+     * and size, and their generated name. Slice 2 uploads each with `bb.sdk.projects.attachments.upload`
+     * to the run's project and passes the returned path as a `localImage` input. A removed copy is left out.
      */
     forRun(messageId: string): RunImage[] {
       return of(messageId).flatMap(i => {
         const copy = i.state === 'stored' && i.file ? read(i.file) : null;
-        return copy && i.file && i.sha256 ? [{ position: i.position, file: i.file, type: copy.type, sha256: i.sha256, data: copy.data }] : [];
+        return copy && i.file && i.sha256 && i.width && i.height
+          ? [{ position: i.position, file: i.file, type: copy.type, width: i.width, height: i.height, sha256: i.sha256, data: copy.data }] : [];
       });
     },
 
     /**
-     * Keeps every stored copy together under the bound. Copies of a message still waiting or being
-     * handled are never removed. Returns how many were removed.
+     * Drops the rows and copies of every message nothing can read again: settled, and not in the
+     * learning ledger (a pause, a quiet refusal, a failure). Run after each message settles and when
+     * the bot starts. Returns how many messages went.
      */
-    prune(now = Date.now()): number {
-      const removed = db.transaction(() => {
-        let total = (db.prepare("SELECT COALESCE(SUM(bytes),0) AS n FROM intake_images WHERE state='stored'").get() as { n: number }).n;
-        if (total <= budget) return 0;
-        const candidates = db.prepare(`SELECT i.message_id AS messageId, i.position, i.file, i.bytes,
-            EXISTS (SELECT 1 FROM intake_messages m WHERE m.id='discord:' || i.message_id) AS kept
-          FROM intake_images i
-          WHERE i.state='stored' AND NOT EXISTS (SELECT 1 FROM bot_messages b WHERE b.id=i.message_id AND b.state IN ('queued','handling'))
-          ORDER BY kept, i.created_at, i.message_id, i.position`).all() as { messageId: string; position: number; file: string; bytes: number }[];
-        let count = 0;
-        for (const c of candidates) {
-          if (total <= budget) break;
-          db.prepare('DELETE FROM intake_image_data WHERE file=?').run(c.file);
-          db.prepare("UPDATE intake_images SET state='removed', reason='retention', updated_at=? WHERE message_id=? AND position=?").run(now, c.messageId, c.position);
-          total -= c.bytes;
-          count++;
+    tidy(): number {
+      const gone = db.transaction(() => {
+        const ids = (db.prepare(`SELECT DISTINCT i.message_id AS id FROM intake_images i WHERE NOT ${IN_FLIGHT} AND NOT ${RECORDED}`).all() as { id: string }[]).map(r => r.id);
+        for (const id of ids) {
+          db.prepare('DELETE FROM intake_image_data WHERE file IN (SELECT file FROM intake_images WHERE message_id=? AND file IS NOT NULL)').run(id);
+          db.prepare('DELETE FROM intake_images WHERE message_id=?').run(id);
         }
-        return count;
+        return ids.length;
       })();
-      // A plugin database BB creates uses incremental auto-vacuum (SDK guide, Storage): this hands the
-      // freed pages back to the disk. In an older file it does nothing, and the next copies reuse them.
-      if (removed) db.exec('PRAGMA incremental_vacuum');
-      return removed;
+      if (gone) vacuum();
+      return gone;
     },
 
     usage() {

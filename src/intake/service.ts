@@ -101,7 +101,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
   /** What the Learning page shows of a past message's images: never the link, which is gone. */
   const imageView = (i: MessageImage): ImageView[] => i.state === 'pending' ? []
-    : [{ position: i.position, name: i.name, state: i.state, file: i.state === 'stored' ? i.file : null, type: i.type, bytes: i.bytes }];
+    : [{ position: i.position, name: i.name, state: i.state, file: i.state === 'stored' ? i.file : null, type: i.type, bytes: i.bytes, width: i.width, height: i.height }];
   /** Images of the past messages a page shows, by ledger message id; a message with none is left out. */
   function imagesFor(messageIds: readonly string[]): Record<string, ImageView[]> {
     return Object.fromEntries(messageIds.flatMap(id => {

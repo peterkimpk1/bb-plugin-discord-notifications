@@ -8,20 +8,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { encodePng } from '../src/discord/png.ts';
 import type { DiscordCall } from './fakes/discord.ts';
+import { gif, jpeg, png, pngOf, webpLossy as webp } from './fakes/images.ts';
 import { AK, CH, hostSetup, JEV_KEY, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
-const png = encodePng(4, 3, new Uint8Array(36).fill(90));
-const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1]);
-const gif = new TextEncoder().encode('GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00;');
-const webp = new TextEncoder().encode('RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00');
 const MIB = 1024 * 1024;
 /** The signature half of every link: it must never be seen again once the download is over. */
 const HM = 'c0ffee'.repeat(10) + 'beef';
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+/** A signed attachment link pasted into a message's text, in spellings a sealer must still catch. */
+const pasted = (spelling: string) => `${spelling}/attachments/1/2/x.png?ex=6750a1b2&is=674f5032&hm=${HM}&`;
 
 let ids = 0;
 /** One attachment as Discord sends it, signed, and what the fake CDN serves for it (`null`: nothing, so 404). */
@@ -40,7 +38,7 @@ function attach(t: Host, filename: string, serve: Uint8Array | ((call: DiscordCa
 /** The path the fake CDN saw for an attachment. */
 const pathOf = (a: { url: string }) => new URL(a.url).pathname;
 
-interface ImageRow { message_id: string; position: number; name: string; state: string; reason: string | null; source: string | null; file: string | null; type: string | null; bytes: number | null; sha256: string | null }
+interface ImageRow { message_id: string; position: number; name: string; state: string; reason: string | null; file: string | null; type: string | null; bytes: number | null; width: number | null; height: number | null; sha256: string | null }
 const imagesOf = (t: Host, id: string) => t.rows<ImageRow>('SELECT * FROM intake_images WHERE message_id=? ORDER BY position', id);
 const messageRow = (t: Host, id: string) => t.rows<{ state: string; detail: string | null; claim: string | null }>('SELECT state, detail, claim FROM bot_messages WHERE id=?', id)[0];
 /** Every row of every table, except the image bytes themselves: what a secret must never be found in. */
@@ -54,11 +52,11 @@ function later() {
   const response = new Promise<Response>(resolve => { finish = resolve; });
   return { response, finish };
 }
-/** A body that keeps sending 64 KiB chunks and reports how much was pulled and whether it was cut. */
-function endless(declared: number | null) {
+/** A body that keeps sending 64 KiB chunks, starting with `start`, and reports how much was pulled and whether it was cut. */
+function endless(declared: number | null, start: Uint8Array = png.subarray(0, 8)) {
   const seen = { pulled: 0, cancelled: false };
   const chunk = new Uint8Array(64 * 1024);
-  chunk.set(png.subarray(0, 8));
+  chunk.set(start);
   const body = new ReadableStream<Uint8Array>({
     pull(controller) { seen.pulled += chunk.length; controller.enqueue(chunk.slice()); },
     cancel() { seen.cancelled = true; },
@@ -78,17 +76,17 @@ test('a PNG, JPEG, WebP and GIF are downloaded at intake and kept under generate
     const files = [attach(t, 'one.png', png), attach(t, 'two.jpg', jpeg, { content_type: 'image/jpeg' }), attach(t, 'three.webp', webp, { content_type: 'image/webp' }), attach(t, 'four.gif', gif, { content_type: 'image/gif' })];
     const m = t.send({ content: 'Tidy up the old promo code paths', attachments: files });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(imagesOf(t, m).map(r => [r.position, r.name, r.state, r.file, r.type, r.bytes, r.sha256]), [
-      [0, 'one.png', 'stored', `${m}-1.png`, 'image/png', png.length, sha(png)],
-      [1, 'two.jpg', 'stored', `${m}-2.jpg`, 'image/jpeg', jpeg.length, sha(jpeg)],
-      [2, 'three.webp', 'stored', `${m}-3.webp`, 'image/webp', webp.length, sha(webp)],
-      [3, 'four.gif', 'stored', `${m}-4.gif`, 'image/gif', gif.length, sha(gif)],
+    assert.deepEqual(imagesOf(t, m).map(r => [r.position, r.name, r.state, r.file, r.type, r.bytes, r.width, r.height, r.sha256]), [
+      [0, 'one.png', 'stored', `${m}-1.png`, 'image/png', png.length, 4, 3, sha(png)],
+      [1, 'two.jpg', 'stored', `${m}-2.jpg`, 'image/jpeg', jpeg.length, 640, 480, sha(jpeg)],
+      [2, 'three.webp', 'stored', `${m}-3.webp`, 'image/webp', webp.length, 300, 200, sha(webp)],
+      [3, 'four.gif', 'stored', `${m}-4.gif`, 'image/gif', gif.length, 2, 1, sha(gif)],
     ]);
     const data = t.rows<{ file: string; data: Uint8Array }>('SELECT file, data FROM intake_image_data ORDER BY file');
     assert.deepEqual(data.map(d => [d.file, sha(d.data)]), [[`${m}-1.png`, sha(png)], [`${m}-2.jpg`, sha(jpeg)], [`${m}-3.webp`, sha(webp)], [`${m}-4.gif`, sha(gif)]]);
 
-    const downloads = t.http.downloads();
-    assert.deepEqual(downloads.map(c => [c.host, c.path, c.redirect, c.auth]), files.map(f => ['cdn.discordapp.com', pathOf(f), 'manual', null]), 'one request each, to the link Discord gave, with no bot token');
+    const downloads = t.http.downloads().map(c => [c.host, c.path, c.redirect, c.auth]).sort();
+    assert.deepEqual(downloads, files.map(f => ['cdn.discordapp.com', pathOf(f), 'manual', null]).sort(), 'one request each, to the link Discord gave, with no bot token');
     const jev = t.http.calls.filter(c => c.path === '/v1/systemone');
     assert.equal(jev.length, 1);
     assert.equal((jev[0]!.body as { state: { attached_images?: number } }).state.attached_images, 4, 'Jev is told how many images came; it is sent none');
@@ -102,41 +100,45 @@ test('a PNG, JPEG, WebP and GIF are downloaded at intake and kept under generate
   } finally { await t.stop(); }
 });
 
-test('a skipped file is named in the thread with the reason in plain words; its name can neither ping nor move the reply', async () => {
+test('what the sender declared decides nothing; a skipped file is named in the thread with the reason in plain words, and its name can neither ping nor move the reply', async () => {
   const t = await setup({ intakeImageMaxMiB: 1 });
   try {
     const stream = endless(null);
+    const text = endless(null, new TextEncoder().encode('<!doctype html><script>alert(1)</script>'));
     const files = [
       attach(t, 'kept.png', png),
-      attach(t, 'declared-big.png', null, { size: 2 * MIB }),
+      // Read 1, finding 7: a declared size over the limit, or a declared type that is not an image, is not a reason.
+      attach(t, 'declared-big.png', png, { size: 2 * MIB }),
+      attach(t, 'labelled.bin', png, { content_type: 'application/octet-stream' }),
       attach(t, 'streamed-big.png', stream.response, { size: 1000 }),
       attach(t, 'says-big.png', () => new Response(png.slice(), { headers: { 'content-length': String(3 * MIB) } })),
-      attach(t, 'not-really.png', new TextEncoder().encode('<!doctype html><script>alert(1)</script>')),
+      attach(t, 'not-really.png', text.response),
       attach(t, 'gone.png', null),
-      attach(t, 'notes.txt', png, { content_type: 'text/plain' }),
-      attach(t, '@everyone <@222222222222222222> <#123456789012345678> `x` [click](https://evil.example)\n<@&1>.png', null),
-      attach(t, `${'../'.repeat(30)}etc/passwd.png`, null),
+      // Read 1, finding 8: a name with path characters is refused, whatever the bytes.
+      attach(t, '../fixture.png', png),
+      attach(t, '@everyone <@222222222222222222> <#123456789012345678> `x` [click](https://evil.example)\n<@&1> and more words.png', png),
+      // A small file that says it is a huge picture: decoding it later would take gigabytes.
+      attach(t, 'huge-pixels.png', pngOf(10_000, 5_000)),
     ];
     const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
     assert.match(reply, /^\*\*Dry run\.\*\*[\s\S]*Route: chore → chores-reviews/, 'the route is still the reply');
-    const listed = reply.slice(reply.indexOf('**Skipped 8 files:**'));
-    assert.ok(listed.startsWith('**Skipped 8 files:**'), reply);
+    const listed = reply.slice(reply.indexOf('**Skipped 7 files:**'));
+    assert.ok(listed.startsWith('**Skipped 7 files:**'), reply);
     const lines = listed.split('\n').slice(1).filter(Boolean);
-    assert.equal(lines.length, 8);
-    assert.deepEqual(lines.slice(0, 6), [
-      '- `declared-big.png`: too large (the limit is 1 MiB)',
+    assert.equal(lines.length, 7);
+    assert.deepEqual([...lines.slice(0, 5), lines[6]], [
       '- `streamed-big.png`: too large (the limit is 1 MiB)',
       '- `says-big.png`: too large (the limit is 1 MiB)',
       '- `not-really.png`: not an image type (PNG, JPEG, WebP or GIF)',
       '- `gone.png`: download failed',
-      '- `notes.txt`: not an image type (PNG, JPEG, WebP or GIF)',
+      '- `../fixture.png`: its name has path characters',
+      '- `huge-pixels.png`: too many pixels (the limit is 40 megapixels)',
     ]);
-    // The hostile name: shown as code, every mention made inert, the link only text.
-    assert.match(lines[6]!, /^- `.*`: download failed$/);
-    assert.ok(!/<@&?\d+>|<#\d+>|@everyone/.test(lines[6]!), lines[6]);
-    assert.match(lines[7]!, /^- `[./]{79}…`: download failed$/, 'a long name is cut to one short line');
+    // The hostile name: shown as code, cut to one short line, every mention made inert, the link only text.
+    assert.match(lines[5]!, /^- `.*…`: its name has path characters$/);
+    assert.ok(!/<@&?\d+>|<#\d+>|@everyone/.test(lines[5]!), lines[5]);
     const body = t.http.replies()[0]!.body;
     assert.deepEqual(body.allowed_mentions, { parse: [], users: [] }, 'no reply can ping');
     assert.deepEqual(t.http.replies().map(r => r.thread), [m], 'the reply goes to the thread under the message, as any reply does');
@@ -145,17 +147,20 @@ test('a skipped file is named in the thread with the reason in plain words; its 
     // The size limit is on the bytes received: the endless body was cut as it passed 1 MiB.
     assert.equal(stream.seen.cancelled, true, 'the transfer was cut');
     assert.ok(stream.seen.pulled <= MIB + 2 * 64 * 1024, `pulled ${stream.seen.pulled} bytes`);
+    // The type is on the bytes received: a body that does not start like an image is cut at once.
+    assert.equal(text.seen.cancelled, true);
+    assert.ok(text.seen.pulled <= 2 * 64 * 1024, `pulled ${text.seen.pulled} bytes`);
     const fetched = t.http.downloads().map(c => c.path);
-    for (const unread of [files[1]!, files[6]!]) assert.ok(!fetched.includes(pathOf(unread)), 'a file declared too large or not an image is never requested');
+    for (const refused of [files[7]!, files[8]!]) assert.ok(!fetched.includes(pathOf(refused)), 'a name with path characters is never requested');
     assert.deepEqual(imagesOf(t, m).map(r => [r.state, r.reason]), [
-      ['stored', null], ['skipped', 'too-large'], ['skipped', 'too-large'], ['skipped', 'too-large'], ['skipped', 'not-image'],
-      ['skipped', 'failed'], ['skipped', 'not-image'], ['skipped', 'failed'], ['skipped', 'failed'],
+      ['stored', null], ['stored', null], ['stored', null], ['skipped', 'too-large'], ['skipped', 'too-large'], ['skipped', 'not-image'],
+      ['skipped', 'failed'], ['skipped', 'bad-name'], ['skipped', 'bad-name'], ['skipped', 'oversize'],
     ]);
-    assert.equal(t.rows('SELECT file FROM intake_image_data').length, 1, 'only the image kept has bytes');
+    assert.equal(t.rows('SELECT file FROM intake_image_data').length, 3, 'only the images kept have bytes');
   } finally { await t.stop(); }
 });
 
-test('an eleventh image is not downloaded and is named; ten are kept', async () => {
+test('an eleventh file is not downloaded and is named; ten are kept', async () => {
   const t = await setup();
   try {
     const files = Array.from({ length: 12 }, (_, i) => attach(t, `shot-${i + 1}.png`, png));
@@ -163,7 +168,7 @@ test('an eleventh image is not downloaded and is named; ten are kept', async () 
     await until(() => t.repliesIn(m).length === 1);
     assert.equal(t.http.downloads().length, 10);
     assert.deepEqual(imagesOf(t, m).map(r => r.state), [...Array(10).fill('stored'), 'skipped', 'skipped']);
-    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 2 files:\*\*\n+- `shot-11\.png`: more than 10 images in one message\n- `shot-12\.png`: more than 10 images in one message$/);
+    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 2 files:\*\*\n+- `shot-11\.png`: more than 10 files in one message\n- `shot-12\.png`: more than 10 files in one message$/);
   } finally { await t.stop(); }
 });
 
@@ -219,19 +224,40 @@ test('no image is fetched for a message the gate refuses: an unlisted sender, a 
   } finally { await t.stop(); }
 });
 
-test('a pause while images download stops the rest: they are never fetched, and nothing is said', async () => {
+test('a pause stops a download in progress at once, so its message settles quietly without waiting for it', async () => {
+  // Read 1, finding 5: a download that honours its signal is stopped by the pause, not waited out.
   const t = await setup();
   try {
-    const first = later();
-    const files = [attach(t, 'one.png', null), attach(t, 'two.png', png), attach(t, 'three.png', png)];
-    t.http.control.respond = call => (call.path === pathOf(files[0]!) ? first.response : undefined);
-    const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
+    const hung = attach(t, 'hung.png', null);
+    t.http.control.hang = new RegExp(`^${pathOf(hung)}$`);
+    const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: [hung] });
     await until(() => t.http.downloads().length === 1);
     await t.harness.behavior.setSettings({ intakePaused: true });
-    first.finish(new Response(png.slice()));
     await until(() => messageRow(t, m)!.state === 'paused');
-    assert.deepEqual(t.http.downloads().map(c => c.path), [pathOf(files[0]!)]);
-    assert.deepEqual(imagesOf(t, m).map(r => [r.state, r.reason, r.source]), [['stored', null, null], ['skipped', 'unread', null], ['skipped', 'unread', null]]);
+    assert.equal(t.rows('SELECT file FROM intake_image_data').length, 0);
+    await t.harness.behavior.setSettings({ intakePaused: false });
+    await t.drain();
+    assert.deepEqual(t.repliesIn(m), []);
+  } finally { await t.stop(); }
+});
+
+test('nothing of a download is kept when its bytes arrive after a pause, and the rest are never asked for', async () => {
+  // Read 1, finding 5: the gate is asked again in the transaction that would keep it.
+  const t = await setup();
+  try {
+    const late = later();
+    const files = [attach(t, 'late.png', null), attach(t, 'two.png', null), attach(t, 'three.png', null), attach(t, 'four.png', png)];
+    t.http.control.respond = call => (call.path === pathOf(files[0]!) ? late.response : undefined);
+    // Two downloads that ignore their signal and never answer: abandoned, they hold nothing up.
+    for (const f of files.slice(1, 3)) t.http.cdn.set(pathOf(f), () => new Promise<Response>(() => undefined) as unknown as Response);
+    const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
+    await until(() => t.http.downloads().some(c => c.path === pathOf(files[0]!)));
+    await t.harness.behavior.setSettings({ intakePaused: true });
+    late.finish(new Response(png.slice()));
+    await until(() => messageRow(t, m)!.state === 'paused');
+    assert.equal(t.rows('SELECT file FROM intake_image_data').length, 0, 'nothing downloaded is kept while intake is paused');
+    assert.deepEqual(imagesOf(t, m), [], 'a message settled quietly is read by nothing again, so not even its rows stay');
+    assert.ok(!t.http.downloads().some(c => c.path === pathOf(files[3]!)), 'the fourth was never asked for');
     await t.harness.behavior.setSettings({ intakePaused: false });
     await t.drain();
     assert.deepEqual(t.repliesIn(m), []);
@@ -259,52 +285,99 @@ test('a duplicate delivery, a resume replay and a restart download nothing twice
   } finally { await t.stop(); }
 });
 
-test('a crash mid-download resumes where it stopped: a kept image is not fetched again, and nothing is stored twice or half', async () => {
+test('after a crash, an image whose download was cut off is named as lost; nothing is stored twice or half, and a dead load writes nothing', async () => {
   const t = await setup();
   try {
     const stalled = later();
-    const files = [attach(t, 'one.png', png), attach(t, 'two.png', png), attach(t, 'three.png', jpeg, { content_type: 'image/jpeg' })];
-    let asked = 0;
-    t.http.control.respond = call => {
-      if (call.path !== pathOf(files[1]!)) return undefined;
-      // The first load's request stalls; the next load's is answered.
-      return asked++ === 0 ? stalled.response : new Response(png.slice());
-    };
+    const files = [attach(t, 'one.png', png), attach(t, 'two.png', png), attach(t, 'three.png', png)];
+    // The first load's requests for two and three stall; after the crash a request for them would be answered.
+    let crashed = false;
+    const held = new Set([pathOf(files[1]!), pathOf(files[2]!)]);
+    t.http.control.respond = call => (held.has(call.path) && !crashed ? stalled.response : undefined);
     const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
-    await until(() => asked === 1 && imagesOf(t, m)[0]!.state === 'stored');
+    await until(() => imagesOf(t, m)[0]!.state === 'stored' && t.http.downloads().some(c => c.path === pathOf(files[1]!)));
     assert.deepEqual(imagesOf(t, m).map(r => r.state), ['stored', 'pending', 'pending']);
     assert.deepEqual(t.http.replies(), [], 'nothing was said before the images were done');
+    crashed = true;
     const buryOldLoad = await t.crash();
     await t.online();
     await until(() => t.repliesIn(m).length === 1);
-    // The first load's download finally answers, with other bytes. Its pass no longer holds the message.
+    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 2 files:\*\*\n+- `two\.png`: not downloaded before the bot restarted; send it again\n- `three\.png`: not downloaded before the bot restarted; send it again$/);
+    // The first load's downloads finally answer. That load no longer has the message.
     stalled.finish(new Response(gif.slice()));
     await buryOldLoad();
     await t.drain();
-    const paths = t.http.downloads().map(c => c.path);
-    assert.deepEqual([paths.filter(p => p === pathOf(files[0]!)).length, paths.filter(p => p === pathOf(files[1]!)).length, paths.filter(p => p === pathOf(files[2]!)).length], [1, 2, 1]);
-    assert.deepEqual(imagesOf(t, m).map(r => [r.state, r.sha256]), [['stored', sha(png)], ['stored', sha(png)], ['stored', sha(jpeg)]]);
-    assert.deepEqual(t.rows<{ file: string }>('SELECT file FROM intake_image_data ORDER BY file').map(r => r.file), [`${m}-1.png`, `${m}-2.png`, `${m}-3.jpg`]);
+    assert.deepEqual(imagesOf(t, m).map(r => [r.state, r.reason, r.sha256]), [['stored', null, sha(png)], ['skipped', 'lost', null], ['skipped', 'lost', null]]);
+    assert.deepEqual(t.rows<{ file: string }>('SELECT file FROM intake_image_data ORDER BY file').map(r => r.file), [`${m}-1.png`]);
+    assert.equal(t.http.downloads().filter(c => held.has(c.path)).length, 2, 'each was asked for once, by the first load: the new load holds no link');
     assert.equal(t.repliesIn(m).length, 1, 'answered once');
   } finally { await t.stop(); }
 });
 
-test('an attachment link is never logged, never kept once its download is over, and never shown', async () => {
-  const t = await setup();
+test('an attachment link is never written down, logged or shown, while it waits or after; a signed link pasted in any spelling is sealed', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY }, {}, { imagesMs: 300 });
   try {
+    t.http.control.respond = call => (call.path === '/v1/systemone' ? jevAnswer() : undefined);
+    // Read 1, finding 6: while its download waits, no table has the link.
     const files = [
+      attach(t, 'waiting.png', null),
       attach(t, 'kept.png', png),
       attach(t, 'gone.png', null),
-      // A runtime error that quotes the link it failed on.
       attach(t, 'broken.png', call => { throw new TypeError(`fetch failed for ${call.url}`); }),
-      attach(t, 'notes.txt', png, { content_type: 'text/plain' }),
     ];
+    t.http.control.hang = new RegExp(`^${pathOf(files[0]!)}$`);
     const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
+    await until(() => t.http.downloads().some(c => c.path === pathOf(files[0]!)));
+    assert.equal(imagesOf(t, m)[0]!.state, 'pending');
+    assert.ok(!everything(t).includes(HM), 'a waiting link is in no table');
     await until(() => t.repliesIn(m).length === 1);
+    assert.match(t.repliesIn(m)[0]!, /`waiting\.png`: download failed[\s\S]*`broken\.png`: download failed/);
+
+    // Read 1, finding 1: a signed link pasted as text, with an explicit port, user info, a trailing dot or capitals.
+    const spellings = ['https://cdn.discordapp.com:443', 'https://someone@cdn.discordapp.com', 'https://cdn.discordapp.com.', 'HTTPS://MEDIA.DISCORDAPP.NET:443', 'https://cdn.discordapp.com:'];
+    const p = t.send({ content: `It breaks here ${spellings.map(pasted).join(' and ')} #chore` });
+    await until(() => t.repliesIn(p).length === 1);
+    t.send({ content: 'Actually #ui-small', channel_id: p });
+    await until(() => t.repliesIn(p).length === 2);
+    const jev = t.http.calls.filter(c => c.path === '/v1/systemone').map(c => JSON.stringify(c.body));
+    assert.ok(jev.length >= 2);
     const learning = await t.rpc('learning.get');
-    const shown = JSON.stringify([everything(t), t.logs, t.http.replies(), t.http.threads(), await t.status(), await t.rpc('overview'), learning]);
-    for (const secret of [HM, 'ex=6750a1b2', `/attachments/${CH}/`]) assert.ok(!shown.includes(secret), `${secret.slice(0, 16)}… was kept, logged or shown`);
-    assert.match(t.repliesIn(m)[0]!, /`broken\.png`: download failed/);
+    const shown = JSON.stringify([everything(t), t.logs, t.http.replies(), t.http.threads(), jev, await t.status(), await t.rpc('overview'), learning]);
+    for (const secret of [HM, 'ex=6750a1b2', `/attachments/${CH}/`]) assert.ok(!shown.includes(secret), `${secret.slice(0, 16)}… was kept, logged, sent or shown`);
+  } finally { await t.stop(); }
+});
+
+test('a slow download holds up only its own message: a text request behind it is answered first, and the slow image is named when its time is up', async () => {
+  // Read 1, finding 3.
+  const t = await setup({}, {}, { imagesMs: 400 });
+  try {
+    const slow = attach(t, 'slow.png', null);
+    t.http.control.hang = new RegExp(`^${pathOf(slow)}$`);
+    const a = t.send({ content: 'Fix the dated marketing test #chore', attachments: [slow, attach(t, 'quick.png', png)] });
+    const b = t.send({ content: 'Tidy the old promo code paths #chore' });
+    await until(() => t.repliesIn(b).length === 1);
+    assert.deepEqual([messageRow(t, a)!.state, imagesOf(t, a)[0]!.state], ['queued', 'pending'], 'the text request did not wait for the slow image');
+    await until(() => t.repliesIn(a).length === 1);
+    assert.match(t.repliesIn(a)[0]!, /\*\*Skipped 1 file:\*\*\n+- `slow\.png`: download failed$/);
+    assert.deepEqual(imagesOf(t, a).map(r => r.state), ['skipped', 'stored']);
+  } finally { await t.stop(); }
+});
+
+test('downloads waiting across messages are bounded: past thirty, a new message\'s images are skipped and named, and it is answered at once', async () => {
+  // Read 1, finding 3: an admitted burst cannot queue unbounded downloads.
+  const t = await setup();
+  try {
+    t.http.control.hang = /^\/attachments\//;
+    const ten = (n: number) => Array.from({ length: 10 }, (_, i) => attach(t, `m${n}-${i + 1}.png`, png));
+    for (const n of [1, 2, 3]) t.send({ content: `Fix part ${n} #chore`, attachments: ten(n) });
+    const fourth = t.send({ content: 'Fix part 4 #chore', attachments: ten(4) });
+    await until(() => t.repliesIn(fourth).length === 1);
+    const reply = t.repliesIn(fourth)[0]!;
+    assert.match(reply, /\*\*Skipped 10 files:\*\*/);
+    assert.match(reply, /`m4-1\.png`: too many images were waiting to download; send it again later/);
+    assert.deepEqual(imagesOf(t, fourth).map(r => r.reason), Array(10).fill('busy'));
+    assert.ok(!t.http.downloads().some(c => c.path.includes(pathOf(ten(4)[0]!).split('/')[3]!)), 'none of the fourth\'s was asked for');
+    assert.equal(t.rows<{ n: number }>("SELECT count(*) AS n FROM intake_images WHERE state='pending'")[0]!.n, 30);
   } finally { await t.stop(); }
 });
 
@@ -319,14 +392,12 @@ test('a message of only images gets the choice question, not a guess; the pick a
     assert.equal(t.jevCalls(), 0, 'with no words there is nothing to ask Jev');
     assert.equal(messageRow(t, q)!.detail, 'ui-small or chore; images: 1 kept');
 
-    // Only a file that is not an image, and no words: nothing to read, so nothing is said.
-    const txt = t.send({ content: '', attachments: [attach(t, 'notes.txt', png, { content_type: 'text/plain' })] });
-    // An image that could not be kept, and no words: the sender is told why.
+    // No words and nothing kept: the sender is told why, naming each file.
+    const txt = t.send({ content: '', attachments: [attach(t, 'notes.txt', new TextEncoder().encode('just some notes, not a picture'), { content_type: 'text/plain' })] });
     const lost = t.send({ content: '', attachments: [attach(t, 'lost.png', null)] });
-    await until(() => t.repliesIn(lost).length === 1);
+    await until(() => t.repliesIn(lost).length === 1 && t.repliesIn(txt).length === 1);
     assert.match(t.repliesIn(lost)[0]!, /^\*\*No route\.\*\*[\s\S]*no text, and no image the bot could keep[\s\S]*`lost\.png`: download failed/);
-    assert.equal(messageRow(t, txt)!.state, 'ignored');
-    assert.deepEqual(t.repliesIn(txt), []);
+    assert.match(t.repliesIn(txt)[0]!, /^\*\*No route\.\*\*[\s\S]*`notes\.txt`: not an image type/);
 
     const before = t.http.downloads().length;
     t.send({ content: '2', channel_id: q });
@@ -334,9 +405,9 @@ test('a message of only images gets the choice question, not a guess; the pick a
     assert.match(t.repliesIn(q)[1]!, /Dry run[\s\S]*Route: chore → chores-reviews/);
 
     // The Learning page shows the past message with its stored image, read from the plugin's database.
-    const view = await t.rpc<{ signals: { messageId: string; kind: string }[]; images: Record<string, { name: string; state: string; file: string | null; type: string | null }[]> }>('learning.get');
+    const view = await t.rpc<{ signals: { messageId: string; kind: string }[]; images: Record<string, unknown[]> }>('learning.get');
     assert.deepEqual(view.signals.map(s => [s.kind, s.messageId]), [['choice', `discord:${q}`]]);
-    assert.deepEqual(view.images[`discord:${q}`], [{ position: 0, name: 'dashboard.png', state: 'stored', file: `${q}-1.png`, type: 'image/png', bytes: png.length }]);
+    assert.deepEqual(view.images[`discord:${q}`], [{ position: 0, name: 'dashboard.png', state: 'stored', file: `${q}-1.png`, type: 'image/png', bytes: png.length, width: 4, height: 3 }]);
     const copy = await t.rpc<{ ok: boolean; type?: string; base64?: string }>('learning.image', { file: `${q}-1.png` });
     assert.deepEqual(copy, { ok: true, type: 'image/png', base64: Buffer.from(png).toString('base64') });
     assert.deepEqual(await t.rpc('learning.image', { file: `${q}-9.png` }), { ok: false, problems: ['That image is no longer kept.'] });
@@ -351,7 +422,7 @@ test('a message of only images gets the choice question, not a guess; the pick a
 test('the image size limit is one setting, from 1 to 33 MiB, 20 by default', async () => {
   const t = await setup();
   try {
-    const big = attach(t, 'big.png', null, { size: 20 * MIB + 1 });
+    const big = attach(t, 'big.png', () => new Response(png.slice(), { headers: { 'content-length': String(20 * MIB + 1) } }));
     const fits = attach(t, 'fits.png', png, { size: 20 * MIB });
     const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: [big, fits] });
     await until(() => t.repliesIn(m).length === 1);

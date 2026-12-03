@@ -160,10 +160,10 @@ const learning = (): LearningView => ({
   ],
   images: {
     'discord:1311000000000000009': [
-      { position: 0, name: 'order page.png', state: 'stored', file: '1311000000000000009-1.png', type: 'image/png', bytes: SCREENSHOT.length * 3 / 4 },
-      { position: 1, name: 'screen recording.mov', state: 'skipped', file: null, type: null, bytes: null },
+      { position: 0, name: 'order page.png', state: 'stored', file: '1311000000000000009-1.png', type: 'image/png', bytes: SCREENSHOT.length * 3 / 4, width: 96, height: 60 },
+      { position: 1, name: 'screen recording.mov', state: 'skipped', file: null, type: null, bytes: null, width: null, height: null },
     ],
-    'discord:1311000000000000006': [{ position: 0, name: 'promo codes.png', state: 'removed', file: null, type: 'image/png', bytes: 4_200_000 }],
+    'discord:1311000000000000006': [{ position: 0, name: 'promo codes.png', state: 'removed', file: null, type: 'image/png', bytes: 4_200_000, width: 2880, height: 1800 }],
   },
   byWork: [
     { work: 'ui-small', discord: { total: 11, correct: 8, asked: 2 }, seed: { total: 6, correct: 4, asked: 1 } },

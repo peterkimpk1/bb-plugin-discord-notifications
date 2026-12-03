@@ -255,8 +255,8 @@ it. The answer is recorded in that same step and never changes:
   was still waiting when a pause came and went. It is never answered later.
 - `ignored`: the author is not on the channel's list, has no People record in
   a channel that stays silent for them, is not the owner in a bot thread, or
-  the message was edited or has neither text nor an attachment that says it is
-  an image.
+  the message was edited or has neither text nor any attachment. What a file
+  is, is decided from its bytes, never from what the sender declared.
 - `refused`: a Discord reply, a forwarded message or a quote (`>` outside
   code), whoever it points at. These can carry someone else's words, so none is
   read. A Discord reply in a channel gets no answer; a forward or a quote, and
@@ -269,7 +269,9 @@ Handling a queued message:
 
 - Each Discord message id is recorded once, so a duplicate delivery, a gateway
   resume or a restart never answers twice.
-- Its waiting images are downloaded, each settled as it ends (see **Images**).
+- It is handled once none of its images still waits. They download apart
+  from handling, so a slow download holds up only its own message (see
+  **Images**).
 - The message is classified, then everything it does is written in one
   database transaction: the ledger row, the learning signal, the thread
   binding, the reply rows in the outbox and the message's settled state.
@@ -296,57 +298,81 @@ Handling a queued message:
 
 ### Images
 
-A request can carry screenshots. A message the gate admits has its image
-attachments (PNG, JPEG, WebP, GIF) downloaded while it is handled, before it is
-classified, because Discord's attachment links expire (`src/bot/attachments.ts`,
-`src/intake/images.ts`). Discord's developer documentation (read 2026-12-02) is
-the source for the hosts and the default limit.
+A request can carry screenshots. A message the gate admits has its attachments
+downloaded right after admission, apart from handling, because Discord's
+attachment links expire (`src/bot/attachments.ts`, `src/intake/images.ts`). It
+is handled once none of its images still waits. Discord's developer
+documentation (read 2026-12-02) is the source for the hosts and the default
+limit.
 
-- Up to 10 images a message. An 11th and later, and an attachment that does not
-  say it is an image, are not downloaded and are named in the reply.
+- Up to 10 files a message. An 11th and later are not downloaded and are named
+  in the reply. A file whose name has path characters (`/`, `\`, a control
+  character, or only dots) is refused unfetched and named.
+- What a file is, is decided from its bytes. The declared type, name and size
+  decide nothing: a PNG labelled `application/octet-stream` is kept, and a
+  `.png` that is not a PNG is skipped as soon as its first bytes arrive.
 - Downloads go only to `cdn.discordapp.com` and `media.discordapp.net`, over
   https (Image Formatting: CDN Endpoints, Signed Attachment CDN URLs). A
   redirect is followed only to those two hosts, three hops at most. The bot
   token is not sent.
 - Size: `intakeImageMaxMiB`, 20 by default, Discord's default upload limit per
   file (Uploading Files). At most 33, under the 35 MB a BB project attachment
-  holds. The declared size is checked before the request and the bytes
-  received during it: the transfer is cut as soon as they pass the limit. A
-  download gets 30 seconds.
-- The type is decided from the first bytes, so a `.png` that is not a PNG is
-  skipped. Nothing downloaded is executed, decoded, passed to a shell, or used
-  as a path or an option.
+  holds. A response that says it is longer is refused, and the transfer is cut
+  as soon as the bytes received pass the limit. An image over 40 megapixels,
+  read from its header, is skipped: shown later, it would take gigabytes to
+  decode. Nothing downloaded is executed, passed to a shell, or used as a path
+  or an option.
+- Time: one message's images get 60 seconds together, three at a time, and
+  each download 30 seconds. One that is not done by then is skipped as
+  failed. Two messages download at once. A download that ignores cancellation
+  is abandoned, so it holds up nothing.
+- Backlog: at most 30 images wait to download across all messages. A new
+  message's images past that are skipped as busy and named, and the message
+  is answered at once.
 - Each attachment is one row: message id, position, the sender's file name
   (display text only, through the sealer) and its state: `pending`, `stored`,
   `skipped` with a reason, or `removed`. A stored copy has a generated name
-  (`<message id>-<position>.<ext>`), its type, byte length and SHA-256, and its
-  bytes in the plugin's database, written in the transaction that marks it
-  `stored`: an image is kept whole or not at all.
-- The link and its signed query are kept only while the image waits. The
-  database refuses any other state with one, and the link is dropped when the
-  image or its message settles. It is never logged or shown, and the sealer
-  removes the signed query from any text.
-- A duplicate delivery, a resume or a restart downloads nothing twice. After a
-  crash only the images still waiting are fetched. A pause or a removal during
-  downloads stops the rest, and they are never fetched.
+  (`<message id>-<position>.<ext>`), its type, byte length, size in pixels and
+  SHA-256, and its bytes in the plugin's database, written in the transaction
+  that marks it `stored`: an image is kept whole or not at all.
+- The link and its signed query are held only in the bot's memory, from
+  admission to the download. No table has a column for them, so no database
+  page or WAL frame ever holds one. A restart loses them: an image still
+  waiting then is skipped as lost and named, never fetched again. The link is
+  never logged or shown. The sealer removes the signed query from any link
+  to the two hosts, however it is spelled (port, user info, trailing dot,
+  case), and any `hm=` signature on its own.
+- A pause stops every download in progress at once. An image is written only
+  in a transaction that checks again that the message still waits and the
+  gate would still read it, so nothing that arrives after a pause or a removal
+  is kept.
+- A duplicate delivery, a resume or a restart downloads nothing twice.
 - A skipped file is named in the thread reply with the reason in plain words:
-  too large, not an image type, download failed, or more than 10. The name is
-  inline code on one line of at most 80 characters, through the sealer, with
-  mentions made inert. No reply can ping, and where a reply goes is decided
-  from gateway ids alone.
+  too large, too many pixels, not an image type, download failed, not
+  downloaded before a restart, too many waiting, storage full, path
+  characters, or more than 10. The name is inline code on one line of at most
+  80 characters, through the sealer, with mentions made inert. No reply can
+  ping, and where a reply goes is decided from gateway ids alone.
 - Jev is sent the text and how many images were kept (`attached_images`),
   never an image. TypeSafe's docs (docs.typesafe.ai/images) take only PNG and
   JPEG, 280 to 1568 pixels a side and never resized, behind a header they call
   not ready for production. A message that is only images is not guessed at:
   the person picks from two work types (the channel's keywords first, then the
   registry's, within the ceiling), and the pick routes it with its stored images.
-- Stored copies are kept within 512 MiB together. Over that, copies of
-  messages the learning ledger does not record go first, then the oldest. A
-  message still being handled keeps its own. `status` reports the total.
+- Stored copies stay within 512 MiB together after every write: a new copy
+  makes its own room in the transaction that stores it, removing settled
+  copies, those the learning ledger does not record first, then the oldest. A
+  message still waiting keeps its own; when nothing else can go, the new image
+  is skipped as storage full. Freed pages are reused, so the file stays near
+  that size without a vacuum. When a message settles and the ledger does not
+  record it, its rows and copies go, since nothing reads them again. A removed
+  copy keeps its row so the Learning page can say so. `status` reports the total.
 - Whatever reads a past message's images reads the stored copy through
   `ImageStore.of` and makes no request to Discord: a pick, a learning replay
-  and the Learning page, which shows them beside the message. For a run,
-  `ImageStore.forRun` returns a routed message's stored copies in order.
+  and the Learning page. The page loads a thumbnail when it scrolls into view,
+  one image at a time, scaled down and the original let go; a full image loads
+  only when opened. For a run, `ImageStore.forRun` returns a routed message's
+  stored copies in order.
 
 ### Settings
 

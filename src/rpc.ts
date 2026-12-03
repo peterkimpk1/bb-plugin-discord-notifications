@@ -63,6 +63,7 @@ export type VersionView = z.infer<typeof versionViewSchema>;
 export const imageViewSchema = z.object({
   position: z.number(), name: z.string(), state: z.enum(['stored', 'skipped', 'removed']),
   file: z.string().nullable(), type: z.enum(IMAGE_MIMES).nullable(), bytes: z.number().nullable(),
+  width: z.number().nullable(), height: z.number().nullable(),
 });
 export type ImageView = z.infer<typeof imageViewSchema>;
 export const imageResultSchema = z.discriminatedUnion('ok', [

@@ -53,9 +53,9 @@ test('the gate admits only a plain message a listed person typed, and keeps five
   // An attachment with no file name or size is still named, as unreadable, and never fetched.
   assert.deepEqual(a, {
     kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' },
-    files: [{ position: 0, name: '', state: 'skipped', reason: 'failed', source: null, declaredBytes: null }],
+    files: [{ position: 0, name: '', state: 'skipped', reason: 'failed' }], links: new Map(),
   });
-  assert.deepEqual(gate(message({ channel_id: THREAD, content: '2' }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2' }, files: [] });
+  assert.deepEqual(gate(message({ channel_id: THREAD, content: '2' }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2' }, files: [], links: new Map() });
 
   // Not the bot's to record at all.
   assert.equal(kind({ channel_id: '555555555555555555' }), 'skip');
