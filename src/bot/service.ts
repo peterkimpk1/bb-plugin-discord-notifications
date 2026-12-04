@@ -62,6 +62,7 @@ export interface BotDeps {
   classifyMs?: number;
   /** How long BB gets to answer a spawn call. */
   spawnMs?: number;
+  freshMs?: number;
   /** Where a run's task screenshots are read from. Production reads them with `bb tasks attachment get`. */
   taskImages?: TaskImageSource;
 }
@@ -93,6 +94,7 @@ export function createBot(
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
+    ...(deps.freshMs ? { freshMs: deps.freshMs } : {}),
     ...(live ? { logins: live.logins } : {}),
     current: () => {
       const s = settings.current();
@@ -126,6 +128,7 @@ export function createBot(
   const waiters = new Set<() => void>();
 
   store.pauses.sync(settings.current().paused);
+  starts.offs.sync(settings.current().starts.on);
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
@@ -266,6 +269,7 @@ export function createBot(
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
+      if (next.starts.on !== prev.starts.on) starts.offs.sync(next.starts.on);
       if (next.token === prev.token) return;
       restart?.abort();
       for (const wake of [...waiters]) wake();

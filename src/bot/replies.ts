@@ -33,8 +33,9 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'thread' | 'thread-run';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
+  'no-request': 'It asks for nothing in words, only mentions or tags, so nothing was started. Say what to do.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',

@@ -32,8 +32,9 @@ import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type Channel, type PermissionMod
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
 import type { Outcome } from '../intake/route.ts';
+import { hasRequest } from '../intake/parse.ts';
 import type { TaskFacts } from '../intake/tasks.ts';
-import { allowed, type GateView, type Refusal } from './gate.ts';
+import { allowed, placeOf, sentAt, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
@@ -44,11 +45,14 @@ export const START_MIGRATIONS: string[] = [
   // One row per request a start was tried for, keyed by the Discord message whose words the run
   // gets. Written before the spawn call, in the same turn, under the message's claim.
   `CREATE TABLE bot_starts (request_id TEXT PRIMARY KEY, via_message_id TEXT NOT NULL, discord_thread_id TEXT NOT NULL,
-    channel TEXT NOT NULL, author_id TEXT NOT NULL, state TEXT NOT NULL, project_id TEXT NOT NULL, host_id TEXT NOT NULL,
+    parent_channel_id TEXT NOT NULL, channel TEXT NOT NULL, author_id TEXT NOT NULL, state TEXT NOT NULL, project_id TEXT NOT NULL, host_id TEXT NOT NULL,
     host_name TEXT NOT NULL, seat TEXT NOT NULL, work TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
     permission_mode TEXT NOT NULL, pull_request TEXT NOT NULL, workspace TEXT NOT NULL, task TEXT, title TEXT NOT NULL, max_run_ms INTEGER NOT NULL, run_thread_id TEXT, environment_id TEXT,
     detail TEXT, sent_at INTEGER NOT NULL, confirmed_at INTEGER, ended_at INTEGER, stop_requested_at INTEGER, last_turn TEXT, result_at INTEGER)`,
   `CREATE UNIQUE INDEX bot_starts_run ON bot_starts(run_thread_id) WHERE run_thread_id IS NOT NULL`,
+  // When starting runs from Discord was off. A request starts only if starts have been on the whole
+  // time since Discord says it was sent: an off and on again while it waited ends it, as a pause does.
+  `CREATE TABLE bot_starts_off (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
 ];
 
 export type StartState = 'sent' | 'confirmed' | 'unknown' | 'rejected';
@@ -64,6 +68,8 @@ export interface StartPlan {
   requestId: string;
   viaMessageId: string;
   discordThreadId: string;
+  /** The Discord channel the request's thread is in. A report goes out only while its record still points there. */
+  parentChannelId: string;
   channel: string;
   authorId: string;
   projectId: string;
@@ -119,9 +125,14 @@ export interface StartAsk {
   via: { id: string; channelId: string; authorId: string };
   /** The bot's Discord thread for this request, where the replies and the run's results go. */
   discordThreadId: string;
+  /** The Discord channel that thread is in. */
+  parentChannelId: string;
+  /** The channel record the request was classified under. */
   channel: string;
   /** The request text, sealed. The brief quotes it as data. */
   request: string;
+  /** The request with its specifiers removed, as the classifier read it. */
+  prose: string;
   route: Extract<Outcome, { kind: 'route' }>;
   askedDry: boolean;
   /** The task keys the request names in its prose. */
@@ -136,13 +147,14 @@ export interface StartFacts {
   tasks: ReadonlyMap<string, TaskFacts | null | 'unreadable'>;
   /** The providers signed in on the sender's machine, read now; `logins` is null when BB could not say. */
   logins: { hostId: string; logins: Logins | null } | null;
+  /** BB took longer than a start allows to answer every read, each time it was asked: none of it can be relied on. */
+  stale: boolean;
 }
 
 export interface StartView {
   settings: StartSettings;
   owner: string | null;
   gate: GateView;
-  channel(id: string): Channel | null;
   person(discordUserId: string): Person | null;
   registry(): Registry | Error;
   projectName(id: string): string;
@@ -176,11 +188,16 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const revoked = allowed(ask.via, v.gate);
   if (revoked) return { kind: 'revoked', ...revoked };
   if (!v.settings.on) return no('starting runs from Discord was turned off while this waited');
+  // An off and on again since the request was sent ends it, however briefly starts were off.
+  if (v.starts.offs.since(sentAt(ask.requestId))) return no('starting runs from Discord was off at some point after this was sent; send it again');
   if (!v.owner || ask.via.authorId !== v.owner) return no('only the owner\'s messages start runs');
   if (ask.askedDry) return no('#dry was given');
-  const channel = v.channel(ask.channel);
-  if (!channel) return no('the channel was removed');
+  if (!hasRequest(ask.prose)) return no('it asks for nothing in words, only mentions or tags; say what to do');
+  // The channel found the way the settings check above found it, and still the record it was classified under.
+  const channel = placeOf(ask.via.channelId, v.gate).channel;
+  if (!channel || channel.id !== ask.channel) return no('the channel settings for this Discord channel changed while this waited; send it again');
   if (v.starts.forThread(ask.discordThreadId)) return no('this thread already has a run; post a new message in the channel to start another');
+  if (facts.stale) return no('BB answered too slowly to be sure of the machine, its logins and the tasks; nothing was started, so send it again');
   const o = ask.route;
   if (o.seats.length !== 1) return no(`${o.work} needs ${o.seats.length} seats working together; start paired work in BB`);
   if (!channel.startWork.includes(o.work)) {
@@ -205,20 +222,30 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   let task = o.task;
   if (!task && ask.named.length > 1) return no(`it names ${listOf(ask.named)}; add a task tag, such as task:${ask.named[0]}, for the one this run works on`);
   task ??= ask.named[0] ?? null;
+  // Every task the request names gets every check, not only the one it runs under: the run reads the whole request.
+  const problem = (key: string): string | null => {
+    const t = facts.tasks.get(key);
+    if (t === undefined || t === 'unreadable') return `${key} could not be checked in BB Tasks`;
+    if (t === null) return `there is no task ${key}`;
+    if (!t.bbProjectId || !allowedProjects.includes(t.bbProjectId)) return `${key} is in a project #${channel.name} does not use`;
+    const held = t.working[0] ?? v.starts.holder(key, v.now);
+    return held ? `${key} is held by the run "${held.title}", which is still working` : null;
+  };
   if (task) {
-    const t = facts.tasks.get(task);
-    if (t === undefined || t === 'unreadable') return no(`${task} could not be checked in BB Tasks`);
-    if (t === null) return no(`there is no task ${task}`);
-    if (!t.bbProjectId || !allowedProjects.includes(t.bbProjectId)) return no(`${task} is in a project #${channel.name} does not use`);
+    const why = problem(task);
+    if (why) return no(why);
+    const t = facts.tasks.get(task) as TaskFacts;
     if (t.bbProjectId !== projectId) {
       // A `project:` tag that disagrees with the task is a contradiction, not a choice.
-      if (o.projectId !== channel.projectId) return no(`${task} is in ${v.projectName(t.bbProjectId)}, not ${v.projectName(projectId)}`);
-      projectId = t.bbProjectId;
+      if (o.projectId !== channel.projectId) return no(`${task} is in ${v.projectName(t.bbProjectId!)}, not ${v.projectName(projectId)}`);
+      projectId = t.bbProjectId!;
     }
-    const held = t.working[0] ?? null;
-    if (held) return no(`${task} is held by the run "${held.title}", which is still working`);
-    const ours = v.starts.holder(task, v.now);
-    if (ours) return no(`${task} is held by the run "${ours.title}", which is still working`);
+  }
+  for (const key of ask.named.filter(k => k !== task)) {
+    const why = problem(key);
+    if (why) return no(why);
+    const other = (facts.tasks.get(key) as TaskFacts).bbProjectId!;
+    if (other !== projectId) return no(`${key} is in ${v.projectName(other)}, and this run works in ${v.projectName(projectId)}`);
   }
   if (!person.projectIds.includes(projectId)) return no(`your People record does not include ${v.projectName(projectId)}`);
   // Where it works: BB's own worktree, or the project's command. A setting that cannot be read starts nothing.
@@ -258,7 +285,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   return {
     kind: 'start',
     plan: {
-      requestId: ask.requestId, viaMessageId: ask.via.id, discordThreadId: ask.discordThreadId, channel: channel.id, authorId: ask.via.authorId,
+      requestId: ask.requestId, viaMessageId: ask.via.id, discordThreadId: ask.discordThreadId, parentChannelId: ask.parentChannelId, channel: channel.id, authorId: ask.via.authorId,
       projectId, hostId: host.id, hostName: host.name, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
       permissionMode, pullRequest: seen.ceiling.pullRequest, workspace: environment ? 'project-command' : 'bb-worktree', task, maxRunMs,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.requestId }),
@@ -271,17 +298,19 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
 }
 
 /**
- * The spawn call's arguments. The brief is the one text input; `images` (paths on the run's
- * machine) follow it as image inputs once intake stores them (NM-3460). The model, effort,
- * permission mode and service tier are marked explicit, so BB keeps them instead of a default.
+ * The spawn call's arguments, built at the moment of the call. The brief is the one text input,
+ * sealed now with the rules and secrets of this moment: the request in it was sealed when it
+ * arrived, perhaps under older rules. `images` (paths on the run's machine) follow it as image
+ * inputs once intake stores them (NM-3460). The model, effort, permission mode and service tier
+ * are marked explicit, so BB keeps them instead of a default.
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
-export function spawnRequest(plan: StartPlan, images: readonly string[] = []): SpawnArgs {
+export function spawnRequest(plan: StartPlan, seal: Sealer, images: readonly string[] = []): SpawnArgs {
   return {
     projectId: plan.projectId,
-    title: plan.title,
+    title: seal.text(plan.title),
     input: [
-      { type: 'text' as const, text: plan.brief, mentions: [] },
+      { type: 'text' as const, text: seal.text(plan.brief), mentions: [] },
       ...images.map(path => ({ type: 'localImage' as const, path })),
     ],
     environment: plan.workspace === 'project-command'
@@ -296,7 +325,7 @@ export function spawnRequest(plan: StartPlan, images: readonly string[] = []): S
 }
 
 const recordRow = z.object({
-  request_id: z.string(), via_message_id: z.string(), discord_thread_id: z.string(), channel: z.string(), author_id: z.string(),
+  request_id: z.string(), via_message_id: z.string(), discord_thread_id: z.string(), parent_channel_id: z.string(), channel: z.string(), author_id: z.string(),
   state: z.enum(['sent', 'confirmed', 'unknown', 'rejected']), project_id: z.string(), host_id: z.string(), host_name: z.string(),
   seat: z.string(), work: z.string(), provider: z.string(), model: z.string(), effort: z.string(), permission_mode: z.enum(PERMISSION_MODES),
   pull_request: z.enum(PULL_REQUEST_LIMITS), workspace: z.enum(WORKSPACES), task: z.string().nullable(), title: z.string(), max_run_ms: z.number(), run_thread_id: z.string().nullable(), environment_id: z.string().nullable(),
@@ -306,7 +335,7 @@ const recordRow = z.object({
 const toRecord = (row: unknown): StartRecord => {
   const r = recordRow.parse(row);
   return {
-    requestId: r.request_id, viaMessageId: r.via_message_id, discordThreadId: r.discord_thread_id, channel: r.channel, authorId: r.author_id,
+    requestId: r.request_id, viaMessageId: r.via_message_id, discordThreadId: r.discord_thread_id, parentChannelId: r.parent_channel_id, channel: r.channel, authorId: r.author_id,
     state: r.state, projectId: r.project_id, hostId: r.host_id, hostName: r.host_name, seat: r.seat, work: r.work, provider: r.provider,
     model: r.model, effort: r.effort, permissionMode: r.permission_mode, pullRequest: r.pull_request, workspace: r.workspace, task: r.task, title: r.title, maxRunMs: r.max_run_ms,
     runThreadId: r.run_thread_id, environmentId: r.environment_id, detail: r.detail, sentAt: r.sent_at, confirmedAt: r.confirmed_at,
@@ -334,9 +363,9 @@ export function createStartStore(db: Db, seal: Sealer) {
       return db.transaction((): 'reserved' | 'exists' | 'lost' => {
         const held = db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='handling' AND claim=?").get(claim.messageId, claim.claim);
         if (!held) return 'lost';
-        const added = db.prepare(`INSERT INTO bot_starts(request_id,via_message_id,discord_thread_id,channel,author_id,state,project_id,host_id,host_name,
-            seat,work,provider,model,effort,permission_mode,pull_request,workspace,task,title,max_run_ms,sent_at) VALUES(?,?,?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.viaMessageId, plan.discordThreadId, plan.channel, plan.authorId,
+        const added = db.prepare(`INSERT INTO bot_starts(request_id,via_message_id,discord_thread_id,parent_channel_id,channel,author_id,state,project_id,host_id,host_name,
+            seat,work,provider,model,effort,permission_mode,pull_request,workspace,task,title,max_run_ms,sent_at) VALUES(?,?,?,?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.viaMessageId, plan.discordThreadId, plan.parentChannelId, plan.channel, plan.authorId,
           plan.projectId, plan.hostId, plan.hostName, plan.seat, plan.work, plan.provider, plan.model, plan.effort, plan.permissionMode,
           plan.pullRequest, plan.workspace, plan.task, plan.title, plan.maxRunMs, now).changes === 1;
         return added ? 'reserved' : 'exists';
@@ -402,6 +431,20 @@ export function createStartStore(db: Db, seal: Sealer) {
     counts(since: number) {
       const rows = db.prepare('SELECT state, count(*) AS n FROM bot_starts WHERE sent_at>=? GROUP BY state').all(since) as { state: string; n: number }[];
       return Object.fromEntries(rows.map(r => [r.state, r.n])) as Partial<Record<StartState, number>>;
+    },
+    /** When starting runs from Discord was off, kept as `pauses` keeps intake's pauses (`store.ts`). */
+    offs: {
+      /** Called when the plugin loads and when the setting changes. An off found still open at load ends then. */
+      sync(on: boolean, now = Date.now()) {
+        const open = db.prepare('SELECT started_at FROM bot_starts_off WHERE ended_at IS NULL').get();
+        if (!on && !open) db.prepare('INSERT OR IGNORE INTO bot_starts_off(started_at,ended_at) VALUES(?,NULL)').run(now);
+        if (on && open) db.prepare('UPDATE bot_starts_off SET ended_at=? WHERE ended_at IS NULL').run(now);
+        db.prepare('DELETE FROM bot_starts_off WHERE ended_at<?').run(now - 30 * DAY);
+      },
+      /** Whether starting runs was off at any time from `at` until now. */
+      since(at: number): boolean {
+        return !!db.prepare('SELECT 1 FROM bot_starts_off WHERE ended_at IS NULL OR ended_at>? LIMIT 1').get(at);
+      },
     },
     /** Starts older than a month that are over are dropped; their messages are long settled. */
     prune(now: number) {

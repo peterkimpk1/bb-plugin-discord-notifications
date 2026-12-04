@@ -52,12 +52,8 @@ const WORKING = new Set(['starting', 'working']);
 export function bbTaskSource(bb: Pick<BbPluginApi, 'sdk'>): TaskSource {
   const call = <T>(method: string, input: unknown, outputSchema: z.ZodType<T>, signal: AbortSignal) =>
     bb.sdk.plugins.callRpc({ pluginId: 'tasks', method, input: input as never, outputSchema, signal }) as Promise<T>;
-  let projects: { at: number; list: z.infer<typeof projectsSchema>['projects'] } | null = null;
-  async function trackers(signal: AbortSignal) {
-    if (projects && Date.now() - projects.at < 60_000) return projects.list;
-    projects = { at: Date.now(), list: (await call('listProjects', {}, projectsSchema, signal)).projects };
-    return projects.list;
-  }
+  // Read on every call, never cached: a start decides from it, and a tracker relinked a minute ago counts.
+  const trackers = async (signal: AbortSignal) => (await call('listProjects', {}, projectsSchema, signal)).projects;
   return {
     async prefixes(signal) { return (await trackers(signal)).map(p => p.prefix); },
     async facts(key, signal) {
