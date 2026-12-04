@@ -77,6 +77,9 @@ export class FakeGateway {
 export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[] }
 
 /** The REST side: gateway URL, threads from messages (the thread id is the message id) and messages. */
+/** A run's status card: an embed and no text. */
+const isCard = (body: Record<string, unknown> | null | undefined) => !!body && Array.isArray(body.embeds) && (body.embeds as unknown[]).length > 0 && !body.content;
+
 export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
   /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
@@ -120,9 +123,13 @@ export function fakeDiscordHttp() {
   return {
     calls, fetch, control,
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
-    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
+    // A run's status card is an embed with no text; `cards` reads it, so the replies stay the replies.
+    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path) && !isCard(c.body))
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
+    /** Each status card write in a thread, in order: the create, then its edits, with the card's first line. */
+    cards: (thread: string) => calls.filter(c => isCard(c.body) && c.path.split('/')[2] === thread && /\/messages(\/\d+)?$/.test(c.path))
+      .map(c => ({ method: c.method, message: c.path.split('/')[4] ?? null, status: String((c.body!.embeds as { description?: string }[])[0]?.description ?? '').split('\n')[0]!, body: c.body! })),
   };
 }

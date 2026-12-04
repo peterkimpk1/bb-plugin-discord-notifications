@@ -35,7 +35,7 @@ import { allowed, gate, placeOf, type Envelope, type GateView } from './gate.ts'
 import { loginProblem, type LoginSource } from './logins.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
-import { BOT, repliedTo, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
+import { BOT, repliedTo, replyEventId, replyLane, replyPayloads, runCard, type ReplyTarget } from './seam.ts';
 import { findRun, spawnRequest, startGate, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
@@ -91,8 +91,7 @@ const FACT_TRIES = 3;
 /** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
 type SpawnOutcome =
   | { kind: 'confirmed'; run: { threadId: string; environmentId: string | null; title: string | null } }
-  | { kind: 'unknown'; detail: string }
-  | { kind: 'rejected'; detail: string };
+  | { kind: 'unknown'; detail: string };
 
 /** What a handled message will do, decided before the commit and applied inside it. */
 interface Plan {
@@ -277,20 +276,18 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * Settles a start whose answer this pass does not have by reading BB. `error` is what the spawn
-   * call threw, or null when an earlier pass made the call. Only an error BB returned, with no thread
-   * from the request in BB, counts as not started; no answer at all stays unknown.
+   * call threw, or null when an earlier pass made the call. A thread BB shows confirms it. Anything
+   * else leaves it unknown, an error included: nothing tells BB's refusal from a lost answer, and a
+   * request still on its way can create the thread after this read (`starts.ts`).
    */
   async function reconcile(record: StartRecord, error: unknown, signal: AbortSignal): Promise<SpawnOutcome> {
     if (record.state === 'confirmed' && record.runThreadId) {
       return { kind: 'confirmed', run: { threadId: record.runThreadId, environmentId: record.environmentId, title: record.title } };
     }
-    if (record.state === 'rejected') return { kind: 'rejected', detail: record.detail ?? 'BB did not start it' };
     const found = await findRun(d.starts!.threads, record, signal);
     if (signal.aborted) throw new Stopped('stopped');
     if (found.kind === 'found') return { kind: 'confirmed', run: { threadId: found.threadId, environmentId: found.environmentId, title: found.title } };
-    const answered = error !== null && !(error instanceof Stopped);
-    if (found.kind === 'absent' && answered) return { kind: 'rejected', detail: `BB answered the spawn call with an error: ${safeReason(error)}` };
-    return { kind: 'unknown', detail: error === null ? 'an earlier pass was cut off after its spawn call' : `no answer from BB: ${safeReason(error)}` };
+    return { kind: 'unknown', detail: error === null ? 'an earlier pass was cut off after its spawn call' : `BB did not confirm it: ${safeReason(error)}` };
   }
 
   /**
@@ -402,22 +399,21 @@ export function createBotIntake(d: BotIntakeDeps) {
    * Records a spawn call's outcome and returns what the message says and how it settles, from the
    * record as it stands after: an event may have confirmed the run while this pass waited.
    */
-  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: string } {
+  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: string; run: StartRecord | null } {
     const s = d.starts!.store;
     const o = start.outcome;
     if (o.kind === 'confirmed') s.confirm(start.requestId, o.run, now());
-    else if (o.kind === 'unknown') s.unknown(start.requestId, o.detail);
-    else s.reject(start.requestId, o.detail);
+    else s.unknown(start.requestId, o.detail);
     const r = s.get(start.requestId);
     if (!r) throw new Error('The start record is missing');
     if (r.state === 'confirmed') {
       return {
-        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostName}`,
+        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostName}`, run: r,
         reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, machine: r.hostName, title: r.title, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
       };
     }
-    if (r.state === 'rejected') return { state: 'refused', why: `not started: ${r.detail ?? 'BB did not start it'}`, reply: say.bbRefused };
-    return { state: 'started', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed(r.hostName) };
+    // Not `started`: nothing shows it did. Not `refused` either: it may have.
+    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed(r.hostName, Math.round(r.maxRunMs / 60_000)), run: null };
   }
 
   /**
@@ -446,6 +442,11 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (channel) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
       enqueue(e.id, reply, target);
+      // A confirmed run gets its status card right after the reply, in the same lane.
+      if (started?.run) {
+        const card = runCard(started.run, 'started', 'started', now(), d.intake.seal);
+        d.delivery.postPayloads(card.eventId, card.lane, BOT, card.payloads, new Map());
+      }
       return done;
     });
   }

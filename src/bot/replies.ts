@@ -115,11 +115,8 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string) =>
-  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again; if it did start, its result will be posted here.`;
-
-/** BB answered the start with an error, and reading BB showed no thread from this request. */
-export const bbRefused = '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.';
+export const unconfirmed = (machine: string, maxRunMinutes: number) =>
+  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. Until BB shows it, it counts toward the caps for a day; if it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here.`;
 
 /** A start that was not confirmed at first, found in BB later. */
 export const startedLate = (title: string, machine: string) =>

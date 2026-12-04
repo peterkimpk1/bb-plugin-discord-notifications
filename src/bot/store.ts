@@ -40,7 +40,7 @@ export const BOT_MIGRATIONS: string[] = [
  * spawn call, before the commit, so a message handled again finds it and reads BB instead of
  * starting a second run.
  */
-export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'started' | 'failed';
+export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'started' | 'unconfirmed' | 'failed';
 export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
 
 /** A message whose handling was cut off this many times is not tried again. */

@@ -182,21 +182,6 @@ test('a spawn BB never answers is unknown: it counts, is never retried, and is r
   } finally { await t.stop(); }
 });
 
-test('BB refusing the spawn, with no thread in BB, starts nothing and releases the cap', async () => {
-  const t = await live({}, { perUserDailyCap: 1, channelDailyCap: 1 });
-  try {
-    t.world.bb.spawn = 'error';
-    const m = t.send({ content: 'Fix the dated marketing test #chore' });
-    await until(() => t.repliesIn(m).length === 1);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* BB did not start the thread/);
-    assert.equal(startOf(t, m)!.state, 'rejected');
-    t.world.bb.spawn = 'ok';
-    const n = t.send({ content: 'Tidy the old fixtures #chore' });
-    await until(() => t.repliesIn(n).length === 1);
-    assert.match(t.repliesIn(n)[0]!, /^\*\*Started\.\*\*/);
-  } finally { await t.stop(); }
-});
-
 test('only the owner\'s own typed text starts a run: every other source is refused', async () => {
   const t = await live({}, { unknownSenders: 'dry-run', runsAtOnce: 5 });
   try {
@@ -490,7 +475,7 @@ test('a run\'s closing reply comes back into its Discord thread with how it ende
     const m = t.send({ content: 'Fix the save button task:NM-9 #ui-small' });
     await until(() => t.repliesIn(m).length === 1);
     t.world.bb.tasks['NM-9']!.threads.push({ threadId: 'thr_run1', title: 'run', liveStatus: 'idle' });
-    t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000001', fileName: 'after-save-button.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png });
+    t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000001', fileName: 'after-save-button.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png, threadId: 'thr_run1' });
     t.world.bb.prs.env_run1 = { outcome: 'available', pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: 'draft', title: 'Fix', checks: { state: 'passing' } } };
     await t.emit('thread.idle', 'thr_run1', { lastAssistantText: 'Moved the save button inside the card. Draft PR #12 is open.' });
     await until(() => t.repliesIn(m).length === 2);
