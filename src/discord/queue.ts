@@ -50,7 +50,7 @@ const fileSchema = z.object({
 const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('post') }),
   z.object({ kind: z.literal('post-in-run'), runId: z.string() }),
-  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional() }),
+  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional(), in: z.string().optional() }),
   z.object({ kind: z.literal('thread'), threadId: z.string(), under: z.object({ channelId: z.string(), name: z.string() }).nullable() }),
   z.object({ kind: z.literal('reaction'), channelId: z.string(), messageId: z.string(), emoji: z.string(), add: z.boolean() }),
 ]);
@@ -382,7 +382,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       saveRun(write.runId, root, now());
     } else {
       if (!claimCreate(write.runId, write.threadName, now())) return no('Another send is creating the run\'s root', 1000);
-      result = await to.create(seal.data({ ...outgoing(), threadId: null, threadName: write.threadName }, keep), signal);
+      result = await to.create(seal.data({ ...outgoing(), threadId: write.in ?? null, threadName: write.in ? null : write.threadName }, keep), signal);
       if (!result.ok) {
         // A definite failure posted nothing, so a retry may create. An unknown outcome keeps the claim:
         // Discord may already show the root, so the run gets no other.
@@ -392,9 +392,11 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
       const forum = to.capabilities.runRoot === 'forum-post';
       // A forum post's starter message shares its id with the post's thread.
+      // A root created in a thread (`in`) lives there: its replies and its edits go to that thread.
+      const home = write.in ?? (forum ? result.message.channelId : null);
       saveRun(write.runId, {
         messageId: result.message.id, channelId: result.message.channelId,
-        threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
+        threadId: home, rootThreadId: home,
         threadName: write.threadName,
       }, now());
     }

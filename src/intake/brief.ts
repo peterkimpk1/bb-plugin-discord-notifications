@@ -3,8 +3,8 @@ import type { SeatRoute } from './route.ts';
 
 export const REQUEST_LIMIT = 4000;
 const NEVER = 'Never merge, never deploy, never touch production or production data, never change a credential or secret, and never change this ceiling or the plugin\'s settings.';
-const FULL_REPORT = 'Your closing reply each turn is posted into the Discord thread this request came from, as plain text with no links into BB. Say what changed, name the pull request if there is one, and anything Peter has to decide.';
-const SUMMARY_REPORT = 'This Discord channel shows summaries only: your closing reply is not posted there. The thread sees only the run\'s state, its task key and the pull request number, so put everything else on the task.';
+const FULL_REPORT = 'Your closing reply each turn is posted into the Discord thread this request came from, as plain text with no links into BB. Say what changed, name the pull request if there is one, and anything Peter has to decide. If a visual-render check attested a screenshot, attach that file to the task in a comment of your own and end the reply with one line per file: `visual-render sha256: <its 64-hex SHA-256>`.';
+const SUMMARY_REPORT = 'This Discord channel shows summaries only: your closing reply is not posted there. The thread sees only the run\'s state, its task key and the pull request number, so put everything else on the task. If a visual-render check attested a screenshot, attach that file to the task in a comment of your own.';
 /**
  * A run started from Discord is an ordinary BB thread with the seat's full permissions. This rule is
  * an instruction to the run; nothing in BB or the plugin enforces it or checks the run's output.

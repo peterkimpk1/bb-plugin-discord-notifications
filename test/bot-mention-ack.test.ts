@@ -224,6 +224,13 @@ test('a summary channel\'s replies and run results carry the state, the task key
       assert.doesNotMatch(all, /SaveButton|\.tsx|\.ts\b|\/Users\/|\.env|acme|tenant|```|tests failed|pricing math|hard-backend work/, `no path, file name, reason or quoted output: ${all}`);
       assert.deepEqual(p.files, [], 'no screenshot and no file');
     }
+    // The run's status card too: the state, the task key and the pull request by number, with no link, since a link is a repository path.
+    const cards = t.http.cards(m);
+    assert.ok(cards.length >= 2, `${cards.length} card writes`);
+    for (const c of cards) assert.doesNotMatch(JSON.stringify(c.body), /github\.com|NPI-manager|SaveButton|\.tsx|\/Users\/|acme|```|tests failed/, JSON.stringify(c.body));
+    const last = JSON.stringify(cards.at(-1)!.body);
+    assert.match(last, /#12/);
+    assert.match(last, /NM-9/);
   } finally { await t.stop(); }
 });
 

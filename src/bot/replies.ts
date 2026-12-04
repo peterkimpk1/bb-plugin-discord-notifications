@@ -51,8 +51,9 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'thread' | 'thread-run';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
+  'no-request': 'It asks for nothing in words, only mentions or tags, so nothing was started. Say what to do.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
@@ -163,8 +164,8 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string): Reply =>
-  [both(`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again; if it did start, its result will be posted here.`)];
+export const unconfirmed = (machine: string, maxRunMinutes: number): Reply =>
+  [both(`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. Until BB shows it, it counts toward the caps for a day; if it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here.`)];
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
 export const bbRefused: Reply = [both('**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.')];

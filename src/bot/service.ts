@@ -34,7 +34,7 @@ import type { TaskImageSource } from '../discord/screenshots.ts';
 import { createRuns, type RunsDeps } from './runs.ts';
 import { createStartStore, startOfDay, type StartSettings } from './starts.ts';
 import { createRest, safeReason } from './rest.ts';
-import { BOT_CAPABILITIES } from './seam.ts';
+import { BOT_CAPABILITIES, runEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
 
 export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string; starts: StartSettings }
@@ -68,6 +68,7 @@ export interface BotDeps {
   classifyMs?: number;
   /** How long BB gets to answer a spawn call. */
   spawnMs?: number;
+  freshMs?: number;
   /** Where a run's task screenshots are read from. Production reads them with `bb tasks attachment get`. */
   taskImages?: TaskImageSource;
 }
@@ -99,9 +100,18 @@ export function createBot(
   const directory = createDirectory(intake.db, intake.seal);
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
+  const runs = live ? createRuns({
+    starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
+    delivery: outbox.delivery, transaction: fn => store.transaction(fn), seal: intake.seal, live: () => settings.current().starts.on,
+    queued: () => outbox.wake?.(), log: bb.log,
+    levelOf: id => intake.channels.get(id)?.level ?? 'summary',
+  }) : null;
   const handler = createBotIntake({
-    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
+    intake, store, delivery: outbox.delivery, ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
+    // A committed message may be the reply a run's pending result waits behind.
+    queued: () => { outbox.wake?.(); if (runs && live) void runs.flush(live.signal); },
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
+    ...(deps.freshMs ? { freshMs: deps.freshMs } : {}),
     ...(live ? { logins: live.logins } : {}),
     current: () => {
       const s = settings.current();
@@ -109,12 +119,7 @@ export function createBot(
     },
     ...(live ? { starts: { store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks } } : {}),
   });
-  if (live) {
-    const runs = createRuns({
-      starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
-      delivery: outbox.delivery, seal: intake.seal, live: () => settings.current().starts.on, queued: () => outbox.wake?.(), log: bb.log,
-      levelOf: id => intake.channels.get(id)?.level ?? 'summary',
-    });
+  if (live && runs) {
     // Handlers are told after the change; each waits on BB for ten seconds at most, and none past the plugin's life.
     bb.events.on('thread.created', ({ thread }) => runs.created(thread, live.signal));
     bb.events.on('thread.idle', ({ thread, lastAssistantText }) => runs.ended(thread, false, lastAssistantText, live.signal));
@@ -136,6 +141,7 @@ export function createBot(
   const waiters = new Set<() => void>();
 
   store.pauses.sync(settings.current().paused);
+  starts.offs.sync(settings.current().starts.on);
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
@@ -294,6 +300,7 @@ export function createBot(
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
+      if (next.starts.on !== prev.starts.on) starts.offs.sync(next.starts.on);
       if (next.token === prev.token) return;
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
@@ -323,6 +330,7 @@ export function createBot(
         requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostName: r.hostName,
         task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail,
         sentAt: r.sentAt, confirmedAt: r.confirmedAt, endedAt: r.endedAt, resultAt: r.resultAt,
+        result: starts.lastResult(r.requestId, turn => runEventId(r.requestId, turn)),
       }));
     },
     status() {

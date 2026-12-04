@@ -227,11 +227,13 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 - **Replies show**: *Everything* or *A summary*. A summary reply or run result
   has the state, the route, the task key and the pull request number, and
   nothing anyone wrote: no reasons, repository paths, file names, run output or
-  screenshots. A run started from a summary channel is told in its brief that
-  its closing reply is not posted there.
+  screenshots. The run's status card names the pull request by number, with no
+  link. A run started from a summary channel is told in its brief that its
+  closing reply is not posted there.
 - Every row is checked again when it is about to be sent. It must write where
   its request lives: the thread on the request's message, the bot's thread it
-  was posted in, or a reaction on the request itself. Any other place is refused.
+  was posted in, a reaction on the request itself, or, for a run's report and
+  status card, the run's own thread. Any other place is refused.
 
 The **Where** card lists the text channels the bot can see, by server. The list
 comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
@@ -284,8 +286,16 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- A task (`task:NM-12`, or a single key in the prose) is in a project the
-  channel uses, and no working thread on it holds it. Two bare keys need a tag.
+- The message asks for something in words of its own. A mention or a tag
+  alone (`@someone #chore`) starts nothing, however surely it routes.
+- Every task it names (`task:NM-12`, or keys in the prose) exists, is in the
+  run's project, and no working thread on it holds it. Two bare keys need a tag.
+- Starting runs has been on the whole time since the message was sent: off and
+  on again while it waited ends it, as a pause does. The channel record for the
+  Discord channel is still the one it was classified under.
+- The machine, its logins and the tasks are read together just before the gate.
+  A batch BB took longer than 5 seconds to answer is read again, three times at
+  most, and then nothing starts.
 - Caps: runs a day for the channel and per person (Ceiling card), runs at once
   for the channel, and across channels `startsPerDay` and `startsAtOnce`.
   A refusal names the cap. A run counts from when its start was reserved.
@@ -301,17 +311,26 @@ Each start happens at most once. Its record is written under the message's
 claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
 so a message handled again (a duplicate, a replay, a restart, a crash after the
 call) reads BB for a thread with this plugin's metadata naming the request, and
-never calls spawn again. A start BB never answered is "not confirmed": it still
-counts, and is reported if BB shows it later. Only an error answer with no
-thread in BB counts as not started.
+never calls spawn again. A start BB did not confirm, whether it answered with
+an error or not at all, is "not confirmed": nothing tells BB's refusal from a
+lost answer, so it counts toward every cap for a day or until BB shows it, and
+if it appears it is stopped once its longest run time has passed since it was
+sent.
 
-When the run ends its turn, its closing reply goes into the request's Discord
-thread with how it ended, its pull request (through the GitHub PR status
-plugin) and screenshots that are certainly its own: from its task, in its
-project, attached to the run, added since it started. A question it asks in BB
-is relayed with "Answer it in BB". A run still going after its longest run time
-(`maxRunMinutes`, or the channel's shorter one) is stopped. Results stop when
-starting runs is off, intake is paused, or the owner or channel changed.
+Each run has one status card in the request's Discord thread, created when it
+starts and edited in place when it asks a question, ends or has a pull request.
+When the run ends its turn, its closing reply goes into that thread with how it
+ended, its pull request (through the GitHub PR status plugin) and screenshots
+that are certainly its own: from its task, in its project, added by a comment
+its own thread wrote, since it started. A file its closing reply names on a
+`visual-render sha256: <hex>` line is labelled as attested, or named as
+unavailable when the run did not attach it. The result is queued only after the
+request's own reply, and survives a reload. A question it asks in BB is relayed
+with "Answer it in BB". A run still going after its longest run time
+(`maxRunMinutes`, or the channel's shorter one, counted from when it was sent)
+is asked to stop, again each minute until its turn is over. Results are not
+sent when starting runs is off, intake is paused, or the owner or channel
+changed; each is then recorded as failed with the reason.
 Questions and failures of these runs never raise the legacy webhook alert.
 
 Where a run works: BB's own new worktree, unless `projectEnvironments` names
@@ -329,11 +348,14 @@ request without a task is not started in that project.
 The end-to-end check is `npm run e2e:live-start -- --task <KEY>`, from a
 checkout of this repository. It works only in `factory-test` and runs only after
 review and the owner's approval. Without `--go` it prints what it would change
-and changes nothing. With `--go` it turns starts on for that channel alone. It
-then waits for the owner to type the message it prints and follows the start
-through the `starts.recent` RPC until its result is posted. Afterwards it puts
-every setting back; after an interruption, run it with `--restore`. It never
-posts to Discord itself.
+and changes nothing. Starting runs is one switch for every channel, so it
+refuses while any other channel has work types it may start, and stops if one
+gains any. With `--go` it sets factory-test's work types and turns starts on,
+waits for the owner to type the message it prints, and follows the start
+through the `starts.recent` RPC. It passes only when Discord took every part of
+the result. Afterwards it puts back every setting and the channel, each on its
+own: one that fails is named, the rest are still put back, and `--restore`
+tries again. It never posts to Discord itself.
 
 ### Message grammar
 

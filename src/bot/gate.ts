@@ -67,17 +67,31 @@ export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + 
  * and the message's id only, so it gives the same answer for a message at admission, for its
  * envelope at the commit and for its reply row when that is sent.
  */
+/**
+ * The channel record a Discord channel or bot thread is in right now, found the one way every check
+ * finds it: by the Discord channel, or for a bot thread by its record, which must still point at the
+ * Discord channel the thread was opened in. A record moved elsewhere ends its threads.
+ */
+export function placeOf(discordChannelId: string, view: Pick<GateView, 'channelByDiscordId' | 'thread' | 'channel'>):
+  { channel: Channel; bound: BoundThread | null } | { channel: null; bound: BoundThread | null; why: string } {
+  const direct = view.channelByDiscordId(discordChannelId);
+  if (direct) return { channel: direct, bound: null };
+  const bound = view.thread(discordChannelId);
+  const channel = bound ? view.channel(bound.channel) : null;
+  if (!channel) return { channel: null, bound, why: bound ? 'the thread\'s channel was removed' : 'not a channel the bot reads' };
+  // Read now, not when the thread was opened.
+  if (channel.discordChannelId !== bound!.parentChannelId) return { channel: null, bound, why: 'the channel now points at another Discord channel' };
+  return { channel, bound };
+}
+
 export function allowed(at: { id: string; channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
   if (view.paused) return { state: 'paused', why: 'intake is paused' };
   // A pause is not undone by ending it. A message sent during one and delivered late (the connection
   // was down, or Discord replayed it), or one still waiting when a pause came and went, stays unanswered.
   if (view.pausedSince(sentAt(at.id))) return { state: 'paused', why: 'intake was paused after it was sent' };
-  const direct = view.channelByDiscordId(at.channelId);
-  const bound = direct ? null : view.thread(at.channelId);
-  const channel = direct ?? (bound ? view.channel(bound.channel) : null);
-  if (!channel) return { state: 'ignored', why: bound ? 'the thread\'s channel was removed' : 'not a channel the bot reads' };
-  // Read now, not when the thread was opened: a moved channel ends its threads.
-  if (bound && channel.discordChannelId !== bound.parentChannelId) return { state: 'ignored', why: 'the channel now points at another Discord channel' };
+  const place = placeOf(at.channelId, view);
+  if (!place.channel) return { state: 'ignored', why: place.why };
+  const { channel, bound } = place;
   if (!channel.allowedUserIds.includes(at.authorId)) return { state: 'ignored', why: 'the author is not on this channel\'s list' };
   if (bound) {
     if (at.authorId !== view.owner || bound.authorId !== view.owner) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads are read' };

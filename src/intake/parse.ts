@@ -111,6 +111,17 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   return { text, spec, keywordHits, problems: [...new Set(problems)] };
 }
 
+/** Mentions, custom emoji and hashtags: none of them asks for anything. */
+const NOT_A_REQUEST = /<@[!&]?\d+>|<#\d+>|<a?:\w+:\d+>|@\S+|#[\p{L}\p{N}_-]+/gu;
+/**
+ * Whether a parsed request (`Parsed.text`, specifiers already removed) asks for anything in words of
+ * its own: what is left after mentions, emoji and hashtags holds a word. Read apart from the
+ * classifier, so its confidence alone never makes a start out of `@someone #chore`.
+ */
+export function hasRequest(text: string): boolean {
+  return /[\p{L}\p{N}]{2,}/u.test(text.replace(NOT_A_REQUEST, ' '));
+}
+
 /** The words a learned rule can match: lowercase letters and digits, as in `parseMessage` prose. */
 export function proseOf(text: string): string {
   return text.replace(CODE, ' ').toLowerCase();

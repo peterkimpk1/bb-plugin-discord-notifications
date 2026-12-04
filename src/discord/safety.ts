@@ -10,7 +10,8 @@ export const REDACTED = '[redacted]';
 /** Each pattern replaces its whole match, or only group `value` when it has one. */
 const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]) => string }[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
-  { pattern: /https:\/\/(?:ptb\.|canary\.)?(?:discord|discordapp)\.com\/api(?:\/v\d+)?\/webhooks\/\S+/gi },
+  // A URL is matched whatever its spelling: any case, user info, a trailing dot on the host, an explicit port.
+  { pattern: /\bhttps?:\/\/(?:[^\s/@]*@)?(?:ptb\.|canary\.)?(?:discord|discordapp)\.com\.?(?::\d*)?\/api(?:\/v\d+)?\/webhooks\/\S+/gi },
   { pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
   { pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g },
@@ -22,6 +23,11 @@ const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]
   { pattern: /\b(?:sbp|sb_secret)_[A-Za-z0-9_-]{20,}\b/g },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
   { pattern: /\b[MNO][A-Za-z\d_-]{23,27}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}\b/g },
+  // A Discord attachment link is signed in its query (`ex`, `is`, `hm`) and works by itself until it
+  // expires: the query goes, the path stays.
+  { pattern: /\b(https?:\/\/(?:[^\s/@]*@)?(?:cdn\.discordapp\.com|media\.discordapp\.net)\.?(?::\d*)?\/[^\s?#<>"'`]*)\?[^\s<>"'`()[\]]+/gi, keep: (_m, link) => `${link}?${REDACTED}` },
+  // The signature itself, however the link around it is written or cut: on any host, or alone.
+  { pattern: /\b(hm=)[0-9a-f]{16,}/gi, keep: (_m, key) => `${key}${REDACTED}` },
   // Credentials inside a URL: scheme://user:password@host.
   { pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, keep: (_m, scheme) => `${scheme}${REDACTED}@` },
   { pattern: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/g, keep: (_m, kind) => `${kind} ${REDACTED}` },

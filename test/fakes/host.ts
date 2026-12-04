@@ -48,7 +48,7 @@ export interface FakeThread {
   id: string; projectId: string; title: string; createdAt: number; updatedAt: number; environmentId: string; originPluginId: string | null;
   visibility: 'visible'; metadata: Record<string, unknown>;
 }
-export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[]; attachments: { id: string; fileName: string; mime: string; sizeBytes: number; createdAt: string; bytes: Uint8Array }[] }
+export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[]; attachments: { id: string; fileName: string; mime: string; sizeBytes: number; createdAt: string; bytes: Uint8Array; threadId?: string | null }[] }
 /** BB as the plugin sees it when starting runs: threads, the tasks plugin and the PR status plugin. */
 export interface FakeBb {
   threads: FakeThread[];
@@ -59,6 +59,10 @@ export interface FakeBb {
   /** While set, BB's machine list waits for it: the start's last read before its gate. */
   hostsHold: Promise<void> | null;
   stops: string[];
+  /** How many of the next stop calls BB refuses. */
+  stopFails: number;
+  /** While set, the PR status plugin's reads wait for it. */
+  prsHold: Promise<void> | null;
   /** The last turn's event per thread, as `threads.events.list` reports it. */
   turns: Record<string, { seq: number; type: string }>;
   trackers: { id: string; prefix: string; linkedBbProjectId: string | null }[];
@@ -109,13 +113,13 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; live?: boolean; spawnMs?: number } = {}) =>
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; live?: boolean; spawnMs?: number; freshMs?: number } = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; live?: boolean; spawnMs?: number }) {
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; live?: boolean; spawnMs?: number; freshMs?: number }) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, stops: [], turns: {},
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, stops: [], stopFails: 0, prsHold: null, turns: {},
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }],
     tasks: {}, tasksDown: false, prs: {}, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
@@ -159,6 +163,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     },
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
+        if (pluginId === 'bb--github-pr-status' && bbWorld.prsHold) await bbWorld.prsHold;
         const out = pluginId === 'tasks' ? tasksRpc(method, input)
           : pluginId === 'bb--github-pr-status' ? Object.fromEntries((input.keys as string[]).map(k => [k, bbWorld.prs[k] ?? { outcome: 'absent' }]))
             : (() => { throw new Error(`no plugin ${pluginId}`); })();
@@ -187,7 +192,11 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: async ({ originPluginId, projectId }: { originPluginId?: string; projectId?: string } = {}) =>
         bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId)).map(({ metadata: _m, ...t }) => t),
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
-      stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); return {}; },
+      stop: async ({ threadId }: { threadId: string }) => {
+        bbWorld.stops.push(threadId);
+        if (bbWorld.stopFails > 0) { bbWorld.stopFails--; throw new Error('BB refused the stop'); }
+        return {};
+      },
       send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
     },
   };
