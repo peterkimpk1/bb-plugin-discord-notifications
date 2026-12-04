@@ -88,8 +88,13 @@ accuracy by work type, and recent corrections.
 
 With no `discordBotToken` the bot is off and the plugin behaves as before. With
 one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
-reads only configured channels and replies in a thread under each message
-with the route the message would take. With `discordStarts` off (the default)
+reads only configured channels, by default only messages that mention the bot's
+user, reacts with 👀 as soon as it reads one, and replies in a thread under it
+with the route the message would take. A channel can instead answer every
+message (which needs the Message Content intent) and can show summaries only.
+Without a TypeSafe key, a plain request gets the channel's kinds of work to
+pick from. The Channels page lists the channels the bot can see and what it is
+missing in each, from the bot's own gateway connection (`src/bot/directory.ts`). With `discordStarts` off (the default)
 **the bot starts nothing**. With it on, the owner's own typed message can start
 one ordinary BB thread on the owner's machine, within the channel's work types
 and the caps, and the run's closing reply comes back into the Discord thread

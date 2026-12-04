@@ -153,6 +153,13 @@ never fewer than Discord's count.
 | Multipart: `payload_json` plus `files[n]` | — | `developers/reference.mdx`: Uploading Files |
 | API version | v10 (unversioned URLs use deprecated v6) | `developers/reference.mdx`: API Versioning |
 | 429 `retry_after`, `X-RateLimit-*` headers | — | `developers/topics/rate-limits.mdx` |
+| Intents: `GUILDS` 1, `GUILD_MESSAGES` 512, `MESSAGE_CONTENT` 32768 (privileged) | — | `developers/events/gateway.mdx`: Gateway Intents, Privileged Intents |
+| Without Message Content, `content` is empty except in messages that mention the bot; `mentions` is always sent | — | `developers/events/gateway.mdx`: Message Content Intent |
+| Close code 4014: a disallowed (privileged) intent was asked for | — | `developers/topics/opcodes-and-status-codes.mdx`: Gateway Close Event Codes |
+| Add and remove the bot's own reaction: `PUT`/`DELETE …/reactions/{emoji}/@me`, 204; needs Read Message History, and Add Reactions for a new emoji | — | `developers/resources/message.mdx`: Create Reaction, Delete Own Reaction |
+| Channel permissions: base from @everyone and roles, then @everyone, role and member overwrites, deny before allow; Administrator and the owner have all | — | `developers/topics/permissions.mdx`: Permission Overwrites, Bitwise Permission Flags |
+| Servers and channels arrive in `GUILD_CREATE`, then `CHANNEL_*`, `GUILD_ROLE_*` and the bot's own `GUILD_MEMBER_UPDATE`, all with `GUILDS` | — | `developers/events/gateway-events.mdx`: Guild Create, Channel Update, Guild Role Update, Guild Member Update |
+| Invite link: `oauth2/authorize?client_id=…&scope=bot&permissions=…` | — | `developers/topics/oauth2.mdx`: Bot Authorization Flow |
 | Markdown: headings `#`–`###`, `-#` subtext, masked links, lists, quotes, code | — | help centre [Markdown Text 101](https://support.discord.com/hc/en-us/articles/210298617-Markdown-Text-101-Chat-Formatting-Bold-Italic-Underline); `developers/reference.mdx`: Message Formatting |
 
 Policy, not Discord's limits: at most three text parts before `reply.md`, an
@@ -170,10 +177,11 @@ never sends into a BB thread.
 With no `discordBotToken` the bot is off: it reads no Discord message and posts
 nothing, and `classify` only prints the `bb thread spawn` command and the brief.
 
-With a token, the bot reads only the Discord channels set on the Channels page.
-For each new message from an allowed user it opens a thread under the message
-and replies there: the route it would take, the two-option question when Jev
-is unsure, or a refusal. In a thread the bot opened for the owner's message,
+With a token, the bot reads only the Discord channels set on the Channels page,
+and in each only what its **Answers** setting allows (see **Mentions, reactions
+and summary channels**). For each new message from an allowed user it reacts
+with 👀, opens a thread under the message and replies there: the route it would
+take, the two-option question when Jev is unsure, or a refusal. In a thread the bot opened for the owner's message,
 the owner's typed replies continue there: a number answers the question, and
 `#work` corrects the route. Each shows the route; only the answer to a question
 that said it would start the run can start one.
@@ -191,6 +199,66 @@ because in a shared channel their own BB's bot answers them. The channel's
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
 table into a message, a channel or code.
+
+### Mentions, reactions and summary channels
+
+Each channel's **Replies** card sets what the bot answers and what a reply shows.
+
+- **Answers**: *Only when mentioned* (the default) or *Every message*. In a
+  mention channel the bot reads only a message that mentions the bot's own user,
+  in the channel and in its threads. Mentioning one of the bot's roles does not
+  count. Any other message is not recorded at all: no reaction, no reply, no
+  ledger row. Discord sends a bot the text of only the messages that mention it,
+  so a question in a mention channel says to mention the bot in the answer.
+- Only *Every message* needs the privileged Message Content intent. The bot
+  asks Discord for it only while a linked channel reads every message. When
+  that changes it starts a new session, because a resumed session keeps the
+  intents it was started with. If the intent is not enabled in the developer
+  portal, Discord closes with 4014 and the bot stops and says so.
+- **Reactions**: 👀 as soon as a message is admitted, before it is classified.
+  Once it is settled the bot adds ✅ (a route or a start), ❓ (a question) or
+  🚫 (a refusal), then takes 👀 off. A message refused on arrival (a forward or
+  a quote) gets only 🚫. One read as chatter just loses its 👀. Reactions are
+  outbox rows like replies, in the same lane as the message's replies and on the
+  same rate limit, honoring `retry_after`. The new reaction goes out after the
+  reply it marks, and is not sent if that reply failed.
+- An edit or a delete after a message was routed changes nothing: the bot
+  ignores `MESSAGE_UPDATE` and `MESSAGE_DELETE`.
+- **Replies show**: *Everything* or *A summary*. A summary reply or run result
+  has the state, the route, the task key and the pull request number, and
+  nothing anyone wrote: no reasons, repository paths, file names, run output or
+  screenshots. A run started from a summary channel is told in its brief that
+  its closing reply is not posted there.
+- Every row is checked again when it is about to be sent. It must write where
+  its request lives: the thread on the request's message, the bot's thread it
+  was posted in, or a reaction on the request itself. Any other place is refused.
+
+The **Where** card lists the text channels the bot can see, by server. The list
+comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
+events) and is kept in the plugin database, because a resumed session does not
+send `GUILD_CREATE` again. Next to each channel it shows what the bot is missing
+there, and how to fix it in Discord: Edit Channel, Permissions, Add members or
+roles. A bot in no server gets the invite steps; the invite link asks for the
+`bot` scope and the permissions below. Typing a channel ID still works. Picking
+a channel saves nothing until the card's Save, and the token never reaches the page.
+
+### Without a TypeSafe key
+
+With no `typesafeApiKey`, or when Jev does not answer, nothing reads what a
+plain message means.
+
+- Hashtags, specifiers and learned rules route as before, and a keyword still
+  suggests its work type.
+- A plain request never dead-ends. It gets a numbered choice of the work types
+  the channel lists under **Starting runs**, or of the registry's when it lists
+  none, within the ceiling. Only a ceiling that fits none of them refuses it.
+- Without the key there is no reading of whether a request touches production
+  or needs a decision first. The text check for merge, deploy and production
+  words still runs on every message.
+- In a channel that answers every message, only a message with a hashtag, a
+  keyword or a mention of the bot is answered.
+- No reply names the classifier's key or the setting. The Intake and Channels
+  pages say what is off.
 
 ### Starting runs
 
@@ -224,7 +292,10 @@ when all of these hold, read again just before the spawn call:
 
 A run started this way is an ordinary BB thread with the permission mode its
 ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
-it to stop at the channel's pull-request limit; **nothing enforces that**.
+it to stop at the channel's pull-request limit; **nothing enforces that**. The
+brief also tells it to keep out of customer data, consultation records and
+Cultivera data, to use no production access, and to work on seeded preview data
+only. That too is an instruction to the run; nothing enforces it.
 
 Each start happens at most once. Its record is written under the message's
 claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
@@ -320,7 +391,9 @@ gateway event's fields and current settings, never the message text, and it
 runs when the message arrives, before the gateway's resume cursor moves past
 it. The answer is recorded in that same step and never changes:
 
-- Not recorded at all: another channel, a bot, a webhook, a system message.
+- Not recorded at all: another channel, a bot, a webhook, a system message,
+  and in a channel that answers only when mentioned, a message that does not
+  mention the bot's user.
 - `paused`: intake is paused, or was paused at any time after Discord says the
   message was sent (the time is in the message id). So a message sent during a
   pause and delivered after it ended is not answered, and neither is one that
@@ -332,8 +405,9 @@ it. The answer is recorded in that same step and never changes:
   code), whoever it points at. These can carry someone else's words, so none is
   read. A Discord reply in a channel gets no answer; a forward or a quote, and
   any of the three in a bot thread, gets a fixed "not read" notice.
-- Otherwise it is queued. Only its id, channel, author, place and text are
-  kept, the text through the sealer, and the text is dropped once it is settled.
+- Otherwise it is queued and gets its 👀 in the same step. Only its id,
+  channel, author, place, text and whether it mentioned the bot are kept, the
+  text through the sealer, and the text is dropped once it is settled.
 
 Handling a queued message:
 
@@ -350,7 +424,7 @@ Handling a queued message:
   also when the pause has ended by the time the reply would go out.
 - Jev gets 60 seconds for one message. After that the call is cut off and the
   message is routed as when Jev is unavailable: an explicit `#work`, the
-  keyword question, or a refusal.
+  keyword question, or the channel's kinds of work to pick from.
 - The bot makes no Discord request itself. A reply is sent by the delivery
   service, at most once, on the bot's shared rate limit (see **Delivery**).
 - A request to merge, deploy, touch production or change a credential or a
@@ -400,6 +474,7 @@ classified, stored or quoted. Secrets set in the plugin's settings are removed
 from everything that leaves, as are credential patterns and BB, local and
 `file:` links.
 
-The bot needs a Discord application with the Message Content privileged intent
-enabled, invited with the `bot` scope and View Channels, Send Messages, Read
-Message History, Create Public Threads and Send Messages in Threads.
+The bot needs a Discord application invited with the `bot` scope and View
+Channel, Read Message History, Create Public Threads, Send Messages in Threads
+and Add Reactions in each channel it reads. The Message Content privileged intent
+is needed only while a channel answers every message.
