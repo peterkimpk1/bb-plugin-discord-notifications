@@ -1,7 +1,8 @@
 /**
  * Discord API v10 constants and the gateway shapes the bot reads, from Discord's developer
- * documentation (Gateway, Gateway Events, Opcodes and Status Codes, Message, Channel, Rate Limits),
- * read on 2026-12-01. Every gateway payload is parsed here, at the boundary.
+ * documentation (Gateway, Gateway Events, Opcodes and Status Codes, Message, Channel, Guild,
+ * Permissions, Rate Limits), read on 2026-12-01 and 2026-12-04. Every gateway payload is parsed
+ * here, at the boundary.
  */
 import { z } from 'zod';
 
@@ -13,8 +14,20 @@ export const OP = {
   dispatch: 0, heartbeat: 1, identify: 2, resume: 6, reconnect: 7, invalidSession: 9, hello: 10, heartbeatAck: 11,
 } as const;
 
-/** GUILDS (1 << 0) | GUILD_MESSAGES (1 << 9) | MESSAGE_CONTENT (1 << 15). Message Content is privileged. */
-export const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
+/** GUILDS (1 << 0): servers, their roles and channels, and the bot's own member record. */
+const GUILDS = 1 << 0;
+/** GUILD_MESSAGES (1 << 9): MESSAGE_CREATE in servers. */
+const GUILD_MESSAGES = 1 << 9;
+/**
+ * MESSAGE_CONTENT (1 << 15), privileged. Without it Discord sends empty `content` except in a message
+ * that mentions the bot (Gateway > Privileged Intents > Message Content Intent: "Content in which the
+ * app is mentioned"). Only a channel that reads every message needs it.
+ */
+const MESSAGE_CONTENT = 1 << 15;
+/** What the bot asks for: Message Content only while a linked channel reads every message. */
+export const intentsFor = (everyMessage: boolean) => GUILDS | GUILD_MESSAGES | (everyMessage ? MESSAGE_CONTENT : 0);
+/** The intents every build before mention triggers identified with; a session saved without its intents had these. */
+export const INTENTS = intentsFor(true);
 
 /** Close codes after which reconnecting cannot help; the bot stops until its token changes. */
 export const FATAL_CLOSE: Readonly<Record<number, string>> = {
@@ -23,7 +36,7 @@ export const FATAL_CLOSE: Readonly<Record<number, string>> = {
   4011: 'Discord requires sharding for this bot',
   4012: 'Discord rejected the gateway version',
   4013: 'Discord rejected the requested intents',
-  4014: 'The Message Content intent is not enabled for this bot in the Discord developer portal',
+  4014: 'A channel reads every message, which needs the Message Content intent, and it is not enabled for this bot in the Discord developer portal. Enable it there, or set those channels to answer only when mentioned',
 };
 /** Close codes that end the session: the next connection identifies again instead of resuming. */
 export const NEW_SESSION_CLOSE: ReadonlySet<number> = new Set([4007, 4009]);
@@ -64,6 +77,10 @@ export const readySchema = z.object({
   session_id: z.string().min(1),
   resume_gateway_url: z.string().url(),
   user: z.object({ id: snowflake, username: z.string() }),
+  /** The application's id is the invite link's client id. */
+  application: z.object({ id: snowflake }).optional(),
+  /** Every server the bot is in, as unavailable stubs; GUILD_CREATE follows for each. */
+  guilds: z.array(z.object({ id: snowflake })).optional(),
 });
 export type BotUser = z.infer<typeof readySchema>['user'];
 
@@ -86,6 +103,12 @@ export const messageSchema = z.object({
   /** Present on a Discord reply. Only its presence is read; nothing inside it is. */
   referenced_message: z.unknown().optional(),
   message_snapshots: z.array(z.unknown()).optional(),
+  /**
+   * The users the message mentions. Not message content: Discord sends it without the Message
+   * Content intent (Message > Message Structure marks only content, embeds, attachments, components
+   * and poll). A role mention is not in it, and Discord does not say a role mention delivers content.
+   */
+  mentions: z.array(z.object({ id: snowflake })).optional(),
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
 

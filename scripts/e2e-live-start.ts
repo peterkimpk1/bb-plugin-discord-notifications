@@ -76,7 +76,7 @@ function preflight(task: string | undefined) {
   if (c.values.intakePaused === true) problems.push('Discord intake is paused');
   const owner = String(c.values.ownerDiscordUserId ?? '');
   if (!owner) problems.push('no owner Discord id is set');
-  const overview = rpc<{ registry: { ok: boolean; work: { key: string }[] }; bot: { state: string; startsOn?: boolean } }>('overview');
+  const overview = rpc<{ registry: { ok: boolean; work: { key: string }[] }; bot: { state: string; startsOn?: boolean; user: string | null } }>('overview');
   if (overview.bot.state !== 'ready') problems.push(`the bot is ${overview.bot.state}, not ready`);
   if (!overview.registry.ok || !overview.registry.work.some(w => w.key === WORK)) problems.push(`the routing registry has no "${WORK}" work type`);
   const person = rpc<{ people: { discordUserId: string; hostId: string | null; projectIds: string[] }[] }>('people.list').people.find(p => p.discordUserId === owner);
@@ -87,7 +87,7 @@ function preflight(task: string | undefined) {
   if (channel.projectId !== PROJECT) problems.push(`${channel.id} is not npi-manager's channel`);
   if (!task || !/^[A-Z][A-Z0-9]*-\d+$/.test(task)) problems.push('--task <KEY> is required: npi-manager names each worktree after its task');
   if (problems.length) throw new Error(`not ready:\n- ${problems.join('\n- ')}`);
-  return { config: c, channel, owner };
+  return { config: c, channel, owner, bot: overview.bot.user };
 }
 
 /** The changes, as settings and a channel record, from what is there now. */
@@ -160,7 +160,9 @@ async function main() {
   const message = `#${WORK} task:${task} Reply with the single word pong. Change no files and open no pull request.`;
   console.log(`settings: ${JSON.stringify(changes.settings)}`);
   console.log(`channel ${ready.channel.id}: startWork=${JSON.stringify(changes.channel.startWork)} runsAtOnce=1 maxRunMinutes=${RUN_MINUTES}`);
-  console.log(`Peter types in #factory-test:\n\n  ${message}\n`);
+  // A channel that answers only when mentioned reads only a message that mentions the bot's user, not one of its roles.
+  const mention = ready.channel.trigger === 'every' ? '' : `@${ready.bot ?? 'the bot'} `;
+  console.log(`Peter types in #factory-test${mention ? ', starting with a mention of the bot\'s user (type @ and pick it from the list)' : ''}:\n\n  ${mention}${message}\n`);
   if (!go) { console.log('Nothing was changed. Add --go, after the review and Peter\'s approval, to run it.'); return; }
 
   const before: Saved = { settings: {}, channel: channelInput(ready.channel), channelUpdatedAt: null };

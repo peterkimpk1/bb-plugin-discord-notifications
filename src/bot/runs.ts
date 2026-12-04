@@ -15,6 +15,7 @@ import type { DiscordDelivery } from '../discord/delivery.ts';
 import { LIMITS } from '../discord/limits.ts';
 import { collectScreenshots, type TaskImageSource } from '../discord/screenshots.ts';
 import type { Sealer } from '../egress.ts';
+import type { Level } from '../intake/channels.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded } from '../lifecycle.ts';
 import type { Interaction, Thread } from '../notification.ts';
@@ -40,6 +41,8 @@ export interface RunsDeps {
   seal: Sealer;
   /** Whether starting runs from Discord is on. Off, nothing is queued; what is queued meets `refusal` anyway. */
   live(): boolean;
+  /** What a channel may show, read when a report is queued. A channel no longer found shows a summary. */
+  levelOf(channelId: string): Level;
   queued?: () => void;
   log: { info(text: string): void; warn(text: string): void };
   now?: () => number;
@@ -72,10 +75,16 @@ export function createRuns(d: RunsDeps) {
   const now = d.now ?? (() => Date.now());
   const line = (text: string) => d.seal.text(text);
 
-  /** Queues one message about a run into its Discord thread. `what` makes it once per event. */
-  function post(run: StartRecord, what: string, markdown: string, shots: Parameters<typeof runPayloads>[1] = [], images: ReadonlyMap<string, Uint8Array> = new Map()) {
+  /**
+   * Queues one message about a run into its Discord thread. `what` makes it once per event. A summary
+   * channel gets the reply's summary lines and no screenshots, whose file names and pixels are output.
+   */
+  function post(run: StartRecord, what: string, reply: say.Reply, shots: Parameters<typeof runPayloads>[1] = [], images: ReadonlyMap<string, Uint8Array> = new Map()) {
     if (!d.live()) return;
-    d.delivery.postPayloads(runEventId(run.requestId, what), replyLane(run.discordThreadId), BOT, runPayloads(markdown, shots, now(), run.discordThreadId, d.seal), images);
+    const level = d.levelOf(run.channel);
+    const full = level === 'full';
+    d.delivery.postPayloads(runEventId(run.requestId, what), replyLane(run.discordThreadId), BOT,
+      runPayloads(say.render(reply, level), full ? shots : [], now(), run.discordThreadId, d.seal), full ? images : new Map());
     d.queued?.();
   }
 
@@ -164,7 +173,7 @@ export function createRuns(d: RunsDeps) {
       shotsFor(run, signal),
     ]);
     if (signal.aborted) return;
-    post(run, key, say.runResult({ end, reply, maxRunMinutes: Math.round(run.maxRunMs / 60_000), pullRequest }), shots.shots, shots.images);
+    post(run, key, say.runResult({ end, reply, maxRunMinutes: Math.round(run.maxRunMs / 60_000), pullRequest, task: run.task }), shots.shots, shots.images);
     d.log.info(line(`discord run ${run.requestId}: ${end} result queued for ${thread.id}`));
   }
 

@@ -21,7 +21,10 @@ export interface Envelope {
   channelId: string;
   authorId: string;
   where: 'channel' | 'thread';
+  /** The text as typed, without the bot's own mention. */
   text: string;
+  /** It mentioned the bot's user. In a channel that reads every message, a mention addresses the bot. */
+  mentioned?: boolean;
 }
 
 export interface GateView {
@@ -29,6 +32,8 @@ export interface GateView {
   /** Whether intake has been paused at any time from that moment (epoch ms) until now. */
   pausedSince(ms: number): boolean;
   owner: string | null;
+  /** The bot's own Discord user id, from the gateway; null before the first READY. */
+  self: string | null;
   channelByDiscordId(id: string): Channel | null;
   channel(id: string): Channel | null;
   thread(discordThreadId: string): BoundThread | null;
@@ -83,6 +88,15 @@ export function allowed(at: { id: string; channelId: string; authorId: string },
   return null;
 }
 
+/** Whether the message mentions the bot's own user. Unknown before READY, so nothing counts as one. */
+export const mentions = (m: Pick<DiscordMessage, 'mentions'>, self: string | null) => !!self && (m.mentions ?? []).some(u => u.id === self);
+
+/** The bot's own mention, `<@id>` or the older `<@!id>`, taken out of the text it reads. */
+export function withoutMention(content: string, self: string | null): string {
+  if (!self) return content;
+  return content.replace(new RegExp(`<@!?${self}>`, 'g'), '').replace(/^[ \t]+/, '');
+}
+
 export function gate(m: DiscordMessage, view: GateView): Admission {
   const channel = view.channelByDiscordId(m.channel_id);
   const bound = channel ? null : view.thread(m.channel_id);
@@ -90,6 +104,11 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (m.webhook_id) return { kind: 'skip', why: 'a webhook posted it' };
   if (m.author.bot || m.author.system) return { kind: 'skip', why: 'a bot posted it' };
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
+  // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
+  const home = channel ?? view.channel(bound!.channel);
+  const mentioned = mentions(m, view.self);
+  if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: 'the channel answers only when the bot is mentioned' };
+  const content = withoutMention(m.content, view.self);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, notice });
   const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, view);
@@ -103,8 +122,8 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // People reply to each other in a channel all day; the bot stays out of that. In its own thread it says why.
   // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
   if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
-  if (QUOTE_LINE.test(stripCode(m.content))) return settle('refused', 'it quotes text', here);
-  if (!m.content.trim()) return settle('ignored', 'it has no text');
+  if (QUOTE_LINE.test(stripCode(content))) return settle('refused', 'it quotes text', here);
+  if (!content.trim()) return settle('ignored', 'it has no text');
 
-  return { kind: 'admit', envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: m.content } };
+  return { kind: 'admit', envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}) } };
 }

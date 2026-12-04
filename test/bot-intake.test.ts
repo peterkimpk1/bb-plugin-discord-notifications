@@ -360,7 +360,7 @@ test('a Discord reply, a forward and a quote are refused on arrival and can neve
   } finally { await t.stop(); }
 });
 
-test('what is stored of a waiting message is a sealed envelope of five fields, dropped once it is settled (read 2, finding 13)', async () => {
+test('what is stored of a waiting message is a sealed envelope of five fields and a mention flag, dropped once it is settled (read 2, finding 13)', async () => {
   const t = await setup({ typesafeApiKey: JEV_KEY });
   try {
     const gh = `ghp_${'c'.repeat(36)}`;
@@ -368,14 +368,14 @@ test('what is stored of a waiting message is a sealed envelope of five fields, d
     const m = t.send({
       content: `Fix the hook ${notifyHook} that leaks ${gh} and ${JEV_KEY} #chore`,
       attachments: [{ id: '1', url: `https://cdn.discordapp.com/attachments/1/2/dump.txt?token=${gh}` }],
-      embeds: [{ description: `key ${gh}` }], mentions: [{ id: AK, username: 'ak' }],
+      embeds: [{ description: `key ${gh}` }], mentions: [{ id: AK, username: 'ak' }, BOT_USER],
       member: { nick: `nick ${gh}` }, nonce: gh, components: [{ custom_id: gh }],
     });
     // Stored in the turn it arrived, before anything is handled.
     const stored = messageRow(t, m)!;
     const envelope = JSON.parse(stored.body!) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(envelope).sort(), ['authorId', 'channelId', 'id', 'text', 'where']);
-    assert.deepEqual({ ...envelope, text: null }, { id: m, channelId: CH, authorId: PETER, where: 'channel', text: null });
+    assert.deepEqual(Object.keys(envelope).sort(), ['authorId', 'channelId', 'id', 'mentioned', 'text', 'where']);
+    assert.deepEqual({ ...envelope, text: null }, { id: m, channelId: CH, authorId: PETER, where: 'channel', text: null, mentioned: true });
     assert.match(String(envelope.text), /^Fix the hook \S+ that leaks \S+ and \S+ #chore$/);
     const all = JSON.stringify(t.rows('SELECT * FROM bot_messages'));
     for (const secret of [gh, 'notify-token', JEV_KEY, 'cdn.discordapp.com', 'nick ']) assert.ok(!all.includes(secret), `${secret.slice(0, 12)}… was stored`);
@@ -420,15 +420,20 @@ test('a correction teaches only when the work it names passes the registry and t
     const before = await signals();
     // A seat this channel may not use, a work type the registry does not have, and work that is refused outright.
     t.send({ content: 'Actually #complex-backend', channel_id: r });
-    t.send({ content: 'Actually #no-such-work', channel_id: r });
     t.send({ content: 'Actually merge it and deploy #ui-small', channel_id: r });
-    await until(() => t.repliesIn(r).length === 4);
+    await until(() => t.repliesIn(r).length === 3);
     for (const reply of t.repliesIn(r).slice(1)) assert.match(reply, /^\*\*No route\.\*\*/);
+    // An unknown hashtag names no work, so the message is a plain request: it is offered the kinds of work, which is not a label either.
+    const u = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(u).length === 1);
+    t.send({ content: 'Actually #no-such-work', channel_id: u });
+    await until(() => t.repliesIn(u).length === 2);
+    assert.match(t.repliesIn(u)[1]!, /^\*\*Which kind of work is this\?\*\*/);
     assert.deepEqual(await signals(), before, 'a rejected correction is not a label');
     assert.deepEqual((await t.rpc<{ signals: unknown[] }>('learning.get')).signals, []);
     t.send({ content: 'Actually #ui-small', channel_id: r });
-    await until(() => t.repliesIn(r).length === 5);
-    assert.match(t.repliesIn(r)[4]!, /Route: ui-small → ui-author/);
+    await until(() => t.repliesIn(r).length === 4);
+    assert.match(t.repliesIn(r)[3]!, /Route: ui-small → ui-author/);
     assert.equal((await signals()).signals, before.signals + 1);
 
     // The same holds for a pick: the option must still route when it is picked.

@@ -6,9 +6,27 @@
  * With it on, the owner's own message can start one ordinary BB thread; every other reply says why
  * nothing was started. No reply says a pull-request limit or any other line of the brief is
  * enforced: the run has the permission mode it was started with, and the brief is only a brief.
+ *
+ * A reply is a list of lines, and each line says where it may be shown (`render`). A summary channel
+ * gets the state, the route, the task key and the pull request number: never a reason, a machine, a
+ * link, the run's own words or anything else someone wrote. A plain string line is full-only, so a
+ * line nobody marked stays out of a summary channel.
  */
-import type { PullRequestLimit } from '../intake/channels.ts';
+import type { Level, PullRequestLimit } from '../intake/channels.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
+
+/** A plain string shows only in a full channel; `both` shows everywhere; `summary` only in a summary channel. */
+export type Line = string | { both: string } | { summary: string };
+export type Reply = Line[];
+const both = (text: string): Line => ({ both: text });
+const summary = (text: string): Line => ({ summary: text });
+
+export function render(reply: Reply, level: Level): string {
+  return reply.flatMap(l => (typeof l === 'string' ? (level === 'full' ? [l] : []) : 'both' in l ? [l.both] : level === 'summary' ? [l.summary] : [])).join('\n');
+}
+
+/** Where a reason went in a summary channel, which shows none. */
+const REASON_IN_BB = 'This channel shows summaries only; the reason is in the plugin\'s log in BB.';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
@@ -41,57 +59,86 @@ const DRY_WHY: Record<DryWhy, string> = {
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
 };
 
-export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null): string {
+const taskLine = (task: string | null): Line[] => (task ? [both(`Task: ${task}`)] : []);
+const routeLine = (o: { work: string; seats: SeatRoute[] }) => both(`Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`);
+/**
+ * In a channel that answers only when mentioned, an answer in the thread has to mention the bot too:
+ * Discord sends the bot the text of an unmentioned message only with the Message Content intent.
+ */
+export type Hint = string | null;
+export const mentionHint = (bot: string | null) => `Mention ${bot ? `@${bot}` : 'the bot'} in your answer; here I read only messages that mention me.`;
+const hintLine = (hint: Hint): Line[] => (hint ? [both(hint)] : []);
+
+export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null): Reply {
   return [
-    why ? `**Dry run.** ${DRY_WHY[why]}` : `**Dry run.** ${NOTHING_STARTED}`,
-    `Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`,
+    both(why ? `**Dry run.** ${DRY_WHY[why]}` : `**Dry run.** ${NOTHING_STARTED}`),
+    routeLine(o),
+    ...taskLine(o.task),
     machineLine(machine),
     bullets(o.why),
-  ].join('\n');
+  ];
 }
 
-export function question(options: Candidate[], machine: MachineNote): string {
+export function question(options: Candidate[], machine: MachineNote, hint: Hint = null): Reply {
   return [
-    '**Which is it?** Reply in this thread with the number.',
-    ...options.map((c, i) => `${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`),
+    both('**Which is it?** Reply in this thread with the number.'),
+    ...hintLine(hint),
+    ...options.map((c, i) => both(`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`)),
     machineLine(machine),
-    'Dry run: your answer shows the route and starts nothing.',
-  ].join('\n');
+    both('Dry run: your answer shows the route and starts nothing.'),
+  ];
 }
 
 /**
  * The owner's question when the answer starts the run, worded for someone who does not know the
  * work types: what each kind of work is, in plain words, and that answering starts it.
  */
-export function startQuestion(options: Candidate[], plain: (work: string) => string, machine: MachineNote): string {
+export function startQuestion(options: Candidate[], plain: (work: string) => string, machine: MachineNote, hint: Hint = null): Reply {
   return [
-    '**Which kind of work is this?** I am not sure enough to pick, so I will not guess. Reply here with the number.',
-    ...options.map((c, i) => `${i + 1}. ${plain(c.work)} (${c.work})`),
+    both('**Which kind of work is this?** I am not sure enough to pick, so I will not guess. Reply here with the number.'),
+    ...hintLine(hint),
+    ...options.map((c, i) => both(`${i + 1}. ${plain(c.work)} (${c.work})`)),
     machineLine(machine),
-    'Your answer starts the run.',
-  ].join('\n');
+    both('Your answer starts the run.'),
+  ];
 }
 
 /**
- * The same two options for a sender whose answer the bot would not read: only the owner's replies in
- * the owner's own threads are. It asks for nothing in the thread.
+ * The question when nothing read what the request means: no hashtag, keyword or learned rule picked
+ * the work, and no classifier answered. It lists the kinds of work this channel takes, in plain words,
+ * and names no classifier and no setting, so a plain request never ends without a way on.
  */
-export function twoRoutes(options: Candidate[], machine: MachineNote, live = false): string {
+export function pickKind(options: Candidate[], plain: (work: string) => string, machine: MachineNote, starts: boolean, hint: Hint = null): Reply {
   return [
-    `**Two possible routes.** Send it again in the channel with the one you mean, for example \`#${options[0]?.work ?? 'work'}\`.`,
-    ...options.map((c, i) => `${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`),
+    both('**Which kind of work is this?** Reply here with its number.'),
+    ...hintLine(hint),
+    ...options.map((c, i) => both(`${i + 1}. ${plain(c.work)} (${c.work})`)),
     machineLine(machine),
-    live ? `Dry run: ${DRY_WHY['not-owner']}` : `Dry run: ${NOTHING_STARTED}`,
-  ].join('\n');
+    both(starts ? 'Your answer starts the run.' : `Your answer shows the route. ${NOTHING_STARTED}`),
+  ];
 }
 
-export function refused(why: string[], live = false): string {
-  return [`**No route.** ${nothing(live)}`, bullets(why)].join('\n');
+/**
+ * The same options for a sender whose answer the bot would not read: only the owner's replies in
+ * the owner's own threads are. It asks for nothing in the thread.
+ */
+export function twoRoutes(options: Candidate[], machine: MachineNote, live = false): Reply {
+  const head = options.length === 2 ? 'Two possible routes.' : 'Possible routes.';
+  return [
+    both(`**${head}** Send it again in the channel with the one you mean, for example \`#${options[0]?.work ?? 'work'}\`.`),
+    ...options.map((c, i) => both(`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`)),
+    machineLine(machine),
+    both(live ? `Dry run: ${DRY_WHY['not-owner']}` : `Dry run: ${NOTHING_STARTED}`),
+  ];
+}
+
+export function refused(why: string[], live = false): Reply {
+  return [both(`**No route.** ${nothing(live)}`), bullets(why), summary(REASON_IN_BB)];
 }
 
 /** A route the gate did not start. The reason first, then the route it would have taken. */
-export function notStarted(why: string, o: Extract<Outcome, { kind: 'route' }>): string {
-  return [`**Not started.** ${sentence(why)}`, `Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`].join('\n');
+export function notStarted(why: string, o: Extract<Outcome, { kind: 'route' }>): Reply {
+  return [`**Not started.** ${sentence(why)}`, summary(`**Not started.** ${REASON_IN_BB}`), routeLine(o), ...taskLine(o.task)];
 }
 
 const PR_WORDS: Record<PullRequestLimit, string> = {
@@ -104,52 +151,69 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
  * The run as it was started. The permission mode is the one BB runs it with. The pull-request limit
  * is said to be what it is: a line in the brief.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; title: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
+export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; title: string; task: string | null; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
   return [
-    `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`,
-    `Thread: ${s.title}`,
-    `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
+    both(`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`),
+    both(`Thread: ${s.title}`),
+    ...taskLine(s.task),
+    both(`It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`),
     'Its closing reply will be posted here when it ends its turn.',
-  ].join('\n');
+    summary('How it ended and its pull request will be posted here when it ends its turn.'),
+  ];
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string) =>
-  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again; if it did start, its result will be posted here.`;
+export const unconfirmed = (machine: string): Reply =>
+  [both(`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again; if it did start, its result will be posted here.`)];
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
-export const bbRefused = '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.';
+export const bbRefused: Reply = [both('**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.')];
 
 /** A start that was not confirmed at first, found in BB later. */
-export const startedLate = (title: string, machine: string) =>
-  `**Started after all.** BB now shows the run: ${title} on ${machine}. Its closing reply will be posted here when it ends its turn.`;
+export const startedLate = (title: string, machine: string): Reply =>
+  [both(`**Started after all.** BB now shows the run: ${title} on ${machine}. Its result will be posted here when it ends its turn.`)];
 
 /** A request whose start was already made. Nothing new was started. */
-export const alreadyStarted = (title: string) => `**Already started.** This request already has its run: ${title}. Nothing new was started.`;
+export const alreadyStarted = (title: string): Reply => [both(`**Already started.** This request already has its run: ${title}. Nothing new was started.`)];
 
 /** Where a run stands when its turn ends. */
 export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out';
 export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
 
-/** The run's closing reply, with how it ended and its pull request. The reply is the agent's own text. */
-export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes: number; pullRequest: PullRequestNote | null }): string {
+/**
+ * The run's closing reply, with how it ended and its pull request. The reply is the agent's own text,
+ * so a summary channel gets the state, the task key and the pull request's number without its link,
+ * whose address names the repository.
+ */
+export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes: number; pullRequest: PullRequestNote | null; task?: string | null }): Reply {
   const head = {
     done: '**Done.** The run ended its turn.',
     failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
     stopped: '**Stopped.** The run was stopped before it finished its turn.',
     'timed-out': `**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`,
   }[r.end];
-  const pr = r.pullRequest
-    ? `Pull request: [#${r.pullRequest.number}](${r.pullRequest.url}) (${r.pullRequest.state}${r.pullRequest.checks ? `, checks ${r.pullRequest.checks}` : ''})`
-    : 'Pull request: none yet';
-  return [head, pr, '', r.reply?.trim() ? r.reply.trim() : '_The run left no closing reply._'].join('\n');
+  const pr = r.pullRequest;
+  const state = pr ? ` (${pr.state}${pr.checks ? `, checks ${pr.checks}` : ''})` : '';
+  return [
+    both(head),
+    ...(r.task ? [summary(`Task: ${r.task}`)] : []),
+    pr ? `Pull request: [#${pr.number}](${pr.url})${state}` : both('Pull request: none yet'),
+    ...(pr ? [summary(`Pull request: #${pr.number}${state}`)] : []),
+    '',
+    r.reply?.trim() ? r.reply.trim() : '_The run left no closing reply._',
+    summary('Its closing reply is in BB: this channel shows summaries only.'),
+  ];
 }
 
-/** The run asked a question in BB. `detail` is the run's own text. */
-export const runAsks = (detail: string) => ['**Waiting for you in BB.** The run asked:', '', detail.trim(), '', 'Answer it in BB. A reply here does not reach the run.'].join('\n');
+/** The run asked a question in BB. `detail` is the run's own text, which a summary channel does not show. */
+export const runAsks = (detail: string): Reply => [
+  '**Waiting for you in BB.** The run asked:', '', detail.trim(), '',
+  summary('**Waiting for you in BB.** The run asked a question.'),
+  both('Answer it in BB. A reply here does not reach the run.'),
+];
 
-export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
+export const pickAgain = (count: number, hint: Hint = null): Reply => [both(`Reply with a number from 1 to ${count}, or post a new message in the channel.`), ...hintLine(hint)];
 /** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */
-export const setupUnavailable = (live = false) => `**No route.** The bot could not read its routing setup, so it cannot route this. ${nothing(live)} The owner can check the routing registry path in the plugin settings, then send it again.`;
+export const setupUnavailable = (live = false): Reply => [both(`**No route.** The bot could not read its routing setup, so it cannot route this. ${nothing(live)} The owner can check the routing registry path in the plugin settings, then send it again.`)];
 /** A reply, a forward or a quote may carry someone else's words. Fixed text: nothing of the message is repeated. */
-export const typedOnly = (live = false) => `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${nothing(live)}`;
+export const typedOnly = (live = false): Reply => [both(`**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${nothing(live)}`)];

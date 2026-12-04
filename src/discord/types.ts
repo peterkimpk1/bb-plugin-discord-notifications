@@ -144,7 +144,12 @@ export type PayloadWrite =
    * channel message with that same id, and it is started first when it does not exist yet. Starting
    * it is safe to repeat: a message has at most one thread, and its id is the message's id.
    */
-  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null };
+  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null }
+  /**
+   * The bot's own reaction on message `messageId` in channel `channelId` (bot only): `add` puts it
+   * on, otherwise it is taken off. Both are safe to repeat, so an unknown outcome is tried again.
+   */
+  | { kind: 'reaction'; channelId: string; messageId: string; emoji: string; add: boolean };
 
 export interface EmbedField {
   name: string;
@@ -270,6 +275,7 @@ export interface EditRequest {
   body: WebhookBody;
 }
 export interface ThreadRequest { channelId: string; messageId: string; name: string }
+export interface ReactionRequest { channelId: string; messageId: string; emoji: string }
 
 /**
  * Every request is `Sealed`: a transport sends nothing the sealer did not clean, and it opens the
@@ -281,6 +287,8 @@ export interface DiscordTransport {
   blockedMs?(): number;
   create(request: Sealed<CreateRequest>, signal: AbortSignal): Promise<TransportResult>;
   edit(request: Sealed<EditRequest>, signal: AbortSignal): Promise<TransportResult>;
-  react?(request: Sealed<{ channelId: string; messageId: string; emoji: string }>, signal: AbortSignal): Promise<TransportResult>;
+  react?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
+  /** Takes the sender's own reaction off a message. */
+  unreact?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
   startThread?(request: Sealed<ThreadRequest>, signal: AbortSignal): Promise<TransportResult>;
 }

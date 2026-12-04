@@ -11,8 +11,15 @@ import type { Sealer } from '../egress.ts';
 /** The outbox destination the bot's replies are queued for. */
 export const BOT = 'bot';
 
-/** The bot can start a thread on a message; it posts no forum post and sets no reaction. */
-export const BOT_CAPABILITIES: DeliveryCapabilities = { runRoot: 'channel-message', threadFromMessage: true, reactions: false, maxFileBytes: LIMITS.fileBytes };
+/** The bot can start a thread on a message and react to a message; it posts no forum post. */
+export const BOT_CAPABILITIES: DeliveryCapabilities = { runRoot: 'channel-message', threadFromMessage: true, reactions: true, maxFileBytes: LIMITS.fileBytes };
+
+/**
+ * The bot's reaction on a request: `seen` the moment the message is admitted, before it is read,
+ * then one of the others once it is answered.
+ */
+export const REACTION = { seen: '👀', replied: '✅', asked: '❓', refused: '🚫' } as const;
+export type ReactionState = keyof typeof REACTION;
 
 /** The thread a reply goes into. `under` is set when the thread has to be started on a channel message first. */
 export interface ReplyTarget { threadId: string; under: { channelId: string; name: string } | null }
@@ -24,12 +31,34 @@ export const replyEventId = (messageId: string) => `bot:${messageId}`;
  * the question it relays), so a repeated event queues nothing more.
  */
 export const runEventId = (requestId: string, what: string) => `bot:${requestId}:${what.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)}`;
-/** Replies in one Discord thread go out in the order they were queued. */
+/**
+ * The reactions on one message: `seen` when it is admitted, `answered` when it is settled. `~` is a
+ * character no run event id can hold (`runEventId` keeps only letters, digits, `_` and `-`).
+ */
+export const reactionEventId = (messageId: string, step: 'seen' | 'answered') => `bot:${messageId}~${step}`;
+/** Replies in one Discord thread go out in the order they were queued, and so do the reactions on its messages. */
 export const replyLane = (threadId: string) => `bot:${threadId}`;
-/** The Discord message a queued row answers or reports on, from the row's id, and whether it reports on a run. */
-export function repliedTo(rowId: string): { messageId: string; run: boolean } | null {
-  const m = /^bot:(\d{1,20})(:[A-Za-z0-9_-]+)?#\d+$/.exec(rowId);
-  return m ? { messageId: m[1]!, run: m[2] !== undefined } : null;
+/**
+ * What a queued row is, from its id: a reply to a Discord message, a report on a run started from
+ * one, or a reaction on one; and that message's id.
+ */
+export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | 'run' | 'reaction'; step?: 'seen' | 'answered' } | null {
+  const m = /^bot:(\d{1,20})(?::[A-Za-z0-9_-]+|~(seen|answered))?#\d+$/.exec(rowId);
+  if (!m) return null;
+  if (m[2]) return { messageId: m[1]!, kind: 'reaction', step: m[2] as 'seen' | 'answered' };
+  return { messageId: m[1]!, kind: rowId.slice(4 + m[1]!.length).startsWith(':') ? 'run' : 'reply' };
+}
+
+/** Where a reaction goes: the message itself, in the channel or thread it was posted in. */
+export interface ReactionTarget { channelId: string; messageId: string }
+
+/** Puts `on` on a message and takes each of `off` off it, in that order: one row per request. */
+export function reactionPayloads(target: ReactionTarget, on: ReactionState | null, off: ReactionState[] = []): DiscordPayload[] {
+  const steps = [...(on ? [{ emoji: REACTION[on], add: true }] : []), ...off.map(state => ({ emoji: REACTION[state], add: false }))];
+  return steps.map((step, part) => ({
+    part, write: { kind: 'reaction', channelId: target.channelId, messageId: target.messageId, ...step },
+    body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null,
+  }));
 }
 
 /** A run's result for the bot's thread, with the screenshots verified as that run's own. */

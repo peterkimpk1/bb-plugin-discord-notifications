@@ -1,6 +1,9 @@
 /**
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
- * token it keeps one gateway connection and reads only MESSAGE_CREATE. Each message goes through the
+ * token it keeps one gateway connection. It reads MESSAGE_CREATE, and the server, channel and role
+ * events that keep the Channels page's directory (`directory.ts`). It asks Discord for message text
+ * (the privileged Message Content intent) only while a channel reads every message; a channel that
+ * answers only when mentioned needs none. Each message goes through the
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
  * through the outbox. With starting runs off (the default) every answer is the route a message would
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
@@ -19,7 +22,10 @@ import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
 import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
-import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
+import { intentsFor, isBotToken, messageSchema, readySchema, type BotUser } from './discord.ts';
+import { readsEveryMessage } from '../intake/channels.ts';
+import type { OutgoingRow } from '../discord/queue.ts';
+import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource } from './logins.ts';
@@ -29,7 +35,7 @@ import { createRuns, type RunsDeps } from './runs.ts';
 import { createStartStore, startOfDay, type StartSettings } from './starts.ts';
 import { createRest, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES } from './seam.ts';
-import { createBotStore } from './store.ts';
+import { createBotStore, tokenHash } from './store.ts';
 
 export interface BotSettings { token: string | undefined; paused: boolean; owner: string; appUrl: string; starts: StartSettings }
 
@@ -83,20 +89,23 @@ const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); retur
 export function createBot(
   bb: Pick<BbPluginApi, 'background' | 'log' | 'events'>,
   intake: Intake,
-  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
+  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status'>>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
   live: LiveDeps | null = null,
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
+  const directory = createDirectory(intake.db, intake.seal);
+  /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
+  let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(), ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
     ...(live ? { logins: live.logins } : {}),
     current: () => {
       const s = settings.current();
-      return { owner: s.owner || null, paused: s.paused };
+      return { owner: s.owner || null, paused: s.paused, bot: self };
     },
     ...(live ? { starts: { store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks } } : {}),
   });
@@ -104,6 +113,7 @@ export function createBot(
     const runs = createRuns({
       starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
       delivery: outbox.delivery, seal: intake.seal, live: () => settings.current().starts.on, queued: () => outbox.wake?.(), log: bb.log,
+      levelOf: id => intake.channels.get(id)?.level ?? 'summary',
     });
     // Handlers are told after the change; each waits on BB for ten seconds at most, and none past the plugin's life.
     bb.events.on('thread.created', ({ thread }) => runs.created(thread, live.signal));
@@ -140,6 +150,9 @@ export function createBot(
 
   /** The running service's stop signal; null while the service is not running. */
   let running: AbortSignal | null = null;
+  /** The intents the current gateway connection identified with; null while none runs. */
+  let connected: number | null = null;
+  const wantedIntents = () => intentsFor(readsEveryMessage(intake.channels.list()));
   let working = false;
 
   /**
@@ -194,7 +207,18 @@ export function createBot(
    * good. A duplicate delivery or a resume replay finds its record and adds nothing.
    */
   function dispatch(type: string, data: unknown) {
-    // Only new messages. MESSAGE_UPDATE is an edit, and an edited message is not read.
+    const token = settings.current().token;
+    if (type === 'READY') {
+      const ready = readySchema.safeParse(data);
+      if (ready.success) self = ready.data.user;
+    }
+    // The directory is for the Channels page only: a failure to keep it never holds the gateway's cursor.
+    if (token) {
+      try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
+      catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
+    }
+    // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
+    // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
@@ -225,15 +249,19 @@ export function createBot(
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
         const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+        directory.forgetOthers(tokenHash(token));
+        const intents = wantedIntents();
+        connected = intents;
         const reason = await runGateway({
-          token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
+          token, intents, socket: deps.socket ?? runtimeSocket,
+          gatewayBot: s => rest.gatewayBot(s), session: store.session(token, intents), identified: store.identified,
           onDispatch: dispatch,
-          onState: s => { state = s; },
+          onState: s => { state = s; if (s.kind === 'ready') self = s.user; },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         signal.removeEventListener('abort', stop);
         restart = null;
+        connected = null;
         if (signal.aborted) break;
         if (reason) {
           state = { kind: 'stopped', reason };
@@ -252,13 +280,13 @@ export function createBot(
     /**
      * The outbox's sender for the bot's replies, asked each time a row is about to go out. A reply
      * queued before intake was paused, the token was removed, or its sender lost access is refused:
-     * the row fails and is never sent later. `rowId` is the row about to be sent.
+     * the row fails and is never sent later. `row` is the row about to be sent, and where it writes.
      */
-    outbound(rowId?: string): DiscordTransport | { refuse: string } {
+    outbound(row?: OutgoingRow): DiscordTransport | { refuse: string } {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return { refuse: 'Not sent: the bot has no usable token' };
       if (s.paused) return { refuse: 'Not sent: intake is paused' };
-      const no = rowId === undefined ? null : handler.refusal(rowId);
+      const no = row === undefined ? null : handler.refusal(row);
       if (no) return { refuse: no };
       if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
@@ -267,8 +295,27 @@ export function createBot(
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       if (next.token === prev.token) return;
+      self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();
+    },
+    /**
+     * Call after a channel is saved or removed. Discord sets intents when a session starts, so when
+     * reading every message starts or stops being needed the gateway reconnects and identifies with
+     * the new intents; nothing else restarts it.
+     */
+    channelsChanged() {
+      if (connected !== null && connected !== wantedIntents()) restart?.abort();
+    },
+    /**
+     * The servers and text channels the bot is in, with what it lacks in each, for the Channels
+     * page. Built in this process from the gateway; the token never leaves it.
+     */
+    directory() {
+      const s = settings.current();
+      const shown: BotState = s.token ? state : { kind: 'off' };
+      const view = s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [] };
+      return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name) };
     },
     /** The latest starts, newest first, without their briefs. */
     recentStarts(limit: number) {
@@ -287,6 +334,8 @@ export function createBot(
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
+        /** Whether the bot asks Discord for every message's text: only while a channel reads every message. */
+        messageContent: readsEveryMessage(intake.channels.list()),
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
         starts: starts.counts(startOfDay(Date.now())),

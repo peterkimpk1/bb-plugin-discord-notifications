@@ -3,7 +3,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { open, type Sealer } from '../egress.ts';
 import { INTERRUPTED, outcomeOf, type SendOutcome } from './outcome.ts';
 import { DISCORD_ERRORS } from './limits.ts';
-import type { DiscordPayload, DiscordTransport, FormatEvent, ResolvedFile, TransportResult } from './types.ts';
+import type { DiscordPayload, DiscordTransport, FormatEvent, PayloadWrite, ResolvedFile, TransportResult } from './types.ts';
 
 /**
  * Formatted payloads go through the plugin's existing outbox: one row per
@@ -52,6 +52,7 @@ const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('post-in-run'), runId: z.string() }),
   z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional() }),
   z.object({ kind: z.literal('thread'), threadId: z.string(), under: z.object({ channelId: z.string(), name: z.string() }).nullable() }),
+  z.object({ kind: z.literal('reaction'), channelId: z.string(), messageId: z.string(), emoji: z.string(), add: z.boolean() }),
 ]);
 const rowSchema = z.object({
   type: z.literal('payload'),
@@ -91,9 +92,12 @@ export function rowId(eventId: string, part: number): string {
 /**
  * A destination's sender right now. Null: not configured, so its rows wait. `refuse`: this
  * destination will not send what is queued for it, so each row fails with that reason instead of
- * waiting to go out later (the bot while intake is paused, or with its token removed).
+ * waiting to go out later (the bot while intake is paused, or with its token removed). `row` is the
+ * row about to be sent and where it writes, so a destination can refuse a row aimed anywhere else
+ * than it allows.
  */
-export type Resolve = (destination: string, rowId?: string) => DiscordTransport | { refuse: string } | null;
+export interface OutgoingRow { id: string; write: PayloadWrite }
+export type Resolve = (destination: string, row?: OutgoingRow) => DiscordTransport | { refuse: string } | null;
 /** A row's destination as it stands at the moment of asking: the transport to use, or why the row may not go. */
 export type Current = () => DiscordTransport | { refuse: string } | null;
 const NO_DESTINATION = 'Not sent: the destination is no longer set';
@@ -240,8 +244,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
 
     /**
      * Run when the plugin loads and whenever delivery is idle. A row left `sending` that this load is
-     * not sending was cut off by a stop or a crash with its request possibly out. An edit of a root that exists is safe to repeat and goes back to
-     * `pending`; anything else becomes `unknown`. Returns how many became `unknown`.
+     * not sending was cut off by a stop or a crash with its request possibly out. An edit of a root that exists, and a reaction, are safe to repeat
+     * and go back to `pending`; anything else becomes `unknown`. Returns how many became `unknown`.
      */
     recover(): number {
       let unknown = 0;
@@ -250,7 +254,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         if (outbox.holds?.(r.id)) continue;
         const row = rowSchema.safeParse(JSON.parse(r.notice));
         const write = row.success ? row.data.payload.write : null;
-        if (write?.kind === 'run-root' && run(write.runId)) {
+        // An edit of a root that exists, and a reaction put on or taken off, land the same however often they are made.
+        if ((write?.kind === 'run-root' && run(write.runId)) || write?.kind === 'reaction') {
           db.prepare("UPDATE notices SET status='pending', attempts=max(attempts-1,0) WHERE id=? AND status='sending'").run(r.id);
         } else {
           unknown += db.prepare("UPDATE notices SET status='unknown', error=? WHERE id=? AND status='sending'").run(INTERRUPTED, r.id).changes;
@@ -322,6 +327,14 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       ({ result: await to.create(seal.data({ ...outgoing(), threadId, threadName }, keep), signal), repeatable: false });
     const no = (error: string, retryMs: number | null = null) => ({ result: { ok: false as const, retryMs, error, code: null }, repeatable: true });
     const write = payload.write;
+    if (write.kind === 'reaction') {
+      const to = destination();
+      if ('refuse' in to) return stop(to.refuse);
+      const call = write.add ? to.react : to.unreact;
+      if (!to.capabilities.reactions || !call) return no('This destination cannot react to a message');
+      // Putting the same reaction on twice, or taking it off twice, changes nothing: always safe to repeat.
+      return { result: await call.call(to, seal.data({ channelId: write.channelId, messageId: write.messageId, emoji: write.emoji }), signal), repeatable: true };
+    }
     if (write.kind === 'post') {
       const to = destination();
       return 'refuse' in to ? stop(to.refuse) : create(to, null, null);

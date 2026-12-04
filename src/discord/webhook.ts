@@ -4,7 +4,7 @@ import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { API, gatewayBotSchema, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
-import type { DeliveryCapabilities, DiscordTransport, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
+import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
 const USER_AGENT = 'DiscordBot (https://getbb.app, 0.1.0)';
@@ -82,7 +82,7 @@ interface Sender {
  * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
  * those takes a `Sealed` request.
  */
-async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
+async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
   if (hold > 0) return { ok: false, retryMs: hold, error: 'Waiting for Discord\'s rate limit', code: null, pauseMs: hold, held: true };
@@ -178,9 +178,10 @@ export const botScope = (token: string) => `bot:${createHash('sha256').update(to
 const SNOWFLAKE = /^\d{1,20}$/;
 
 /**
- * The bot as a destination. It posts into a thread and starts the thread on a channel message; it
- * edits nothing, sets no reaction and never pings. Every request shares the bot's limiter scope
- * with the gateway lookup, so a limit Discord puts on the bot holds all of them.
+ * The bot as a destination. It posts into a thread, starts the thread on a channel message, and puts
+ * its own reaction on a message or takes it off; it edits nothing and never pings. Every request
+ * shares the bot's limiter scope with the gateway lookup, so a limit Discord puts on the bot holds all
+ * of them, and a 429's `retry_after` holds the route it names.
  */
 export function botTransport(options: { token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch }): DiscordTransport {
   const scope = botScope(options.token);
@@ -210,8 +211,27 @@ export function botTransport(options: { token: string; capabilities: DeliveryCap
       if (outcome.ok || outcome.code === THREAD_ALREADY_EXISTS) return { ok: true, message: { id: messageId, channelId: messageId }, pauseMs: outcome.pauseMs };
       return failed(outcome);
     },
+    react: (request, signal) => reaction('PUT', request, signal),
+    unreact: (request, signal) => reaction('DELETE', request, signal),
   };
+
+  /**
+   * Create Reaction and Delete Own Reaction (Message resource): `PUT` or `DELETE`
+   * `/channels/{channel}/messages/{message}/reactions/{emoji}/@me`, the emoji URL-encoded, answered
+   * with 204. Adding needs Read Message History, and Add Reactions when nobody else has reacted with
+   * that emoji. Reactions on a channel share one route, so its limit holds them all.
+   */
+  async function reaction(method: 'PUT' | 'DELETE', request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult> {
+    const { channelId, messageId, emoji } = open(request);
+    if (!SNOWFLAKE.test(channelId) || !SNOWFLAKE.test(messageId) || !REACTION_EMOJI.test(emoji)) return { ok: false, retryMs: null, error: 'Stored reaction is invalid', code: null };
+    const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`), method, null, [], signal, sender(`reactions:${channelId}`));
+    if (outcome.ok) return { ok: true, message: { id: messageId, channelId }, pauseMs: outcome.pauseMs };
+    return failed(outcome);
+  }
 }
+
+/** A Unicode emoji: a few code points, no ASCII. A custom emoji (`name:id`) is never sent. */
+const REACTION_EMOJI = /^[^\x00-\x7f]{1,8}$/u;
 
 /** Where the bot connects, and how many session starts Discord still allows it today. */
 export type GatewayLookup =

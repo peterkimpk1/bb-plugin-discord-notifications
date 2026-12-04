@@ -61,8 +61,13 @@ export class FakeGateway {
     socket.push({ op: 0, s, t, d });
   }
 
+  /**
+   * A message that mentions the bot unless it says who it mentions: channels answer only a mention by
+   * default. Pass `mentions: []` for a message that does not mention the bot.
+   */
   message(m: Record<string, unknown>) {
-    this.dispatch('MESSAGE_CREATE', { channel_id: '123456789012345678', author: { id: '111111111111111111' }, type: 0, edited_timestamp: null, ...m });
+    const mention = m.mentions === undefined ? { mentions: [{ id: BOT_USER.id }], content: `<@${BOT_USER.id}> ${String(m.content ?? '')}` } : {};
+    this.dispatch('MESSAGE_CREATE', { channel_id: '123456789012345678', author: { id: '111111111111111111' }, type: 0, edited_timestamp: null, ...m, ...mention });
   }
 
   async until(cond: () => boolean, ms = 2000) {
@@ -74,7 +79,8 @@ export class FakeGateway {
   }
 }
 
-export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[] }
+const REACTION_PATH = /^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/;
+export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[]; at: number }
 
 /** The REST side: gateway URL, threads from messages (the thread id is the message id) and messages. */
 export function fakeDiscordHttp() {
@@ -96,7 +102,7 @@ export function fakeDiscordHttp() {
       body = JSON.parse(typeof json === 'string' ? json : await (json as Blob).text()) as Record<string, unknown>;
       for (const [key, value] of init.body.entries()) if (key.startsWith('files[')) files.push((value as File).name);
     }
-    calls.push({ method, path, body, auth: headers.Authorization ?? null, files });
+    calls.push({ method, path, body, auth: headers.Authorization ?? null, files, at: performance.now() });
     if (control.dead?.test(path)) return new Promise<Response>(() => undefined);
     if (control.hang?.test(path)) {
       return new Promise<Response>((_resolve, reject) => {
@@ -115,6 +121,7 @@ export function fakeDiscordHttp() {
     if (post) return json({ id: String(800000000000000000n + BigInt(calls.length)), channel_id: post[1] });
     const edit = method === 'PATCH' && path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
     if (edit) return json({ id: edit[2], channel_id: edit[1] });
+    if ((method === 'PUT' || method === 'DELETE') && REACTION_PATH.test(path)) return new Response(null, { status: 204 });
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
@@ -124,5 +131,11 @@ export function fakeDiscordHttp() {
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
+    /** Reactions the bot set (`+`) and took off (`-`), in order, with the emoji decoded. */
+    reactions: (message?: string) => calls.flatMap(c => {
+      const m = c.path.match(REACTION_PATH);
+      if (!m || (c.method !== 'PUT' && c.method !== 'DELETE') || (message && m[2] !== message)) return [];
+      return [{ channel: m[1]!, message: m[2]!, emoji: decodeURIComponent(m[3]!), add: c.method === 'PUT', sign: `${c.method === 'PUT' ? '+' : '-'}${decodeURIComponent(m[3]!)}` }];
+    }),
   };
 }

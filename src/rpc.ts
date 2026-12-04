@@ -12,6 +12,8 @@ export const botStatusSchema = z.object({
   paused: z.boolean(),
   /** Starting runs from Discord. Off: the bot replies with routes only. */
   startsOn: z.boolean(),
+  /** The bot asks for every message's text (the privileged Message Content intent): a channel reads every message. */
+  messageContent: z.boolean(),
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),
@@ -26,6 +28,20 @@ export const startViewSchema = z.object({
   task: z.string().nullable(), workspace: z.string(), runThreadId: z.string().nullable(), detail: z.string().nullable(),
   sentAt: z.number(), confirmedAt: z.number().nullable(), endedAt: z.number().nullable(), resultAt: z.number().nullable(),
 });
+
+/**
+ * The servers and text channels the bot is in, from its own gateway connection, with the permissions
+ * it lacks in each. Read-only, and it carries no token: the invite link names the application only.
+ */
+export const directorySchema = z.object({
+  state: z.enum(['off', 'connecting', 'ready', 'waiting', 'stopped']),
+  user: z.string().nullable(),
+  inviteUrl: z.string().nullable(),
+  guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), missing: z.array(z.string()) })) })),
+  /** The permissions the bot needs in a channel, by their names in Discord. */
+  needed: z.array(z.string()),
+});
+export type DirectoryView = z.infer<typeof directorySchema>;
 
 export const overviewSchema = z.object({
   registry: z.object({ ok: z.boolean(), error: z.string().nullable(), path: z.string(), version: z.number().nullable(), seats: z.array(seatSchema), work: z.array(z.object({ key: z.string(), seats: z.array(z.string()) })) }),
@@ -106,6 +122,7 @@ export const rpcContract = defineRpcContract({
   /** Write-only. `null` clears it. The default channel's webhook is the existing Discord webhook URL setting. */
   'channels.setWebhook': { input: z.object({ id: z.string(), url: z.string().nullable() }).strict(), output: z.object({ ok: z.boolean(), webhookSet: z.boolean(), problems: z.array(z.string()) }) },
   'channels.try': { input: z.object({ id: z.string(), text: z.string().min(1).max(4000), user: z.string().regex(/^(?:\d{17,20})?$/) }).strict(), output: tryResultSchema },
+  'discord.channels': { input: z.null(), output: directorySchema },
   'starts.recent': { input: z.object({ limit: z.number().int().min(1).max(50) }).strict(), output: z.object({ starts: z.array(startViewSchema) }) },
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },

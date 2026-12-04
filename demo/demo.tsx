@@ -8,7 +8,7 @@ import { parseMessage } from '../src/intake/parse.ts';
 import { parseRegistry, shapeOf } from '../src/intake/registry.ts';
 import { route, type Outcome } from '../src/intake/route.ts';
 import type { PersonInput } from '../src/intake/people.ts';
-import type { ChannelView, LearningView, Overview, PersonView, TryResult, VersionView } from '../src/rpc.ts';
+import type { ChannelView, DirectoryView, LearningView, Overview, PersonView, TryResult, VersionView } from '../src/rpc.ts';
 import { ApiContext, type Api } from '../src/ui/api.ts';
 import { IntakePage } from '../src/ui/IntakePage.tsx';
 import { ToastHost } from '../src/ui/kit.tsx';
@@ -39,7 +39,7 @@ const overview: Overview = {
   jevConfigured: true, threshold: 0.7, learning: { mode: 'propose', minDiscord: 100 }, ownerSet: true, projects,
   options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'] },
   hosts: [{ id: 'host_mini', name: 'Owner\'s Mac mini', status: 'connected' }, { id: 'host_ana', name: 'Ana\'s laptop', status: 'disconnected' }],
-  bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: false, channels: 2, today: { replied: 4, asked: 1 }, starts: {} },
+  bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: false, messageContent: false, channels: 2, today: { replied: 4, asked: 1 }, starts: {} },
 };
 
 let people: PersonView[] = [
@@ -53,7 +53,7 @@ let channels: ChannelView[] = [
   {
     id: 'default', name: 'general', area: 'Notifications and small asks', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '400000000000000004',
     keywords: [], allowedUserIds: [OWNER], ceiling: { seats: ['chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, trigger: 'mention', level: 'full', isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
     stats: { messages: 41, today: 2, routed: 29, asked: 8, refused: 4 },
   },
   {
@@ -61,14 +61,14 @@ let channels: ChannelView[] = [
     discordChannelId: '500000000000000005',
     keywords: [{ word: 'css', work: 'ui-small' }, { word: 'copy', work: 'ui-small' }, { word: 'checkout', work: 'complex-backend' }],
     allowedUserIds: [OWNER, ANA, SAM], ceiling: { seats: ['ui-author', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: false,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, trigger: 'mention', level: 'full', isDefault: false,
     updatedAt: NOW - 20 * HOUR, webhookSet: true, stats: { messages: 188, today: 6, routed: 131, asked: 39, refused: 18 },
   },
   {
     id: 'backend', name: 'backend', area: 'Database, sync and costing', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '',
     keywords: [{ word: 'migration', work: 'complex-backend' }, { word: 'rls', work: 'complex-backend' }, { word: 'flaky', work: 'chore' }],
     allowedUserIds: [OWNER], ceiling: { seats: ['hard-backend', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-    perUserDailyCap: 2, channelDailyCap: 6, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
+    perUserDailyCap: 2, channelDailyCap: 6, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, trigger: 'mention', level: 'full', isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
     stats: { messages: 83, today: 1, routed: 61, asked: 17, refused: 5 },
   },
 ];
@@ -179,6 +179,28 @@ function headline(o: Outcome): string {
   return 'Refused';
 }
 
+/**
+ * `?directory=none`: the bot is online and in no server. `?directory=off`: there is no bot token.
+ * `?key=off`: there is no TypeSafe key.
+ */
+const params = new URLSearchParams(location.search);
+if (params.get('key') === 'off') overview.jevConfigured = false;
+const NEEDED = ['View Channel', 'Read Message History', 'Create Public Threads', 'Send Messages in Threads', 'Add Reactions'];
+const INVITE = 'https://discord.com/oauth2/authorize?client_id=100000000000000009&scope=bot&permissions=309237711936';
+const directory: DirectoryView = params.get('directory') === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], needed: NEEDED }
+  : params.get('directory') === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], needed: NEEDED }
+    : {
+      state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, guilds: [
+        { id: '900000000000000001', name: 'Acme Studio', channels: [
+          { id: '400000000000000004', name: 'general', missing: [] },
+          { id: '500000000000000005', name: 'storefront', missing: [] },
+          { id: '600000000000000006', name: 'backend-private', missing: NEEDED },
+          { id: '700000000000000007', name: 'announcements', missing: ['Create Public Threads', 'Send Messages in Threads', 'Add Reactions'] },
+        ] },
+        { id: '900000000000000002', name: 'Side projects', channels: [{ id: '800000000000000008', name: 'ideas', missing: [] }] },
+      ],
+    };
+
 const wait = (ms = 220) => new Promise(r => setTimeout(r, ms));
 const validWebhook = (url: string) => /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url);
 
@@ -190,6 +212,7 @@ const api: Api = {
     switch (method) {
       case 'overview': return overview;
       case 'channels.list': return { channels };
+      case 'discord.channels': return directory;
       case 'channels.save': {
         const c = i.channel as ChannelInput;
         const existing = channels.find(x => x.id === c.id);

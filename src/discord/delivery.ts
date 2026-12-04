@@ -30,6 +30,10 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
       const payloads = formatEvent(event, { capabilities: transport.capabilities, seal: options.seal });
       return { added: queue.enqueue(eventId, laneFor(event, eventId), destination, payloads, images), payloads };
     },
+    /** Each row of an event, in order: whether it went out. */
+    status(eventId: string) {
+      return queue.status(eventId);
+    },
     /** Queues payloads that were already formatted, such as the sample post. */
     postPayloads(eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>) {
       return queue.enqueue(eventId, lane, destination, payloads, images);
@@ -46,14 +50,15 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
       });
       if (!item) return { sent: false, error: null, id: null };
       // Asked again for this row: its destination may refuse it for a reason of its own.
-      const target = options.resolve(item.destination, item.id);
+      const row = { id: item.id, write: item.payload.write };
+      const target = options.resolve(item.destination, row);
       if (!target) return { sent: false, error: null, id: null };
       if ('refuse' in target) {
         queue.refuse(item.id, target.refuse);
         return { sent: false, error: target.refuse, id: item.id };
       }
       // Asked again before every request the row makes: see `deliver`.
-      const result = await queue.deliver(item, target, signal, Date.now, () => options.resolve(item.destination, item.id));
+      const result = await queue.deliver(item, target, signal, Date.now, () => options.resolve(item.destination, row));
       return { sent: result.ok, error: result.ok ? null : result.error, id: item.id };
     },
   };

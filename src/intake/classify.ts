@@ -50,7 +50,8 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, maxRunMinutes: 5, isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, maxRunMinutes: 5, trigger: 'every', level: 'full',
+    isDefault: false, updatedAt: 0,
   };
 }
 
@@ -78,6 +79,8 @@ export async function classify(ctx: IntakeContext, input: {
   dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
+  /** The message is meant for the bot (`RouteInput.addressed`). */
+  addressed?: boolean;
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
@@ -105,7 +108,7 @@ export async function classify(ctx: IntakeContext, input: {
   const outcome = route({
     registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
     jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
-    replay: input.source === 'seed',
+    replay: input.source === 'seed', ...(input.addressed === undefined ? {} : { addressed: input.addressed }),
   });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);

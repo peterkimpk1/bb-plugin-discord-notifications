@@ -17,11 +17,16 @@
  *   A start is the one effect made before the commit: its record is written under the message's
  *   claim in the same turn as the spawn call (`starts.ts`). A message handled again finds the record
  *   and reads BB. It never starts a second run.
+ *
+ * Every admitted message gets the bot's 👀 reaction in the same transaction that admits it, before it
+ * is classified; the commit queues the change to ✅, ❓ or 🚫 after the reply, in the same lane, so it
+ * goes out only after the reply did. Each reaction is a row in the outbox like a reply, sent through
+ * the same transport and rate limiter.
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import { requestLabel } from '../intake/brief.ts';
-import type { Channel } from '../intake/channels.ts';
+import type { Channel, Level } from '../intake/channels.ts';
 import { classify, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
@@ -29,12 +34,13 @@ import type { Outcome } from '../intake/route.ts';
 import type { Intake } from '../intake/service.ts';
 import { taskKeysIn, type TaskFacts, type TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
-import type { DiscordMessage } from './discord.ts';
+import type { BotUser, DiscordMessage } from './discord.ts';
 import { allowed, gate, type Envelope, type GateView } from './gate.ts';
 import { loginProblem, type LoginSource } from './logins.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
-import { BOT, repliedTo, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
+import type { OutgoingRow } from '../discord/queue.ts';
+import { BOT, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
 import { findRun, spawnRequest, startGate, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
@@ -52,11 +58,15 @@ export interface StartDeps {
 export interface BotIntakeDeps {
   intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal' | 'registry'>;
   store: BotStore;
-  delivery: Pick<DiscordDelivery, 'postPayloads'>;
+  /** `status` tells whether a reply went out, so its reaction changes only after it did. */
+  delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status'>>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
-  /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
-  current(): { owner: string | null; paused: boolean };
+  /**
+   * Read on every decision, never cached: a setting changed mid-request applies to that request.
+   * `bot` is the bot's own Discord user, from the gateway: whom a mention must name.
+   */
+  current(): { owner: string | null; paused: boolean; bot?: BotUser | null };
   starts?: StartDeps;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
@@ -68,6 +78,7 @@ export interface BotIntakeDeps {
 export type Handled = { action: Settled; why: string };
 
 const SETUP_UNAVAILABLE = 'the routing registry or the project list could not be read';
+const ELSEWHERE = 'Not sent: it is aimed somewhere other than the request\'s own channel and thread';
 
 /**
  * How long the classifier gets for one message. After that the message is routed as if the
@@ -89,8 +100,8 @@ type SpawnOutcome =
 interface Plan {
   state: Settled;
   why: string;
-  /** Markdown for the thread, or null to say nothing. */
-  reply: string | null;
+  /** What to say in the thread, line by line for the channel's level, or null to say nothing. */
+  reply: say.Reply | null;
   /** Names the thread when one is started. */
   label: { work: string | null; task: string | null };
   row: MessageRecord | null;
@@ -112,7 +123,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   const view = (): GateView => {
     const s = d.current();
     return {
-      paused: s.paused, owner: s.owner || null, pausedSince: ms => d.store.pauses.since(ms),
+      paused: s.paused, owner: s.owner || null, self: s.bot?.id ?? null, pausedSince: ms => d.store.pauses.since(ms),
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
     };
@@ -120,9 +131,30 @@ export function createBotIntake(d: BotIntakeDeps) {
   /** Whether starting runs is on right now. Off without the start dependencies. */
   const live = () => !!d.starts && d.starts.settings().on;
 
-  function enqueue(messageId: string, markdown: string, target: ReplyTarget) {
-    d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(markdown, now(), target, d.intake.seal), new Map());
+  /** The channel a message counts under: its own, or the one its thread was opened in. */
+  function homeOf(at: { channelId: string; where: 'channel' | 'thread' }): Channel | null {
+    if (at.where === 'channel') return d.intake.channels.byDiscordId(at.channelId);
+    const bound = d.store.thread(at.channelId);
+    return bound ? d.intake.channels.get(bound.channel) : null;
   }
+  /** In a channel that answers only when mentioned, a question says its answer has to mention the bot. */
+  const hintFor = (home: Channel | null): say.Hint => ((home?.trigger ?? 'mention') === 'mention' ? say.mentionHint(d.current().bot?.username ?? null) : null);
+
+  /** Queues a reply for the thread, at what its channel may show. A channel no longer found shows a summary. */
+  function enqueue(messageId: string, reply: say.Reply, target: ReplyTarget, level: Level) {
+    d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(say.render(reply, level), now(), target, d.intake.seal), new Map());
+  }
+
+  /**
+   * Queues the bot's reaction on a message, in the lane of the thread its replies go to: `seen` when
+   * it is admitted; `answered` when it is settled, after its reply, swapping 👀 for how it ended.
+   */
+  function react(m: { id: string; channelId: string }, lane: string, step: 'seen' | 'answered', on: ReactionState | null, off: ReactionState[] = []) {
+    const rows = reactionPayloads({ channelId: m.channelId, messageId: m.id }, on, off);
+    if (rows.length) d.delivery.postPayloads(reactionEventId(m.id, step), replyLane(lane), BOT, rows, new Map());
+  }
+  const answered = (state: Settled): ReactionState | null =>
+    state === 'refused' ? 'refused' : state === 'asked' ? 'asked' : state === 'replied' || state === 'started' ? 'replied' : null;
 
   /**
    * The gateway's entry. Synchronous, and its record is written before it returns, so the gateway
@@ -131,12 +163,24 @@ export function createBotIntake(d: BotIntakeDeps) {
   function admit(m: DiscordMessage): { kind: 'skip' | 'duplicate' | 'admitted' } | { kind: 'settled'; state: Settled; why: string } {
     const a = gate(m, view());
     if (a.kind === 'skip') return { kind: 'skip' };
-    if (a.kind === 'admit') return { kind: d.store.admit(a.envelope, now()) ? 'admitted' : 'duplicate' };
+    if (a.kind === 'admit') {
+      const e = a.envelope;
+      // Stored and acknowledged together: the 👀 is queued the moment the message is admitted, before anything reads it.
+      const first = d.store.transaction(() => {
+        if (!d.store.admit(e, now())) return false;
+        react(e, e.where === 'channel' ? e.id : e.channelId, 'seen', 'seen');
+        return true;
+      });
+      if (first) d.queued?.();
+      return { kind: first ? 'admitted' : 'duplicate' };
+    }
     const first = d.store.transaction(() => {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, a.state, a.why, now())) return false;
       if (a.notice) {
         const under = a.notice.under && { channelId: a.notice.under.channelId, name: requestLabel({ channel: a.notice.under.channel, work: null, task: null, messageId: m.id }) };
-        enqueue(m.id, say.typedOnly(live()), { threadId: a.notice.threadId, under });
+        const home = homeOf({ channelId: m.channel_id, where: a.notice.under ? 'channel' : 'thread' });
+        enqueue(m.id, say.typedOnly(live()), { threadId: a.notice.threadId, under }, home?.level ?? 'summary');
+        react({ id: m.id, channelId: m.channel_id }, a.notice.threadId, 'answered', 'refused');
       }
       return true;
     });
@@ -172,7 +216,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (asked) {
       const n = Number(e.text.trim().replace(/[.)]$/, ''));
       pick = Number.isInteger(n) ? asked.options[n - 1] : undefined;
-      if (!pick) return { state: 'asked', why: 'the answer was not one of the numbers', reply: say.pickAgain(asked.options.length), label: none, row: null };
+      if (!pick) return { state: 'asked', why: 'the answer was not one of the numbers', reply: say.pickAgain(asked.options.length, hintFor(channel)), label: none, row: null };
       // The request the question was asked about, now with the work the owner picked; routing checks it like any message.
       text = `${asked.request} #${pick}`;
     }
@@ -185,6 +229,8 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const c = await classifyInTime(context, {
       text, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true,
+      // A message in the bot's thread, or one that mentions it, is meant for the bot.
+      addressed: e.where === 'thread' || e.mentioned === true,
     }, signal);
     const owner = d.current().owner || null;
     const run = bound && d.starts ? d.starts.store.forThread(bound.discordThreadId) : null;
@@ -198,7 +244,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(context.criteria.work[work]?.what ?? work);
-    const plan = await replyFor(c, e.authorId, about, { on, mayStart, why, plain }, signal);
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart, why, plain, hint: hintFor(channel) }, signal);
     if (bound) {
       // A correction counts only once the work it names has passed the registry and every route check:
       // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.
@@ -347,7 +393,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    */
   async function replyFor(
     c: Classification, author: string, about: { request: string; messageId: string },
-    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string }, signal: AbortSignal,
+    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string; hint: say.Hint }, signal: AbortSignal,
   ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
@@ -358,8 +404,11 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
       const machine = await machineNote(author, o.options, signal);
       if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, machine, live.on) };
-      if (live.mayStart) return { ...base, state: 'asked', reply: say.startQuestion(o.options, live.plain, machine), choice: { options, ...about, starts: true } };
-      return { ...base, state: 'asked', reply: say.question(o.options, machine), choice: { options, ...about } };
+      const choice = { options, ...about, ...(live.mayStart ? { starts: true } : {}) };
+      // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
+      if (o.kinds) return { ...base, state: 'asked', reply: say.pickKind(o.options, live.plain, machine, live.mayStart, live.hint), choice };
+      if (live.mayStart) return { ...base, state: 'asked', reply: say.startQuestion(o.options, live.plain, machine, live.hint), choice };
+      return { ...base, state: 'asked', reply: say.question(o.options, machine, live.hint), choice };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
@@ -386,7 +435,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * Records a spawn call's outcome and returns what the message says and how it settles, from the
    * record as it stands after: an event may have confirmed the run while this pass waited.
    */
-  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: string } {
+  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: say.Reply } {
     const s = d.starts!.store;
     const o = start.outcome;
     if (o.kind === 'confirmed') s.confirm(start.requestId, o.run, now());
@@ -397,7 +446,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (r.state === 'confirmed') {
       return {
         state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostName}`,
-        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, machine: r.hostName, title: r.title, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, machine: r.hostName, title: r.title, task: r.task, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
       };
     }
     if (r.state === 'rejected') return { state: 'refused', why: `not started: ${r.detail ?? 'BB did not start it'}`, reply: say.bbRefused };
@@ -421,7 +470,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (revoked) return done;
       if (plan.row) d.intake.ledger.record(plan.row);
       if (plan.learn) learn(plan.learn);
-      if (reply === null) return done;
+      const lane = e.where === 'channel' ? e.id : e.channelId;
+      // Nothing to say (read as chatter): the 👀 comes off, so the message does not look like it is still being read.
+      if (reply === null) { react(e, lane, 'answered', null, ['seen']); return done; }
       const channel = e.where === 'channel' ? d.intake.channels.byDiscordId(e.channelId) : null;
       const target: ReplyTarget = channel
         ? { threadId: e.id, under: { channelId: e.channelId, name: requestLabel({ channel: channel.name, ...plan.label, messageId: e.id }) } }
@@ -429,7 +480,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
       if (channel) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
-      enqueue(e.id, reply, target);
+      enqueue(e.id, reply, target, homeOf(e)?.level ?? 'summary');
+      // After the reply, in its lane: the reaction changes only once the reply went out.
+      react(e, lane, 'answered', answered(done.action), ['seen']);
       return done;
     });
   }
@@ -439,12 +492,18 @@ export function createBotIntake(d: BotIntakeDeps) {
    * the gate's settings check on the message it answers. A report on a run is sent only while
    * starting runs is on, intake is not paused, and the run's owner may still be answered in the
    * run's channel and Discord thread.
+   *
+   * Every row also has to write where its request lives, whatever built it: a reply into the thread
+   * under the request's own message or into the bot's thread it was posted in, a reaction on the
+   * request itself, a run's report into the run's thread. Any other place is refused.
    */
-  function refusal(rowId: string): string | null {
+  function refusal(row: string | OutgoingRow): string | null {
+    const rowId = typeof row === 'string' ? row : row.id;
+    const write = typeof row === 'string' ? null : row.write;
     const r = repliedTo(rowId);
     if (!r) return 'The message this reply answers is not recorded';
     const v = view();
-    if (r.run) {
+    if (r.kind === 'run') {
       const run = d.starts?.store.get(r.messageId) ?? null;
       if (!run) return 'The run this reports on is not recorded';
       if (!live()) return 'Not sent: starting runs from Discord is off';
@@ -454,12 +513,29 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (!channel || !thread) return 'Not sent: the run\'s channel was removed';
       if (channel.discordChannelId !== thread.parentChannelId) return 'Not sent: the channel now points at another Discord channel';
       if (!v.owner || run.authorId !== v.owner || !channel.allowedUserIds.includes(run.authorId)) return 'Not sent: the run\'s owner may no longer be answered here';
+      if (write && !(write.kind === 'thread' && write.threadId === run.discordThreadId && write.under === null)) return ELSEWHERE;
       return null;
     }
     const origin = d.store.origin(r.messageId);
     if (!origin) return 'The message this reply answers is not recorded';
     const no = allowed(origin, v);
-    return no ? `Not sent: ${no.why}` : null;
+    if (no) return `Not sent: ${no.why}`;
+    if (write && !aimsAtOrigin(write, origin, r.kind === 'reaction')) return ELSEWHERE;
+    // The new reaction says the request was answered, so it waits for a reply that went out.
+    if (r.step === 'answered' && d.delivery.status?.(replyEventId(r.messageId)).some(x => x.status === 'failed')) return 'Not sent: the reply it marks was not posted';
+    return null;
+  }
+
+  /**
+   * Whether a row writes where request `origin` lives. A message in a channel is answered in the
+   * thread on that message; a message in the bot's thread, in that thread. A reaction goes on the
+   * message itself.
+   */
+  function aimsAtOrigin(write: OutgoingRow['write'], origin: { id: string; channelId: string }, reaction: boolean): boolean {
+    if (reaction) return write.kind === 'reaction' && write.channelId === origin.channelId && write.messageId === origin.id;
+    if (write.kind !== 'thread') return false;
+    if (d.store.thread(origin.channelId)) return write.threadId === origin.channelId && write.under === null;
+    return write.threadId === origin.id && (write.under === null || write.under.channelId === origin.channelId);
   }
 
   return { admit, handle, refusal };

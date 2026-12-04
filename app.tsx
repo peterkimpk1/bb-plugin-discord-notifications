@@ -1,8 +1,8 @@
-import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, UrlLink, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { RpcContract } from './src/rpc.ts';
 import { ApiContext } from './src/ui/api.ts';
 import { IntakePage } from './src/ui/IntakePage.tsx';
-import { ToastHost } from './src/ui/kit.tsx';
+import { LinkContext, ToastHost } from './src/ui/kit.tsx';
 
 const PANEL = 'intake';
 
@@ -11,9 +11,11 @@ function IntakePanel({ subPath }: { subPath: string }) {
   const nav = useBbNavigate();
   return (
     <ApiContext.Provider value={rpc}>
-      <ToastHost>
-        <IntakePage subPath={subPath} navigate={(path, replace) => nav.toPluginPanel(PANEL, { subPath: path, ...(replace ? { replace } : {}) })} />
-      </ToastHost>
+      <LinkContext.Provider value={UrlLink}>
+        <ToastHost>
+          <IntakePage subPath={subPath} navigate={(path, replace) => nav.toPluginPanel(PANEL, { subPath: path, ...(replace ? { replace } : {}) })} />
+        </ToastHost>
+      </LinkContext.Provider>
     </ApiContext.Provider>
   );
 }

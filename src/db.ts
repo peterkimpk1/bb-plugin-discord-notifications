@@ -7,6 +7,7 @@ import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 import { START_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
+import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
 export type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -33,6 +34,7 @@ export const MIGRATIONS: string[] = [
   ...CLAIM_MIGRATIONS,
   ...START_MIGRATIONS,
   ...WORKSPACE_MIGRATIONS,
+  ...DIRECTORY_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
+import { INTENTS } from './discord.ts';
 import type { Envelope } from './gate.ts';
 import type { Session } from './gateway.ts';
 
@@ -77,7 +78,7 @@ const toChoice = (stored: string | null): OpenChoice | null => {
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };
 
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string() });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),
@@ -85,6 +86,8 @@ const threadRow = z.object({
 const sessionSchema = z.object({
   sessionId: z.string(), resumeUrl: z.string(), seq: z.number().nullable(),
   user: z.object({ id: z.string(), username: z.string() }),
+  /** What the session identified with. A session saved before intents changed had the old full set. */
+  intents: z.number().int().optional(),
 });
 
 const toThread = (row: unknown): BoundThread => {
@@ -215,25 +218,37 @@ export function createBotStore(db: Db, seal: Sealer) {
       },
     },
 
-    /** The gateway session, kept only for the token that opened it. */
-    session(token: string) {
+    /**
+     * The gateway session, kept only for the token and the intents that opened it. A resume keeps the
+     * intents a session identified with, so a session with other intents is not resumed: the next
+     * connection identifies with the ones asked for now.
+     */
+    session(token: string, intents: number = INTENTS) {
       const hash = tokenHash(token);
       return {
         load(): Session | null {
           const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
           if (!row || row.token_hash !== hash) return null;
           const parsed = sessionSchema.safeParse(JSON.parse(row.body));
-          return parsed.success ? parsed.data : null;
+          if (!parsed.success || (parsed.data.intents ?? INTENTS) !== intents) return null;
+          const { intents: _intents, ...session } = parsed.data;
+          return session;
         },
         save(session: Session | null) {
           if (!session) { db.prepare('DELETE FROM bot_session WHERE id=1').run(); return; }
           db.prepare('INSERT INTO bot_session(id,token_hash,body) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, body=excluded.body')
-            .run(hash, JSON.stringify(session));
+            .run(hash, JSON.stringify({ ...session, intents }));
         },
         saveSeq(seq: number) {
           db.prepare(`UPDATE bot_session SET body=json_set(body,'$.seq',?) WHERE id=1 AND token_hash=?`).run(seq, hash);
         },
       };
+    },
+    /** The bot's user from the stored session for this token, whatever intents it had. */
+    sessionUser(token: string): { id: string; username: string } | null {
+      const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
+      if (!row || row.token_hash !== tokenHash(token)) return null;
+      try { const parsed = sessionSchema.safeParse(JSON.parse(row.body)); return parsed.success ? parsed.data.user : null; } catch { return null; }
     },
     identified: {
       last(): number | null {
