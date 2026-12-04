@@ -407,7 +407,8 @@ test('a crash during the classifier call does nothing and loses nothing: the mes
     assert.equal(messageRow(t, m)!.state, 'replied');
     assert.equal(t.repliesIn(m).length, 1, 'one reply');
     assert.equal(t.http.threads().filter(c => c.path.includes(m)).length, 1, 'one thread');
-    assert.deepEqual(replyRows(t, m).map(r => r.status), ['sent']);
+    // The full form went; the summary form, which this full channel does not need, was skipped.
+    assert.deepEqual(replyRows(t, m).map(r => r.status), ['sent', 'skipped']);
   } finally { await t.stop(); }
 });
 
@@ -468,7 +469,7 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     await until(() => t.repliesIn(a).length === 2 && t.repliesIn(b).length === 1, 5000);
     await t.drain();
     assert.deepEqual([t.repliesIn(a).length, t.repliesIn(b).length], [2, 1]);
-    assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'sent']);
+    assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'skipped', 'sent', 'skipped']);
     assert.ok(t.http.calls.every(c => c.path === '/gateway/bot' || c.auth === `Bot ${BOT_TOKEN}`));
   } finally { await t.stop(); }
 });
@@ -503,7 +504,8 @@ test('someone whose answer would not be read is shown both routes and is not ask
     const m = t.send({ content: 'Fix the css cleanup on the dashboard', author: { id: AK } });
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
-    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `#ui-small`\./);
+    // The channel answers only when mentioned, so the request sent again has to mention the bot too.
+    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `@factory-bot #ui-small`\.\nMention @factory-bot in your answer or any new message/);
     assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: AK's mini[\s\S]*starts nothing/);
     assert.doesNotMatch(reply, /Reply in this thread/);
     assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
@@ -654,7 +656,7 @@ test('a reply is checked again before every request it makes: a pause or a remov
       t.http.control.respond = call => (call.path.endsWith('/threads') ? thread.promise : undefined);
       const m = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
       await until(() => t.http.threads().some(c => c.path === `/channels/${CH}/messages/${m}/threads`));
-      assert.deepEqual(replyRows(t, m).map(r => r.status), ['sending'], change.name);
+      assert.deepEqual(replyRows(t, m).map(r => r.status), ['sending', 'pending'], change.name);
       await change.apply();
       // Discord answers: the thread exists. The post that would follow is a second request.
       thread.resolve(Response.json({ id: m, type: 11, parent_id: CH }));

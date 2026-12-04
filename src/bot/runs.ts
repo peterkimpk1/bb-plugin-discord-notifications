@@ -23,7 +23,6 @@ import type { RunStatus } from '../discord/types.ts';
 import { LIMITS } from '../discord/limits.ts';
 import { collectScreenshots, type TaskImageSource } from '../discord/screenshots.ts';
 import type { Sealer } from '../egress.ts';
-import type { Level } from '../intake/channels.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded } from '../lifecycle.ts';
 import type { Interaction, Thread } from '../notification.ts';
@@ -49,10 +48,8 @@ export interface RunsDeps {
   /** The plugin database's transaction: a result is marked queued and queued in one. */
   transaction<T>(fn: () => T): T;
   seal: Sealer;
-  /** Whether starting runs from Discord is on. Off, nothing is queued; what is queued meets `refusal` anyway. */
+  /** Whether starting runs from Discord is on. Off, nothing is queued; what is queued meets `sendable` anyway. */
   live(): boolean;
-  /** What a channel may show, read when a report is queued. A channel no longer found shows a summary. */
-  levelOf(channelId: string): Level;
   queued?: () => void;
   log: { info(text: string): void; warn(text: string): void };
   now?: () => number;
@@ -96,23 +93,17 @@ export function createRuns(d: RunsDeps) {
   const line = (text: string) => d.seal.text(text);
 
   /**
-   * Queues one message about a run into its Discord thread. `what` makes it once per event. A summary
-   * channel gets the reply's summary lines and no screenshots, whose file names and pixels are output.
+   * Queues one message about a run into its Discord thread, in both forms. `what` makes it once per
+   * event. Which form goes is decided when it is sent; the summary form has no screenshots, whose file
+   * names and pixels are output.
    */
   function post(run: StartRecord, what: string, reply: say.Reply, shots: Parameters<typeof runPayloads>[1] = [], images: ReadonlyMap<string, Uint8Array> = new Map()) {
-    const level = d.levelOf(run.channel);
-    const full = level === 'full';
-    d.delivery.postPayloads(runEventId(run.requestId, what), replyLane(run.discordThreadId), BOT,
-      runPayloads(say.render(reply, level), full ? shots : [], now(), run.discordThreadId, d.seal), full ? images : new Map());
+    d.delivery.postPayloads(runEventId(run.requestId, what), replyLane(run.discordThreadId), BOT, runPayloads(reply, shots, now(), run.discordThreadId, d.seal), images);
   }
 
-  /**
-   * Creates or edits the run's status card. `what` makes it once per event. A summary channel's card
-   * names the pull request by number only: its link is a repository path.
-   */
+  /** Creates or edits the run's status card, in both forms. `what` makes it once per event. */
   function card(run: StartRecord, status: RunStatus, what: string, extra: { pullRequest?: say.PullRequestNote | null; summary?: string | null } = {}) {
-    const pullRequest = extra.pullRequest && d.levelOf(run.channel) === 'summary' ? { ...extra.pullRequest, url: '' } : extra.pullRequest;
-    const c = runCard(run, status, what, now(), d.seal, { ...extra, ...(pullRequest === undefined ? {} : { pullRequest }) });
+    const c = runCard(run, status, what, now(), d.seal, extra);
     d.delivery.postPayloads(c.eventId, c.lane, BOT, c.payloads, new Map());
   }
 

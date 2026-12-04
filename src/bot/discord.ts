@@ -23,7 +23,7 @@ const GUILD_MESSAGES = 1 << 9;
  * that mentions the bot (Gateway > Privileged Intents > Message Content Intent: "Content in which the
  * app is mentioned"). Only a channel that reads every message needs it.
  */
-const MESSAGE_CONTENT = 1 << 15;
+export const MESSAGE_CONTENT = 1 << 15;
 /** What the bot asks for: Message Content only while a linked channel reads every message. */
 export const intentsFor = (everyMessage: boolean) => GUILDS | GUILD_MESSAGES | (everyMessage ? MESSAGE_CONTENT : 0);
 /** The intents every build before mention triggers identified with; a session saved without its intents had these. */

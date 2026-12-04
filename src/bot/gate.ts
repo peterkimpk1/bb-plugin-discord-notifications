@@ -111,7 +111,13 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`<@!?${self}>`, 'g'), '').replace(/^[ \t]+/, '');
 }
 
-export function gate(m: DiscordMessage, view: GateView): Admission {
+/**
+ * `carriesContent` is whether the connection that delivered the message asked for the Message Content
+ * intent. Without it Discord blanks the text of a message that does not mention the bot, so such a
+ * message in a channel that reads every message is skipped, with no record, and left for a connection
+ * that carries text: during a change of intents both connections deliver it (`service.ts`).
+ */
+export function gate(m: DiscordMessage, view: GateView, carriesContent = true): Admission {
   const channel = view.channelByDiscordId(m.channel_id);
   const bound = channel ? null : view.thread(m.channel_id);
   if (!channel && !bound) return { kind: 'skip', why: 'not a channel or thread the bot reads' };
@@ -122,6 +128,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   const home = channel ?? view.channel(bound!.channel);
   const mentioned = mentions(m, view.self);
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: 'the channel answers only when the bot is mentioned' };
+  if (!mentioned && !carriesContent) return { kind: 'skip', why: 'this connection does not carry the text of a message that does not mention the bot' };
   const content = withoutMention(m.content, view.self);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, notice });

@@ -36,7 +36,7 @@ export const startViewSchema = z.object({
     /** `pending` until its request's reply is committed, then `queued`. */
     state: z.string(),
     /** The worst state among its outbox rows, or null before it is queued. */
-    delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent']).nullable(),
+    delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent', 'skipped']).nullable(),
     error: z.string().nullable(),
   }).nullable(),
 });
@@ -49,7 +49,9 @@ export const directorySchema = z.object({
   state: z.enum(['off', 'connecting', 'ready', 'waiting', 'stopped']),
   user: z.string().nullable(),
   inviteUrl: z.string().nullable(),
-  guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), missing: z.array(z.string()) })) })),
+  guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), label: z.string(), missing: z.array(z.string()) })) })),
+  /** Servers the bot is in that Discord has not sent yet: their channels are not known. */
+  waiting: z.number(),
   /** The permissions the bot needs in a channel, by their names in Discord. */
   needed: z.array(z.string()),
 });

@@ -181,25 +181,32 @@ function headline(o: Outcome): string {
 
 /**
  * `?directory=none`: the bot is online and in no server. `?directory=off`: there is no bot token.
- * `?key=off`: there is no TypeSafe key.
+ * `?directory=loading`: Discord listed a server and has not sent it yet. `?directory=empty`: the bot is
+ * in a server with no text channel. `?key=off`: there is no TypeSafe key.
  */
 const params = new URLSearchParams(location.search);
 if (params.get('key') === 'off') overview.jevConfigured = false;
 const NEEDED = ['View Channel', 'Read Message History', 'Create Public Threads', 'Send Messages in Threads', 'Add Reactions'];
 const INVITE = 'https://discord.com/oauth2/authorize?client_id=100000000000000009&scope=bot&permissions=309237711936';
-const directory: DirectoryView = params.get('directory') === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], needed: NEEDED }
-  : params.get('directory') === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], needed: NEEDED }
-    : {
-      state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, guilds: [
-        { id: '900000000000000001', name: 'Acme Studio', channels: [
-          { id: '400000000000000004', name: 'general', missing: [] },
-          { id: '500000000000000005', name: 'storefront', missing: [] },
-          { id: '600000000000000006', name: 'backend-private', missing: NEEDED },
-          { id: '700000000000000007', name: 'announcements', missing: ['Create Public Threads', 'Send Messages in Threads', 'Add Reactions'] },
-        ] },
-        { id: '900000000000000002', name: 'Side projects', channels: [{ id: '800000000000000008', name: 'ideas', missing: [] }] },
-      ],
-    };
+const ch = (id: string, name: string, missing: string[]) => ({ id, name, label: name ? `#${name}` : `Hidden channel ${id}`, missing });
+const shown = params.get('directory');
+const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 0, needed: NEEDED }
+  : shown === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], waiting: 0, needed: NEEDED }
+    : shown === 'loading' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 1, needed: NEEDED }
+      : shown === 'empty' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [{ id: '900000000000000003', name: 'Voice only', channels: [] }], waiting: 0, needed: NEEDED }
+        : {
+          state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, waiting: 0, guilds: [
+            { id: '900000000000000001', name: 'Acme Studio', channels: [
+              ch('400000000000000004', 'general', []),
+              ch('500000000000000005', 'storefront', []),
+              ch('600000000000000006', 'backend-private', NEEDED),
+              ch('700000000000000007', 'announcements', ['Create Public Threads', 'Send Messages in Threads', 'Add Reactions']),
+              ch('610000000000000061', '', NEEDED),
+              ch('620000000000000062', '', NEEDED),
+            ] },
+            { id: '900000000000000002', name: 'Side projects', channels: [ch('800000000000000008', 'ideas', [])] },
+          ],
+        };
 
 const wait = (ms = 220) => new Promise(r => setTimeout(r, ms));
 const validWebhook = (url: string) => /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url);

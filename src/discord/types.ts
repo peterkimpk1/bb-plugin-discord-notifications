@@ -220,6 +220,12 @@ export interface DiscordPayload {
    * thread link an alert shows on purpose, which is built from settings and typed ids.
    */
   keep?: string[];
+  /**
+   * The channel level this part is written for (bot only). A message queued for a channel holds its
+   * full parts, then its summary part; which of them go is decided by the destination when each is
+   * about to be sent, from the channel as it is then (`skip` in `Resolve`).
+   */
+  shows?: 'full' | 'summary';
 }
 
 export interface FormatOptions {

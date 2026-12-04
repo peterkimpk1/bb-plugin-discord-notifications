@@ -54,6 +54,8 @@ export interface FakeBb {
   threads: FakeThread[];
   /** What the next spawn calls do: answer; fail and create nothing; create the thread but lose the answer; create it and never answer. */
   spawn: 'ok' | 'error' | 'lost' | 'hang';
+  /** When set, the title BB gives a spawned thread, in place of the one asked for. */
+  retitle?: string;
   /** While set, a spawn waits for it before doing anything. */
   hold: Promise<void> | null;
   /** While set, BB's machine list waits for it: the start's last read before its gate. */
@@ -181,7 +183,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         if (mode === 'error') throw new Error('BB refused the spawn');
         const n = ++threadSeq;
         const t: FakeThread = {
-          id: `thr_run${n}`, projectId: args.projectId, title: args.title, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_run${n}`,
+          id: `thr_run${n}`, projectId: args.projectId, title: bbWorld.retitle ?? args.title, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_run${n}`,
           originPluginId: 'discord-notifications', visibility: 'visible', metadata: { ...(args.pluginMetadata ?? {}) },
         };
         bbWorld.threads.push(t);

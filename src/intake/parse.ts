@@ -26,6 +26,8 @@ export interface Parsed {
   spec: Specifier;
   /** Channel keywords found in the request text; hints only. */
   keywordHits: KeywordHit[];
+  /** A `#<work>` or `#<keyword>` hashtag was given. `work:` is not a hashtag. */
+  tagged: boolean;
   /** Tokens the grammar refuses. Any problem refuses the message. */
   problems: string[];
 }
@@ -39,6 +41,7 @@ function escapeRegExp(s: string) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&
 
 export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[] }): Parsed {
   const spec: Specifier = { dry: false };
+  let tagged = false;
   const problems: string[] = [];
   const kept: string[] = [];
   const keywordByWord = new Map(context.keywords.map(k => [k.word.toLowerCase(), k]));
@@ -72,9 +75,9 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
       if (lower === '#dry' || lower === '#dry-run' || lower === '#dryrun') { spec.dry = true; return ''; }
       if (bare.startsWith('#') && bare.length > 1) {
         const tag = lower.slice(1);
-        if (context.workKeys.includes(tag)) { set('work', tag, 'tag'); return ''; }
+        if (context.workKeys.includes(tag)) { tagged = true; set('work', tag, 'tag'); return ''; }
         const keyword = keywordByWord.get(tag);
-        if (keyword) { set('work', keyword.work, 'keyword'); return ''; }
+        if (keyword) { tagged = true; set('work', keyword.work, 'keyword'); return ''; }
         return token;
       }
       const kv = KEY_VALUE.exec(bare);
@@ -108,7 +111,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(k.word)}($|[^\\p{L}\\p{N}])`, 'iu');
     if (re.test(prose)) keywordHits.push({ word: k.word, work: k.work });
   }
-  return { text, spec, keywordHits, problems: [...new Set(problems)] };
+  return { text, spec, keywordHits, tagged, problems: [...new Set(problems)] };
 }
 
 /** Mentions, custom emoji and hashtags: none of them asks for anything. */

@@ -196,8 +196,7 @@ test('a summary channel\'s replies and run results carry the state, the task key
     const m = t.send({ content: 'Fix the save button in src/ui/SaveButton.tsx task:NM-9 #ui-small' });
     await until(() => t.repliesIn(m).length === 1);
     const started = t.repliesIn(m)[0]!;
-    assert.match(started, /^\*\*Started\.\*\* ui-small → ui-author/);
-    assert.match(started, /Task: NM-9/);
+    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\n/);
 
     t.world.bb.tasks['NM-9']!.threads.push({ threadId: 'thr_run1', title: 'run', liveStatus: 'idle' });
     t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000009', fileName: 'after-save-button.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png });
@@ -209,7 +208,7 @@ test('a summary channel\'s replies and run results carry the state, the task key
     const result = t.repliesIn(m)[1]!;
     assert.match(result, /^\*\*Done\.\*\*/);
     assert.match(result, /Task: NM-9/);
-    assert.match(result, /Pull request: #12 \(draft, checks passing\)/);
+    assert.match(result, /^Pull request: #12$/m);
 
     const r = t.send({ content: 'Rework the pricing math in src/pricing.ts #complex-backend' });
     await until(() => t.repliesIn(r).length === 1);
@@ -277,7 +276,10 @@ test('no reply, reaction or thread ever goes to a channel other than the request
     const OTHER = '555555555555555555';
     const admitted = handler.admit(messageSchema.parse({ id: m, channel_id: CH, author: { id: PETER }, type: 0, content: `<@${BOT}> Fix it #chore`, mentions: [BOT_USER], edited_timestamp: null }));
     assert.equal(admitted.kind, 'admitted');
-    const row = (id: string, write: Record<string, unknown>) => handler.refusal({ id, write } as never);
+    const row = (id: string, write: Record<string, unknown>) => {
+      const v = handler.sendable({ id, write, ...(write.kind === 'reaction' ? {} : { shows: 'full' }) } as never);
+      return v === null ? null : 'refuse' in v ? v.refuse : `skipped: ${v.skip}`;
+    };
     const reply = `bot:${m}#000`;
     const reaction = `bot:${m}~seen#000`;
     // The request's own places: the thread on the message, started in its channel, and the message itself.

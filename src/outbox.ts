@@ -50,6 +50,8 @@ export function createOutbox(bb: Pick<BbPluginApi, 'storage'>, seal: Sealer) {
       mine.delete(id);
       if (outcome.kind === 'sent') {
         db.prepare("UPDATE notices SET status='sent', error=NULL WHERE id=? AND status IN ('sending','unknown')").run(id);
+      } else if (outcome.kind === 'skipped') {
+        db.prepare("UPDATE notices SET status='skipped', error=? WHERE id=? AND status='sending'").run(outcome.reason, id);
       } else if (outcome.kind === 'unknown') {
         db.prepare("UPDATE notices SET status='unknown', error=? WHERE id=? AND status='sending'").run(outcome.error, id);
       } else if (outcome.kind === 'rejected') {

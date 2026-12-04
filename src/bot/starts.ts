@@ -66,8 +66,11 @@ export const START_MIGRATIONS: string[] = [
 export type StartState = 'sent' | 'confirmed' | 'unknown';
 /** How long a start BB never showed keeps its place in the caps, and is looked for in BB. */
 export const UNCONFIRMED_MS = 24 * 60 * 60 * 1000;
-/** A queued result's outbox rows, worst first: one failed part fails it, and it is sent only when every part is. */
-const DELIVERY = ['failed', 'unknown', 'pending', 'sending', 'sent'] as const;
+/**
+ * A queued result's outbox rows, worst first: one failed part fails it, and it is sent only when every
+ * part is sent or skipped. A skipped part is the form the channel did not need (`sendable`).
+ */
+const DELIVERY = ['failed', 'unknown', 'pending', 'sending', 'sent', 'skipped'] as const;
 type Delivery = typeof DELIVERY[number];
 /** How often a stop BB has not carried out is asked again. */
 export const STOP_RETRY_MS = 60_000;

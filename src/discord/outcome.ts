@@ -6,7 +6,8 @@
  *   pending ──claim──▶ sending ──▶ sent      Discord confirmed it
  *      ▲                  │──────▶ pending   definitely not delivered; due again at `next_at`
  *      └──────────────────┘──────▶ failed    Discord refused it, or it ran out of attempts
- *                         └──────▶ unknown   it may have been delivered
+ *                         │──────▶ unknown   it may have been delivered
+ *                         └──────▶ skipped   not needed when its turn came: nothing was sent
  *
  * `sending` is written before the request leaves. `unknown` is the answer whenever delivery cannot
  * be ruled out: a lost response, a 5xx, a stop or a crash while the request was out. An `unknown`
@@ -18,9 +19,14 @@ export type SendOutcome =
   | { kind: 'not-sent'; retryMs: number; error: string; held?: boolean }
   /** Discord gave a definite refusal; trying again cannot help. */
   | { kind: 'rejected'; error: string }
-  | { kind: 'unknown'; error: string };
+  | { kind: 'unknown'; error: string }
+  /**
+   * Not needed when its turn came, so no request was made: the other form of the message suits the
+   * channel as it is now, or the reaction for another outcome of its reply is the one that goes.
+   */
+  | { kind: 'skipped'; reason: string };
 
-export type NoticeStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
+export type NoticeStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown' | 'skipped';
 
 /** A send whose own result says whether Discord may have received it. */
 export interface SendResult { ok: boolean; retryMs?: number | null; error?: string; ambiguous?: boolean; held?: boolean }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ChannelInput } from '../intake/channels.ts';
 import type { ChannelView, DirectoryView, Overview, TryResult } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
+import { pickerNote, pickerOptions } from './picker.ts';
 import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
 export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
@@ -301,7 +302,8 @@ function ChannelPicker({ value, onChange }: { value: string; onChange: (id: stri
   const dir = useLoad(api => api.call('discord.channels', null));
   const d = dir.data;
   const all = (d?.guilds ?? []).flatMap(g => g.channels.map(c => ({ ...c, guild: g.name })));
-  const options: Option<string>[] = all.map(c => ({ value: c.id, label: `#${c.name}`, group: c.guild, detail: c.missing.length ? `Missing ${c.missing.join(', ')}` : 'Ready' }));
+  const options: Option<string>[] = pickerOptions(d);
+  const note = pickerNote(d, dir.error);
   const picked = all.find(c => c.id === value) ?? null;
   const typed = (
     <Field label={options.length ? 'Or type the channel ID' : 'Discord channel ID'} hint="In Discord, turn on Developer Mode, right-click the channel and choose Copy Channel ID">
@@ -319,14 +321,17 @@ function ChannelPicker({ value, onChange }: { value: string; onChange: (id: stri
         </div>
       )}
       {d && options.length > 0 && value && <Visibility channel={picked} id={value} bot={d.user} needed={d.needed} />}
-      {options.length === 0 && (
+      {d && options.length > 0 && d.waiting > 0 && <Waiting count={d.waiting} />}
+      {note && (
         <>
           <div className="grid gap-3 sm:grid-cols-2">{typed}</div>
-          {dir.error ? <Note tone="warn">The list of channels the bot can see did not load: {dir.error}</Note>
-            : !d ? <p className="text-xs text-muted-foreground">Reading the channels the bot can see…</p>
-              : d.state === 'off' ? <Note tone="info">The bot is off, so there is no list of the channels it can see. Set the bot token in plugin settings, or type the channel ID.</Note>
-                : d.state === 'ready' ? <NoServer directory={d} />
-                  : <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>}
+          {note === 'error' ? <Note tone="warn">The list of channels the bot can see did not load: {dir.error}</Note>
+            : note === 'reading' || !d ? <p className="text-xs text-muted-foreground">Reading the channels the bot can see…</p>
+              : note === 'off' ? <Note tone="info">The bot is off, so there is no list of the channels it can see. Set the bot token in plugin settings, or type the channel ID.</Note>
+                : note === 'not-online' ? <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>
+                  : note === 'waiting' ? <Waiting count={d.waiting} />
+                    : note === 'no-text-channels' ? <Note tone="info">The bot is in {list(d.guilds.map(g => g.name))}, and none of {d.guilds.length === 1 ? 'it has' : 'them has'} a text channel it can use. Add a text channel there, or invite the bot to another server.</Note>
+                      : <NoServer directory={d} />}
         </>
       )}
       {d && d.state !== 'off' && (
@@ -336,8 +341,13 @@ function ChannelPicker({ value, onChange }: { value: string; onChange: (id: stri
   );
 }
 
+/** Discord listed servers in READY and has not sent them yet: their channels are not known. */
+function Waiting({ count }: { count: number }) {
+  return <Note tone="info">Discord has not sent {count === 1 ? 'one of the bot\'s servers' : `${count} of the bot's servers`} yet, so {count === 1 ? 'its' : 'their'} channels are not listed. Reload the list in a moment, or type the channel ID.</Note>;
+}
+
 /** Whether the bot can work in the picked channel, and how to fix it in Discord when it cannot. */
-function Visibility({ channel, id, bot, needed }: { channel: { name: string; guild: string; missing: string[] } | null; id: string; bot: string | null; needed: string[] }) {
+function Visibility({ channel, id, bot, needed }: { channel: { label: string; guild: string; missing: string[] } | null; id: string; bot: string | null; needed: string[] }) {
   const who = bot ? `@${bot}` : 'the bot';
   const fix = (allow: string[]) => (
     <>In Discord, open the channel's settings: Edit Channel, then Permissions, then Add members or roles. Add {who} or one of its roles, allow {list(allow)}, and save.</>
@@ -350,12 +360,12 @@ function Visibility({ channel, id, bot, needed }: { channel: { name: string; gui
     );
   }
   if (channel.missing.length === 0) {
-    return <p className="flex items-center gap-2 text-xs text-muted-foreground"><Badge tone="good"><Icon name="check" className="size-3" />Ready</Badge>{who} can read #{channel.name} in {channel.guild}, react, and reply in threads.</p>;
+    return <p className="flex items-center gap-2 text-xs text-muted-foreground"><Badge tone="good"><Icon name="check" className="size-3" />Ready</Badge>{who} can read {channel.label} in {channel.guild}, react, and reply in threads.</p>;
   }
   const hidden = channel.missing.includes('View Channel');
   return (
     <Note tone="warn">
-      <span className="font-medium text-foreground">{hidden ? `${who} cannot see #${channel.name}.` : `${who} cannot work in #${channel.name} yet.`}</span>{' '}
+      <span className="font-medium text-foreground">{hidden ? `${who} cannot see ${channel.label}.` : `${who} cannot work in ${channel.label} yet.`}</span>{' '}
       Missing: {list(channel.missing)}. {fix(channel.missing)}
     </Note>
   );

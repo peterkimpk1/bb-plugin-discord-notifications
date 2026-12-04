@@ -97,8 +97,21 @@ export function missingIn(g: Guild, c: StoredChannel, self: string): string[] {
 export interface DirectoryView {
   /** The link that adds this bot to a server with the permissions it needs; null before the gateway said which application it is. */
   inviteUrl: string | null;
-  guilds: { id: string; name: string; channels: { id: string; name: string; missing: string[] }[] }[];
+  /**
+   * Every server the bot is in that Discord has sent, each with its text channels: none when it has
+   * no text channel. `label` is what the page shows: `#name`, or for a channel whose name Discord
+   * hides from the bot, `Hidden channel` and its ID, so two of them never look the same.
+   */
+  guilds: { id: string; name: string; channels: { id: string; name: string; label: string; missing: string[] }[] }[];
+  /**
+   * Servers READY listed that Discord has not sent yet. READY names each server and sends it later
+   * in its own GUILD_CREATE, or not during an outage; until then the bot is in it but its channels are unknown.
+   */
+  waiting: number;
 }
+
+/** What the page shows for a channel. */
+export const channelLabel = (c: { id: string; name: string }) => (c.name ? `#${c.name}` : `Hidden channel ${c.id}`);
 
 export function createDirectory(db: Db, seal: Sealer) {
   const read = (hash: string, key: string): unknown => {
@@ -114,6 +127,11 @@ export function createDirectory(db: Db, seal: Sealer) {
     return parsed.success ? parsed.data : null;
   };
   const drop = (hash: string, id: string) => db.prepare('DELETE FROM bot_directory WHERE token_hash=? AND key=?').run(hash, `guild:${id}`);
+  /** The servers the last READY listed, with any the bot left since taken out; null before a READY was kept. */
+  const memberOf = (hash: string): string[] | null => {
+    const parsed = z.object({ guildIds: z.array(snowflake) }).safeParse(read(hash, 'member'));
+    return parsed.success ? parsed.data.guildIds : null;
+  };
   const change = (hash: string, id: string | null | undefined, now: number, edit: (g: Guild) => void) => {
     const g = id ? guild(hash, id) : null;
     if (!g) return;
@@ -135,6 +153,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           if (ready.data.application) write(hash, 'app', { applicationId: ready.data.application.id }, now);
           // A new session lists every server the bot is in. One no longer listed removed the bot while it was away.
           if (ready.data.guilds) {
+            write(hash, 'member', { guildIds: ready.data.guilds.map(g => g.id) }, now);
             const keep = new Set(ready.data.guilds.map(g => `guild:${g.id}`));
             for (const row of db.prepare("SELECT key FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").all(hash) as { key: string }[]) {
               if (!keep.has(row.key)) db.prepare('DELETE FROM bot_directory WHERE token_hash=? AND key=?').run(hash, row.key);
@@ -164,7 +183,11 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_DELETE': {
           // `unavailable` is an outage: the bot is still in the server.
           const g = z.object({ id: snowflake, unavailable: z.boolean().optional() }).safeParse(data);
-          if (g.success && !g.data.unavailable) drop(hash, g.data.id);
+          if (g.success && !g.data.unavailable) {
+            drop(hash, g.data.id);
+            const member = memberOf(hash);
+            if (member) write(hash, 'member', { guildIds: member.filter(id => id !== g.data.id) }, now);
+          }
           return;
         }
         case 'GUILD_ROLE_CREATE':
@@ -207,8 +230,10 @@ export function createDirectory(db: Db, seal: Sealer) {
         try { parsed = storedSchema.safeParse(JSON.parse(r.body)); } catch { return []; }
         return parsed.success ? [parsed.data] : [];
       }).sort((a, b) => a.name.localeCompare(b.name));
+      const have = new Set(guilds.map(g => g.id));
       return {
         inviteUrl: app.success ? `https://discord.com/oauth2/authorize?client_id=${app.data.applicationId}&scope=bot&permissions=${INVITE_PERMISSIONS}` : null,
+        waiting: (memberOf(hash) ?? []).filter(id => !have.has(id)).length,
         guilds: guilds.map(g => {
           const all = Object.values(g.channels);
           const category = (c: StoredChannel) => (c.parentId ? all.find(x => x.id === c.parentId && x.type === CATEGORY)?.position ?? -1 : -1);
@@ -216,7 +241,7 @@ export function createDirectory(db: Db, seal: Sealer) {
             id: g.id, name: g.name,
             channels: all.filter(c => TEXT_TYPES.has(c.type))
               .sort((a, b) => category(a) - category(b) || a.position - b.position || a.name.localeCompare(b.name))
-              .map(c => ({ id: c.id, name: c.name, missing: self ? missingIn(g, c, self) : NEEDED.map(n => n.name) })),
+              .map(c => ({ id: c.id, name: c.name, label: channelLabel(c), missing: self ? missingIn(g, c, self) : NEEDED.map(n => n.name) })),
           };
         }),
       };

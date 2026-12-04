@@ -7,6 +7,7 @@ import { formatEvent } from '../discord/format.ts';
 import { LIMITS } from '../discord/limits.ts';
 import type { DeliveryCapabilities, DiscordPayload, FormatEvent, RunStatus, ScreenshotInput } from '../discord/types.ts';
 import type { Sealer } from '../egress.ts';
+import { renderSummary, summaryRoute, summaryTask, type Reply } from './replies.ts';
 
 /** The outbox destination the bot's replies are queued for. */
 export const BOT = 'bot';
@@ -16,9 +17,10 @@ export const BOT_CAPABILITIES: DeliveryCapabilities = { runRoot: 'channel-messag
 
 /**
  * The bot's reaction on a request: `seen` the moment the message is admitted, before it is read,
- * then one of the others once it is answered.
+ * then one of the others once it is answered: how it was answered when the reply went out, or
+ * `undelivered` when Discord did not confirm the reply (it failed, or may not have been posted).
  */
-export const REACTION = { seen: '👀', replied: '✅', asked: '❓', refused: '🚫' } as const;
+export const REACTION = { seen: '👀', replied: '✅', asked: '❓', refused: '🚫', undelivered: '⚠️' } as const;
 export type ReactionState = keyof typeof REACTION;
 
 /** The thread a reply goes into. `under` is set when the thread has to be started on a channel message first. */
@@ -52,9 +54,12 @@ export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | '
 /** Where a reaction goes: the message itself, in the channel or thread it was posted in. */
 export interface ReactionTarget { channelId: string; messageId: string }
 
-/** Puts `on` on a message and takes each of `off` off it, in that order: one row per request. */
-export function reactionPayloads(target: ReactionTarget, on: ReactionState | null, off: ReactionState[] = []): DiscordPayload[] {
-  const steps = [...(on ? [{ emoji: REACTION[on], add: true }] : []), ...off.map(state => ({ emoji: REACTION[state], add: false }))];
+/**
+ * Puts each of `on` on a message and takes each of `off` off it, in that order: one row per request.
+ * Rows that depend on how the reply went are chosen when they are sent (`BotIntake.sendable`).
+ */
+export function reactionPayloads(target: ReactionTarget, on: ReactionState[], off: ReactionState[] = []): DiscordPayload[] {
+  const steps = [...on.map(state => ({ emoji: REACTION[state], add: true })), ...off.map(state => ({ emoji: REACTION[state], add: false }))];
   return steps.map((step, part) => ({
     part, write: { kind: 'reaction', channelId: target.channelId, messageId: target.messageId, ...step },
     body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null,
@@ -73,33 +78,60 @@ export function cardPayloads(event: Extract<FormatEvent, { kind: 'run.status' }>
   });
 }
 
-/** One status of a run's card, ready to queue: once per `what`, in the request's thread lane. */
+/**
+ * Both forms of one message, queued together: its full parts, each for a channel that shows
+ * everything, then its summary as one more part for a channel that shows summaries only. Neither is
+ * picked here: each part meets the channel as it is when the part is about to be sent.
+ */
+function bothForms(full: DiscordPayload[], summary: DiscordPayload[]): DiscordPayload[] {
+  // A summary is a few short typed lines, so it is one message.
+  const one = summary[0];
+  if (!one || full.length === 0) throw new Error('A bot message needs both of its forms');
+  return [...full.map(p => ({ ...p, shows: 'full' as const })), { ...one, part: full.length, shows: 'summary' as const }];
+}
+
+/**
+ * One status of a run's card, ready to queue: once per `what`, in the request's thread lane. The
+ * summary card is built from typed fields only: the route as its title, the state, the task key and
+ * the pull request's number with no link. The BB title, the seat's effort and the summary are full-only.
+ */
 export function runCard(
-  run: { requestId: string; title: string; task: string | null; seat: string; effort: string; discordThreadId: string },
+  run: { requestId: string; title: string; task: string | null; work: string; seat: string; effort: string; discordThreadId: string },
   status: RunStatus, what: string, at: number, seal: Sealer,
   extra: { pullRequest?: { number: number; url: string } | null; summary?: string | null } = {},
 ): { eventId: string; lane: string; payloads: DiscordPayload[] } {
   const pr = extra.pullRequest ?? null;
-  return {
-    eventId: runEventId(run.requestId, `card-${what}`),
-    lane: replyLane(run.discordThreadId),
-    payloads: cardPayloads({
-      kind: 'run.status', run: { id: cardRunId(run.requestId), title: run.title, taskKey: run.task, seat: `${run.seat} · ${run.effort}` },
-      status, pullRequest: pr ? { number: pr.number, url: pr.url, title: null } : null, checks: null, summary: extra.summary ?? null, at,
-    }, run.discordThreadId, seal),
-  };
+  const id = cardRunId(run.requestId);
+  const full = cardPayloads({
+    kind: 'run.status', run: { id, title: run.title, taskKey: run.task, seat: `${run.seat} · ${run.effort}` },
+    status, pullRequest: pr ? { number: pr.number, url: pr.url, title: null } : null, checks: null, summary: extra.summary ?? null, at,
+  }, run.discordThreadId, seal);
+  const summary = cardPayloads({
+    kind: 'run.status', run: { id, title: summaryRoute({ work: run.work, seats: [run.seat] }), taskKey: summaryTask(run.task), seat: null },
+    status, pullRequest: pr && Number.isSafeInteger(pr.number) && pr.number > 0 ? { number: pr.number, url: '', title: null } : null, checks: null, summary: null, at,
+  }, run.discordThreadId, seal);
+  return { eventId: runEventId(run.requestId, `card-${what}`), lane: replyLane(run.discordThreadId), payloads: bothForms(full, summary) };
 }
 
-/** A run's result for the bot's thread, with the screenshots verified as that run's own. */
-export function runPayloads(markdown: string, screenshots: ScreenshotInput[], at: number, threadId: string, seal: Sealer): DiscordPayload[] {
-  return formatEvent({ kind: 'message', title: null, markdown, screenshots, at }, { capabilities: BOT_CAPABILITIES, seal })
-    .map(p => ({ ...p, write: { kind: 'thread', threadId, under: null }, rootReaction: null }));
+/**
+ * A run's result for the bot's thread, with the screenshots verified as that run's own. The summary
+ * form carries no screenshot: a file name and its pixels are the run's output.
+ */
+export function runPayloads(reply: Reply, screenshots: ScreenshotInput[], at: number, threadId: string, seal: Sealer): DiscordPayload[] {
+  const one = (markdown: string, shots: ScreenshotInput[]) => formatEvent({ kind: 'message', title: null, markdown, screenshots: shots, at }, { capabilities: BOT_CAPABILITIES, seal })
+    .map((p): DiscordPayload => ({ ...p, write: { kind: 'thread', threadId, under: null }, rootReaction: null }));
+  return bothForms(one(reply.full.join('\n'), screenshots), one(renderSummary(reply.summary), []));
 }
 
-/** Formats one reply for the bot's thread. Intake replies carry no screenshots, so an image file is a contract break. */
-export function replyPayloads(markdown: string, at: number, target: ReplyTarget, seal: Sealer): DiscordPayload[] {
-  return formatEvent({ kind: 'message', title: null, markdown, screenshots: [], at }, { capabilities: BOT_CAPABILITIES, seal }).map(p => {
+/**
+ * Formats one reply for the bot's thread, in both forms. Each form starts the thread when it is the
+ * first part to go: starting it again is harmless. Intake replies carry no screenshots, so an image
+ * file is a contract break.
+ */
+export function replyPayloads(reply: Reply, at: number, target: ReplyTarget, seal: Sealer): DiscordPayload[] {
+  const one = (markdown: string) => formatEvent({ kind: 'message', title: null, markdown, screenshots: [], at }, { capabilities: BOT_CAPABILITIES, seal }).map((p): DiscordPayload => {
     if (p.files.some(f => f.source.kind !== 'text')) throw new Error('An intake reply carried a screenshot; the bot sends none.');
     return { ...p, write: { kind: 'thread', threadId: target.threadId, under: p.part === 0 ? target.under : null }, rootReaction: null };
   });
+  return bothForms(one(reply.full.join('\n')), one(renderSummary(reply.summary)));
 }

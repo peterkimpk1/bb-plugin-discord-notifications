@@ -9,7 +9,14 @@
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
  * (`starts.ts`), and that run's results come back into its Discord thread (`runs.ts`). The bot never
  * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
- * changes.
+ * changes, or, when Discord refused the Message Content intent, until the channels change.
+ *
+ * Discord sets a session's intents when it starts, and a resume keeps them. So when the channels
+ * start or stop needing every message's text, a second connection identifies with the new intents
+ * while the first keeps reading; the first closes only once the second is READY. A message in that
+ * window arrives on the first, or on both, and the store keeps one of it. A connection that does not
+ * carry message text never settles an unmentioned message in a channel that reads every message: it
+ * leaves it for one that does (`gate.ts`).
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
@@ -22,9 +29,9 @@ import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
 import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
-import { intentsFor, isBotToken, messageSchema, readySchema, type BotUser } from './discord.ts';
+import { FATAL_CLOSE, intentsFor, isBotToken, MESSAGE_CONTENT, messageSchema, readySchema, type BotUser } from './discord.ts';
 import { readsEveryMessage } from '../intake/channels.ts';
-import type { OutgoingRow } from '../discord/queue.ts';
+import type { Answer, OutgoingRow } from '../discord/queue.ts';
 import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
@@ -104,7 +111,6 @@ export function createBot(
     starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
     delivery: outbox.delivery, transaction: fn => store.transaction(fn), seal: intake.seal, live: () => settings.current().starts.on,
     queued: () => outbox.wake?.(), log: bb.log,
-    levelOf: id => intake.channels.get(id)?.level ?? 'summary',
   }) : null;
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}),
@@ -137,7 +143,6 @@ export function createBot(
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
-  let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
   store.pauses.sync(settings.current().paused);
@@ -146,19 +151,36 @@ export function createBot(
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
 
-  function tokenChanged(signal: AbortSignal): Promise<void> {
+  /** Resolves when the token changes, or the channels change while the bot waits on them; or on stop. */
+  function changed(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       const done = () => { waiters.delete(done); signal.removeEventListener('abort', done); resolve(); };
       waiters.add(done);
       signal.addEventListener('abort', done, { once: true });
     });
   }
+  const wake = () => { for (const w of [...waiters]) w(); };
 
   /** The running service's stop signal; null while the service is not running. */
   let running: AbortSignal | null = null;
-  /** The intents the current gateway connection identified with; null while none runs. */
-  let connected: number | null = null;
+  /** One gateway connection: the intents it identified with, and its own stop. */
+  interface Link { intents: number; stop: AbortController; done: Promise<string | null> }
+  /** The connection whose events are read. */
+  let link: Link | null = null;
+  /** A connection identifying with new intents. It takes over from `link` when it is READY. */
+  let successor: Link | null = null;
+  /** Opens a connection with the current token and the given intents; set while the service runs one. */
+  let open: ((intents: number) => Link) | null = null;
+  /**
+   * Intents Discord refused with close 4014 (Message Content is not enabled in the developer portal),
+   * and why. The bot does not ask for them again until the channels change.
+   */
+  let refused: { intents: number; reason: string } | null = null;
+  /** The bot stopped on that close, with no connection, and waits for the channels to change. */
+  let waitsOnChannels = false;
   const wantedIntents = () => intentsFor(readsEveryMessage(intake.channels.list()));
+  const contentRefused = (reason: string | null) => !!reason && reason.startsWith(FATAL_CLOSE[4014]!);
+  const stopLinks = () => { successor?.stop.abort(); successor = null; link?.stop.abort(); };
   let working = false;
 
   /**
@@ -212,7 +234,7 @@ export function createBot(
    * stored here, synchronously, so a message the cursor has passed is either queued or settled for
    * good. A duplicate delivery or a resume replay finds its record and adds nothing.
    */
-  function dispatch(type: string, data: unknown) {
+  function dispatch(type: string, data: unknown, intents: number) {
     const token = settings.current().token;
     if (type === 'READY') {
       const ready = readySchema.safeParse(data);
@@ -228,7 +250,7 @@ export function createBot(
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
-    const result = handler.admit(parsed.data);
+    const result = handler.admit(parsed.data, (intents & MESSAGE_CONTENT) !== 0);
     if (result.kind === 'admitted') kick();
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
   }
@@ -242,37 +264,61 @@ export function createBot(
         const token = settings.current().token;
         if (!token) {
           state = { kind: 'off' };
-          await tokenChanged(signal);
+          await changed(signal);
           continue;
         }
         if (!isBotToken(token)) {
           state = { kind: 'stopped', reason: 'The bot token is not in the shape Discord issues. Paste it again in plugin settings.' };
-          await tokenChanged(signal);
+          await changed(signal);
           continue;
         }
-        const run = new AbortController();
-        const stop = () => run.abort();
-        signal.addEventListener('abort', stop, { once: true });
-        restart = run;
         const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         directory.forgetOthers(tokenHash(token));
+        open = intents => {
+          const stop = new AbortController();
+          const onAbort = () => stop.abort();
+          signal.addEventListener('abort', onAbort, { once: true });
+          const l: Link = { intents, stop, done: Promise.resolve(null) };
+          l.done = runGateway({
+            token, intents, socket: deps.socket ?? runtimeSocket,
+            gatewayBot: s => rest.gatewayBot(s), session: store.session(token, intents), identified: store.identified,
+            onDispatch: (type, data) => dispatch(type, data, intents),
+            onState: s => {
+              if (l === successor && s.kind === 'ready') {
+                // The new session is READY: it takes over, and the old one closes. Until now the old one read everything.
+                const old = link;
+                link = l;
+                successor = null;
+                old?.stop.abort();
+              }
+              if (l !== link) return;
+              state = s;
+              if (s.kind === 'ready') self = s.user;
+            },
+            ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
+          }, stop.signal).catch(e => `The gateway stopped: ${safeReason(e)}`).finally(() => signal.removeEventListener('abort', onAbort));
+          return l;
+        };
         const intents = wantedIntents();
-        connected = intents;
-        const reason = await runGateway({
-          token, intents, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: s => rest.gatewayBot(s), session: store.session(token, intents), identified: store.identified,
-          onDispatch: dispatch,
-          onState: s => { state = s; if (s.kind === 'ready') self = s.user; },
-          ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
-        }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
-        signal.removeEventListener('abort', stop);
-        restart = null;
-        connected = null;
+        link = open(intents);
+        let reason: string | null;
+        for (;;) {
+          const serving: Link = link!;
+          reason = await serving.done;
+          // Handed over to the connection with the new intents: read that one now.
+          if (link !== serving && link !== null) continue;
+          break;
+        }
+        open = null;
+        stopLinks();
+        link = null;
         if (signal.aborted) break;
         if (reason) {
           state = { kind: 'stopped', reason };
           bb.log.warn(`discord bot stopped: ${reason}`);
-          await tokenChanged(signal);
+          if (contentRefused(reason)) { refused = { intents, reason }; waitsOnChannels = true; }
+          await changed(signal);
+          waitsOnChannels = false;
         }
       }
       state = { kind: 'off' };
@@ -288,12 +334,12 @@ export function createBot(
      * queued before intake was paused, the token was removed, or its sender lost access is refused:
      * the row fails and is never sent later. `row` is the row about to be sent, and where it writes.
      */
-    outbound(row?: OutgoingRow): DiscordTransport | { refuse: string } {
+    outbound(row?: OutgoingRow): Answer {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return { refuse: 'Not sent: the bot has no usable token' };
       if (s.paused) return { refuse: 'Not sent: intake is paused' };
-      const no = row === undefined ? null : handler.refusal(row);
-      if (no) return { refuse: no };
+      const no = row === undefined ? null : handler.sendable(row);
+      if (no) return no;
       if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
     },
@@ -303,16 +349,42 @@ export function createBot(
       if (next.starts.on !== prev.starts.on) starts.offs.sync(next.starts.on);
       if (next.token === prev.token) return;
       self = next.token ? store.sessionUser(next.token) : null;
-      restart?.abort();
-      for (const wake of [...waiters]) wake();
+      refused = null;
+      stopLinks();
+      wake();
     },
     /**
      * Call after a channel is saved or removed. Discord sets intents when a session starts, so when
-     * reading every message starts or stops being needed the gateway reconnects and identifies with
-     * the new intents; nothing else restarts it.
+     * reading every message starts or stops being needed, a second connection identifies with the new
+     * intents while the first keeps reading, and takes over once it is READY (see the top of this
+     * file). A bot that stopped because Discord refused Message Content tries again on any change: the
+     * channel that needed it may have been set back to answer only when mentioned, or the intent
+     * enabled in the developer portal since.
      */
     channelsChanged() {
-      if (connected !== null && connected !== wantedIntents()) restart?.abort();
+      const want = wantedIntents();
+      if (refused && refused.intents !== want) refused = null;
+      if (waitsOnChannels) { refused = null; wake(); return; }
+      if (!link || !open) return;
+      if (link.intents === want) {
+        // Set back before the new connection was READY: the one reading already has these intents.
+        successor?.stop.abort();
+        successor = null;
+        return;
+      }
+      if (successor?.intents === want) return;
+      successor?.stop.abort();
+      const next = open(want);
+      successor = next;
+      void next.done.then(reason => {
+        if (successor !== next) return;
+        successor = null;
+        // Refused before it was READY: the old connection keeps reading, with the intents it has.
+        if (reason) {
+          if (contentRefused(reason)) refused = { intents: want, reason };
+          bb.log.warn(`discord bot: the connection with the new intents stopped: ${reason}`);
+        }
+      });
     },
     /**
      * The servers and text channels the bot is in, with what it lacks in each, for the Channels
@@ -321,7 +393,7 @@ export function createBot(
     directory() {
       const s = settings.current();
       const shown: BotState = s.token ? state : { kind: 'off' };
-      const view = s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [] };
+      const view = s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [], waiting: 0 };
       return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name) };
     },
     /** The latest starts, newest first, without their briefs. */
@@ -338,7 +410,7 @@ export function createBot(
       const shown: BotState = s.token ? state : { kind: 'off' };
       return {
         state: shown.kind,
-        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
+        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : refused?.reason ?? null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
