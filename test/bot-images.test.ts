@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import type { DiscordCall } from './fakes/discord.ts';
-import { gif, jpeg, png, pngOf, webpLossy as webp } from './fakes/images.ts';
+import { gif, gifWith, jpeg, png, pngOf, webpLossy as webp } from './fakes/images.ts';
 import { AK, CH, hostSetup, JEV_KEY, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -157,6 +157,19 @@ test('what the sender declared decides nothing; a skipped file is named in the t
       ['skipped', 'failed'], ['skipped', 'bad-name'], ['skipped', 'bad-name'], ['skipped', 'oversize'],
     ]);
     assert.equal(t.rows('SELECT file FROM intake_image_data').length, 3, 'only the images kept have bytes');
+  } finally { await t.stop(); }
+});
+
+test('a GIF whose frame is bigger than its screen is measured by the frame, skipped as too many pixels and named', async () => {
+  // Read 2, finding 1. A 10×10 screen holding a 23000×23000 frame: 529 megapixels for a decoder.
+  const t = await setup();
+  try {
+    const files = [attach(t, 'small-screen.gif', gifWith([10, 10], [{ left: 0, top: 0, width: 23000, height: 23000 }])), attach(t, 'fine.gif', gif)];
+    const m = t.send({ content: 'Fix the dated marketing test #chore', attachments: files });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 1 file:\*\*\n+- `small-screen\.gif`: too many pixels \(the limit is 40 megapixels\)$/);
+    assert.deepEqual(imagesOf(t, m).map(r => [r.state, r.reason, r.width, r.height]), [['skipped', 'oversize', null, null], ['stored', null, 2, 1]]);
+    assert.equal(t.rows('SELECT file FROM intake_image_data').length, 1, 'only the GIF whose canvas fits was kept');
   } finally { await t.stop(); }
 });
 

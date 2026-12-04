@@ -318,9 +318,12 @@ limit.
 - Size: `intakeImageMaxMiB`, 20 by default, Discord's default upload limit per
   file (Uploading Files). At most 33, under the 35 MB a BB project attachment
   holds. A response that says it is longer is refused, and the transfer is cut
-  as soon as the bytes received pass the limit. An image over 40 megapixels,
-  read from its header, is skipped: shown later, it would take gigabytes to
-  decode. Nothing downloaded is executed, passed to a shell, or used as a path
+  as soon as the bytes received pass the limit. An image over 40 megapixels is
+  skipped: shown later, it would take gigabytes to decode. The size is the
+  canvas a decoder allocates, read from headers alone: PNG's IHDR, WebP's
+  canvas and JPEG's first frame header fix it, and for a GIF every frame
+  descriptor counts, since a decoder grows the logical screen to fit the first
+  frame's offset plus its size. Nothing downloaded is executed, passed to a shell, or used as a path
   or an option.
 - Time: one message's images get 60 seconds together, three at a time, and
   each download 30 seconds. One that is not done by then is skipped as

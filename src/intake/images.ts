@@ -134,9 +134,11 @@ export function sniff(b: Uint8Array): ImageKind | null {
 export const SNIFF_BYTES = 12;
 
 /**
- * The type and pixel size from the header fields each format puts first (PNG IHDR, GIF logical
- * screen, WebP VP8/VP8L/VP8X, the first JPEG frame header). No pixel data is read. Null when the
- * header is missing or says zero.
+ * The type and the pixel size a decoder allocates for it, read from headers alone; no pixel data is
+ * read. PNG's IHDR, WebP's VP8, VP8L or VP8X canvas and JPEG's first frame header each fix the size:
+ * decoders refuse an APNG or animated WebP frame outside that canvas, a still VP8X whose bitstream
+ * differs from it, and a second JPEG frame header. A GIF's logical screen does not (`gifCanvas`).
+ * Null when the header is missing or says zero.
  */
 export function imageInfo(b: Uint8Array): ImageInfo | null {
   const kind = sniff(b);
@@ -147,7 +149,7 @@ export function imageInfo(b: Uint8Array): ImageInfo | null {
   const size = (width: number, height: number): ImageInfo | null => (width > 0 && height > 0 ? { kind, width, height } : null);
   switch (kind) {
     case 'png': return has(24) && ascii(12, 16) === 'IHDR' ? size(v.getUint32(16), v.getUint32(20)) : null;
-    case 'gif': return has(10) ? size(v.getUint16(6, true), v.getUint16(8, true)) : null;
+    case 'gif': { const canvas = gifCanvas(b, v); return canvas && size(canvas.width, canvas.height); }
     case 'webp': {
       const chunk = ascii(12, 16);
       if (chunk === 'VP8 ' && has(30)) return size(v.getUint16(26, true) & 0x3fff, v.getUint16(28, true) & 0x3fff);
@@ -172,6 +174,41 @@ export function imageInfo(b: Uint8Array): ImageInfo | null {
       return null;
     }
   }
+}
+
+/**
+ * The canvas a GIF decoder allocates, which its logical screen does not bound. Chromium's GIF reader
+ * (descended from Mozilla's) grows the screen to fit the first frame's offset plus its size, and a
+ * frame that says zero width or height takes the screen's. Every frame counts here, so no GIF passes
+ * as smaller than a decoder could make it. The walk reads only the bytes received, each block once,
+ * and stops where a decoder would: at the trailer, at a block it does not know, or at one cut off.
+ * Null when no frame descriptor is whole: there is nothing to decode.
+ */
+function gifCanvas(b: Uint8Array, v: DataView): { width: number; height: number } | null {
+  if (b.length < 13) return null;
+  const screen = { width: v.getUint16(6, true), height: v.getUint16(8, true) };
+  const canvas = { ...screen };
+  let frames = 0;
+  /** A colour table's length from a packed field: 3 bytes for each of 2^(n+1) entries, when its flag is set. */
+  const table = (packed: number) => (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
+  /** Data sub-blocks from `from`: a length byte and that many bytes, until a zero length. Where they end, or -1 when cut off. */
+  const subBlocks = (from: number) => {
+    for (let at = from; at < b.length; at += 1 + b[at]!) if (b[at] === 0) return at + 1;
+    return -1;
+  };
+  for (let at = 13 + table(b[10]!); at >= 0 && at < b.length;) {
+    if (b[at] === 0x21) { at = subBlocks(at + 2); continue; } // an extension: its label, then sub-blocks
+    if (b[at] !== 0x2c || at + 10 > b.length) break; // the trailer, a block a decoder does not know, or a cut-off descriptor
+    const left = v.getUint16(at + 1, true);
+    const top = v.getUint16(at + 3, true);
+    const sized = v.getUint16(at + 5, true) > 0 && v.getUint16(at + 7, true) > 0;
+    canvas.width = Math.max(canvas.width, left + (sized ? v.getUint16(at + 5, true) : screen.width));
+    canvas.height = Math.max(canvas.height, top + (sized ? v.getUint16(at + 7, true) : screen.height));
+    frames++;
+    // Past the descriptor, its colour table and the LZW code size byte to the image data's sub-blocks.
+    at = subBlocks(at + 10 + table(b[at + 9]!) + 1);
+  }
+  return frames ? canvas : null;
 }
 
 /** A stored copy's name: the message id, the position from one, and the extension of its bytes. */

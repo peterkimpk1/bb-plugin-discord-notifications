@@ -10,7 +10,7 @@ import { admitFiles, attachmentUrl, carriesFile, hasPathCharacters } from '../sr
 import { migrateLocal, type Db } from '../src/db.ts';
 import { createImageStore, GENERATED_NAME, imageInfo, MAX_IMAGES, sniff, type ImageInfo } from '../src/intake/images.ts';
 import { createQueue } from '../src/ui/loads.ts';
-import { gif, jpeg, png, pngOf, webpLossless, webpLossy, webpExtended } from './fakes/images.ts';
+import { gif, gifWith, jpeg, png, pngOf, webpLossless, webpLossy, webpExtended } from './fakes/images.ts';
 import { sealer } from './fakes/seal.ts';
 
 const link = (n: number) => `https://cdn.discordapp.com/attachments/1/${n}/f.png?ex=1&is=2&hm=${'ab'.repeat(32)}&`;
@@ -44,6 +44,26 @@ test('an image type is decided from its first bytes, and its size in pixels from
   assert.equal(imageInfo(png.subarray(0, 20)), null, 'a signature with no header is not an image');
   assert.equal(imageInfo(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xd9])), null, 'a JPEG with no frame header is not an image');
   assert.equal(imageInfo(pngOf(0, 10)), null, 'a header that says zero pixels is not an image');
+});
+
+test('a GIF measures as the canvas a decoder allocates: a frame bigger than its screen, or placed outside it, grows it', () => {
+  // Read 2, finding 1: the logical screen alone let a 10×10 GIF carry a 529-megapixel first frame.
+  const measure = (b: Uint8Array) => { const i = imageInfo(b); return i && [i.width, i.height]; };
+  const frame = (left: number, top: number, width: number, height: number) => ({ left, top, width, height });
+  assert.deepEqual(measure(gifWith([10, 10], [frame(0, 0, 23000, 23000)])), [23000, 23000], 'a first frame bigger than the screen');
+  assert.deepEqual(measure(gifWith([10, 10], [frame(30000, 30000, 1, 1)])), [30001, 30001], 'a frame placed outside the screen');
+  assert.deepEqual(measure(gifWith([10, 10], [frame(20000, 0, 0, 0)])), [20010, 10], 'a frame of no size takes the screen\'s, at its place');
+  assert.deepEqual(measure(gifWith([0, 0], [frame(0, 0, 5, 4)])), [5, 4], 'a screen of no size takes its frame\'s');
+  assert.deepEqual(measure(gifWith([100, 50], [frame(0, 0, 100, 50), frame(10, 10, 20, 20), frame(0, 0, 9000, 9000)], { extensions: true })), [9000, 9000], 'every frame counts, past extensions');
+  assert.deepEqual(measure(gifWith([100, 50], [{ ...frame(0, 0, 100, 50), table: true }, { ...frame(0, 0, 8000, 8000), table: true }])), [8000, 8000], 'past local colour tables');
+  // A frame inside the screen leaves it as it is: an ordinary animation measures as its screen.
+  assert.deepEqual(measure(gifWith([640, 480], [frame(0, 0, 640, 480), frame(100, 100, 50, 50)], { extensions: true })), [640, 480]);
+  // Only the bytes received are read: a descriptor cut off is not counted; one whose image data is cut off is.
+  const two = gifWith([10, 10], [frame(0, 0, 10, 10), frame(0, 0, 9000, 9000)]);
+  assert.deepEqual(measure(two.subarray(0, two.length - 1 - 5 - 1 - 4)), [10, 10], 'the second descriptor is cut off');
+  assert.deepEqual(measure(two.subarray(0, two.length - 3)), [9000, 9000], 'the second frame\'s data is cut off');
+  assert.equal(imageInfo(gifWith([10, 10], [])), null, 'a GIF with no frame has nothing to decode');
+  assert.equal(imageInfo(gifWith([10, 10], [frame(0, 0, 10, 10)]).subarray(0, 12)), null, 'nor one cut off in its screen descriptor');
 });
 
 test('on arrival every attachment is recorded in order, its declared type and size deciding nothing; the eleventh and later are settled and named', () => {
