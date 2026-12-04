@@ -58,6 +58,12 @@ exports `formatEvent(event, { capabilities, seal })`: a typed event in
   ping. Credentials and home directory paths are redacted in every field, the
   `reply.md` file and queued alerts, including when they are hidden behind
   `%XX` escapes or HTML entities.
+- Every link is parsed, not matched by shape. One whose query or fragment
+  carries a credential (a signed storage download, a share link, a token: by
+  the parameter's name, or a long opaque value) keeps its path and loses the
+  rest, on any host. A Discord webhook URL goes whole, in every spelling a URL
+  parser reads as one. The same seal is on a run's brief, on what a run posts
+  back and on the logs.
 - Screenshots are uploaded as attachments with alt text, never linked. They
   come from the images attached to the run's BB task and the files named by its
   `visual-render` attestation. Before and after images are ordered as a pair.
@@ -216,16 +222,31 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message asks for something in words of its own. A mention or a tag
-  alone (`@someone #chore`) starts nothing, however surely it routes.
-- Every task it names (`task:NM-12`, or keys in the prose) exists, is in the
-  run's project, and no working thread on it holds it. Two bare keys need a tag.
-- Starting runs has been on the whole time since the message was sent: off and
-  on again while it waited ends it, as a pause does. The channel record for the
-  Discord channel is still the one it was classified under.
-- The machine, its logins and the tasks are read together just before the gate.
-  A batch BB took longer than 5 seconds to answer is read again, three times at
-  most, and then nothing starts.
+- The message asks for something in words of its own. Mentions, emoji, tags,
+  links, code and task keys are references, not a request: `@someone #chore`
+  and `NM-9 #chore` start nothing, however surely they route.
+- Every task it names exists, is in the run's project, and no working thread
+  on it holds it. One reader finds the keys of the trackers that exist, in the
+  tag (`task:NM-12`), the prose and code alike, in any case and with any dash,
+  an underscore, a space or nothing before the number (`nm-7`, `NM 7`, `nm7`).
+  Two keys with no tag need a tag.
+- Starting runs has been on without a break since the message arrived. The
+  plugin numbers each stretch in which starts are on and intake is not paused,
+  and records on every message the stretch it arrived in. A message starts a
+  run only in the stretch it arrived in: the switch off and on again, a pause
+  or a plugin reload ends the stretch, however short the break. Discord can
+  also deliver a message late, so a message must have been sent at least a
+  minute after the stretch began, by Discord's own time for it. The first
+  minute after the switch, a pause ending or a reload starts nothing; the reply
+  says to send it again.
+- The channel record for the Discord channel is still the one it was
+  classified under.
+- The machine, its logins and the tasks are read twice, one reading straight
+  after the other, just before the gate. The gate decides on the second reading
+  and starts nothing when the two differ or when the second took longer than
+  5 seconds. Known limit: a fact that changes while the second reading is
+  itself on its way is not seen. BB has no read that is one step with the spawn
+  call, so no check before the spawn can close that; it is at most 5 seconds.
 - Caps: runs a day for the channel and per person (Ceiling card), runs at once
   for the channel, and across channels `startsPerDay` and `startsAtOnce`.
   A refusal names the cap. A run counts from when its start was reserved.
@@ -240,9 +261,13 @@ so a message handled again (a duplicate, a replay, a restart, a crash after the
 call) reads BB for a thread with this plugin's metadata naming the request, and
 never calls spawn again. A start BB did not confirm, whether it answered with
 an error or not at all, is "not confirmed": nothing tells BB's refusal from a
-lost answer, so it counts toward every cap for a day or until BB shows it, and
-if it appears it is stopped once its longest run time has passed since it was
-sent.
+lost answer, and time passing shows nothing either. It keeps its place among
+the runs going, and holds its task, until BB shows its thread or the owner
+clears it: `bb discord-notifications clear-start <request id>`, with the id the
+"Not confirmed" reply gives. The plugin looks for its thread every half minute
+for as long as the record is kept, with or without a creation event. If the
+thread appears, it is stopped once its longest run time has passed since it was
+sent; if it appears after it was cleared, it is stopped at once.
 
 Each run has one status card in the request's Discord thread, created when it
 starts and edited in place when it asks a question, ends or has a pull request.
@@ -251,11 +276,20 @@ ended, its pull request (through the GitHub PR status plugin) and screenshots
 that are certainly its own: from its task, in its project, added by a comment
 its own thread wrote, since it started. A file its closing reply names on a
 `visual-render sha256: <hex>` line is labelled as attested, or named as
-unavailable when the run did not attach it. The result is queued only after the
-request's own reply, and survives a reload. A question it asks in BB is relayed
-with "Answer it in BB". A run still going after its longest run time
-(`maxRunMinutes`, or the channel's shorter one, counted from when it was sent)
-is asked to stop, again each minute until its turn is over. Results are not
+unavailable whenever it cannot be shown: the run did not attach it, has no
+task, is not on its task, or the listing failed. A question it asks in BB is
+relayed with "Answer it in BB". Everything a run says is written down in the
+order it happened and sent to Discord in that order, each only after the
+request's own reply has opened the thread, so the card ends on the newest
+event. BB is the record and an event is only a prompt to read it: every half
+minute the plugin reads BB for runs whose thread is at rest with a turn that
+has no result yet, so a turn end whose event was missed or cut off by a reload
+is still reported. A run gives up its place only on what BB shows: its turn
+over, or its thread gone from BB (missing from two listings in a row, archived
+threads included), which is told in its Discord thread. A run still going
+after its longest run time (`maxRunMinutes`, or the channel's shorter one,
+counted from when it was sent) is asked to stop, again each minute until its
+turn is over; no stop waits on another run's result. Results are not
 sent when starting runs is off, intake is paused, or the owner or channel
 changed; each is then recorded as failed with the reason.
 Questions and failures of these runs never raise the legacy webhook alert.
@@ -274,15 +308,16 @@ request without a task is not started in that project.
 
 The end-to-end check is `npm run e2e:live-start -- --task <KEY>`, from a
 checkout of this repository. It works only in `factory-test` and runs only after
-review and the owner's approval. Without `--go` it prints what it would change
-and changes nothing. Starting runs is one switch for every channel, so it
-refuses while any other channel has work types it may start, and stops if one
-gains any. With `--go` it sets factory-test's work types and turns starts on,
-waits for the owner to type the message it prints, and follows the start
-through the `starts.recent` RPC. It passes only when Discord took every part of
-the result. Afterwards it puts back every setting and the channel, each on its
-own: one that fails is named, the rest are still put back, and `--restore`
-tries again. It never posts to Discord itself.
+review and the owner's approval. It only reads: it changes no setting and no
+channel, and never posts to Discord. It says what is ready and what the owner
+still has to set by hand (factory-test's work types, no other channel with
+any, the project's environment command, and last the switch), and prints the
+message to type. The owner types it a minute after the switch, copies the
+message's link, and runs the check again with `--message <link>`. It then
+follows the start of that one message through the `starts.recent` RPC, and
+passes only when Discord took the request's reply, the status card, the result
+and the card's last edit. Afterwards the owner turns the switch off again by
+hand.
 
 ### Message grammar
 
