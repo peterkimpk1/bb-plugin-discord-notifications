@@ -35,7 +35,7 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It asks for nothing in words, only mentions or tags, so nothing was started. Say what to do.',
+  'no-request': 'It asks for nothing in words, only mentions, tags, links or task keys, so nothing was started. Say what to do.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
@@ -115,8 +115,8 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string, maxRunMinutes: number) =>
-  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. Until BB shows it, it counts toward the caps for a day; if it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here.`;
+export const unconfirmed = (machine: string, maxRunMinutes: number, requestId: string) =>
+  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; waiting does not free it. If it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here. If BB has no such thread, clear it with \`bb discord-notifications clear-start ${requestId}\`.`;
 
 /** A start that was not confirmed at first, found in BB later. */
 export const startedLate = (title: string, machine: string) =>
@@ -126,7 +126,7 @@ export const startedLate = (title: string, machine: string) =>
 export const alreadyStarted = (title: string) => `**Already started.** This request already has its run: ${title}. Nothing new was started.`;
 
 /** Where a run stands when its turn ends. */
-export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out';
+export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out' | 'cleared' | 'gone';
 export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
 
 /** The run's closing reply, with how it ended and its pull request. The reply is the agent's own text. */
@@ -136,7 +136,10 @@ export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes:
     failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
     stopped: '**Stopped.** The run was stopped before it finished its turn.',
     'timed-out': `**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`,
+    cleared: '**Stopped.** This start had been cleared as one that never happened. BB showed its thread afterwards, so the plugin stopped it.',
+    gone: '**Ended.** BB no longer has this run\'s thread: it was deleted there. It no longer counts as a run going.',
   }[r.end];
+  if (r.end === 'gone') return head;
   const pr = r.pullRequest
     ? `Pull request: [#${r.pullRequest.number}](${r.pullRequest.url}) (${r.pullRequest.state}${r.pullRequest.checks ? `, checks ${r.pullRequest.checks}` : ''})`
     : 'Pull request: none yet';

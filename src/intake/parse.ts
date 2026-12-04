@@ -9,6 +9,8 @@
  * Anything inside `code` or a ``` block is never read as a specifier.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
+import { KEY_SHAPED, TASK_KEY, taskKeyPattern } from './tasks.ts';
+
 export const SPEC_KEYS = ['seat', 'model', 'effort', 'project', 'task', 'work'] as const;
 export type SpecKey = typeof SPEC_KEYS[number];
 const CEILING_KEYS = ['permission', 'permissions', 'mode', 'ceiling', 'pr', 'merge', 'deploy', 'release', 'production', 'prod', 'cap'];
@@ -32,7 +34,6 @@ export interface Parsed {
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 const KEY_VALUE = /^([A-Za-z]+):(\S+)$/;
-const TASK = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
 const VALUE = /^[A-Za-z0-9._-]{1,64}$/;
 
 function escapeRegExp(s: string) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -89,7 +90,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
       if (!VALUE.test(value)) { problems.push(`${key}:${value} is not a value I can read`); return ''; }
       if (key === 'task') {
         const upper = value.toUpperCase();
-        if (!TASK.test(upper)) { problems.push(`task:${value} is not a task key like NM-123`); return ''; }
+        if (!TASK_KEY.test(upper)) { problems.push(`task:${value} is not a task key like NM-123`); return ''; }
         set('task', upper);
       } else if (key === 'work') {
         set('work', value.toLowerCase(), 'tag');
@@ -111,15 +112,21 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   return { text, spec, keywordHits, problems: [...new Set(problems)] };
 }
 
-/** Mentions, custom emoji and hashtags: none of them asks for anything. */
-const NOT_A_REQUEST = /<@[!&]?\d+>|<#\d+>|<a?:\w+:\d+>|@\S+|#[\p{L}\p{N}_-]+/gu;
+/**
+ * What names something without asking for anything: mentions, emoji (custom ones and `:name:`
+ * shortcodes), hashtags, links, code and task keys. A task and a work type are where and what kind, not what to do.
+ */
+const NOT_A_REQUEST = /<@[!&]?\d+>|<#\d+>|<a?:\w+:\d+>|(?<![\p{L}\p{N}]):[a-z0-9_+-]+:(?![\p{L}\p{N}])|@\S+|#[\p{L}\p{N}_-]+|\b[a-z][a-z0-9+.-]*:\/\/\S+|\bwww\.\S+/giu;
 /**
  * Whether a parsed request (`Parsed.text`, specifiers already removed) asks for anything in words of
- * its own: what is left after mentions, emoji and hashtags holds a word. Read apart from the
- * classifier, so its confidence alone never makes a start out of `@someone #chore`.
+ * its own: what is left after every reference is taken out holds a word of letters. Read apart from
+ * the classifier, so its confidence alone never makes a start out of `@someone #chore` or `NM-9 #chore`.
+ * With the trackers' prefixes, a key in any spelling (`nm 9`) is a reference too.
  */
-export function hasRequest(text: string): boolean {
-  return /[\p{L}\p{N}]{2,}/u.test(text.replace(NOT_A_REQUEST, ' '));
+export function hasRequest(text: string, taskPrefixes: readonly string[] = []): boolean {
+  const keys = taskKeyPattern(taskPrefixes);
+  const rest = text.replace(CODE, ' ').replace(NOT_A_REQUEST, ' ').replace(KEY_SHAPED, ' ');
+  return /\p{L}{2,}/u.test(keys ? rest.replace(keys, ' ') : rest);
 }
 
 /** The words a learned rule can match: lowercase letters and digits, as in `parseMessage` prose. */

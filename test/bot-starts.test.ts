@@ -125,6 +125,8 @@ test('one start per message: a duplicate, a resume replay, a restart and a crash
     await t.drain();
     assert.equal(spawned(t).length, 1, 'duplicates and a restart start nothing more');
     assert.equal(t.repliesIn(m).length, 1);
+    // The restart opened a new start window; a request starts once it is clearly sent after that.
+    t.pastSlack();
 
     // A crash while BB is creating the thread: the next load finds the start record and reads BB.
     const gate = release();
@@ -250,7 +252,7 @@ test('a task outside the channel\'s projects, unknown, or held by another run st
     t.world.bb.tasksDown = true;
     const down = t.send({ content: 'Fix the test task:NM-8 #chore' });
     await until(() => t.repliesIn(down).length === 1);
-    assert.match(t.repliesIn(down)[0]!, /NM-8 could not be checked in BB Tasks/);
+    assert.match(t.repliesIn(down)[0]!, /BB Tasks could not be read, so the tasks this names could not be checked/);
     assert.equal(spawned(t).length, 1);
   } finally { await t.stop(); }
 });
@@ -444,7 +446,10 @@ test('a message received while paused never starts a run after the pause ends (f
     u.world.bb.hostsHold = null;
     await until(() => u.repliesIn(first).length === 1);
     await u.drain();
-    assert.deepEqual(spawned(u).map(x => x.title), [`Discord chore #factory ${first.slice(-6)}`], 'only the message admitted before the pause started');
+    // A pause that came and went while a request waited ends it too, however short the pause was:
+    // the request arrived in a start window that is no longer the open one.
+    assert.deepEqual(spawned(u), [], 'neither the request that waited through the pause nor the one that arrived in it');
+    assert.match(u.repliesIn(first)[0]!, /has not been on without a break since this arrived/);
     assert.equal(stateOf(u, second)!.state, 'paused');
   } finally { await u.stop(); }
 });

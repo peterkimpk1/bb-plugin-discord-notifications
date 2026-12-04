@@ -110,7 +110,10 @@ export function createBotStore(db: Db, seal: Sealer) {
      */
     admit(given: Envelope, now = Date.now()): boolean {
       const e = open(seal.data(given));
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?)
+      // The start window open at this moment goes on the row, in the same statement: whether starting
+      // runs was on when the message arrived is read from the message, never worked out from clocks.
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL))
         ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now).changes === 1;
     },
     /**
@@ -212,6 +215,37 @@ export function createBotStore(db: Db, seal: Sealer) {
       /** Whether intake has been paused at any time from `at` until now. */
       since(at: number): boolean {
         return !!db.prepare('SELECT 1 FROM bot_pauses WHERE ended_at IS NULL OR ended_at>? LIMIT 1').get(at);
+      },
+    },
+
+    /**
+     * Start windows: each stretch during which this load of the plugin has seen starting runs on and
+     * intake not paused, without a break. They are numbered in order and never reused. A message
+     * carries the number of the window it arrived in (`admit`), and it may start a run only in that
+     * same window, so the order of events decides and no two clocks are compared to find it.
+     */
+    windows: {
+      /** When the plugin loads: whatever was open ends, since no load was watching in between. */
+      load(open: boolean, now = Date.now()) {
+        db.prepare('UPDATE bot_start_windows SET closed_at=? WHERE closed_at IS NULL').run(now);
+        if (open) db.prepare('INSERT INTO bot_start_windows(opened_at) VALUES(?)').run(now);
+        db.prepare('DELETE FROM bot_start_windows WHERE closed_at<?').run(now - 30 * 24 * 60 * 60 * 1000);
+      },
+      /** When a setting changes: a window opens when both allow starts and none is open, and ends when either stops allowing them. */
+      sync(open: boolean, now = Date.now()) {
+        const current = db.prepare('SELECT seq FROM bot_start_windows WHERE closed_at IS NULL').get();
+        if (open && !current) db.prepare('INSERT INTO bot_start_windows(opened_at) VALUES(?)').run(now);
+        if (!open && current) db.prepare('UPDATE bot_start_windows SET closed_at=? WHERE closed_at IS NULL').run(now);
+      },
+      /** The window open now, or null. */
+      current(): { seq: number; openedAt: number } | null {
+        const row = db.prepare('SELECT seq, opened_at AS openedAt FROM bot_start_windows WHERE closed_at IS NULL').get() as { seq: number; openedAt: number } | undefined;
+        return row ?? null;
+      },
+      /** The window message `id` arrived in; null when none was open then, or the message is not recorded. */
+      of(id: string): number | null {
+        const row = db.prepare('SELECT start_window AS seq FROM bot_messages WHERE id=?').get(id) as { seq: number | null } | undefined;
+        return row?.seq ?? null;
       },
     },
 

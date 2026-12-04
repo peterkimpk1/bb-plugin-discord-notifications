@@ -84,7 +84,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
     // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
     discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
-      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project and with a work type the channel allows, within the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. Separate from pause.' },
+      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project and with a work type the channel allows, within the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
     startsPerDay: { type: 'number', label: 'Runs from Discord a day, across channels', default: 5,
       experimental_schema: z.number().int().min(0).max(100) },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
@@ -151,6 +151,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       list: args => bb.sdk.threads.list(args),
       getPluginMetadata: args => bb.sdk.threads.getPluginMetadata(args),
       stop: args => bb.sdk.threads.stop(args),
+      output: args => bb.sdk.threads.output(args),
       events: { list: args => bb.sdk.threads.events.list(args) },
       interactions: { list: args => bb.sdk.threads.interactions.list(args) },
     },
@@ -390,6 +391,21 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
             kv: bb.storage.kv, delivery: discord, flush: async () => { await flushOnce(); }, seal, id: randomUUID(),
           });
           return { exitCode: result.exitCode, stdout: `${JSON.stringify(result.report, null, 2)}\n` };
+        },
+      }),
+      'clear-start': cliCommand({
+        summary: 'Say that a start BB never confirmed did not happen. It leaves the runs going and frees its task; if BB shows its thread later, that thread is stopped.',
+        positionals: [{ name: 'request', description: 'The request id from the "Not confirmed" reply: the Discord message id', required: true }],
+        options: { json },
+        run(input) {
+          const id = input.positionals.request;
+          if (!/^\d{1,20}$/.test(id)) return fail(new Error('Give the request id from the "Not confirmed" reply'), 'invalid_request');
+          const r = bot.clearStart(id);
+          if (!r.cleared) {
+            return fail(new Error(r.state === null ? `No start is recorded for ${id}` : r.state === 'confirmed' ? 'BB shows that run; it is not cleared. Stop it in BB if it should not run.'
+              : r.state === 'cleared' ? 'That start is already cleared' : 'That start is still being made; try again in a minute'), 'not_cleared');
+          }
+          return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify({ requestId: id, state: r.state })}\n` : `Cleared ${id}. If BB shows its thread later, the plugin stops it.\n` };
         },
       }),
       classify: cliCommand({
