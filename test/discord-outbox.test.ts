@@ -10,7 +10,7 @@ import { createDiscordDelivery } from '../src/discord/delivery.ts';
 import { webhookCapabilities } from '../src/discord/format.ts';
 import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
 import { LIMITS } from '../src/discord/limits.ts';
-import type { DeliveryCapabilities, DiscordPayload, DiscordTransport } from '../src/discord/types.ts';
+import type { DeliveryCapabilities, DiscordPayload, DiscordTransport, TransportResult } from '../src/discord/types.ts';
 import { botScope, botTransport, webhookTransport } from '../src/discord/webhook.ts';
 import { runSample } from '../src/discord/cli.ts';
 import { createOutbox } from '../src/outbox.ts';
@@ -319,6 +319,66 @@ test('a sweep for sends with no sender leaves alone the ones this load is making
     assert.equal(later.recover() + laterDelivery.queue.recover(), 2);
     assert.deepEqual([t.status('a'), later.status('alert-1').status], [['unknown'], 'unknown']);
     assert.equal(t.calls.filter(c => c.method === 'POST').length, 1, 'nothing was sent a second time');
+  } finally { await t.dispose(); }
+});
+
+test('a reaction waits for its lookup before it is allowed, and a try that only waited or was then refused reads as having written nothing (PR 6 read 3, finding 2)', async () => {
+  const t = await setup();
+  try {
+    const log: string[] = [];
+    const ok = { ok: true as const, message: { id: '9', channelId: '42' }, pauseMs: 0 };
+    let place: () => Promise<TransportResult | null> = async () => null;
+    const bot: DiscordTransport = {
+      capabilities: { ...BOT, reactions: true },
+      async create() { log.push('post'); return ok; },
+      async edit() { log.push('edit'); return ok; },
+      async react() { log.push('react'); return ok; },
+      async unreact() { log.push('unreact'); return ok; },
+      place: () => { log.push('place'); return place(); },
+    };
+    const reaction = (messageId: string): DiscordPayload[] => [{
+      part: 0, write: { kind: 'reaction', channelId: '42', messageId, emoji: '👀', add: true },
+      body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null,
+    }];
+    let allowed: DiscordTransport | { refuse: string } = bot;
+    const once = async (at: number) => t.delivery.queue.deliver(t.delivery.queue.next(at)!, bot, t.signal, () => at, () => { log.push('asked'); return allowed; });
+    const row = (id: string) => t.delivery.status(id)[0]!.id;
+
+    // 1. The lookup is awaited first, the destination is asked after it, and the request follows with nothing between.
+    t.delivery.postPayloads('one', 'lane-one', 'bot', reaction('3001'), new Map());
+    await once(Date.now());
+    assert.deepEqual(log.splice(0), ['place', 'asked', 'react']);
+    assert.equal(t.delivery.attempts(row('one')), 1, 'a try that made a request is one that may have written');
+
+    // 2. The destination stops allowing the row while the lookup is out: no request, and the try is not one that wrote.
+    let answer!: (r: TransportResult | null) => void;
+    place = () => new Promise(r => { answer = r; });
+    t.delivery.postPayloads('two', 'lane-two', 'bot', reaction('3002'), new Map());
+    const going = once(Date.now());
+    await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(log.splice(0), ['place'], 'nothing is asked or written while the lookup is out');
+    allowed = { refuse: 'Not sent: this channel answers only when the bot is mentioned' };
+    answer(null);
+    await going;
+    assert.deepEqual(log.splice(0), ['asked'], 'asked after the lookup, and refused: no request');
+    assert.deepEqual(t.delivery.status('two').map(r => r.status), ['failed']);
+    assert.equal(t.delivery.attempts(row('two')), 0);
+
+    // 3. The lookup does not answer, the row waits, and it is refused on its next try: still nothing written.
+    allowed = bot;
+    place = async () => ({ ok: false, retryMs: 15_000, error: 'Discord has not said what kind of channel this is', code: null });
+    t.delivery.postPayloads('three', 'lane-three', 'bot', reaction('3003'), new Map());
+    const at = Date.now();
+    await once(at);
+    assert.deepEqual(log.splice(0), ['place'], 'the destination is not asked for a row that cannot go yet');
+    assert.deepEqual(t.delivery.status('three').map(r => r.status), ['pending']);
+    assert.equal(t.delivery.attempts(row('three')), 0, 'a try that only waited wrote nothing');
+    place = async () => null;
+    allowed = { refuse: 'Not sent: this channel answers only when the bot is mentioned' };
+    await once(at + 60_000);
+    assert.deepEqual(log.splice(0), ['place', 'asked']);
+    assert.deepEqual(t.delivery.status('three').map(r => r.status), ['failed']);
+    assert.equal(t.delivery.attempts(row('three')), 0);
   } finally { await t.dispose(); }
 });
 

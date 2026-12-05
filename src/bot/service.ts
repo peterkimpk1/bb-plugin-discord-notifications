@@ -1,30 +1,15 @@
 /**
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
  * token it keeps one gateway connection. It reads MESSAGE_CREATE, and the server, channel and role
- * events that keep the Channels page's directory (`directory.ts`). It asks Discord for message text
- * (the privileged Message Content intent) only while a channel reads every message; a channel that
- * answers only when mentioned needs none. Each message goes through the
+ * events that keep the Channels page's directory (`directory.ts`). It always asks Discord for message
+ * text (the privileged Message Content intent), whatever its channels answer: a channel's setting is
+ * a rule the gate applies to each message, never a reason to connect again. Each message goes through the
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
  * through the outbox. With starting runs off (the default) every answer is the route a message would
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
  * (`starts.ts`), and the bot says once which thread that is. It follows the run no further and never
  * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
- * changes, or, when Discord refused the Message Content intent, until the channels change.
- *
- * Discord sets a session's intents when it starts, and a resume keeps them. So when the channels
- * start or stop needing every message's text, a second connection identifies with the new intents
- * while the first keeps reading; the first closes only once the second is READY. A message in that
- * window arrives on the first, or on both, and the store keeps one of it.
- *
- * A new session gets nothing sent before it was READY, and a connection without Message Content gets
- * an unmentioned message with no text. So a channel is saved as reading every message only after the
- * connection being read carries text (`carryText`): until then the channel still answers only a
- * mention, and no message it would read is on a connection that cannot read it. When Discord refuses
- * the intent, the save is refused with Discord's reason and the channel stays as it was.
- *
- * A fatal close ends the connection it came on and nothing else. When a connection with other
- * intents is already on its way, that one is read next; and intents Discord refused stop the bot
- * only while the channels still need them.
+ * changes. Discord refusing the Message Content intent (close 4014) is one of those.
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
@@ -36,9 +21,7 @@ import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
 import { botChannel, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
-import { FATAL_CLOSE, intentsFor, isBotToken, MESSAGE_CONTENT, messageSchema, readySchema, type BotUser } from './discord.ts';
-import { NO_TEXT } from './gate.ts';
-import { readsEveryMessage } from '../intake/channels.ts';
+import { INTENTS, isBotToken, messageSchema, readySchema, type BotUser } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
 import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
@@ -85,16 +68,7 @@ export interface BotDeps {
   mono?: () => number;
   /** How long one message's image downloads get together. */
   imagesMs?: number;
-  /** How long a save that needs every message's text waits for the connection that carries it. */
-  textMs?: number;
 }
-
-/**
- * How long saving a channel as reading every message waits for the connection that carries message
- * text: Discord's five seconds between session starts, and the connection itself. Past it nothing is
- * saved, and the save can be made again.
- */
-export const TEXT_MS = 20_000;
 
 export type BotState =
   | { kind: 'off' }
@@ -155,6 +129,7 @@ export function createBot(
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
+  let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
   store.pauses.sync(settings.current().paused);
@@ -180,55 +155,16 @@ export function createBot(
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
   intake.images.tidy();
 
-  /** Resolves when the token changes, or the channels change while the bot waits on them; or on stop. */
-  function changed(signal: AbortSignal): Promise<void> {
+  function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       const done = () => { waiters.delete(done); signal.removeEventListener('abort', done); resolve(); };
       waiters.add(done);
       signal.addEventListener('abort', done, { once: true });
     });
   }
-  const wake = () => { for (const w of [...waiters]) w(); };
 
   /** The running service's stop signal; null while the service is not running. */
   let running: AbortSignal | null = null;
-  /** One gateway connection: the intents it identified with, its own stop, and when its session is first READY. */
-  interface Link { intents: number; stop: AbortController; done: Promise<string | null>; ready: Promise<void> }
-  /** The connection whose events are read. */
-  let link: Link | null = null;
-  /** A connection identifying with new intents. It takes over from `link` when it is READY. */
-  let successor: Link | null = null;
-  /** Opens a connection with the current token and the given intents; set while the service runs one. */
-  let open: ((intents: number) => Link) | null = null;
-  /**
-   * Intents Discord refused with close 4014 (Message Content is not enabled in the developer portal),
-   * and why. The bot does not ask for them again until the channels change.
-   */
-  let refused: { intents: number; reason: string } | null = null;
-  /** The bot stopped on that close, with no connection, and waits for the channels to change. */
-  let waitsOnChannels = false;
-  const wantedIntents = () => intentsFor(readsEveryMessage(intake.channels.list()));
-  const contentRefused = (reason: string | null) => !!reason && reason.startsWith(FATAL_CLOSE[4014]!);
-  const stopLinks = () => { successor?.stop.abort(); successor = null; link?.stop.abort(); };
-  /**
-   * Opens the connection that takes over from `link` once it is READY, in place of any other on its
-   * way. One that ends before it is READY leaves the connection being read as it is.
-   */
-  function handOver(intents: number): Link {
-    successor?.stop.abort();
-    const next = open!(intents);
-    successor = next;
-    void next.done.then(reason => {
-      if (successor !== next) return;
-      successor = null;
-      // Refused before it was READY: the old connection keeps reading, with the intents it has.
-      if (reason) {
-        if (contentRefused(reason)) refused = { intents, reason };
-        bb.log.warn(`discord bot: the connection with the new intents stopped: ${reason}`);
-      }
-    });
-    return next;
-  }
   let working = false;
   /**
    * Whether the bot is running: its service is, it has a usable token, and Discord has not turned it
@@ -322,7 +258,7 @@ export function createBot(
    * stored here, synchronously, so a message the cursor has passed is either queued or settled for
    * good. A duplicate delivery or a resume replay finds its record and adds nothing.
    */
-  function dispatch(type: string, data: unknown, intents: number) {
+  function dispatch(type: string, data: unknown) {
     const token = settings.current().token;
     if (type === 'READY') {
       const ready = readySchema.safeParse(data);
@@ -338,11 +274,9 @@ export function createBot(
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
-    const result = handler.admit(parsed.data, (intents & MESSAGE_CONTENT) !== 0);
+    const result = handler.admit(parsed.data);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
-    // Never silent: a message its channel would read arrived where its text could not be read.
-    else if (result.kind === 'skip' && result.why === NO_TEXT) bb.log.warn(`discord message ${parsed.data.id}: not read (${NO_TEXT}); it has to be sent again`);
   }
 
   bb.background.service('discord-bot', {
@@ -362,78 +296,37 @@ export function createBot(
         const token = settings.current().token;
         if (!token) {
           state = { kind: 'off' };
-          await changed(signal);
+          await tokenChanged(signal);
           continue;
         }
         if (!isBotToken(token)) {
           state = { kind: 'stopped', reason: 'The bot token is not in the shape Discord issues. Paste it again in plugin settings.' };
-          await changed(signal);
+          await tokenChanged(signal);
           continue;
         }
         const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         directory.forgetOthers(tokenHash(token));
-        open = intents => {
-          const stop = new AbortController();
-          const onAbort = () => stop.abort();
-          signal.addEventListener('abort', onAbort, { once: true });
-          let isReady!: () => void;
-          const l: Link = { intents, stop, done: Promise.resolve(null), ready: new Promise<void>(resolve => { isReady = resolve; }) };
-          l.done = runGateway({
-            token, intents, socket: deps.socket ?? runtimeSocket,
-            gatewayBot: s => rest.gatewayBot(s), session: store.session(token, intents), identified: store.identified,
-            onDispatch: (type, data) => dispatch(type, data, intents),
-            onState: s => {
-              if (l === successor && s.kind === 'ready') {
-                // The new session is READY: it takes over, and the old one closes. Until now the old one read everything.
-                const old = link;
-                link = l;
-                successor = null;
-                old?.stop.abort();
-              }
-              if (s.kind === 'ready') isReady();
-              if (l !== link) return;
-              state = s;
-              if (s.kind === 'ready') self = s.user;
-            },
-            ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
-          }, stop.signal).catch(e => `The gateway stopped: ${safeReason(e)}`).finally(() => signal.removeEventListener('abort', onAbort));
-          return l;
-        };
-        link = open(wantedIntents());
-        let reason: string | null;
-        let ended: Link;
-        for (;;) {
-          const serving: Link = link!;
-          reason = await serving.done;
-          // Handed over to the connection with the new intents: read that one now.
-          if (link !== serving && link !== null) continue;
-          // The connection being read ended for good while one with other intents was on its way:
-          // that one is read now. What Discord closed is the old connection, not the bot.
-          if (reason && successor && !signal.aborted) {
-            bb.log.warn(`discord bot: the connection being replaced stopped: ${reason}`);
-            link = successor;
-            successor = null;
-            state = { kind: 'connecting' };
-            continue;
-          }
-          ended = serving;
-          break;
-        }
-        open = null;
-        stopLinks();
-        link = null;
+        const run = new AbortController();
+        const stop = () => run.abort();
+        signal.addEventListener('abort', stop, { once: true });
+        restart = run;
+        const reason = await runGateway({
+          token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
+          gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
+          onDispatch: dispatch,
+          onState: s => {
+            state = s;
+            if (s.kind === 'ready') self = s.user;
+          },
+          ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
+        }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
+        signal.removeEventListener('abort', stop);
+        restart = null;
         if (signal.aborted) break;
         if (reason) {
-          // Discord refused intents the channels no longer need: connect again with the ones they need now.
-          if (contentRefused(reason) && wantedIntents() !== ended.intents) {
-            bb.log.warn(`discord bot: Discord refused intents the channels no longer need; connecting with the ones they need: ${reason}`);
-            continue;
-          }
           state = { kind: 'stopped', reason };
           bb.log.warn(`discord bot stopped: ${reason}`);
-          if (contentRefused(reason)) { refused = { intents: ended.intents, reason }; waitsOnChannels = true; }
-          await changed(signal);
-          waitsOnChannels = false;
+          await tokenChanged(signal);
         }
       }
       state = { kind: 'off' };
@@ -466,7 +359,7 @@ export function createBot(
         if (kind) return kind !== 'thread';
         return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
       };
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kind: (id, signal) => kinds.of(id, signal), opened: id => store.thread(id) !== null, isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, opened: id => store.thread(id) !== null, isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */
@@ -479,72 +372,8 @@ export function createBot(
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
       self = next.token ? store.sessionUser(next.token) : null;
-      refused = null;
-      stopLinks();
-      wake();
-    },
-    /**
-     * Call before a channel is saved as reading every message, and save only when it answers null.
-     * Resolves once the connection being read carries message text, opening one that does and
-     * waiting for it to be READY and take over. So at no moment does a channel read every message
-     * while its messages arrive on a connection Discord sends them to without their text, and none
-     * is lost in between: until the save, the channel still answers only a mention.
-     *
-     * Otherwise it answers why not, and nothing should be saved: Discord refused the Message Content
-     * intent, or the connection was not READY within `TEXT_MS`. With no connection at all (no token,
-     * the service stopped, or Discord has turned the bot away) there is nothing to wait for: nothing
-     * is being read, and the next connection identifies with what the channels need then.
-     */
-    async carryText(): Promise<string | null> {
-      const want = intentsFor(true);
-      if (!link || !open) return null;
-      if (link.intents === want) {
-        // One without text was on its way to take over: it must not, now.
-        successor?.stop.abort();
-        successor = null;
-        return null;
-      }
-      const next = successor?.intents === want ? successor : handOver(want);
-      const late = new AbortController();
-      const timer = setTimeout(() => late.abort(), deps.textMs ?? TEXT_MS);
-      const outcome = await Promise.race([
-        next.ready.then(() => 'ready' as const),
-        next.done.then(reason => ({ reason })),
-        new Promise<'late'>(resolve => late.signal.addEventListener('abort', () => resolve('late'), { once: true })),
-      ]);
-      clearTimeout(timer);
-      if (link === next) return null;
-      const unsaved = 'Nothing was saved: the channel still answers only when the bot is mentioned.';
-      if (outcome === 'late') {
-        // Not kept on its way: the bot asks for message text only while a channel reads every message.
-        if (successor === next) { successor = null; next.stop.abort(); }
-        return `The bot's connection that reads every message was not ready in time. ${unsaved} Save again in a moment.`;
-      }
-      if (typeof outcome === 'object' && outcome.reason) return `${outcome.reason}. ${unsaved}`;
-      return `The bot's connection changed while this was being saved. ${unsaved} Save again.`;
-    },
-    /**
-     * Call after a channel is saved or removed. Discord sets intents when a session starts, so when
-     * reading every message starts or stops being needed, a second connection identifies with the new
-     * intents while the first keeps reading, and takes over once it is READY (see the top of this
-     * file). A save that starts needing every message's text has already waited for that connection
-     * (`carryText`), so here that case finds the intents in place. A bot that stopped because Discord
-     * refused Message Content tries again on any change: the channel that needed it may have been set
-     * back to answer only when mentioned, or the intent enabled in the developer portal since.
-     */
-    channelsChanged() {
-      const want = wantedIntents();
-      if (refused && refused.intents !== want) refused = null;
-      if (waitsOnChannels) { refused = null; wake(); return; }
-      if (!link || !open) return;
-      if (link.intents === want) {
-        // Set back before the new connection was READY: the one reading already has these intents.
-        successor?.stop.abort();
-        successor = null;
-        return;
-      }
-      if (successor?.intents === want) return;
-      handOver(want);
+      restart?.abort();
+      for (const wake of [...waiters]) wake();
     },
     /**
      * The servers and text channels the bot is in, with what it lacks in each, for the Channels
@@ -553,7 +382,10 @@ export function createBot(
     directory() {
       const s = settings.current();
       const shown: BotState = s.token ? state : { kind: 'off' };
-      const view = s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [], waiting: 0 };
+      // What the bot can see is known only while it has a running session: stopped (a rejected token, a
+      // refused intent, any fatal close), connecting or waiting to reconnect, what was kept is what an
+      // earlier session saw, and no server or channel of it is given out as current.
+      const view = shown.kind === 'ready' && s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [], waiting: 0 };
       return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name) };
     },
     /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
@@ -589,12 +421,10 @@ export function createBot(
       const shown: BotState = s.token ? state : { kind: 'off' };
       return {
         state: shown.kind,
-        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : refused?.reason ?? null,
+        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
-        /** Whether the bot asks Discord for every message's text: only while a channel reads every message. */
-        messageContent: readsEveryMessage(intake.channels.list()),
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
         starts: starts.counts(dayOf(Date.now())),

@@ -114,6 +114,8 @@ const UNCONFIRMED_ERROR = 'Discord did not confirm the run\'s root message, whic
 
 export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: OutboxRecorder, seal: Sealer) {
   const db = bb.storage.database();
+  /** By row: the tries of this load that ended waiting on a lookup, before any request (`attempts`). */
+  const waits = new Map<string, number>();
 
   function run(runId: string): RunRoot | null {
     const row = db.prepare('SELECT message_id,channel_id,thread_id,root_thread_id,thread_name FROM discord_runs WHERE run_id=? AND message_id<>?').get(runId, UNCONFIRMED);
@@ -231,10 +233,18 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     async deliver(item: QueuedPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number = Date.now, current: Current = () => transport): Promise<TransportResult> {
       if (!outbox.claim(item.id)) return { ok: false, retryMs: null, error: 'Another sender already took this message', code: null };
       let sent: Sent;
-      try { sent = await send(item.payload, current, signal, now); }
+      try { sent = await send(item.payload, current, signal, now, transport); }
       // A throw past this point is a bug or a stored row that no longer parses; the request may be out.
       catch { sent = { result: { ok: false, retryMs: null, error: 'The send stopped unexpectedly', code: null, ambiguous: true }, repeatable: false }; }
       outbox.record(item.id, sent.skipped !== undefined ? { kind: 'skipped', reason: sent.skipped } : outcomeOf(sent.result, sent.repeatable), now());
+      // Refused or not needed before any request of this try: the try made none, so it is not counted.
+      if (sent.unsent) db.prepare('UPDATE notices SET attempts=max(attempts-1,0) WHERE id=? AND lane IS NOT NULL').run(item.id);
+      // Ended waiting on a lookup: it made no request either. It stays counted, so the row is not
+      // tried for ever, and is remembered here as a try that wrote nothing (`attempts`).
+      if (sent.waited) {
+        waits.set(item.id, (waits.get(item.id) ?? 0) + 1);
+        if (waits.size > WAITS_KEPT) waits.delete(waits.keys().next().value!);
+      }
       prune(now());
       return sent.result;
     },
@@ -262,8 +272,11 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         const row = rowSchema.safeParse(JSON.parse(r.notice));
         const write = row.success ? row.data.payload.write : null;
         // An edit of a root that exists, and a reaction put on or taken off, land the same however often they are made.
-        if ((write?.kind === 'run-root' && run(write.runId)) || write?.kind === 'reaction') {
+        if (write?.kind === 'run-root' && run(write.runId)) {
           db.prepare("UPDATE notices SET status='pending', attempts=max(attempts-1,0) WHERE id=? AND status='sending'").run(r.id);
+        } else if (write?.kind === 'reaction') {
+          // Its request may be out, so the try stays counted: a row with no counted try has written nothing.
+          db.prepare("UPDATE notices SET status='pending' WHERE id=? AND status='sending'").run(r.id);
         } else {
           unknown += db.prepare("UPDATE notices SET status='unknown', error=? WHERE id=? AND status='sending'").run(INTERRUPTED, r.id).changes;
         }
@@ -272,12 +285,29 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     },
 
     /**
-     * How many times a row was taken to be sent, or null when there is no such row. Zero for a row
-     * that was refused or skipped before any request was made for it.
+     * How many tries of a row may have handed Discord a request, or null when there is no such row.
+     * A try that ended before any request is not one: refused, not needed or held by a rate limit
+     * (never counted), or ended waiting on a lookup (counted against the row's tries, and taken off
+     * here). So zero means the row has written nothing. What this load remembers of lookups is lost
+     * when the plugin loads again; after that such a try reads as one that may have written.
      */
     attempts(id: string): number | null {
       const row = db.prepare('SELECT attempts FROM notices WHERE id=? AND lane IS NOT NULL').get(id) as { attempts: number } | undefined;
-      return row?.attempts ?? null;
+      return row ? Math.max(row.attempts - (waits.get(id) ?? 0), 0) : null;
+    },
+
+    /**
+     * Each row of an event, in order, with the form of the message it carries (`DiscordPayload.shows`),
+     * for a destination that has to know which form of a message has already gone.
+     */
+    parts(eventId: string): { id: string; status: string; error: string | null; shows: 'full' | 'summary' | null }[] {
+      const rows = z.array(z.object({ id: z.string(), status: z.string(), error: z.string().nullable(), notice: z.string() }))
+        .parse(db.prepare("SELECT id,status,error,notice FROM notices WHERE id LIKE ? ESCAPE '\\' ORDER BY id")
+          .all(`${eventId.replace(/[\\%_]/g, c => `\\${c}`)}#%`));
+      return rows.map(({ notice, ...r }) => {
+        const row = rowSchema.safeParse(JSON.parse(notice));
+        return { ...r, shows: row.success ? row.data.payload.shows ?? null : null };
+      });
     },
 
     /** Each row of an event, in order, for a command that reports what happened. */
@@ -310,7 +340,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * `repeatable` says whether making the same request again could deliver it twice. It is true for
    * an edit and for a step that ended before any message was created.
    */
-  async function send(payload: DiscordPayload, current: Current, signal: AbortSignal, now: () => number): Promise<Sent> {
+  async function send(payload: DiscordPayload, current: Current, signal: AbortSignal, now: () => number, taken: DiscordTransport): Promise<Sent> {
     const keep = payload.keep ?? [];
     /**
      * What a create or an edit hands over, built from the stored row at the moment it is handed over:
@@ -331,25 +361,42 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
       return { body, files: resolved.files };
     };
+    /** Whether this send has handed a request to its destination. Until it has, the row has written nothing. */
+    let wrote = false;
     /**
      * The destination, asked immediately before each request below: nothing is awaited between the
-     * answer and the request. Intake may have been paused, the sender removed, the token changed or
-     * the channel's level changed while an earlier request of this row was out. A refusal or a skip
-     * ends the row here: this request is not made, and the row is not tried again.
+     * answer and the request, and whatever a write has to wait for was awaited before the answer
+     * (`placed`). Intake may have been paused, the sender removed, the token changed, or the channel's
+     * trigger or level changed while this row waited on a lookup or an earlier request of it was out.
+     * A refusal or a skip ends the row here: this request is not made, and the row is not tried again.
      */
     const destination = (): DiscordTransport | Sent => {
       const to = current() ?? { refuse: NO_DESTINATION };
       if ('refuse' in to) return stop(to.refuse);
-      if ('skip' in to) return { result: { ok: false, retryMs: null, error: to.skip, code: null }, repeatable: false, skipped: to.skip };
+      if ('skip' in to) return { result: { ok: false, retryMs: null, error: to.skip, code: null }, repeatable: false, skipped: to.skip, ...(wrote ? {} : { unsent: true }) };
+      wrote = true;
       return to;
     };
     const ended = (to: DiscordTransport | Sent): to is Sent => 'result' in to;
-    const stop = (reason: string): Sent => ({ result: { ok: false as const, retryMs: null, error: reason, code: null }, repeatable: false });
+    const stop = (reason: string): Sent => ({ result: { ok: false as const, retryMs: null, error: reason, code: null }, repeatable: false, ...(wrote ? {} : { unsent: true }) });
+    /**
+     * Waits for what a write to a message in `channelId` needs to know first (`DiscordTransport.place`):
+     * for the bot, what kind of channel it is, which can mean asking Discord. The destination the row
+     * was taken for does the asking; it allows nothing. It comes before `destination`, never after:
+     * an answer from `destination` is acted on with nothing awaited, so a row that was allowed before
+     * a lookup is asked again after it. Null when the write can be asked for.
+     */
+    const placed = async (kind: 'reaction' | 'thread', channelId: string): Promise<Sent | null> => {
+      const no = taken.place ? await taken.place(kind, channelId, signal) : null;
+      return no ? { result: no, repeatable: true, waited: true } : null;
+    };
     const create = async (to: DiscordTransport, threadId: string | null, threadName: string | null) =>
       ({ result: await to.create(seal.data({ ...outgoing(), threadId, threadName }, keep), signal), repeatable: false });
     const no = (error: string, retryMs: number | null = null) => ({ result: { ok: false as const, retryMs, error, code: null }, repeatable: true });
     const write = payload.write;
     if (write.kind === 'reaction') {
+      const waited = await placed('reaction', write.channelId);
+      if (waited) return waited;
       const to = destination();
       if (ended(to)) return to;
       const call = write.add ? to.react : to.unreact;
@@ -363,6 +410,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     }
     if (write.kind === 'thread') {
       if (write.under) {
+        const waited = await placed('thread', write.under.channelId);
+        if (waited) return waited;
         const first = destination();
         if (ended(first)) return first;
         if (!first.startThread) return no('This destination cannot start a thread on a message');
@@ -378,6 +427,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       if (!root) return no(unconfirmed(write.runId) ? UNCONFIRMED_ERROR : 'The run has no root message');
       let threadId = root.threadId;
       if (!threadId) {
+        const waited = await placed('thread', root.channelId);
+        if (waited) return waited;
         const first = destination();
         if (ended(first)) return first;
         if (!first.capabilities.threadFromMessage || !first.startThread) return no('This destination cannot thread replies under a run');
@@ -421,10 +472,12 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }, now());
     }
     if (payload.rootReaction) {
-      // The root is out. Its reaction is one more request, so the destination is asked once more.
-      const last = destination();
+      // The root is out. Its reaction is one more request, so the destination is asked once more,
+      // after what the reaction has to wait for.
+      const saved = run(write.runId)!;
+      const waited = await placed('reaction', saved.channelId);
+      const last = waited ?? destination();
       if (!ended(last) && last.capabilities.reactions && last.react) {
-        const saved = run(write.runId)!;
         await last.react(seal.data({ channelId: saved.channelId, messageId: saved.messageId, emoji: payload.rootReaction }), signal).catch(() => undefined);
       }
     }
@@ -434,5 +487,13 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
 
 export type DiscordQueue = ReturnType<typeof createDiscordQueue>;
 
-/** What one send came to. `skipped` is set when the destination did not need the row: no request was made. */
-interface Sent { result: TransportResult; repeatable: boolean; skipped?: string }
+/** How many rows' lookup-only tries are remembered at once. Past it the oldest is forgotten, and reads as a try that may have written. */
+const WAITS_KEPT = 10_000;
+
+/**
+ * What one send came to. `skipped` is set when the destination did not need the row: no request was
+ * made. `unsent` is set when the destination refused or skipped the row before this send handed it
+ * any request: the row wrote nothing in this try, and the try is not counted. `waited` is set when
+ * the send ended on what it had to wait for first (`place`): no request was made, and the try counts.
+ */
+interface Sent { result: TransportResult; repeatable: boolean; skipped?: string; unsent?: true; waited?: true }

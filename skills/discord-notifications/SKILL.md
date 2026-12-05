@@ -216,9 +216,9 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   mention channel the bot reads only a message that mentions the bot's own user,
   in the channel and in its threads. Mentioning one of the bot's roles does not
   count. Any other message is not recorded at all: no reaction, no reply, no
-  ledger row. Discord sends a bot the text of only the messages that mention it,
-  so in a mention channel every reply that asks for a message (an answer, a new
-  request, the same one again) says that message has to mention the bot.
+  ledger row. So in a mention channel every reply that asks for a message (an
+  answer, a new request, the same one again) says that message has to mention
+  the bot.
 - The rule is the channel's as it is now, not as it was when the message
   arrived. Each message is stored with whether it mentioned the bot, and the
   rule is asked again when the message is handled, when a start is decided and
@@ -227,26 +227,15 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 - Only the mention that addresses the bot is taken off the request: one direct
   mention at its start. A mention anywhere else, in a code span or mid-sentence,
   stays in the text as typed.
-- Only *Every message* needs the privileged Message Content intent. The bot
-  asks Discord for it only while a linked channel reads every message. A
-  resumed session keeps the intents it was started with, so when that changes a
-  second connection identifies with the new intents while the first keeps
-  reading; the first closes only once the second is READY. A message sent in
-  between arrives on the first, or on both, and is handled once.
-- A new session gets nothing sent before it was READY, and a connection without
-  Message Content gets an unmentioned message with no text. So saving a channel
-  as *Every message* waits (up to 20 seconds) until the connection being read
-  carries message text, and only then saves. Until the save answers, the channel
-  still answers only a mention, so no message it would read is on a connection
-  that cannot read it. If the intent is not enabled in the developer portal,
-  Discord closes the new connection with 4014 and the save is refused with that
-  reason: nothing is saved, and the bot keeps reading as before.
-- A bot that starts with a channel already set to *Every message* and is refused
-  the intent stops and says so. Saving any channel tries again, so setting the
-  channel back to *Only when mentioned*, or enabling the intent and saving,
-  brings it back. A 4014 close ends the connection it came on and nothing else:
-  when a connection that no longer asks for the intent is on its way, that one
-  is read next and the bot stays up.
+- The bot always asks Discord for the privileged Message Content intent,
+  whatever its channels answer, as every build before this one did. *Only when
+  mentioned* is a rule the bot applies to each message (Discord's `mentions`
+  list names the bot or it does not), never a different connection. So saving a
+  channel's **Answers** setting, in either direction, is an ordinary save: no
+  new session, no wait, and no message lost in between. The Message Content
+  toggle in the developer portal is therefore required in every setup. Without
+  it Discord closes the connection with 4014; the bot stops, its status says
+  why, and it connects again when the plugin reloads or the token changes.
 - **Reactions**: 👀 as soon as a message is admitted, before it is classified.
   Once it is settled the bot adds ✅ (a route or a start), ❓ (a question),
   🚫 (a refusal) or ⚠️ (a start BB did not confirm, or a message that failed),
@@ -283,23 +272,35 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   repository paths or file names. A summary of choices says to send the request
   again with the hashtag of the one meant and shows one; every option is sent,
   in as many messages as it takes.
-- Which form goes is decided when each part is about to be sent, from the
-  channel as it is then. Every reply is queued in both forms; the one the
-  channel does not show is settled as `skipped`. Switching a channel to
-  summaries stops a full reply that is still waiting, even one whose thread was
-  being started at that moment.
-- Every row is checked again when it is about to be sent. It must write where
-  its request lives: the thread on the request's message, the bot's thread it
-  was posted in, or a reaction on the request itself. Any other place is
-  refused.
+- A reply goes in one form. Every reply is queued in both, and the form is
+  fixed once: when the reply's first part is about to be posted, by what the
+  channel shows then. Every part after it uses that form, whatever the channel
+  shows by its turn, and the other form is settled as `skipped`. So a form that
+  was posted, or may have been, is never followed by the other. Until the
+  first part is posted nothing is fixed: switching a channel to summaries stops
+  a full reply that is still waiting, even one whose thread was being started
+  at that moment.
+- Every row is checked again when it is about to be sent, after anything it had
+  to wait for. A reaction or a thread waits for Discord's word on the channel
+  first, and only then is the row asked whether it may still go; from that
+  answer to the request nothing is awaited. It must write where its request
+  lives: the thread on the request's message, the bot's thread it was posted
+  in, or a reaction on the request itself. Any other place is refused.
+- Every reply that asks for a message (the same one again, a new one, or an
+  answer) says, in a channel that answers only a mention, that the message has
+  to mention the bot. That includes a route shown because the request carried
+  no work tag, and a note that a file has to be sent again.
 
 The **Where** card lists the text channels the bot can see, by server. The list
 comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
 events) and is kept in the plugin database, because a resumed session does not
-send `GUILD_CREATE` again. A server's channels are shown only once the bot's
-current session has sent them: after a new session starts, or Discord marks a
-server unavailable, that server is shown as not sent yet until its next
-`GUILD_CREATE`, never with what an earlier session knew. Next to each channel it shows what the bot is missing
+send `GUILD_CREATE` again. A server's channels are shown only while the bot has a
+running session that has sent them. After a new session starts, or Discord marks
+a server unavailable, that server is shown as not sent yet until its next
+`GUILD_CREATE`, never with what an earlier session knew. A bot that is off,
+connecting or stopped (a rejected token, a refused intent, any fatal close)
+shows no channel as current: the card says the bot is not online or has
+stopped. Next to each channel it shows what the bot is missing
 there, and how to fix it in Discord: Edit Channel, Permissions, Add members or
 roles. A bot in no server gets the invite steps; the invite link asks for the
 `bot` scope and the permissions below. A server Discord listed in READY and has
@@ -857,4 +858,6 @@ as typed (see **Starting runs**).
 The bot needs a Discord application invited with the `bot` scope and View
 Channel, Read Message History, Create Public Threads, Send Messages in Threads
 and Add Reactions in each channel it reads. The Message Content privileged intent
-is needed only while a channel answers every message.
+is required in every setup: turn on Message Content Intent on the application's
+Bot page in the developer portal, under Privileged Gateway Intents. Without it
+Discord closes the connection with 4014 and the bot stops and says why.

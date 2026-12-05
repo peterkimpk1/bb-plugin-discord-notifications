@@ -315,7 +315,7 @@ test('after a crash, an image whose download was cut off is named as lost; nothi
     const buryOldLoad = await t.crash();
     await t.online();
     await until(() => t.repliesIn(m).length === 1);
-    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 2 files:\*\*\n+- `two\.png`: not downloaded before the bot restarted; send it again\n- `three\.png`: not downloaded before the bot restarted; send it again$/);
+    assert.match(t.repliesIn(m)[0]!, /\*\*Skipped 2 files:\*\*\n+- `two\.png`: not downloaded before the bot restarted; send it again\n- `three\.png`: not downloaded before the bot restarted; send it again\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.$/);
     // The first load's downloads finally answer. That load no longer has the message.
     stalled.finish(new Response(gif.slice()));
     await buryOldLoad();

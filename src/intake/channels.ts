@@ -88,10 +88,6 @@ export function blankChannel(id: string, name: string): ChannelInput {
   };
 }
 
-/** Whether any linked channel reads every message, which needs the privileged Message Content intent. */
-export const readsEveryMessage = (channels: readonly Pick<Channel, 'discordChannelId' | 'trigger'>[]) =>
-  channels.some(c => c.discordChannelId !== '' && c.trigger === 'every');
-
 export const CHANNEL_MIGRATIONS = [
   `CREATE TABLE intake_channels (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
 ];

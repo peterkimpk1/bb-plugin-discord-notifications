@@ -85,7 +85,7 @@ export interface BotIntakeDeps {
   intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'routeContext' | 'projectsNow' | 'hosts' | 'seal' | 'registry' | 'registryNow' | 'images'>;
   store: BotStore;
   /** `status` tells whether a reply went out, so its reaction changes only after it did. */
-  delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts'>>;
+  delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts' | 'parts'>>;
   /** Downloads one image link (`attachments.ts`). Rejects only when `signal` aborts. */
   download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
@@ -216,8 +216,8 @@ export function createBotIntake(d: BotIntakeDeps) {
   const reachFor = (home: Channel | null): say.Reach => say.reachOf((home?.trigger ?? 'mention') === 'mention', d.current().bot?.username ?? null);
 
   /**
-   * Queues a reply for the thread in both of its forms. Which goes is decided when it is sent, from
-   * the channel as it is then (`sendable`), never here.
+   * Queues a reply for the thread in both of its forms. Which goes is fixed when its first part is
+   * about to be posted, from the channel as it is then (`levelOf`), never here.
    */
   function enqueue(messageId: string, reply: say.Reply, target: ReplyTarget) {
     d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(reply, now(), target, d.intake.seal), new Map());
@@ -244,11 +244,10 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * The gateway's entry. Synchronous, and its record is written before it returns, so the gateway
-   * can only move its cursor past a message that is already stored or settled. `carriesContent` says
-   * whether the connection it came on has the Message Content intent.
+   * can only move its cursor past a message that is already stored or settled.
    */
-  function admit(m: DiscordMessage, carriesContent = true): { kind: 'duplicate' | 'admitted' } | { kind: 'skip'; why: string } | { kind: 'settled'; state: Settled; why: string } {
-    const a = gate(m, view(), carriesContent);
+  function admit(m: DiscordMessage): { kind: 'duplicate' | 'admitted' } | { kind: 'skip'; why: string } | { kind: 'settled'; state: Settled; why: string } {
+    const a = gate(m, view());
     if (a.kind === 'skip') return { kind: 'skip', why: a.why };
     if (a.kind === 'admit') {
       const e = a.envelope;
@@ -309,7 +308,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
-    const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id));
+    const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id), channel);
     if (signal.aborted) throw new Stopped('stopped');
     const done = settled(e.id, commit(e, claim, plan, { channel, bound }));
     d.queued?.();
@@ -395,14 +394,15 @@ export function createBotIntake(d: BotIntakeDeps) {
   /**
    * A file the bot did not keep is named in the reply, whatever else the reply says. A message that
    * gets no reply gets no note either: whether it is answered at all is routing's decision, and a
-   * file on a message nobody addressed to the bot is none of the bot's business.
+   * file on a message nobody addressed to the bot is none of the bot's business. A note that asks for
+   * the file again says how a message reaches the bot here, unless the reply already does.
    */
-  function withSkipped(plan: Plan, own: MessageImage[]): Plan {
+  function withSkipped(plan: Plan, own: MessageImage[], channel: Channel): Plan {
     const skipped = own.flatMap(i => (i.state === 'skipped' && i.reason !== null && i.reason !== 'retention' ? [{ name: i.name, reason: i.reason as SkipReason }] : []));
     const kept = keptCount(own);
     const tally = own.length ? `; images: ${kept} kept${skipped.length ? `, ${skipped.length} skipped` : ''}` : '';
     if (!skipped.length || plan.reply === null) return { ...plan, why: plan.why + tally };
-    const note = say.skipped(skipped, d.current().imageMaxBytes);
+    const note = say.skipped(skipped, d.current().imageMaxBytes, say.saysReach(plan.reply) ? null : reachFor(channel));
     return { ...plan, why: plan.why + tally, reply: { full: [...plan.reply.full, '', ...note.full], summary: [...plan.reply.summary, ...note.summary] } };
   }
 
@@ -820,7 +820,8 @@ export function createBotIntake(d: BotIntakeDeps) {
    * the request's own message or into the bot's thread it was posted in, or a reaction on the request
    * itself. Any other place is refused. A request in a channel has to be in one Discord has said is a
    * text or announcement channel: once Discord has said it is anything else, nothing is written
-   * there, and until Discord has said, the transport asks before it writes (`botTransport`).
+   * there, and until Discord has said, the queue has the transport ask and waits for the answer
+   * before this is asked (`place`), so nothing is awaited between this answer and the request.
    *
    * A reply, and every reaction the bot puts on, then meets the gate's check on the message it
    * answers, with the channel as it is now: paused, the sender, the channel record and its trigger.
@@ -830,8 +831,8 @@ export function createBotIntake(d: BotIntakeDeps) {
    * will not be answered stops looking as if it were being read. It goes whatever the settings are
    * now, and only if the 👀 may be on the message: a 👀 no request was ever made for needs no taking off.
    *
-   * `skip` settles a row nothing needs now, with no request. What a message shows is decided here,
-   * from the channel as it is at this moment, never when it was queued (`levelOf`). And the mark for
+   * `skip` settles a row nothing needs now, with no request. Which form of a reply goes is decided
+   * here, once, when its first part is about to be posted (`levelOf`). And the mark for
    * how a request was answered goes only when its reply was delivered; otherwise `warned` goes.
    */
   function sendable(row: string | OutgoingRow): { refuse: string } | { skip: string } | null {
@@ -876,21 +877,38 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
-   * Whether a part of a message goes to a channel at `level` now. A full part goes only to a full
-   * channel. A summary part goes to a summary channel, and to a full one only to stand in for a full
-   * part that was skipped because the channel showed summaries when that part's turn came. A part
-   * queued before parts carried their level is refused where only summaries are shown.
+   * Whether a part of a reply goes to a channel at `level` now. A reply goes in one form, fixed once:
+   * when its first part is about to be posted, by what the channel shows then. Every part after that
+   * uses the form that was fixed, whatever the channel shows by its turn, so a form that was
+   * delivered, or may have been, is never followed by the other.
+   *
+   * Until then nothing is fixed. A reply none of which has been posted, even one whose thread was
+   * being started at that moment, follows the channel as it is when its first part is posted: a
+   * switch to summaries stops the full form that was still waiting.
+   *
+   * A part queued before parts carried their form is refused where only summaries are shown.
    */
   function levelOf(rowId: string, write: OutgoingRow['write'] | null, shows: OutgoingRow['shows'], level: Level): { refuse: string } | { skip: string } | null {
     if (write === null || write.kind === 'reaction') return null;
     if (!shows) return level === 'summary' ? { refuse: 'Not sent: this channel shows summaries only, and this message was queued without its summary' } : null;
-    if (shows === level) return null;
+    const fixed = formOf(rowId.slice(0, rowId.lastIndexOf('#')));
+    if (shows === (fixed ?? level)) return null;
     if (shows === 'full') return { skip: FULL_SKIPPED };
-    // A summary part in a full channel. A summary can be several parts: only a full part that was
-    // skipped calls for them, never an earlier summary part that was not needed.
-    const event = rowId.slice(0, rowId.lastIndexOf('#'));
-    const earlier = (d.delivery.status?.(event) ?? []).filter(x => x.id < rowId);
-    return earlier.some(x => x.status === 'skipped' && x.error === FULL_SKIPPED) ? null : { skip: 'Not needed: this channel shows the full form' };
+    return { skip: fixed === 'full' ? 'Not needed: this reply went in its full form' : 'Not needed: this channel shows the full form' };
+  }
+
+  /**
+   * The form a reply was fixed in, or null while none of it has been posted or left out. It is read
+   * from the reply's own rows, so it holds across a restart: `full` once a full part was posted, or
+   * may have been (a request whose outcome is unknown); `summary` once a full part was left out
+   * because the channel showed summaries, or a summary part was posted.
+   */
+  function formOf(event: string): Level | null {
+    for (const part of d.delivery.parts?.(event) ?? []) {
+      if (part.status === 'skipped' && part.error === FULL_SKIPPED) return 'summary';
+      if (part.shows && (part.status === 'sent' || part.status === 'unknown')) return part.shows;
+    }
+    return null;
   }
 
   /** Whether every part of the reply to a message was sent or not needed, and one was sent. */

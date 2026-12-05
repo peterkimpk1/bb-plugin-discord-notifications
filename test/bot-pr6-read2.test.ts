@@ -1,7 +1,8 @@
 /**
- * PR 6 review read 2 (NM-3471, at fcaa9f0): each of the ten findings as a scenario, on the fake host,
- * the fake gateway and the fake Discord HTTP side, at the production thresholds. Every test here
- * fails on fcaa9f0 (`proof/pr6-read2.sh`).
+ * PR 6 review read 2 (NM-3471, at fcaa9f0): its findings as scenarios, on the fake host, the fake
+ * gateway and the fake Discord HTTP side, at the production thresholds. Every test here fails on
+ * fcaa9f0 (`proof/pr6-read2.sh`). Two of the ten findings were about the change of connection that
+ * read 3 removed; their scenarios went with it.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,8 +23,6 @@ const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string 
 const settled = (t: Host, id: string) => until(() => !['queued', 'handling', undefined].includes(stateOf(t, id)?.state), 8000);
 /** Nothing queued for a message is still waiting to be sent. */
 const sent = (t: Host, id: string) => until(() => t.rows("SELECT 1 FROM notices WHERE id LIKE ? AND status IN ('pending','sending')", `bot:${id}%`).length === 0, 8000);
-const trigger = async (t: Host) => (await t.rpc<{ channels: { id: string; trigger: string }[] }>('channels.list')).channels.find(c => c.id === 'factory')!.trigger;
-const GUILDS = 1, GUILD_MESSAGES = 1 << 9, MESSAGE_CONTENT = 1 << 15;
 const BOT = BOT_USER.id;
 
 // Class 1: the mention rule holds from admission to the start, and across a change of connection.
@@ -60,64 +59,9 @@ test('an unmentioned request that waited while its channel was set to answer onl
   } finally { await t.stop(); }
 });
 
-test('a channel reads every message only from the moment the connection being read carries message text: the save waits for it, and the first unmentioned request after it is answered (read 2, P0)', { timeout: 30_000 }, async () => {
-  const t = await setup();
-  try {
-    const identifies = () => t.gw.sent(2).map(p => (p.d as { intents: number }).intents);
-    // The last session start was a moment ago: Discord's 5-second spacing holds the new Identify for about two seconds.
-    t.database().prepare('UPDATE bot_identify SET at=?').run(Date.now() - 3000);
-    // While the save waits for that connection, the channel is still the one it was.
-    let done = false;
-    const saved = t.setChannel({ trigger: 'every' }).then(() => { done = true; });
-    await new Promise(r => setTimeout(r, 300));
-    const during = { done, trigger: await trigger(t), identifies: identifies().length };
-    await saved;
-    // Sent the moment the save answered: it is on a connection that carries its text, and it is answered.
-    const plain = t.send({ content: 'Fix the dated marketing test #chore', mentions: [] });
-    await until(() => t.repliesIn(plain).length === 1);
-    assert.match(t.repliesIn(plain)[0]!, /^\*\*Dry run\.\*\*/);
-    assert.deepEqual(identifies(), [GUILDS | GUILD_MESSAGES, GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT]);
-    assert.equal(await trigger(t), 'every');
-    assert.deepEqual(during, { done: false, trigger: 'mention', identifies: 1 }, 'until then the save had not answered and the channel answered only a mention');
-    assert.ok(!t.logs.some(l => /not read \(this connection does not carry the text/.test(l)), 'nothing was left unread');
-  } finally { await t.stop(); }
-});
-
-test('a 4014 close on the connection being replaced does not stop the mention-only connection replacing it (read 2, P1)', { timeout: 30_000 }, async () => {
-  const t = await setup();
-  try {
-    // Saved as every message while the bot is not running; Discord will refuse Message Content.
-    await t.stopService('discord-bot');
-    await t.stopService('deliver');
-    await t.setChannel({ trigger: 'every' });
-    t.database().prepare('DELETE FROM bot_session').run();
-    t.database().prepare('UPDATE bot_identify SET at=0').run();
-    t.gw.refuseContent = true;
-    t.gw.hello = false;
-    const before = t.gw.sockets.length;
-    await t.reload();
-    // The first connection is open and Discord has not said Hello yet.
-    await until(() => t.gw.sockets.length === before + 1);
-    const first = t.gw.sockets[before]!;
-    // Set to mention first: a connection without the intent is on its way.
-    await t.setChannel({ trigger: 'mention' });
-    await until(() => t.gw.sockets.length === before + 2);
-    const second = t.gw.sockets[before + 1]!;
-    // Now the first identifies, asking for Message Content, and Discord closes it with 4014.
-    first.push({ op: 10, d: { heartbeat_interval: 60_000 } });
-    await until(() => first.closedWith === 4014);
-    await new Promise(r => setTimeout(r, 50));
-    assert.equal(second.closedWith, null, 'the replacement was not closed');
-    assert.notEqual((await t.status()).intake.bot.state, 'stopped');
-    // The replacement identifies without the intent and the bot is online, with no further save.
-    t.database().prepare('UPDATE bot_identify SET at=0').run();
-    second.push({ op: 10, d: { heartbeat_interval: 60_000 } });
-    await t.online();
-    assert.equal((t.gw.sent(2).at(-1)!.d as { intents: number }).intents, GUILDS | GUILD_MESSAGES);
-    const m = t.send({ content: 'Fix the dated marketing test #chore' });
-    await until(() => t.repliesIn(m).length === 1);
-  } finally { await t.stop(); }
-});
+// The gateway handoff (P0) and the late 4014 (P1) were findings about the change of connection when a
+// channel's setting changed. Read 3 removed that change (NM-3577 A); `test/bot-pr6-read3.test.ts` holds
+// that a save in either direction identifies nothing again and drops no message.
 
 // Class 2: what a summary channel shows, the thread's name included, passes through the summary renderer.
 

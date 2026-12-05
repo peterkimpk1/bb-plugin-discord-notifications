@@ -92,7 +92,7 @@ test('a bad token and a missing Message Content intent stop the bot instead of r
   const run = runGateway(o, new AbortController().signal);
   await gw.until(() => states.includes('ready'));
   gw.current.serverClose(4014);
-  assert.match(await run ?? '', /Message Content intent, and it is not enabled/);
+  assert.match(await run ?? '', /Message Content intent is not enabled/);
   assert.equal(gw.sockets.length, 1, 'no reconnect after a fatal close');
 
   const fresh = options(new FakeGateway(), { gatewayBot: async () => { throw new DiscordHttpError(401, 'Discord HTTP 401'); } });

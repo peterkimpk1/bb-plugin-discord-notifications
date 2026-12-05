@@ -77,36 +77,6 @@ test('a channel set to every message reads messages that do not mention the bot'
   } finally { await t.stop(); }
 });
 
-test('the bot asks Discord for message content only while a linked channel reads every message, and identifies again when that changes', async () => {
-  const t = await setup();
-  try {
-    const intents = () => t.gw.sent(2).map(p => (p.d as { intents: number }).intents);
-    const GUILDS = 1, GUILD_MESSAGES = 512, MESSAGE_CONTENT = 32768;
-    assert.deepEqual(intents(), [GUILDS | GUILD_MESSAGES], 'mention channels need no privileged intent');
-    assert.equal((await t.status()).intake.bot.messageContent, false);
-
-    // Discord allows one session start every 5 seconds; the gateway tests cover that wait, so here the last start is made old.
-    const longAgo = () => t.database().prepare('UPDATE bot_identify SET at=0').run();
-    longAgo();
-    await t.setChannel({ trigger: 'every' });
-    await until(() => intents().length === 2);
-    assert.equal(intents()[1], GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT);
-    assert.equal(t.gw.sent(6).length, 0, 'a resume keeps the old intents, so it identifies instead');
-    await t.online();
-    assert.equal((await t.status()).intake.bot.messageContent, true);
-
-    // A save that leaves the intents as they are keeps the connection.
-    await t.setChannel({ area: 'Factory views and runs' });
-    await new Promise(r => setTimeout(r, 30));
-    assert.equal(intents().length, 2);
-
-    longAgo();
-    await t.setChannel({ trigger: 'mention' });
-    await until(() => intents().length === 3);
-    assert.equal(intents()[2], GUILDS | GUILD_MESSAGES);
-  } finally { await t.stop(); }
-});
-
 test('a reaction is set when a message is admitted, before anything reads it, and changed once it is answered or refused', async () => {
   const t = await setup({ typesafeApiKey: JEV_KEY }, {}, { classifyMs: 300 });
   try {

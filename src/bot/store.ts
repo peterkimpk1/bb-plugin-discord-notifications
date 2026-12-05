@@ -92,7 +92,7 @@ const threadRow = z.object({
 const sessionSchema = z.object({
   sessionId: z.string(), resumeUrl: z.string(), seq: z.number().nullable(),
   user: z.object({ id: z.string(), username: z.string() }),
-  /** What the session identified with. A session saved before intents changed had the old full set. */
+  /** What the session identified with. A session saved before this was recorded had `INTENTS`. */
   intents: z.number().int().optional(),
 });
 
@@ -289,44 +289,32 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
 
     /**
-     * The gateway session, kept only for the token and the intents that opened it. A resume keeps the
-     * intents a session identified with, so a session with other intents is not resumed: the next
-     * connection identifies with the ones asked for now.
-     *
-     * One handle per connection, and it touches only its own session: the one it loaded or saved.
-     * While a connection with new intents takes over (`service.ts`), the old one keeps reading and
-     * saving its cursor, and must not move or delete the new session's.
+     * The gateway session, kept only for the token that opened it. A resume keeps the intents a
+     * session identified with, so one saved with other intents is not resumed: the next connection
+     * identifies with the ones the bot asks for (`INTENTS`).
      */
-    session(token: string, intents: number = INTENTS) {
+    session(token: string) {
       const hash = tokenHash(token);
-      let mine: string | null = null;
       return {
         load(): Session | null {
           const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
           if (!row || row.token_hash !== hash) return null;
           const parsed = sessionSchema.safeParse(JSON.parse(row.body));
-          if (!parsed.success || (parsed.data.intents ?? INTENTS) !== intents) return null;
+          if (!parsed.success || (parsed.data.intents ?? INTENTS) !== INTENTS) return null;
           const { intents: _intents, ...session } = parsed.data;
-          mine = session.sessionId;
           return session;
         },
         save(session: Session | null) {
-          if (!session) {
-            if (mine !== null) db.prepare(`DELETE FROM bot_session WHERE id=1 AND json_extract(body,'$.sessionId')=?`).run(mine);
-            mine = null;
-            return;
-          }
-          mine = session.sessionId;
+          if (!session) { db.prepare('DELETE FROM bot_session WHERE id=1').run(); return; }
           db.prepare('INSERT INTO bot_session(id,token_hash,body) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, body=excluded.body')
-            .run(hash, JSON.stringify({ ...session, intents }));
+            .run(hash, JSON.stringify({ ...session, intents: INTENTS }));
         },
         saveSeq(seq: number) {
-          if (mine === null) return;
-          db.prepare(`UPDATE bot_session SET body=json_set(body,'$.seq',?) WHERE id=1 AND token_hash=? AND json_extract(body,'$.sessionId')=?`).run(seq, hash, mine);
+          db.prepare(`UPDATE bot_session SET body=json_set(body,'$.seq',?) WHERE id=1 AND token_hash=?`).run(seq, hash);
         },
       };
     },
-    /** The bot's user from the stored session for this token, whatever intents it had. */
+    /** The bot's user from the stored session for this token. */
     sessionUser(token: string): { id: string; username: string } | null {
       const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
       if (!row || row.token_hash !== tokenHash(token)) return null;

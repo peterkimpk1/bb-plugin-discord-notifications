@@ -126,14 +126,6 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
   return null;
 }
 
-/**
- * Why a message is skipped when it does not mention the bot and came on a connection without the
- * Message Content intent: Discord sent it with no text. A channel is saved as reading every message
- * only once the connection being read carries text (`service.ts`, `carryText`), so this is not
- * reached by a change of trigger; the service logs it if it ever is.
- */
-export const NO_TEXT = 'this connection does not carry the text of a message that does not mention the bot';
-
 /** Whether the message mentions the bot's own user. Unknown before READY, so nothing counts as one. */
 export const mentions = (m: Pick<DiscordMessage, 'mentions'>, self: string | null) => !!self && (m.mentions ?? []).some(u => u.id === self);
 
@@ -148,13 +140,7 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
-/**
- * `carriesContent` is whether the connection that delivered the message asked for the Message Content
- * intent. Without it Discord blanks the text of a message that does not mention the bot, so such a
- * message in a channel that reads every message is skipped, with no record, and left for a connection
- * that carries text: during a change of intents both connections deliver it (`service.ts`).
- */
-export function gate(m: DiscordMessage, view: GateView, carriesContent = true): Admission {
+export function gate(m: DiscordMessage, view: GateView): Admission {
   // The same order as `placeOf`: a thread the bot opened first, so its id is never read as a channel's.
   const bound = view.thread(m.channel_id);
   const channel = bound ? null : view.channelByDiscordId(m.channel_id);
@@ -166,7 +152,6 @@ export function gate(m: DiscordMessage, view: GateView, carriesContent = true): 
   const home = channel ?? view.channel(bound!.channel);
   const mentioned = mentions(m, view.self);
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
-  if (!mentioned && !carriesContent) return { kind: 'skip', why: NO_TEXT };
   const content = withoutMention(m.content, view.self);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });

@@ -14,20 +14,19 @@ export const OP = {
   dispatch: 0, heartbeat: 1, identify: 2, resume: 6, reconnect: 7, invalidSession: 9, hello: 10, heartbeatAck: 11,
 } as const;
 
-/** GUILDS (1 << 0): servers, their roles and channels, and the bot's own member record. */
-const GUILDS = 1 << 0;
-/** GUILD_MESSAGES (1 << 9): MESSAGE_CREATE in servers. */
-const GUILD_MESSAGES = 1 << 9;
 /**
- * MESSAGE_CONTENT (1 << 15), privileged. Without it Discord sends empty `content` except in a message
- * that mentions the bot (Gateway > Privileged Intents > Message Content Intent: "Content in which the
- * app is mentioned"). Only a channel that reads every message needs it.
+ * What the bot identifies with, always, as every build before this one did:
+ * - GUILDS (1 << 0): servers, their roles and channels, and the bot's own member record.
+ * - GUILD_MESSAGES (1 << 9): MESSAGE_CREATE in servers.
+ * - MESSAGE_CONTENT (1 << 15), privileged: without it Discord sends empty `content` except in a
+ *   message that mentions the bot (Gateway > Privileged Intents > Message Content Intent). It has to
+ *   be turned on for the bot in the developer portal, or Discord closes the connection with 4014.
+ *
+ * A session's intents are set when it starts, and a new session gets nothing sent before it was
+ * READY. So the intents never follow a channel's setting: whether a channel answers every message or
+ * only a mention is a rule the gate applies to each message (`gate.ts`), on the one connection.
  */
-export const MESSAGE_CONTENT = 1 << 15;
-/** What the bot asks for: Message Content only while a linked channel reads every message. */
-export const intentsFor = (everyMessage: boolean) => GUILDS | GUILD_MESSAGES | (everyMessage ? MESSAGE_CONTENT : 0);
-/** The intents every build before mention triggers identified with; a session saved without its intents had these. */
-export const INTENTS = intentsFor(true);
+export const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
 
 /** Close codes after which reconnecting cannot help; the bot stops until its token changes. */
 export const FATAL_CLOSE: Readonly<Record<number, string>> = {
@@ -36,7 +35,7 @@ export const FATAL_CLOSE: Readonly<Record<number, string>> = {
   4011: 'Discord requires sharding for this bot',
   4012: 'Discord rejected the gateway version',
   4013: 'Discord rejected the requested intents',
-  4014: 'A channel reads every message, which needs the Message Content intent, and it is not enabled for this bot in the Discord developer portal. Enable it there, or set those channels to answer only when mentioned',
+  4014: 'The Message Content intent is not enabled for this bot in the Discord developer portal',
 };
 /** Close codes that end the session: the next connection identifies again instead of resuming. */
 export const NEW_SESSION_CLOSE: ReadonlySet<number> = new Set([4007, 4009]);

@@ -297,4 +297,12 @@ export interface DiscordTransport {
   /** Takes the sender's own reaction off a message. */
   unreact?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
   startThread?(request: Sealed<ThreadRequest>, signal: AbortSignal): Promise<TransportResult>;
+  /**
+   * Learns what a write to a message in `channelId` has to wait for: for the bot, Discord's word on
+   * what kind of channel that is. Null when the write can be asked for; a failure ends this try of
+   * the row. It is awaited before the write is authorized, so that `react`, `unreact` and
+   * `startThread` await nothing between being called and making their request: whoever allowed the
+   * write allowed it with nothing in between.
+   */
+  place?(write: 'reaction' | 'thread', channelId: string, signal: AbortSignal): Promise<TransportResult | null>;
 }

@@ -35,6 +35,10 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
       return queue.status(eventId);
     },
     /** How many times a row was taken to be sent; null when there is no such row. */
+    /** Each row of an event, in order, with the form of the message it carries. */
+    parts(eventId: string) {
+      return queue.parts(eventId);
+    },
     attempts(rowId: string) {
       return queue.attempts(rowId);
     },

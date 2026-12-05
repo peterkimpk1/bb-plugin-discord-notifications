@@ -193,8 +193,16 @@ const fullOnly = (...lines: string[]): Reply => ({ full: lines, summary: [] });
 const summaryOnly = (...lines: SummaryLine[]): Reply => ({ full: [], summary: lines });
 const taskLine = (task: string | null): Reply => (task ? { full: [`Task: ${task}`], summary: [{ task }] } : { full: [], summary: [] });
 const routeLine = (o: { work: string; seats: SeatRoute[] }): Reply => ({ full: [`Route: ${o.work} → ${o.seats.map(seatLine).join(' + ')}`], summary: [{ route: routeOf(o) }] });
-/** Whether a dry reason sends the sender back to write a message. */
-const ASKS_FOR_MESSAGE: ReadonlySet<DryWhy> = new Set(['no-request', 'thread', 'thread-run']);
+/**
+ * Whether a dry reason sends the sender back to write a message: the same one again, or a new one.
+ * Every reason says which, so none can be added without it. One that does carries the line that
+ * says how a message reaches the bot here (`reach`): in a channel that answers only a mention, a
+ * message sent as the reply asks, without the mention, would never be read.
+ */
+const DRY_ASKS_FOR_MESSAGE: Record<DryWhy, boolean> = {
+  'no-request': true, 'no-tag': true, thread: true, 'thread-run': true,
+  'not-owner': false, 'asked-dry': false, 'starts-nothing': false,
+};
 
 export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null, r: Reach = null): Reply {
   return join(
@@ -202,7 +210,7 @@ export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: Machin
     routeLine(o),
     taskLine(o.task),
     fullOnly(machineLine(machine), bullets(o.why)),
-    why && ASKS_FOR_MESSAGE.has(why) ? reach(r) : join(),
+    why && DRY_ASKS_FOR_MESSAGE[why] ? reach(r) : join(),
   );
 }
 
@@ -353,6 +361,8 @@ export function fileName(name: string): string {
 
 const MIB = 1024 * 1024;
 const SKIP_REASONS: readonly SkipReason[] = ['too-large', 'oversize', 'not-image', 'failed', 'lost', 'busy', 'no-room', 'bad-name', 'too-many', 'unread'];
+/** The reasons whose words ask for the message again (`skipWords`). */
+const SKIP_ASKS_FOR_MESSAGE: ReadonlySet<SkipReason> = new Set(['lost', 'busy']);
 function skipWords(reason: SkipReason, maxBytes: number): string {
   switch (reason) {
     case 'too-large': return `too large (the limit is ${Math.floor(maxBytes / MIB)} MiB)`;
@@ -372,9 +382,12 @@ function skipWords(reason: SkipReason, maxBytes: number): string {
  * The files the bot did not keep, each named with the reason in plain words. A summary channel gets
  * the reasons without the names: a file name is something the sender wrote.
  */
-export function skipped(files: { name: string; reason: SkipReason }[], maxBytes: number): Reply {
-  return {
+export function skipped(files: { name: string; reason: SkipReason }[], maxBytes: number, r: Reach = null): Reply {
+  return join({
     full: [`**Skipped ${files.length === 1 ? '1 file' : `${files.length} files`}:**`, bullets(files.map(f => `${fileName(f.name)}: ${skipWords(f.reason, maxBytes)}`))],
     summary: [{ skippedFiles: files.map(f => f.reason), maxBytes }],
-  };
+  }, files.some(f => SKIP_ASKS_FOR_MESSAGE.has(f.reason)) ? reach(r) : join());
 }
+
+/** Whether a reply already carries the line that says how a message reaches the bot here. */
+export const saysReach = (reply: Reply): boolean => reply.summary.some(l => 'say' in l && l.say === 'reach');

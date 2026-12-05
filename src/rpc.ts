@@ -13,8 +13,6 @@ export const botStatusSchema = z.object({
   paused: z.boolean(),
   /** Starting runs from Discord. Off: the bot replies with routes only. */
   startsOn: z.boolean(),
-  /** The bot asks for every message's text (the privileged Message Content intent): a channel reads every message. */
-  messageContent: z.boolean(),
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),

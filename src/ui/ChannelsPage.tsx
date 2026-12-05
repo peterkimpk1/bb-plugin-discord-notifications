@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ChannelInput } from '../intake/channels.ts';
 import type { ChannelView, DirectoryView, Overview, TryResult } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
-import { pickerNote, pickerOptions } from './picker.ts';
+import { current, pickerNote, pickerOptions } from './picker.ts';
 import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
 export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
@@ -12,7 +12,7 @@ export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>
 };
 export const TRIGGER: Option<ChannelInput['trigger']>[] = [
   { value: 'mention', label: 'Only when mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
-  { value: 'every', label: 'Every message', detail: 'Needs the Message Content intent turned on for the bot in Discord' },
+  { value: 'every', label: 'Every message', detail: 'A message from someone on the list, whether or not it mentions the bot' },
 ];
 export const LEVEL: Option<ChannelInput['level']>[] = [
   { value: 'full', label: 'Everything', detail: 'The route, its reasons, the machine and the BB thread a run started' },
@@ -235,11 +235,6 @@ function RepliesCard({ overview, channel, onSaved }: { overview: Overview; chann
           />
         </Field>
       </div>
-      {d.draft.trigger === 'every' && (
-        <Note tone="warn">
-          Every message needs the Message Content intent: in the Discord developer portal, open the bot's application, then Bot, and turn on Message Content Intent under Privileged Gateway Intents. Saving waits a few seconds for the bot to reconnect with it. Without it the save is refused and the channel keeps answering only mentions.
-        </Note>
-      )}
       {!overview.jevConfigured && <NoKeyNote every={d.draft.trigger === 'every'} />}
     </Card>
   );
@@ -301,7 +296,8 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
 function ChannelPicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
   const dir = useLoad(api => api.call('discord.channels', null));
   const d = dir.data;
-  const all = (d?.guilds ?? []).flatMap(g => g.channels.map(c => ({ ...c, guild: g.name })));
+  // Only a running session's channels are read: what a stopped or connecting bot kept is not current.
+  const all = (current(d) ? d.guilds : []).flatMap(g => g.channels.map(c => ({ ...c, guild: g.name })));
   const options: Option<string>[] = pickerOptions(d);
   const note = pickerNote(d, dir.error);
   const picked = all.find(c => c.id === value) ?? null;
@@ -328,7 +324,8 @@ function ChannelPicker({ value, onChange }: { value: string; onChange: (id: stri
           {note === 'error' ? <Note tone="warn">The list of channels the bot can see did not load: {dir.error}</Note>
             : note === 'reading' || !d ? <p className="text-xs text-muted-foreground">Reading the channels the bot can see…</p>
               : note === 'off' ? <Note tone="info">The bot is off, so there is no list of the channels it can see. Set the bot token in plugin settings, or type the channel ID.</Note>
-                : note === 'not-online' ? <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>
+                : note === 'stopped' ? <Note tone="warn">The bot has stopped, so the channels it can see are not known. The Intake page says why. Type the channel ID, or reload once the bot is online.</Note>
+                  : note === 'not-online' ? <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>
                   : note === 'waiting' ? <Waiting count={d.waiting} />
                     : note === 'no-text-channels' ? <Note tone="info">The bot is in {list(d.guilds.map(g => g.name))}, and none of {d.guilds.length === 1 ? 'it has' : 'them has'} a text channel it can use. Add a text channel there, or invite the bot to another server.</Note>
                       : <NoServer directory={d} />}
@@ -381,6 +378,7 @@ function NoServer({ directory }: { directory: DirectoryView }) {
           ? <li><ExternalLink href={directory.inviteUrl}>Open the invite link</ExternalLink>. It asks for the bot scope and the permissions the bot needs.</li>
           : <li>In the Discord developer portal, open the bot's application, then OAuth2. In the URL Generator tick the <span className="font-medium text-foreground">bot</span> scope and these permissions: {list(directory.needed)}. Open the URL it makes.</li>}
         <li>Pick your server and choose Authorize. You need the Manage Server permission there.</li>
+        <li>In the developer portal, open the application's Bot page and turn on Message Content Intent under Privileged Gateway Intents. The bot needs it in every setup. Without it the bot stops and says so.</li>
         <li>Come back and reload the list. The server's channels show up once the bot has joined.</li>
       </ol>
     </div>

@@ -64,7 +64,8 @@ export function reactionPayloads(target: ReactionTarget, on: ReactionState[], of
 /**
  * Both forms of one reply, queued together: its full parts, each for a channel that shows
  * everything, then every part of its summary, for a channel that shows summaries only. Neither is
- * picked here: each part meets the channel as it is when the part is about to be sent. A summary is
+ * picked here: the form is fixed once, by what the channel shows when the reply's first part is
+ * about to be posted, and every part after it uses that form (`levelOf` in `intake.ts`). A summary is
  * whole like the full form: when its lines do not fit one message they go in more parts, or as one
  * attached file, exactly as the formatter split them. No part of it is ever left out.
  */
