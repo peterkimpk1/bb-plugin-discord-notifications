@@ -64,6 +64,7 @@ import type { JevAnswers } from '../intake/jev.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
+import { own } from '../own.ts';
 import { allowed, placeOf, sentAt, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
@@ -360,14 +361,14 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!person.projectIds.includes(projectId)) return no(`your People record does not include project ${shownId(projectId)}`);
   // Where it works: BB's own worktree, or the project's command. A setting that cannot be read starts nothing.
   if (v.settings.environments instanceof Error) return no('the projects\' environment setting could not be read');
-  const environment = v.settings.environments[projectId] ?? null;
+  const environment = own(v.settings.environments, projectId) ?? null;
   if (environment?.needsTask && !task) return no(`each worktree in project ${shownId(projectId)} is named after its task, and this request tags none; add a task tag, such as task:ABC-12`);
 
   // The registry, read now: the seat, its model and an effort the registry still lists.
   const reg = v.registry();
   if (reg instanceof Error) return no('the routing registry could not be read');
   const route = o.seats[0]!;
-  const seat = reg.seats[route.seat];
+  const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
   if (!isEffort(reg, route.effort)) return no(`effort ${route.effort} is no longer in the registry`);
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);

@@ -130,16 +130,37 @@ test('a shell killed by a signal before its deadline is reported as that, not as
   });
 });
 
-test('a shell that exited before its deadline is reported by its exit, even when this process was too busy to see the exit until the deadline had passed', async () => {
+test('an exit this process handles after the deadline is a timeout, whatever its code: a command that printed a path and exited 0 late is not a success, however busy this process was (cut read 4, P1)', async () => {
   // Imported here: the proofs run this file on commits that have no such module.
   const { runCommand } = await import('../src/host/run.ts');
-  const dir = mkdtempSync(join(tmpdir(), 'host-command-'));
-  try {
-    const call = runCommand({ shell: '/bin/sh', command: 'echo done; exit 0', cwd: dir, env: process.env, timeoutMs: 400, tail: 4000 }, new AbortController().signal);
-    // The shell exits within milliseconds. This process does nothing until well past the deadline,
-    // so the deadline's timer is due before the exit is seen.
-    const until = performance.now() + 1500;
-    while (performance.now() < until) { /* busy */ }
-    assert.deepEqual(await call, { exitCode: 0, stdout: 'done\n', stderr: '', timedOut: false });
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  /** Starts `command` with `timeoutMs`, then keeps this process busy for `stallMs` so it handles nothing meanwhile. */
+  const stalled = async (command: string, timeoutMs: number, stallMs: number) => {
+    const dir = mkdtempSync(join(tmpdir(), 'host-command-'));
+    try {
+      const began = performance.now();
+      const call = runCommand({ shell: '/bin/sh', command, cwd: dir, env: process.env, timeoutMs, tail: 4000 }, new AbortController().signal);
+      while (performance.now() - began < stallMs) { /* busy */ }
+      return { result: await call, took: performance.now() - began };
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+  const PATH_LINE = 'echo \'{"path":"/tmp"}\'';
+  // Read 4's case: the command exits 0 at 1.35 s, past its 1 s deadline, and this process looks up at 1.8 s.
+  const late = await stalled(`sleep 1.35; ${PATH_LINE}; exit 0`, 1000, 1800);
+  assert.equal(late.result.timedOut, true, 'an exit 0 seen after the deadline is a timeout');
+  assert.equal(late.result.exitCode, null, 'and carries no exit code a caller could take for success');
+  assert.ok(late.took < 2600, `answered as soon as this process looked, after ${Math.round(late.took)} ms`);
+  // The same class, whatever the code, and however long after the deadline the exit came.
+  for (const [name, command, timeoutMs, stallMs] of [
+    ['a failure seen late', 'sleep 0.6; exit 7', 400, 1000],
+    ['an exit just past the deadline', `sleep 0.45; ${PATH_LINE}; exit 0`, 400, 900],
+    // The shell was done in milliseconds. This process still cannot say so: it saw nothing until the deadline had passed.
+    ['an exit in time that this process saw late', `${PATH_LINE}; exit 0`, 400, 1500],
+  ] as const) {
+    const { result } = await stalled(command, timeoutMs, stallMs);
+    assert.equal(result.timedOut, true, name);
+    assert.equal(result.exitCode, null, name);
+  }
+  // Control: the same commands, handled in time, are their own exits.
+  assert.deepEqual((await stalled(`sleep 0.2; ${PATH_LINE}; exit 0`, 5000, 0)).result, { exitCode: 0, stdout: '{"path":"/tmp"}\n', stderr: '', timedOut: false });
+  assert.deepEqual((await stalled('exit 7', 5000, 100)).result, { exitCode: 7, stdout: '', stderr: '', timedOut: false });
 });

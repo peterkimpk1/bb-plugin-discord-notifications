@@ -52,6 +52,7 @@ import { loginProblem, type LoginSource } from './logins.ts';
 import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
+import { own } from '../own.ts';
 import { BOT, repliedMessageId, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
 import { findRun, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
@@ -378,7 +379,7 @@ export function createBotIntake(d: BotIntakeDeps) {
                 : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
-    const plain = (work: string) => firstSentence(context.criteria.work[work]?.what ?? work);
+    const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);
     const plan = await replyFor(c, e.authorId, about, { on, why, plain }, signal);
     if (bound) {
       // A correction counts only once the work it names has passed the registry and every route check:

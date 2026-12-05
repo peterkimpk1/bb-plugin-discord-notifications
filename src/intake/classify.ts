@@ -9,6 +9,7 @@ import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
 import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
+import { own } from '../own.ts';
 import type { Registry } from './registry.ts';
 
 export interface IntakeContext {
@@ -184,7 +185,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
       const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
-      const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
+      const top = ranked(answers.work).find(r => own(ctx.registry.work, r.option));
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {
       if (error instanceof JevError) return null;

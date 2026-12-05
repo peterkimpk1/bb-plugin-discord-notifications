@@ -14,6 +14,7 @@ import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { hostContract } from '../host/contract.ts';
 import { TASK_KEY } from '../intake/tasks.ts';
+import { own } from '../own.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 
 /** The environment provider's id. Provider ids are unique across running plugins. */
@@ -97,7 +98,7 @@ export function workspaceOperations(d: WorkspaceDeps) {
   const configFor = (projectId: string): ProjectEnvironment | string => {
     const all = d.environments();
     if (all instanceof Error) return all.message;
-    return all[projectId] ?? 'This project has no environment command in the Discord Notifications settings';
+    return own(all, projectId) ?? 'This project has no environment command in the Discord Notifications settings';
   };
   return {
     availability(projectId: string) {
@@ -163,7 +164,7 @@ export function registerWorkspaceProvider(bb: Pick<BbPluginApi, 'experimental_en
     host: host as unknown as HostClient,
     pathsExist: async (hostId, path, signal) => {
       const r = await bounded(bb.sdk.hosts.pathsExist({ hostId, paths: [path], signal }), signal, HOST_MS);
-      return r.existence[path] === true;
+      return own(r.existence, path) === true;
     },
   });
   bb.experimental_environments.register({

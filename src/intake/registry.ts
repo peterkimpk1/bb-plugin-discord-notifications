@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
+import { own } from '../own.ts';
 
 /**
  * The routing registry (NM-3411) is the only source for seat, model and effort.
@@ -53,7 +54,7 @@ export function loadRegistry(path: string): Registry {
 const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortOrder.indexOf(effort) : -1;
 /** The lowest effort the registry allows for a kind of work, or null when it sets none. */
 export const floorFor = (reg: Registry, work?: string): string | null =>
-  (work ? reg.effortFloorByWork?.[work] : undefined) ?? reg.effortFloor ?? null;
+  (work ? own(reg.effortFloorByWork, work) : undefined) ?? reg.effortFloor ?? null;
 export const belowFloor = (reg: Registry, effort: string | undefined, work?: string) => {
   const floor = floorFor(reg, work);
   return floor !== null && rank(reg, effort) < rank(reg, floor);
@@ -68,29 +69,29 @@ export function validateRegistry(reg: Registry): string[] {
   const out: string[] = [];
   for (const [name, seat] of Object.entries(reg.seats)) {
     if (belowFloor(reg, seat.effort)) out.push(`seat ${name}: effort ${seat.effort} is below ${reg.effortFloor}`);
-    if (!(seat.pool in reg.pools)) out.push(`seat ${name}: unknown pool ${seat.pool}`);
+    if (own(reg.pools, seat.pool) === undefined) out.push(`seat ${name}: unknown pool ${seat.pool}`);
     if (seat.subagents && seat.provider === 'codex') out.push(`seat ${name}: a Codex seat cannot run subagents`);
     if (seat.subagents && belowFloor(reg, seat.subagents.effort)) out.push(`seat ${name}: subagent effort ${seat.subagents.effort} is below ${reg.effortFloor}`);
-    if (seat.coverWhenPoolLow && !(seat.coverWhenPoolLow in reg.seats)) out.push(`seat ${name}: cover seat ${seat.coverWhenPoolLow} does not exist`);
+    if (seat.coverWhenPoolLow && !own(reg.seats, seat.coverWhenPoolLow)) out.push(`seat ${name}: cover seat ${seat.coverWhenPoolLow} does not exist`);
   }
   for (const [work, names] of Object.entries(reg.work)) {
-    for (const n of names) if (!(n in reg.seats)) out.push(`work ${work}: seat ${n} does not exist`);
+    for (const n of names) if (!own(reg.seats, n)) out.push(`work ${work}: seat ${n} does not exist`);
   }
   for (const [work, effort] of Object.entries(reg.effortByWork ?? {})) {
-    if (!(work in reg.work)) out.push(`effortByWork ${work}: work does not exist`);
+    if (!own(reg.work, work)) out.push(`effortByWork ${work}: work does not exist`);
     if (belowFloor(reg, effort, work)) out.push(`effortByWork ${work}: effort ${effort} is below ${floorFor(reg, work)}`);
   }
   for (const work of Object.keys(reg.effortFloorByWork ?? {})) {
-    if (!(work in reg.work)) out.push(`effortFloorByWork ${work}: work does not exist`);
+    if (!own(reg.work, work)) out.push(`effortFloorByWork ${work}: work does not exist`);
   }
   return out;
 }
 
 /** Same refusals as `check_dispatch` in check_routing.py. An empty list admits the dispatch. */
 export function checkDispatch(reg: Registry, seat: string, work: string, model: string, effort: string): string[] {
-  const entry = reg.seats[seat];
+  const entry = own(reg.seats, seat);
   if (!entry) return [`seat ${seat} is not in the registry`];
-  const owners = reg.work[work];
+  const owners = own(reg.work, work);
   if (!owners) return [`work ${work} is not in the registry`];
   const out: string[] = [];
   if (!owners.includes(seat)) out.push(`seat ${seat} does not take ${work} work; it goes to ${owners.join(', ')}`);
@@ -121,12 +122,12 @@ export const seatsForModel = (reg: Registry, model: string) =>
 
 /** The registry's default effort for a seat doing a kind of work. */
 export function defaultEffort(reg: Registry, seat: string, work: string): string {
-  return reg.effortByWork?.[work] ?? reg.seats[seat]!.effort;
+  return own(reg.effortByWork, work) ?? own(reg.seats, seat)!.effort;
 }
 
 /** How the registry shapes a dispatch: two seats on one work type pair; a seat with subagents leads. */
 export function shapeOf(reg: Registry, work: string, seat: string): 'one-thread' | 'pair-then-consolidate' | 'lead-with-subagents' {
-  if ((reg.work[work]?.length ?? 0) > 1) return 'pair-then-consolidate';
-  if (reg.seats[seat]?.subagents) return 'lead-with-subagents';
+  if ((own(reg.work, work)?.length ?? 0) > 1) return 'pair-then-consolidate';
+  if (own(reg.seats, seat)?.subagents) return 'lead-with-subagents';
   return 'one-thread';
 }

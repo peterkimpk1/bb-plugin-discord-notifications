@@ -2,6 +2,7 @@ import type { Channel } from './channels.ts';
 import { ranked, type JevAnswers } from './jev.ts';
 import type { Parsed } from './parse.ts';
 import { outOfBoundsWhy } from './guard.ts';
+import { own } from '../own.ts';
 import { phraseIn } from './parse.ts';
 import type { Person } from './people.ts';
 import {
@@ -68,7 +69,7 @@ export function matchRule(rules: Rule[], text: string): Rule | null {
 }
 
 function seatRoute(reg: Registry, seat: string, work: string, effort?: string): SeatRoute {
-  const s = reg.seats[seat]!;
+  const s = own(reg.seats, seat)!;
   return {
     seat, provider: s.provider, model: s.model, effort: effort ?? defaultEffort(reg, seat, work),
     ...(s.serviceTier ? { serviceTier: s.serviceTier } : {}), shape: shapeOf(reg, work, seat),
@@ -77,7 +78,7 @@ function seatRoute(reg: Registry, seat: string, work: string, effort?: string): 
 
 /** Candidate for one work type at the registry defaults, checked like `check_routing.py`. */
 function candidateFor(reg: Registry, work: string, p: number): Candidate {
-  const seats = (reg.work[work] ?? []).map(seat => seatRoute(reg, seat, work));
+  const seats = (own(reg.work, work) ?? []).map(seat => seatRoute(reg, seat, work));
   const refusals = seats.flatMap(s => checkDispatch(reg, s.seat, work, s.model, s.effort));
   return { work, p, seats, refusals };
 }
@@ -103,15 +104,15 @@ function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; w
     if ('error' in r) refused.push(r.error); else model = r.model;
   }
   if (spec.effort && !isEffort(reg, spec.effort)) refused.push(`effort ${spec.effort} is not one of ${reg.effortOrder.join(', ')}`);
-  if (spec.seat && !reg.seats[spec.seat]) refused.push(`seat ${spec.seat} is not in the registry (${Object.keys(reg.seats).join(', ')})`);
-  if (spec.work && !reg.work[spec.work]) refused.push(`work ${spec.work} is not in the registry (${Object.keys(reg.work).join(', ')})`);
+  if (spec.seat && !own(reg.seats, spec.seat)) refused.push(`seat ${spec.seat} is not in the registry (${Object.keys(reg.seats).join(', ')})`);
+  if (spec.work && !own(reg.work, spec.work)) refused.push(`work ${spec.work} is not in the registry (${Object.keys(reg.work).join(', ')})`);
   if (refused.length) return { refused };
 
   const why: string[] = [];
   let seats: string[];
   if (spec.seat) seats = [spec.seat];
   else if (model && !spec.work) seats = seatsForModel(reg, model).slice(0, 1);
-  else if (spec.work) seats = model ? (reg.work[spec.work]!.filter(s => reg.seats[s]!.model === model).slice(0, 1)) : reg.work[spec.work]!;
+  else if (spec.work) seats = model ? (own(reg.work, spec.work)!.filter(s => own(reg.seats, s)!.model === model).slice(0, 1)) : own(reg.work, spec.work)!;
   else seats = [];
   if (model && seats.length === 0) seats = seatsForModel(reg, model).slice(0, 1);
 
@@ -213,7 +214,7 @@ export function route(input: RouteInput): Outcome {
   if (!parsed.text.trim() && !input.jev) {
     const images = input.images ?? 0;
     if (images === 0) return { kind: 'refused', why: ['the message has no text, and no image the bot could keep', 'add a few words, or #<work>, and send it again'] };
-    const order = [...new Set([...channel.keywords.map(k => k.work), ...Object.keys(reg.work)])].filter(w => reg.work[w]);
+    const order = [...new Set([...channel.keywords.map(k => k.work), ...Object.keys(reg.work)])].filter(w => own(reg.work, w));
     const options = order.map(w => withEffort(candidateFor(reg, w, 0)))
       .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
       .slice(0, 2);
@@ -224,7 +225,7 @@ export function route(input: RouteInput): Outcome {
 
   // 3. A learned keyword rule that survived replay.
   const rule = matchRule(input.rules, parsed.text);
-  if (rule && reg.work[rule.work]) {
+  if (rule && own(reg.work, rule.work)) {
     const c = withEffort(candidateFor(reg, rule.work, rule.precision));
     if (c.refusals.length) return { kind: 'refused', why: c.refusals };
     return finish('rule', rule.work, rule.precision, c.seats, [`learned rule "${rule.phrase}" → ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
@@ -232,7 +233,7 @@ export function route(input: RouteInput): Outcome {
 
   // 4. Jev.
   if (!jev?.work) {
-    const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => reg.work[w]);
+    const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => own(reg.work, w));
     const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0);
     const reason = input.jevError ? `Jev is unavailable: ${input.jevError}` : 'Jev is not configured';
     if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [reason, 'channel keywords suggest these; pick one'] };
@@ -244,13 +245,13 @@ export function route(input: RouteInput): Outcome {
   if (topIntent?.option === 'chatter' && topIntent.p >= input.threshold) {
     return { kind: 'ignore', why: [`Jev reads chatter (${pct(topIntent.p)})`] };
   }
-  if (topIntent?.option === 'question' && topIntent.p >= input.threshold && reg.work[input.questionWork]) {
+  if (topIntent?.option === 'question' && topIntent.p >= input.threshold && own(reg.work, input.questionWork)) {
     const c = withEffort(candidateFor(reg, input.questionWork, topIntent.p));
     if (c.refusals.length) return { kind: 'refused', why: c.refusals };
     return finish('jev', input.questionWork, topIntent.p, c.seats, [`Jev reads a question (${pct(topIntent.p)}); questions go to ${input.questionWork}`]);
   }
 
-  const works = ranked(jev.work).filter(r => reg.work[r.option]);
+  const works = ranked(jev.work).filter(r => own(reg.work, r.option));
   const top = works[0];
   const requestP = jev.intent?.probabilities.request ?? 1;
   const hintNote = parsed.keywordHits.length ? [`keywords hit: ${parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ')}`] : [];

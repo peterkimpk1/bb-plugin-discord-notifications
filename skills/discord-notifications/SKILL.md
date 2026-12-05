@@ -249,7 +249,10 @@ when all of these hold, read again just before the spawn call:
 - The message names its work in a tag of its own: `#<work>` (a registry work
   key, or one of the channel's keywords as a hashtag) or `work:<key>`. A
   keyword in the words, or the classifier's reading alone, starts nothing: the
-  reply shows the route and says to send it again with the tag.
+  reply shows the route and says to send it again with the tag. A tag or a
+  specifier inside code, square brackets or a link is never read, so
+  `Login [see #chore](https://example.test/log)` carries no work tag. The
+  plugin takes those spans out first, before it reads anything else.
 - The message holds at least one word of the owner's own. That is the whole
   floor. Nothing asks whether the words are an instruction, a title or a
   complaint: `Login fix #chore` starts a run, as typing `Login fix` in BB
@@ -257,14 +260,19 @@ when all of these hold, read again just before the spawn call:
   changed #chore`. A word is a token of letters only. These are not words of
   the owner's own:
   - tags, mentions, emoji and punctuation;
-  - code, and anything in square brackets: a Markdown link's label, or the
-    place where the sealer removed a link;
+  - code, and anything in square brackets with the parenthesis that follows
+    it directly: a Markdown link whole (its label, its destination and its
+    title), or the place where the sealer removed a link;
   - a reference token: any token that is not letters only (`#47`, `47`,
     `NM-9`, `v2`, `example/widget#47`, `#47–#49`, a link with or without a
-    scheme, a path), and 7 to 40 hex digits written alone (a commit id);
+    scheme, a path), and 7 to 40 hex digits written alone (a commit id). A
+    label written against its number with no space is one such token,
+    whatever joins them: `PR#47`, `issue:#47`, `PR(#47)`, `PR,#47`;
   - a label beside a reference: a run of the words listed below that touches
     a reference token on either side (`PR 47`, `the GitHub pull request #47`,
-    `PRs #47, #48 and #49`, `#47 on GitHub`);
+    `PRs #47, #48 and #49`, `#47 on GitHub`). A two-word label counts when
+    its second word is written against the reference (`pull request:#47`) or
+    its first word is (`#47:pull request`);
   - the one word straight before a number standing alone, whatever the word:
     it is read as the number's name (`nm 9`, `fix 47`, `review #47`).
 
@@ -449,11 +457,14 @@ The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
 the command's shell has exited and left something running behind it. So nothing the
 command started goes on working in the checkout after its deadline, and what it
-prints after the deadline is not read. The result is the shell's own exit: a
-command whose shell exited with 0 succeeded, with the path it printed, even
-if a job it left behind still held its output; that job is killed and the
-call does not wait for it. Only a shell still running at the deadline is
-reported as timed out. The server waits 30 seconds past the
+prints after the deadline is not read. The result is the shell's own exit,
+seen before the deadline: a command whose shell exited with 0 succeeded, with
+the path it printed, even if a job it left behind still held its output; that
+job is killed and the call does not wait for it. The deadline is read off a
+monotonic clock when the exit is handled. An exit the plugin sees after the
+deadline is a timeout, whatever its exit code: a machine too busy to notice
+the exit in time cannot say the command finished in time, so the path it
+printed is not used. The server waits 30 seconds past the
 deadline for the machine's answer, then gives the call up, which tells the
 machine to kill the group. What this does not reach is a process that leaves
 the group by starting its own session, as a daemon does. A command must
@@ -491,7 +502,10 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163 #dry
   that work type, or a seat that does not take that work is refused with the
   reason.
 - `#dry` is accepted and changes nothing: every Discord message is a dry run.
-- Text inside `code` or a ``` block is never read as a specifier.
+- Text inside `code` or a ``` block, in square brackets, or in a link (its
+  label, destination and title) is never read as a tag or a specifier. A key
+  written straight against one, such as `project:[name](link)`, is refused:
+  its value cannot be read.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
   refused). Only the Channels page sets a channel's ceiling.

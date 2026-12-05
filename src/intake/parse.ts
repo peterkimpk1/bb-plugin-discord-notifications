@@ -6,7 +6,8 @@
  * - `#<work>` picks a work type: a registry work key (`#chore`) or one of the channel's keywords (`#css`).
  * - `#dry` (or `#dry-run`) classifies and replies without starting work.
  * - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value each.
- * Anything inside `code` or a ``` block is never read as a specifier.
+ * Anything inside `code` or a ``` block, in square brackets, or in a link is never read as a tag or
+ * a specifier: see `opaqueSpans`.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
 import { TASK_KEY } from './tasks.ts';
@@ -33,6 +34,78 @@ export interface Parsed {
 }
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
+/**
+ * Where the parenthesis that opens at `at` closes, on the same line, or -1 when it does not. After
+ * a closing bracket this is a link's destination and title. Parentheses nest, and a title in quotes
+ * can hold one: in `(https://… "a) b")` the first `)` closes nothing.
+ */
+function closingParenthesis(text: string, at: number): number {
+  let depth = 0;
+  for (let i = at; i < text.length && text[i] !== '\n'; i++) {
+    const c = text[i]!;
+    if ((c === '"' || c === '\'') && /\s/.test(text[i - 1]!)) {
+      // A title: read past it, to the quote that closes it on this line, when there is one.
+      const close = text.slice(i + 1).search(c === '"' ? /["\n]/ : /['\n]/);
+      if (close !== -1 && text[i + 1 + close] === c) { i += 1 + close; continue; }
+    }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+/** A link written out where a token starts: `<https://…>`, or a bare `https://…`. */
+const WRITTEN_LINK = /(?<![^\s(])(?:<(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:)[^<>\s]*>|[a-z][a-z0-9+.-]*:\/\/\S+)/gi;
+/** Stands where a span was taken out. It is no letter, digit, space or bracket. */
+const TAKEN_OUT = '\u241f';
+
+/**
+ * The spans of a message that quote something or point somewhere else, in order and not
+ * overlapping, as [start, end):
+ * - code: a ``` block or a `span`;
+ * - anything in square brackets, and the parenthesis that follows the closing bracket directly:
+ *   a Markdown link whole (label, destination and title), or a placeholder the sealer left;
+ * - a link written out where a token starts: `<https://…>` or a bare `https://…`.
+ *
+ * These are found first, before anything else in the message is read. Nothing inside one is a tag,
+ * a specifier or a word of the sender's own: `[see #chore](https://…)` carries no work tag.
+ */
+function opaqueSpans(raw: string): [number, number][] {
+  const spans: [number, number][] = [];
+  // What is left to read, with every span found so far blanked, so a bracket in code opens nothing.
+  const left = raw.split('');
+  const take = (from: number, to: number) => { spans.push([from, to]); left.fill(TAKEN_OUT, from, to); };
+  for (const m of raw.matchAll(CODE)) take(m.index, m.index + m[0].length);
+  const afterCode = left.join('');
+  const open: number[] = [];
+  for (let i = 0; i < afterCode.length; i++) {
+    if (afterCode[i] === '[') { open.push(i); continue; }
+    if (afterCode[i] !== ']' || open.length === 0) continue;
+    const destination = afterCode[i + 1] === '(' ? closingParenthesis(afterCode, i + 1) : -1;
+    take(open.pop()!, destination === -1 ? i + 1 : destination);
+  }
+  for (const m of left.join('').matchAll(WRITTEN_LINK)) take(m.index, m.index + m[0].length);
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [from, to] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  return merged;
+}
+
+/** The message in pieces: its own text, and the opaque spans between. */
+function pieces(raw: string): { opaque: boolean; text: string }[] {
+  const out: { opaque: boolean; text: string }[] = [];
+  let last = 0;
+  for (const [from, to] of opaqueSpans(raw)) {
+    if (from > last) out.push({ opaque: false, text: raw.slice(last, from) });
+    out.push({ opaque: true, text: raw.slice(from, to) });
+    last = to;
+  }
+  if (last < raw.length) out.push({ opaque: false, text: raw.slice(last) });
+  return out;
+}
 const KEY_VALUE = /^([A-Za-z]+):(\S+)$/;
 const VALUE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -54,20 +127,22 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     if (key === 'work' && from) spec.workFrom = from;
   };
 
-  // Split into code and prose so specifiers are only read from prose.
-  let last = 0;
-  const pieces: { code: boolean; text: string }[] = [];
-  for (const m of raw.matchAll(CODE)) {
-    if (m.index! > last) pieces.push({ code: false, text: raw.slice(last, m.index) });
-    pieces.push({ code: true, text: m[0] });
-    last = m.index! + m[0].length;
-  }
-  if (last < raw.length) pieces.push({ code: false, text: raw.slice(last) });
-
-  for (const piece of pieces) {
-    if (piece.code) { kept.push(piece.text); continue; }
-    const out = piece.text.split(/(\s+)/).map(token => {
+  // Tags and specifiers are read from the message's own text only. What is opaque is kept as typed.
+  const all = pieces(raw);
+  for (const [n, piece] of all.entries()) {
+    if (piece.opaque) { kept.push(piece.text); continue; }
+    const tokens = piece.text.split(/(\s+)/);
+    const out = tokens.map((token, i) => {
       if (!token.trim()) return token;
+      // A key written straight against what follows it, as in `project:[name](link)` or
+      // seat:`name`, has a value that is never read. That is refused, not passed over: the
+      // message named a project, a task or a seat and would otherwise run without it.
+      const cut = i === tokens.length - 1 && n + 1 < all.length ? /^([A-Za-z]+):$/.exec(token)?.[1]?.toLowerCase() : undefined;
+      if (cut !== undefined && CEILING_KEYS.includes(cut)) { problems.push(`a message cannot set ${cut}; the channel ceiling decides it`); return ''; }
+      if (cut !== undefined && (SPEC_KEYS as readonly string[]).includes(cut)) {
+        problems.push(`${cut}: is followed by code, brackets or a link, which is not a value I can read`);
+        return '';
+      }
       const bare = token.replace(/[,.;!?)]+$/, '');
       const lower = bare.toLowerCase();
       if (lower === '#dry' || lower === '#dry-run' || lower === '#dryrun') { spec.dry = true; return ''; }
@@ -112,10 +187,6 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   return { text, spec, keywordHits, problems: [...new Set(problems)] };
 }
 
-/** Anything in square brackets: a Markdown link's label, or a placeholder the sealer left where a link or a secret was. */
-const BRACKETED = /\[[^[\]]*\]/g;
-/** What code and bracketed text become: a token of its own that is a reference and not a word. */
-const TAKEN_OUT = '\u241f';
 /**
  * A word: letters only, with nothing around them but the punctuation and the Markdown emphasis a
  * sentence carries. Whatever holds a digit, a dot, a slash, a colon, `@`, `#` or `_` inside it is
@@ -140,22 +211,33 @@ const LABELS = words(`
   sha hash rev revision ref number no id github gitlab repo repository
   the a an this that these those and or to through thru of in on at for from with
 `);
-/** Two-word labels, read as one: `pull request #47`, `merge requests 4 and 5`. */
-const LABEL_PAIRS: Record<string, Set<string>> = { pull: words('request requests'), merge: words('request requests') };
+/** Two-word labels, read as one: `pull request #47`, `merge requests 4 and 5`. A Map, so no word is a key by inheritance. */
+const LABEL_PAIRS = new Map([['pull', words('request requests')], ['merge', words('request requests')]]);
+/** The letters a token that is not a word begins with: `request` in `request:#47`, `request,#47` and `request/issue`. */
+const HEAD = /^[("'\u201c\u2018*_~|]*(\p{L}[\p{L}\p{M}]*)/u;
+/** The letters a token that is not a word ends with: `pull` in `#47:pull`. */
+const TAIL = /[^\p{L}\p{M}]([\p{L}][\p{L}\p{M}]*)[)"'\u201d\u2019*_~|.,:;!?\u2026]*$/u;
 
 /**
  * Whether a parsed request (`Parsed.text`, specifiers already removed) holds at least one word of
- * the sender's own. That is the whole floor: it does not ask whether the words are an instruction,
- * a title or a complaint, so `Login fix` passes as it would typed into BB. It is read apart from
- * the classifier, so its confidence alone never makes a start out of `@someone #chore` or a link.
+ * the sender's own. That is the whole floor: it does not ask what kind of sentence the words make,
+ * so `Login fix` passes as it would typed into BB. It is read apart from the classifier, so its
+ * confidence alone never makes a start out of `@someone #chore` or a link.
+ *
+ * The opaque spans are taken out first (`opaqueSpans`: code, anything in square brackets, a link
+ * whole with its destination and title). Each stands as one reference. Only then are the tokens
+ * between spaces read.
  *
  * What is not a word of the sender's own:
  * - a tag or a mention, an emoji, punctuation;
- * - code, and anything in square brackets (a link's label, or where the sealer removed a link);
  * - a reference token: any token that is not letters only (`#47`, `47`, `NM-9`, `owner/repo#47`,
- *   `#47–#49`, `v2`, a link, a path), and 7 to 40 hex digits (a commit id);
+ *   `#47–#49`, `v2`, a path), and 7 to 40 hex digits (a commit id). A label written against its
+ *   number with no space is one such token, whatever joins them: `PR#47`, `issue:#47`, `PR(#47)`,
+ *   `PR,#47`;
  * - a label beside a reference: a run of the words in `LABELS` and `LABEL_PAIRS` that touches a
- *   reference token on either side (`PR 47`, `pull requests #47 and #48`, `#47 on GitHub`);
+ *   reference token on either side (`PR 47`, `pull requests #47 and #48`, `#47 on GitHub`). The
+ *   second word of a two-word label counts where a reference token begins with it
+ *   (`pull request:#47`), and the first where one ends with it (`#47:pull request`);
  * - the one word straight before a number standing alone, whatever the word: it is the number's
  *   name (`nm 9`, `widget 47`), and joins the run of labels before it.
  *
@@ -163,24 +245,32 @@ const LABEL_PAIRS: Record<string, Set<string>> = { pull: words('request requests
  * other word that does not stand straight before a number (`widget PR 47`, `set the limit to 30`).
  */
 export function hasRequest(text: string): boolean {
-  let rest = text.replace(CODE, ` ${TAKEN_OUT} `);
-  // Innermost first, so a label holding brackets goes whole.
-  for (let before = ''; before !== rest;) { before = rest; rest = rest.replace(BRACKETED, ` ${TAKEN_OUT} `); }
+  const rest = pieces(text).map(p => p.opaque ? ` ${TAKEN_OUT} ` : p.text).join('');
   // 'word', 'label' or 'reference' for each token that is read; mentions, tags and punctuation are read past.
   const kinds: ('word' | 'label' | 'reference')[] = [];
   let pairFirst: string | null = null;
   for (const raw of rest.split(/\s+/u)) {
     if (!raw || ASIDE.test(raw)) continue;
+    const last = kinds.length - 1;
     const word = WORD.exec(raw)?.[1]?.toLowerCase();
     if (word === undefined || SHA.test(word)) {
+      const head = HEAD.exec(raw)?.[1]?.toLowerCase();
+      // The second word of a two-word label, written against what it names, makes the first one a label.
+      if (pairFirst && head !== undefined && LABEL_PAIRS.get(pairFirst)!.has(head)) { if (kinds[last] === 'word') kinds[last] = 'label'; }
       // A number standing alone takes the word straight before it as its name.
-      if (NUMBER.test(raw) && kinds[kinds.length - 1] === 'word') kinds[kinds.length - 1] = 'label';
-      kinds.push('reference'); pairFirst = null; continue;
+      else if (NUMBER.test(raw) && kinds[last] === 'word') kinds[last] = 'label';
+      kinds.push('reference');
+      const tail = word === undefined ? TAIL.exec(raw)?.[1]?.toLowerCase() : undefined;
+      pairFirst = tail !== undefined && LABEL_PAIRS.has(tail) ? tail : null;
+      continue;
     }
     // The second word of a two-word label makes the first one a label too.
-    if (pairFirst && LABEL_PAIRS[pairFirst]!.has(word)) { kinds[kinds.length - 1] = 'label'; kinds.push('label'); pairFirst = null; continue; }
+    if (pairFirst && LABEL_PAIRS.get(pairFirst)!.has(word)) {
+      if (kinds[last] === 'word') kinds[last] = 'label';
+      kinds.push('label'); pairFirst = null; continue;
+    }
     kinds.push(LABELS.has(word) ? 'label' : 'word');
-    pairFirst = word in LABEL_PAIRS ? word : null;
+    pairFirst = LABEL_PAIRS.has(word) ? word : null;
   }
   // A run of labels is the sender's own words unless a reference stands at one end of it.
   for (let i = 0; i < kinds.length; i++) {
