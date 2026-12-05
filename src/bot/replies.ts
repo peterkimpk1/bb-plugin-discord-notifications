@@ -45,7 +45,7 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run' | 'starts-nothing';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It asks for nothing in words, only mentions or tags, so nothing was started. Say what to do.',
+  'no-request': 'It asks for nothing in words, only mentions, tags, links or task keys, so nothing was started. Say what to do.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',
@@ -79,7 +79,7 @@ const FIXED = {
   'not-started': `**Not started.** ${REASON_IN_BB}`,
   started: '**Started.**',
   'report-later': 'How it ended and its pull request will be posted here when it ends its turn.',
-  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It will not be started again; if it did start, its result is posted here.',
+  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; if it did start, its result is posted here.',
   'bb-refused': '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.',
   'started-late': '**Started after all.** BB now shows the run. Its result will be posted here when it ends its turn.',
   'already-started': '**Already started.** This request already has its run. Nothing new was started.',
@@ -87,6 +87,8 @@ const FIXED = {
   failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
   stopped: '**Stopped.** The run was stopped before it finished its turn.',
   'timed-out': '**Stopped.** The run reached its longest run time, and the plugin stopped it.',
+  cleared: '**Stopped.** This start had been cleared as one that never happened. BB showed its thread afterwards, so the plugin stopped it.',
+  gone: '**Ended.** BB no longer has this run\'s thread: it was deleted there. It no longer counts as a run going.',
   'no-pull-request': 'Pull request: none yet',
   'reply-in-bb': 'Its closing reply is in BB: this channel shows summaries only.',
   asks: '**Waiting for you in BB.** The run asked a question.',
@@ -107,7 +109,9 @@ export type SummaryLine =
   | { task: string | null }
   | { pullRequest: number }
   /** How many options a question had, for the answer that was not one of them. */
-  | { pick: number };
+  | { pick: number }
+  /** The request a start was made for (its Discord message ID), for the command that clears a start BB never showed. */
+  | { clearStart: string };
 
 /** The only way summary lines become text. A value not shaped as its kind is left out or named as unnamed. */
 export function renderSummary(lines: SummaryLine[]): string {
@@ -117,6 +121,7 @@ export function renderSummary(lines: SummaryLine[]): string {
     if ('route' in l) return [`Route: ${summaryRoute(l.route)}`];
     if ('task' in l) { const t = summaryTask(l.task); return t ? [`Task: ${t}`] : []; }
     if ('pullRequest' in l) return Number.isSafeInteger(l.pullRequest) && l.pullRequest > 0 ? [`Pull request: #${l.pullRequest}`] : [];
+    if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
 }
@@ -273,9 +278,9 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string, maxRunMinutes: number): Reply => ({
-  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. Until BB shows it, it counts toward the caps for a day; if it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here.`],
-  summary: [{ say: 'not-confirmed' }],
+export const unconfirmed = (machine: string, maxRunMinutes: number, requestId: string): Reply => ({
+  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; waiting does not free it. If it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here. If BB has no such thread, clear it with \`bb discord-notifications clear-start ${requestId}\`.`],
+  summary: [{ say: 'not-confirmed' }, { clearStart: requestId }],
 });
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
@@ -294,7 +299,7 @@ export const alreadyStarted = (title: string): Reply => ({
 });
 
 /** Where a run stands when its turn ends. */
-export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out';
+export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out' | 'cleared' | 'gone';
 export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
 
 /**
@@ -306,6 +311,7 @@ export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes:
   const head = r.end === 'timed-out'
     ? { full: [`**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`], summary: [{ say: 'timed-out' as const }] }
     : fixed(r.end);
+  if (r.end === 'gone') return head;
   const pr = r.pullRequest;
   const state = pr ? ` (${pr.state}${pr.checks ? `, checks ${pr.checks}` : ''})` : '';
   return join(

@@ -74,8 +74,6 @@ export interface BotIntakeDeps {
   now?: () => number;
   classifyMs?: number;
   spawnMs?: number;
-  /** The oldest a start's facts may be when its gate runs. */
-  freshMs?: number;
 }
 
 export type Handled = { action: Settled; why: string };
@@ -93,11 +91,10 @@ export const SPAWN_MS = 60_000;
 /** The longest one read of BB Tasks may take before a start is refused for want of it. */
 const TASKS_MS = 10_000;
 /**
- * The oldest a start's facts may be when its gate decides: the machine, its logins, the tasks and who
- * holds them. Facts that took longer to read are read again, up to `FACT_TRIES` times in all.
+ * The longest the reading a start is decided on may take: the machine, its logins, the tasks and who
+ * holds them. One that took longer refuses the start.
  */
 export const FRESH_MS = 5_000;
-const FACT_TRIES = 3;
 
 /** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
 type SpawnOutcome =
@@ -305,7 +302,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const verdict = startGate(ask, facts, {
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registry(),
-      projectName: id => context.projects.find(p => p.id === id)?.name ?? id, starts: s.store, now: now(),
+      projectName: id => context.projects.find(p => p.id === id)?.name ?? id, starts: s.store, window: d.store.windows, now: now(),
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') {
@@ -348,33 +345,43 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
-   * Everything the gate needs from outside, read as one batch just before it: the trackers, BB's
-   * machines, the provider logins on the sender's machine, then each named task and who holds it.
-   * Facts are only as fresh as the batch's oldest read, so a batch that took longer than `freshMs`
-   * is read again, and after `FACT_TRIES` slow batches the gate refuses. A tracker list that cannot
-   * be read fails closed: every key-shaped word counts as named, and none can be checked.
+   * Everything the gate needs from outside, read twice, one reading straight after the other, just
+   * before it. A reading asks the trackers first, since they say which words are task keys, then
+   * the machine list, the logins on the sender's machine and each named task together.
+   *
+   * The gate decides on the second reading, and only when it shows what the first showed. A fact
+   * that changed while another was still being read (a login that expired behind a slow machine
+   * list, a task taken behind a slow login read) differs between the two, so it refuses. What two
+   * readings cannot show is a change made while the second itself is on its way: no read of BB is
+   * one step with the spawn call. That reading is refused when it takes longer than `FRESH_MS`.
    */
   async function startFacts(route: Extract<Outcome, { kind: 'route' }>, prose: string, author: string, signal: AbortSignal): Promise<StartFacts & { named: string[] }> {
     const s = d.starts!;
     const failed = <T>(fallback: T) => (e: unknown): T => { if (signal.aborted) throw e; return fallback; };
-    const batch = async (): Promise<StartFacts & { named: string[] }> => {
+    const read = async () => {
+      const began = now();
       const hostId = d.intake.people.get(author)?.hostId ?? null;
-      const [prefixes, hosts, logins] = await Promise.all([
-        bounded(s.tasks.prefixes(signal), signal, TASKS_MS).catch(failed<readonly string[] | null>(null)),
+      const prefixes = await bounded(s.tasks.prefixes(signal), signal, TASKS_MS).catch(failed<readonly string[] | null>(null));
+      const named = prefixes ? taskKeysIn(prose, prefixes) : [];
+      const keys = [...new Set([...(route.task ? [route.task] : []), ...named])];
+      const [hosts, logins, tasks] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
+        Promise.all(keys.map(key => bounded(s.tasks.facts(key, signal), signal, TASKS_MS).catch(failed<'unreadable'>('unreadable')))),
       ]);
-      const named = taskKeysIn(prose, prefixes);
-      const keys = [...new Set([...(route.task ? [route.task] : []), ...named])];
-      const read = await Promise.all(keys.map(key => bounded(s.tasks.facts(key, signal), signal, TASKS_MS).catch(failed<'unreadable'>('unreadable'))));
-      return { hosts, logins, tasks: new Map<string, TaskFacts | null | 'unreadable'>(keys.map((k, i) => [k, read[i]!])), named, stale: false };
+      const facts = { prefixes, hosts, logins, tasks: new Map<string, TaskFacts | null | 'unreadable'>(keys.map((k, i) => [k, tasks[i]!])), named };
+      // What the gate reads of them, in one fixed order, so two readings compare as text.
+      const shown = JSON.stringify({
+        prefixes: prefixes && [...prefixes].sort(), named,
+        host: hosts && (hosts.find(h => h.id === hostId) ?? null),
+        logins: logins && [logins.hostId, logins.logins && [...logins.logins].map(([id, l]) => [id, l.status]).sort()],
+        tasks: [...facts.tasks].map(([key, t]) => [key, t === null || t === 'unreadable' ? t : [t.taskId, t.bbProjectId, t.working.map(w => w.threadId).sort()]]),
+      });
+      return { facts, shown, took: now() - began };
     };
-    for (let tries = 1; ; tries++) {
-      const began = now();
-      const facts = await batch();
-      if (now() - began <= (d.freshMs ?? FRESH_MS)) return facts;
-      if (tries >= FACT_TRIES) return { ...facts, stale: true };
-    }
+    const first = await read();
+    const second = await read();
+    return { ...second.facts, changed: first.shown !== second.shown, stale: second.took > FRESH_MS };
   }
 
   /**
@@ -480,7 +487,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
-    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed(r.hostName, Math.round(r.maxRunMs / 60_000)), run: null };
+    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed(r.hostName, Math.round(r.maxRunMs / 60_000), r.requestId), run: null };
   }
 
   /**

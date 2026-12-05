@@ -11,7 +11,7 @@ import { bbTaskImageSource } from '../src/discord/screenshots.ts';
 import { AK, CH, hostSetup, PETER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
-const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}, extra: { spawnMs?: number; freshMs?: number } = {}) =>
+const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}, extra: { spawnMs?: number } = {}) =>
   setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true, ...extra });
 
 const spawned = (t: Host) => t.world.spawns as { input: { type: string; text?: string }[] }[];
@@ -78,9 +78,9 @@ test('a request waiting while starts go off and on again, or sent while they wer
     t.world.bb.hostsHold = null;
     await until(() => t.repliesIn(first).length === 1 && t.repliesIn(second).length === 1);
     assert.deepEqual(t.world.spawns, []);
-    for (const id of [first, second]) assert.match(t.repliesIn(id)[0]!, /off at some point after this was sent/i);
-    // Sent once starts are on again, a request starts.
-    await pause(5);
+    for (const id of [first, second]) assert.match(t.repliesIn(id)[0]!, /has not been on without a break since this arrived/);
+    // Sent clearly after starts came on again, a request starts.
+    t.pastSlack();
     const third = t.send({ content: 'Rename the stale fixture #chore' });
     await until(() => t.repliesIn(third).length === 1);
     assert.match(t.repliesIn(third)[0]!, /^\*\*Started\.\*\*/);
@@ -158,14 +158,17 @@ test('a mention or a tag alone asks for nothing and starts nothing, however sure
 });
 
 test('the machine, its logins and the tasks are read as one fresh batch, so a login, a holder or a tracker link that changed meanwhile refuses (PR 5 read 1, finding 6)', async () => {
-  const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5, otherProjectIds: [] }, { freshMs: 40 });
+  const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5, otherProjectIds: [] });
   try {
     // 1. The login expires while the machine list is held. The dry reply's machine note reads its own
     // cached list and the login first; the start's own reads come second.
+    // A first message fills the plugin's short cache of the machine list, so only the start's own reads are held.
+    await t.drain();
+    const reads = t.world.bb.loginReads.length;
     const gate = release();
     t.world.bb.hostsHold = gate.p;
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
-    await until(() => t.world.bb.loginReads.length >= 2);
+    await until(() => t.world.bb.loginReads.length >= reads + 2);
     t.world.bb.logins.host_peter = { codex: 'expired' };
     await pause(60);
     gate.open();
@@ -176,10 +179,11 @@ test('the machine, its logins and the tasks are read as one fresh batch, so a lo
     // 2. A BB thread takes the task while the machine list is held.
     t.world.bb.logins.host_peter = {};
     t.world.bb.tasks['NM-8'] = { id: 'tsk_nm8', tracker: 'trk_nm', threads: [], attachments: [] };
+    const before = t.world.bb.loginReads.length;
     const gate2 = release();
     t.world.bb.hostsHold = gate2.p;
     const n = t.send({ content: 'Fix the test task:NM-8 #chore' });
-    await until(() => stateOf(t, n)?.state === 'handling');
+    await until(() => t.world.bb.loginReads.length >= before + 2);
     await pause(30);
     t.world.bb.tasks['NM-8']!.threads.push({ threadId: 'thr_other', title: 'Rework the inventory list', liveStatus: 'working' });
     gate2.open();

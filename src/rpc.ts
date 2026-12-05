@@ -31,11 +31,13 @@ export const startViewSchema = z.object({
   requestId: z.string(), channel: z.string(), state: z.string(), title: z.string(), work: z.string(), seat: z.string(), hostName: z.string(),
   task: z.string().nullable(), workspace: z.string(), runThreadId: z.string().nullable(), detail: z.string().nullable(),
   sentAt: z.number(), confirmedAt: z.number().nullable(), endedAt: z.number().nullable(), resultAt: z.number().nullable(),
+  /** The request's own reply and the run's first status card: the worst state among their outbox rows, null when there are none. */
+  started: z.object({ delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent', 'skipped']).nullable(), error: z.string().nullable() }),
   result: z.object({
     turn: z.string(), end: z.string(),
     /** `pending` until its request's reply is committed, then `queued`. */
     state: z.string(),
-    /** The worst state among its outbox rows, or null before it is queued. */
+    /** The worst state among the outbox rows of everything queued for it, its card edit included, or null before it is queued. */
     delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent', 'skipped']).nullable(),
     error: z.string().nullable(),
   }).nullable(),

@@ -64,7 +64,8 @@ test('a run result and card queued while delivery was stopped go out as summarie
     t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000009', fileName: 'specimen.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png });
     t.world.bb.prs.env_run1 = { outcome: 'available', pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: 'draft', title: 'Fix', checks: { state: 'passing' } } };
     await t.emit('thread.idle', 'thr_run1', { lastAssistantText: 'Changed src/specimen.ts.\n```\nError: tenant acme failed\n```' });
-    await until(() => t.rows<{ state: string }>('SELECT state FROM bot_results')[0]?.state === 'queued');
+    // The result is queued, and waits in the outbox while delivery is stopped.
+    await until(() => t.rows("SELECT id FROM notices WHERE status='pending' AND id LIKE 'bot:%:turn%'").length > 0);
     // Queued in full while the channel showed everything; then the owner switches it to summaries.
     await t.setChannel({ level: 'summary' });
     const switched = performance.now();
@@ -114,7 +115,7 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
     say.pickKind([option], () => hostile, machine, { startsNothing: true, channel: hostile }, true, reach),
     say.twoRoutes([option], machine, true, reach), say.refused([hostile], true, reach), say.notStarted(hostile, route, reach),
     say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', machine: hostile, title: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
-    say.unconfirmed(hostile, 60), say.bbRefused(reach), say.startedLate(hostile, hostile), say.alreadyStarted(hostile),
+    say.unconfirmed(hostile, 60, hostile), say.bbRefused(reach), say.startedLate(hostile, hostile), say.alreadyStarted(hostile),
     say.runResult({ end: 'done', reply: hostile, maxRunMinutes: 60, pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: hostile, checks: hostile }, task: 'NM-9' }),
     say.runAsks(hostile), say.pickAgain(3, reach), say.setupUnavailable(true, reach), say.typedOnly(true, reach),
   ];
@@ -123,6 +124,8 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
     assert.ok(summary.length > 0);
     assert.doesNotMatch(summary, /specimen|Peter's mini|github|\/Users|\.env|claude-opus/, summary);
   }
+  // The command a "Not confirmed" reply gives works as written in both forms: the request's ID is a typed value.
+  for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed('Peter\'s mini', 60, '900000000000000301'), level), /`bb discord-notifications clear-start 900000000000000301`/);
   // A typed value that is not shaped as its kind is left out or named as unnamed.
   assert.equal(say.renderSummary([{ route: { work: 'src/specimen.ts', seats: ['Peter\'s mini'] } }, { task: 'not a key' }, { pullRequest: -1 }]), 'Route: (unnamed) → (unnamed)');
 });

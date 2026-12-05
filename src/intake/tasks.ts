@@ -8,19 +8,31 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 
 /** A task key as BB Tasks writes it: a tracker prefix, a dash and a number. */
 export const TASK_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
-const TASK_IN_TEXT = /(?<![A-Za-z0-9-])([A-Z][A-Z0-9]{1,9}-\d{1,6})(?![A-Za-z0-9-])/g;
-/** Code spans are never read: a key inside a log line or a command is not the task the request is about. */
-const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
+/**
+ * What may stand between a key's prefix and its number in text someone typed or pasted: any dash
+ * or minus sign, an underscore, a space, an invisible format character, or nothing. A run reads
+ * `nm-7`, `NM‑7`, `NM−7` and `NM 7` as the task NM-7, so the check does too.
+ */
+const DASH = '\\p{Pd}\\u2212_';
+const BETWEEN = `[\\s\\p{Cf}${DASH}]{0,3}`;
+/** Anything shaped like a key, whatever its tracker: a reference, never a word of a request. */
+export const KEY_SHAPED = new RegExp(`(?<![\\p{L}\\p{N}])[A-Za-z][A-Za-z0-9]{1,9}[${DASH}]\\d{1,6}(?![\\p{L}\\p{N}])`, 'gu');
 
 /**
- * The task keys a request names in its prose, for trackers that exist: `UTF-8` is not a task. With
- * `prefixes` null (the tracker list could not be read) every key-shaped word counts, so a start fails
- * closed instead of missing a task some other run holds.
+ * The one reader of task keys in a request's text, for the trackers that exist: `UTF-8` is not a
+ * task. It reads a key in any case, with any dash, an underscore, a space or nothing before the
+ * number, in prose and in code alike, and returns each as BB Tasks writes it (`NM-7`). The run gets
+ * the whole request, so every task a reader could take from it is checked.
  */
-export function taskKeysIn(text: string, prefixes: readonly string[] | null): string[] {
-  const known = prefixes && new Set(prefixes);
-  const keys = [...text.replace(CODE, ' ').matchAll(TASK_IN_TEXT)].map(m => m[1]!).filter(k => !known || known.has(k.split('-')[0]!));
-  return [...new Set(keys)];
+export function taskKeysIn(text: string, prefixes: readonly string[]): string[] {
+  const pattern = taskKeyPattern(prefixes);
+  return pattern ? [...new Set([...text.matchAll(pattern)].map(m => `${m[1]!.toUpperCase()}-${m[2]!}`))] : [];
+}
+
+/** Matches a key of one of these trackers in any spelling; null when there are none. Group 1 is the prefix, group 2 the number. */
+export function taskKeyPattern(prefixes: readonly string[]): RegExp | null {
+  const known = [...new Set(prefixes.map(p => p.toUpperCase()))].filter(p => /^[A-Z][A-Z0-9]{1,9}$/.test(p)).sort((a, b) => b.length - a.length);
+  return known.length ? new RegExp(`(?<![\\p{L}\\p{N}])(${known.join('|')})${BETWEEN}(\\d{1,6})(?![\\p{L}\\p{N}])`, 'giu') : null;
 }
 
 export interface TaskFacts {

@@ -7,6 +7,16 @@
 
 export const REDACTED = '[redacted]';
 
+/**
+ * A link that works by itself for whoever holds it: a signed download, a share link, a webhook. What
+ * makes it one is a parameter that carries a credential, read from the URL as a parser reads it and
+ * not from one host's spelling. A parameter is a credential by its name, or by its value when the
+ * value is long and opaque, which every signature is.
+ */
+const CREDENTIAL_WORD = 'signature|token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|authorization';
+const CREDENTIAL_NAME = 'sig|sign|hmac|hm|hash|key|code|auth|jwt|sas|st|otp|sid|session|sessionid|policy|key-pair-id|awsaccesskeyid';
+const CREDENTIAL_PREFIX = 'x-amz-|x-goog-|x-oss-|x-ms-';
+
 /** Each pattern replaces its whole match, or only group `value` when it has one. */
 const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]) => string }[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
@@ -37,13 +47,53 @@ const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]
     pattern: /\b((?:[A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?key|credential)[A-Za-z0-9_-]*)["']?\s*[:=]\s*["']?)((?=[^\s"'&,;)}\]]*[0-9+/=_-])[^\s"'&,;)}\]]{6,})/gi,
     keep: (_m, key) => `${key}${REDACTED}`,
   },
+  // A credential parameter outside anything a parser reads as a URL: a link with no scheme, or one cut in two.
+  {
+    pattern: new RegExp(`((?:[?&;#]|&amp;)(?:[A-Za-z0-9_.~%-]*(?:${CREDENTIAL_WORD})[A-Za-z0-9_.~%-]*|${CREDENTIAL_NAME}|(?:${CREDENTIAL_PREFIX})[A-Za-z0-9_.~%-]*)=)(?!\\[redacted\\])[^\\s&;#<>"'\`()[\\]]+`, 'gi'),
+    keep: (_m, key) => `${key}${REDACTED}`,
+  },
 ];
 
 /** `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become `~`. */
 const HOME_PATH = /(?:\/Users|\/home)\/(?!Shared\b)[^/\s'"`)\]<>]+|\b[A-Za-z]:\\Users\\[^\\\s'"`)\]<>]+/g;
 
+const credentialName = new RegExp(`^(?:.*(?:${CREDENTIAL_WORD}).*|${CREDENTIAL_NAME}|(?:${CREDENTIAL_PREFIX}).*)$`, 'i');
+/** Sixteen or more characters of a hex or base64 alphabet, with a letter and a digit: no word, no date, no page number. */
+const opaqueValue = (value: string) => value.length >= 16 && /^[A-Za-z0-9_\-+/=.~]+$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value);
+const signedParams = (params: string) => [...new URLSearchParams(params)].some(([name, value]) => credentialName.test(name.trim()) || opaqueValue(value));
+/** A web URL as written, or a host and path written without its scheme (`discord.com/api/…`, `//host/path?…`). */
+const WEB_URL = /(?<![a-z0-9+.@-])(?:(?:https?|wss?):[^\s<>"'`()[\]]+|(?:[a-z0-9-]+\.)+[a-z]{2,}\.?(?::\d+)?[\\/?#][^\s<>"'`()[\]]*)/gi;
+const SCHEME = /^(?:https?|wss?):/i;
+const DISCORD_HOST = /^(?:ptb\.|canary\.)?(?:discord|discordapp)\.com$/;
+
+/**
+ * Every web URL in the text, parsed, with or without its scheme. A Discord webhook URL is the
+ * credential itself and goes whole, in any spelling the parser reads as one: no scheme, no slashes
+ * after it, backslashes, dot segments, doubled slashes, a port, upper case, a trailing dot. A URL whose query or fragment carries a
+ * credential keeps its path and loses the query or fragment; a password before the host goes too.
+ */
+function sealUrls(text: string): string {
+  return text.replace(WEB_URL, match => {
+    const raw = match.replace(/[.,;:!?*_~]+$/, '');
+    const tail = match.slice(raw.length);
+    let url: URL;
+    try { url = new URL(SCHEME.test(raw) ? raw : `https://${raw}`); } catch { return match; }
+    const host = url.hostname.toLowerCase().replace(/\.$/, '');
+    let path = url.pathname;
+    try { path = decodeURIComponent(path); } catch { /* read as written */ }
+    if (DISCORD_HOST.test(host) && /^\/api(?:\/v\d+)?\/webhooks\//i.test(path.replace(/[\\/]+/g, '/'))) return REDACTED + tail;
+    let out = raw;
+    const hashAt = out.indexOf('#');
+    if (hashAt >= 0 && signedParams(out.slice(hashAt + 1).replace(/^[/!?]+/, ''))) out = `${out.slice(0, hashAt)}#${REDACTED}`;
+    const queryAt = out.indexOf('?');
+    if (queryAt >= 0 && (hashAt < 0 || queryAt < hashAt) && signedParams(url.search)) out = `${out.slice(0, queryAt)}?${REDACTED}`;
+    if (url.password) out = out.replace(/^([a-z]+:[\\/]*)[^\\/@]*@/i, (_m, scheme: string) => `${scheme}${REDACTED}@`);
+    return out + tail;
+  });
+}
+
 export function redact(text: string): string {
-  let out = text;
+  let out = sealUrls(text);
   for (const { pattern, keep } of CREDENTIALS) {
     out = out.replace(pattern, (...args) => {
       if (!keep) return REDACTED;
