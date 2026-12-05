@@ -19,7 +19,7 @@ const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
   keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
   perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, unknownSenders: c.unknownSenders,
-  startWork: c.startWork, runsAtOnce: c.runsAtOnce, maxRunMinutes: c.maxRunMinutes,
+  startWork: c.startWork, runsAtOnce: c.runsAtOnce,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -85,7 +85,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -337,7 +337,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
   );
 }
 
-const STARTS = ['startWork', 'runsAtOnce', 'maxRunMinutes'] as const;
+const STARTS = ['startWork', 'runsAtOnce'] as const;
 /**
  * What the owner's message here may start when starting runs from Discord is on. A channel lists no
  * work types until someone picks them, so a channel saved before this card existed starts nothing.
@@ -365,11 +365,8 @@ function StartsCard({ overview, channel, onSaved }: { overview: Overview; channe
             })}
           </div>
         </Field>
-        <Field label="Runs going at once" hint="Counted until a run ends its first turn">
+        <Field label="Runs going at once" hint="A run counts while BB shows its thread working">
           <TextInput type="number" min={0} max={20} className="tabular-nums" value={d.draft.runsAtOnce} onChange={e => d.set('runsAtOnce', clamp(e.target.value, 0, 20))} />
-        </Field>
-        <Field label="Longest run, in minutes" hint="A run still going after this is stopped. The plugin setting can only make it shorter.">
-          <TextInput type="number" min={5} max={1440} className="tabular-nums" value={d.draft.maxRunMinutes} onChange={e => d.set('maxRunMinutes', clamp(e.target.value, 5, 1440))} />
         </Field>
       </div>
     </Card>

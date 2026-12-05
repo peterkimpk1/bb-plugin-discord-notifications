@@ -178,8 +178,8 @@ export const botScope = (token: string) => `bot:${createHash('sha256').update(to
 const SNOWFLAKE = /^\d{1,20}$/;
 
 /**
- * The bot as a destination. It posts into a thread, starts the thread on a channel message and edits
- * a message it posted in a thread (a run's status card); it sets no reaction and never pings. Every request shares the bot's limiter scope
+ * The bot as a destination. It posts into a thread and starts the thread on a channel message; it
+ * edits nothing, sets no reaction and never pings. Every request shares the bot's limiter scope
  * with the gateway lookup, so a limit Discord puts on the bot holds all of them.
  */
 export function botTransport(options: { token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch }): DiscordTransport {
@@ -198,12 +198,8 @@ export function botTransport(options: { token: string; capabilities: DeliveryCap
       const json = { ...rest, allowed_mentions: { parse: [], users: [] } };
       return sent(await discordRequest(new URL(`${API}/channels/${threadId}/messages`), 'POST', json, files, signal, sender(`messages:${threadId}`)));
     },
-    async edit(request, signal) {
-      const { messageId, threadId, body } = open(request);
-      if (!threadId || !SNOWFLAKE.test(threadId) || !SNOWFLAKE.test(messageId)) return { ok: false, retryMs: null, error: 'Stored message id is invalid', code: null };
-      // Leaving out `attachments` keeps the files already on the message; the bot sets no username.
-      const { username: _username, attachments: _attachments, ...rest } = body;
-      return sent(await discordRequest(new URL(`${API}/channels/${threadId}/messages/${messageId}`), 'PATCH', rest, [], signal, sender(`messages:${threadId}`)));
+    async edit() {
+      return { ok: false, retryMs: null, error: 'The bot edits no message', code: null };
     },
     async startThread(request, signal) {
       const { channelId, messageId, name } = open(request);

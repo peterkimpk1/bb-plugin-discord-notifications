@@ -4,7 +4,7 @@
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
  * through the outbox. With starting runs off (the default) every answer is the route a message would
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
- * (`starts.ts`), and that run's results come back into its Discord thread (`runs.ts`). The bot never
+ * (`starts.ts`), and the bot says once which thread that is. It follows the run no further and never
  * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
  * changes.
  *
@@ -12,7 +12,6 @@
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
  * before its commit) and is handled on the next start.
  */
-import { setTimeout as delay } from 'node:timers/promises';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
@@ -25,11 +24,9 @@ import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
-import type { TaskImageSource } from '../discord/screenshots.ts';
-import { createRuns, type RunsDeps } from './runs.ts';
 import { createStartStore, startOfDay, type StartSettings } from './starts.ts';
 import { createRest, safeReason } from './rest.ts';
-import { BOT_CAPABILITIES, replyEventId, runEventId } from './seam.ts';
+import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore } from './store.ts';
 
 export interface BotSettings {
@@ -40,23 +37,16 @@ export interface BotSettings {
 }
 
 /**
- * What starting runs and bringing their results back need from BB. Every member reads BB only when
- * called: the host's SDK is not ready while the plugin loads.
+ * What starting runs needs from BB. Every member reads BB only when called: the host's SDK is not
+ * ready while the plugin loads.
  */
 export interface LiveDeps {
-  threads: StartDeps['threads'] & RunsDeps['threads'];
+  threads: StartDeps['threads'];
   hosts: StartDeps['hosts'];
   /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
   logins: LoginSource;
   tasks: TaskSource;
-  pullRequest: RunsDeps['pullRequest'];
-  screenshots?: RunsDeps['screenshots'];
-  /** The plugin's lifecycle: event handlers stop waiting on BB when it aborts. */
-  signal: AbortSignal;
 }
-
-/** How often runs past their longest run time are stopped and unconfirmed starts are looked for. */
-export const SWEEP_MS = 30_000;
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
@@ -68,8 +58,8 @@ export interface BotDeps {
   classifyMs?: number;
   /** How long BB gets to answer a spawn call. */
   spawnMs?: number;
-  /** Where a run's task screenshots are read from. Production reads them with `bb tasks attachment get`. */
-  taskImages?: TaskImageSource;
+  /** A clock that only goes forward, for how long a start's read of BB took. Production uses the runtime's. */
+  mono?: () => number;
   /** How long one message's image downloads get together. */
   imagesMs?: number;
 }
@@ -89,7 +79,7 @@ const runtimeSocket: SocketFactory = url => {
 const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
 export function createBot(
-  bb: Pick<BbPluginApi, 'background' | 'log' | 'events'>,
+  bb: Pick<BbPluginApi, 'background' | 'log'>,
   intake: Intake,
   outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
@@ -98,16 +88,10 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
-  const runs = live ? createRuns({
-    starts, threads: live.threads, pullRequest: live.pullRequest, ...(live.screenshots ? { screenshots: live.screenshots } : {}),
-    delivery: outbox.delivery, transaction: fn => store.transaction(fn), seal: intake.seal, signal: live.signal,
-    queued: () => outbox.wake?.(), log: bb.log,
-  }) : null;
   const handler = createBotIntake({
-    intake, store, delivery: outbox.delivery, ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
-    // A committed message may be the reply a run's pending result waits behind.
-    queued: () => { outbox.wake?.(); if (runs) void runs.flush(); },
-    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}),
+    intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
+    ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
+    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
     ...(live ? { logins: live.logins } : {}),
     current: () => {
       const s = settings.current();
@@ -117,21 +101,6 @@ export function createBot(
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
     download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
   });
-  if (live && runs) {
-    // Handlers are told after the change; each waits on BB for ten seconds at most, and none past the plugin's life.
-    bb.events.on('thread.created', ({ thread }) => runs.created(thread));
-    bb.events.on('thread.idle', ({ thread, lastAssistantText }) => runs.ended(thread, false, lastAssistantText));
-    bb.events.on('thread.failed', ({ thread, error }) => runs.ended(thread, true, error));
-    bb.events.on('interaction.pending', ({ thread, interaction }) => runs.asked(thread, interaction));
-    bb.background.service('discord-runs', {
-      async start(signal) {
-        while (!signal.aborted) {
-          await runs.sweep(signal).catch(error => { if (!signal.aborted) bb.log.warn(intake.seal.text(`discord runs sweep failed: ${safeReason(error)}`)); });
-          await delay(SWEEP_MS, undefined, { signal }).catch(() => undefined);
-        }
-      },
-    });
-  }
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
@@ -146,6 +115,7 @@ export function createBot(
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
   intake.images.tidy();
+  starts.prune(Date.now());
 
   function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -321,18 +291,16 @@ export function createBot(
       restart?.abort();
       for (const wake of [...waiters]) wake();
     },
-    /** The latest starts, newest first, without their briefs. */
+    /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
     recentStarts(limit: number) {
       return starts.recent(limit).map(r => ({
         requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostName: r.hostName,
-        task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail,
-        sentAt: r.sentAt, confirmedAt: r.confirmedAt, endedAt: r.endedAt, resultAt: r.resultAt,
-        // What became in Discord of the request's own reply and the run's first card, and of its latest result with its card edit.
-        started: starts.delivery([replyEventId(r.viaMessageId), runEventId(r.requestId, 'card-started')]),
-        result: starts.lastResult(r.requestId),
+        task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail, sentAt: r.sentAt, confirmedAt: r.confirmedAt,
+        // What the reply said: `started` only when BB had named the thread by then. A start BB showed later stays `unconfirmed` here.
+        message: store.stateOf(r.requestId), reply: starts.delivery([replyEventId(r.requestId)]),
       }));
     },
-    /** The owner says a start BB never showed did not happen (`starts.ts`). */
+    /** The owner says a start BB never showed no longer counts (`starts.ts`). */
     clearStart(requestId: string): { cleared: boolean; state: string | null } {
       const cleared = starts.clear(requestId);
       return { cleared, state: starts.get(requestId)?.state ?? null };

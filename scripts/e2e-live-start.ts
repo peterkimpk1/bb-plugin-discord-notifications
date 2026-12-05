@@ -10,11 +10,11 @@
  *   node scripts/e2e-live-start.ts --task NM-123
  *       says what is ready, what Peter still has to set, and the message to type
  *   node scripts/e2e-live-start.ts --message <link to that Discord message>
- *       follows the start of that one message to its result
+ *       follows the start of that one message until Discord has its reply
  *
  * The check is bound to one Discord message: a start is this check's only when its request is
- * that message. It passes only when Discord took the request's reply, the run's status card, the
- * run's closing reply and the card's last edit.
+ * that message. It passes only when BB named the run's thread and Discord took the one reply that
+ * says so. It does not follow the run: the bot posts nothing of it (NM-3459).
  *
  * The run's worktree comes from the project's environment command, so the task must belong to
  * npi-manager and have no run going. The worktree stays on the machine afterwards.
@@ -24,12 +24,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { TASK_KEY } from '../src/intake/tasks.ts';
 
 const PLUGIN = 'discord-notifications';
 const DISCORD_CHANNEL = '1577815718064427038';
 const PROJECT = 'proj_cfjgcdt9xc';
 const WORK = 'chore';
-const RUN_MINUTES = 15;
 const NPI_ENVIRONMENT = {
   command: 'git fetch -q origin main && npm run -s worktree:create:external -- --head "$(git rev-parse origin/main)" --name "nm-$BB_TASK_NUMBER-$BB_THREAD_ID" --deps',
   needsTask: true,
@@ -41,13 +41,14 @@ const READS = ['channels.list', 'overview', 'people.list', 'starts.recent'] as c
 const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
 
-interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[]; maxRunMinutes?: number }
+interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[] }
 type Delivery = 'failed' | 'unknown' | 'pending' | 'sending' | 'sent' | null;
 interface Start {
   requestId: string; channel: string; state: string; title: string; seat: string; hostName: string; task: string | null; runThreadId: string | null; detail: string | null;
-  sentAt: number; confirmedAt: number | null; endedAt: number | null;
-  started: { delivery: Delivery; error: string | null };
-  result: { turn: string; end: string; state: string; delivery: Delivery; error: string | null } | null;
+  sentAt: number; confirmedAt: number | null;
+  /** What the reply said: `started`, or `unconfirmed` when BB had not named the thread by then. */
+  message: string | null;
+  reply: { delivery: Delivery; error: string | null };
 }
 
 function bb(argv: string[]): unknown {
@@ -97,11 +98,11 @@ function readiness(task: string | undefined) {
   const channel = testChannel(all);
   if (!channel.allowedUserIds.includes(owner)) problems.push(`${channel.id} does not allow the owner`);
   if (channel.projectId !== PROJECT) problems.push(`${channel.id} is not npi-manager's channel`);
-  if (!task || !/^[A-Z][A-Z0-9]*-\d+$/.test(task)) problems.push('--task <KEY> is required: npi-manager names each worktree after its task');
+  if (!task || !TASK_KEY.test(task)) problems.push('--task <KEY> is required: npi-manager names each worktree after its task');
 
   const others = all.filter(c => c.discordChannelId !== DISCORD_CHANNEL && (c.startWork?.length ?? 0) > 0).map(c => c.id);
   if (others.length) toSet.push(`Channels page: clear the work types to start on ${others.join(', ')}. Starting runs is one switch for every channel, so they would start work too.`);
-  if (!channel.startWork?.includes(WORK)) toSet.push(`Channels page, ${channel.id}: add "${WORK}" to the work types it may start, with 1 run at once and a longest run of ${RUN_MINUTES} minutes.`);
+  if (!channel.startWork?.includes(WORK)) toSet.push(`Channels page, ${channel.id}: add "${WORK}" to the work types it may start, with 1 run at once.`);
   let environments: Record<string, unknown> = {};
   try { environments = JSON.parse(String(c.values.projectEnvironments ?? '') || '{}') as Record<string, unknown>; } catch { problems.push('projectEnvironments is not valid JSON; fix it on the settings page'); }
   if (!environments[PROJECT]) toSet.push(`Settings, projectEnvironments: add npi-manager's entry, ${JSON.stringify({ [PROJECT]: NPI_ENVIRONMENT })}`);
@@ -122,28 +123,28 @@ function messageIn(link: string): string {
 
 const at = (ms: number | null) => ms ? new Date(ms).toLocaleTimeString() : '-';
 
-/** Follows the start whose request is `message`, and nothing else. */
-async function follow(message: string, channelId: string, waitMinutes: number, runMinutes: number): Promise<boolean> {
+/** How long Discord gets to take the reply once the start is recorded. */
+const REPLY_MINUTES = 2;
+
+/** Follows the start whose request is `message`, and nothing else, until Discord has its reply. */
+async function follow(message: string, channelId: string, waitMinutes: number): Promise<boolean> {
   const startBy = Date.now() + waitMinutes * 60_000;
   let last = '';
   for (;;) {
     const s = rpc<{ starts: Start[] }>('starts.recent', { limit: 50 }).starts.find(x => x.requestId === message);
     if (s) {
       if (s.channel !== channelId) { console.log(`FAIL: that message's start is in ${s.channel}, not ${channelId}.`); return false; }
-      const result = s.result ? `${s.result.end}, Discord ${s.result.delivery ?? 'not queued yet'}` : '-';
-      const line = `${s.state} thread=${s.runThreadId ?? '-'} sent=${at(s.sentAt)} confirmed=${at(s.confirmedAt)} ended=${at(s.endedAt)} start in Discord=${s.started.delivery ?? '-'} result=${result}${s.detail ? ` (${s.detail})` : ''}`;
+      const line = `${s.state} thread=${s.runThreadId ?? '-'} sent=${at(s.sentAt)} confirmed=${at(s.confirmedAt)} reply=${s.message ?? '-'}, Discord ${s.reply.delivery ?? 'not queued yet'}${s.detail ? ` (${s.detail})` : ''}`;
       if (line !== last) { last = line; console.log(`${at(Date.now())}  ${s.title} → ${s.seat} on ${s.hostName}${s.task ? `, ${s.task}` : ''}: ${line}`); }
-      // Sent means Discord took every row: the reply, the card and each edit of it. Not written, and not queued.
-      for (const [what, d] of [['the start\'s reply and status card', s.started], ['the result and its status card edit', s.result]] as const) {
-        if (d?.delivery === 'failed' || d?.delivery === 'unknown') { console.log(`FAIL: Discord did not take ${what} (${d.delivery}): ${d.error ?? 'no reason recorded'}`); return false; }
-      }
-      if (s.state === 'unknown' || s.state === 'cleared') { console.log(`FAIL: BB did not confirm the start (${s.detail ?? 'no reason recorded'}). The bot's reply says how to clear it.`); return false; }
-      if (s.started.delivery === 'sent' && s.result?.delivery === 'sent') {
-        if (s.result.end !== 'done') { console.log(`FAIL: the run ended as "${s.result.end}", not done.`); return false; }
-        console.log('PASS: this message started one run, the run ended its turn, and Discord took the reply, the status card, the result and the card\'s last edit. Check them in the thread, and the pull request if any.');
+      // Sent means Discord took every part of the reply. Not written, and not queued.
+      if (s.reply.delivery === 'failed' || s.reply.delivery === 'unknown') { console.log(`FAIL: Discord did not take the reply (${s.reply.delivery}): ${s.reply.error ?? 'no reason recorded'}`); return false; }
+      // The reply is written once. One that said "Not confirmed" is not a started reply, even if BB showed the thread later.
+      if (s.state === 'unknown' || s.state === 'cleared' || s.message === 'unconfirmed') { console.log(`FAIL: BB did not confirm the start in time for the reply (${s.detail ?? s.state}). The bot's reply says how to clear it.`); return false; }
+      if (s.state === 'confirmed' && s.runThreadId && s.message === 'started' && s.reply.delivery === 'sent') {
+        console.log(`PASS: this message started one run, BB thread ${s.runThreadId}, and Discord took the reply that names it. Check the reply in the thread under your message, and the run in BB. The bot posts nothing more about it.`);
         return true;
       }
-      if (Date.now() > s.sentAt + (runMinutes + 5) * 60_000) { console.log(`FAIL: no delivered result within ${runMinutes + 5} minutes of the start.`); return false; }
+      if (Date.now() > s.sentAt + REPLY_MINUTES * 60_000) { console.log(`FAIL: Discord had not taken the started reply within ${REPLY_MINUTES} minutes of the start.`); return false; }
     } else if (Date.now() > startBy) {
       console.log(`FAIL: that message started nothing within ${waitMinutes} minutes. The bot's reply to it in Discord says why.`);
       return false;
@@ -158,8 +159,7 @@ async function main() {
   if (link) {
     const message = messageIn(link);
     const channel = testChannel(channels());
-    const minutes = Math.min(Number(config().values.maxRunMinutes ?? RUN_MINUTES) || RUN_MINUTES, channel.maxRunMinutes ?? RUN_MINUTES);
-    const passed = await follow(message, channel.id, Number(flag('wait') ?? 3), minutes);
+    const passed = await follow(message, channel.id, Number(flag('wait') ?? 3));
     process.exitCode = passed ? 0 : 1;
     return;
   }
@@ -170,6 +170,7 @@ async function main() {
   else console.log(`Ready: starts are on and only ${ready.channel.id} may start work.\n`);
   console.log(`Then Peter types in #factory-test:\n\n  #${WORK} task:${task} Reply with the single word pong. Change no files and open no pull request.\n`);
   console.log('Copy that message\'s link in Discord and run this again with --message <link>.');
+  console.log('The run is an ordinary BB thread: Peter follows it, and stops it if need be, in BB.');
   console.log('Afterwards Peter turns "Start runs from Discord" off again and clears factory-test\'s work types. This script changed nothing.');
 }
 

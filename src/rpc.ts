@@ -16,30 +16,24 @@ export const botStatusSchema = z.object({
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),
-  /** Starts tried today, by state: sent, confirmed, unknown or rejected. */
+  /** Starts tried today, by state: sent, confirmed, unknown or cleared. */
   starts: z.record(z.string(), z.number()),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;
 
 /**
- * One start from Discord, as the end-to-end script follows it: sent, confirmed, its turn over, and
- * its latest result with what became of its rows in the outbox. A result counts as posted only when
- * `result.delivery` is `sent`: Discord took every part.
+ * One start from Discord, as the end-to-end script follows it: sent, then confirmed with BB's thread,
+ * and what became in Discord of the one reply that names it. That reply counts as posted only when
+ * `reply.delivery` is `sent`: Discord took every part.
  */
 export const startViewSchema = z.object({
   requestId: z.string(), channel: z.string(), state: z.string(), title: z.string(), work: z.string(), seat: z.string(), hostName: z.string(),
   task: z.string().nullable(), workspace: z.string(), runThreadId: z.string().nullable(), detail: z.string().nullable(),
-  sentAt: z.number(), confirmedAt: z.number().nullable(), endedAt: z.number().nullable(), resultAt: z.number().nullable(),
-  /** The request's own reply and the run's first status card: the worst state among their outbox rows, null when there are none. */
-  started: z.object({ delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent']).nullable(), error: z.string().nullable() }),
-  result: z.object({
-    turn: z.string(), end: z.string(),
-    /** `pending` until its request's reply is committed, then `queued`. */
-    state: z.string(),
-    /** The worst state among the outbox rows of everything queued for it, its card edit included, or null before it is queued. */
-    delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent']).nullable(),
-    error: z.string().nullable(),
-  }).nullable(),
+  sentAt: z.number(), confirmedAt: z.number().nullable(),
+  /** How the request's message was settled, which is what its reply said: `started`, or `unconfirmed` when BB had not named the thread by then. */
+  message: z.string().nullable(),
+  /** The request's reply: the worst state among its outbox rows, null when there are none yet. */
+  reply: z.object({ delivery: z.enum(['failed', 'unknown', 'pending', 'sending', 'sent']).nullable(), error: z.string().nullable() }),
 });
 
 export const overviewSchema = z.object({

@@ -80,9 +80,6 @@ export interface DiscordCall {
   url: string; redirect: RequestRedirect | null;
 }
 
-/** A run's status card: an embed and no text. */
-const isCard = (body: Record<string, unknown> | null | undefined) => !!body && Array.isArray(body.embeds) && (body.embeds as unknown[]).length > 0 && !body.content;
-
 /** Discord's attachment hosts. The fake serves what a test put in `cdn`, by path, and 404 for the rest. */
 const CDN = /^(?:cdn\.discordapp\.com|media\.discordapp\.net)$/;
 
@@ -144,13 +141,9 @@ export function fakeDiscordHttp() {
     /** Requests to Discord's attachment hosts, and to any host that is not Discord's API or Jev. */
     downloads: () => calls.filter(c => c.host !== 'discord.com' && c.host !== 'api.typesafe.ai'),
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
-    // A run's status card is an embed with no text; `cards` reads it, so the replies stay the replies.
-    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path) && !isCard(c.body))
+    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
-    /** Each status card write in a thread, in order: the create, then its edits, with the card's first line. */
-    cards: (thread: string) => calls.filter(c => isCard(c.body) && c.path.split('/')[2] === thread && /\/messages(\/\d+)?$/.test(c.path))
-      .map(c => ({ method: c.method, message: c.path.split('/')[4] ?? null, status: String((c.body!.embeds as { description?: string }[])[0]?.description ?? '').split('\n')[0]!, body: c.body! })),
   };
 }

@@ -4,7 +4,9 @@
  * this file into a throwaway worktree of that branch and runs it there; every test is expected to
  * fail. The harness below is that branch's own (test/bot-intake.test.ts), with two additions: a spawn
  * whose answer is lost after BB created the thread, and a registry copy a test may change.
- * test/bot-starts.test.ts runs the same scenarios against this build, where they pass.
+ * test/bot-starts.test.ts runs the same scenarios against this build, where they pass, except
+ * findings 15 and 19: a run's result and its screenshots in Discord moved to NM-3459 with the rest
+ * of run reporting (NM-3565, decision A), so this build has no scenario for them.
  */
 import { test } from 'node:test';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

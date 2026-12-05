@@ -9,7 +9,7 @@
  * Anything inside `code` or a ``` block is never read as a specifier.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
-import { KEY_SHAPED, TASK_KEY, taskKeyPattern } from './tasks.ts';
+import { TASK_KEY } from './tasks.ts';
 
 export const SPEC_KEYS = ['seat', 'model', 'effort', 'project', 'task', 'work'] as const;
 export type SpecKey = typeof SPEC_KEYS[number];
@@ -112,21 +112,36 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   return { text, spec, keywordHits, problems: [...new Set(problems)] };
 }
 
+/** Anything in square brackets: a Markdown link's label, or a placeholder the sealer left where a link or a secret was. */
+const BRACKETED = /\[[^[\]]*\]/g;
 /**
- * What names something without asking for anything: mentions, emoji (custom ones and `:name:`
- * shortcodes), hashtags, links, code and task keys. A task and a work type are where and what kind, not what to do.
+ * A name followed by a number: a task key in any spelling (`NM-9`, `nm 9`, `nm9`, `NM_9`), an
+ * issue, a pull request, a page. It points at something; it does not say what to do.
  */
-const NOT_A_REQUEST = /<@[!&]?\d+>|<#\d+>|<a?:\w+:\d+>|(?<![\p{L}\p{N}]):[a-z0-9_+-]+:(?![\p{L}\p{N}])|@\S+|#[\p{L}\p{N}_-]+|\b[a-z][a-z0-9+.-]*:\/\/\S+|\bwww\.\S+/giu;
+const NUMBERED = /\p{L}[\p{L}\p{N}]*[\s\p{Cf}\p{Pd}\u2212_#]*\p{N}+/gu;
 /**
- * Whether a parsed request (`Parsed.text`, specifiers already removed) asks for anything in words of
- * its own: what is left after every reference is taken out holds a word of letters. Read apart from
- * the classifier, so its confidence alone never makes a start out of `@someone #chore` or `NM-9 #chore`.
- * With the trackers' prefixes, a key in any spelling (`nm 9`) is a reference too.
+ * A word of a request: letters only, two at least, with nothing around it but the punctuation and
+ * the Markdown emphasis a sentence carries. Whatever holds a digit, a dot, a slash, a colon, `@`,
+ * `#` or a bracket is a reference, a link, a mention, a tag, an emoji or a name: none of them is a
+ * word, however it is spelled.
  */
-export function hasRequest(text: string, taskPrefixes: readonly string[] = []): boolean {
-  const keys = taskKeyPattern(taskPrefixes);
-  const rest = text.replace(CODE, ' ').replace(NOT_A_REQUEST, ' ').replace(KEY_SHAPED, ' ');
-  return /\p{L}{2,}/u.test(keys ? rest.replace(keys, ' ') : rest);
+const WORD = /^[("'\u201c\u2018*_~|]*\p{L}[\p{L}\p{M}]+(?:['\u2019-][\p{L}\p{M}]+)*[)"'\u201d\u2019*_~|.,!?;\u2026]*$/u;
+
+/**
+ * Whether a parsed request (`Parsed.text`, specifiers already removed) says what to do in words of
+ * its own: at least one word is left once code, bracketed labels and numbered names are taken out.
+ * It is read apart from the classifier, so its confidence alone never makes a start out of
+ * `@someone #chore`, `NM-9 #chore` or a link. A word is defined by what it is made of, not by a
+ * list of the references it is not, so a new spelling of a link does not become a request.
+ *
+ * It is a floor, not a judgment: `please` is a word. Whether the words ask for something sensible
+ * is the run's to say.
+ */
+export function hasRequest(text: string): boolean {
+  let rest = text.replace(CODE, ' 0 ');
+  // Innermost first, so a label holding brackets goes whole. What is left of a link stays one token.
+  for (let before = ''; before !== rest;) { before = rest; rest = rest.replace(BRACKETED, '0'); }
+  return rest.replace(NUMBERED, '0').split(/\s+/u).some(token => WORD.test(token));
 }
 
 /** The words a learned rule can match: lowercase letters and digits, as in `parseMessage` prose. */

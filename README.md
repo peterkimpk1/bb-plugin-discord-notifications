@@ -92,8 +92,8 @@ reads only configured channels and replies in a thread under each message
 with the route the message would take. With `discordStarts` off (the default)
 **the bot starts nothing**. With it on, the owner's own typed message can start
 one ordinary BB thread on the owner's machine, within the channel's work types
-and the caps, and the run's closing reply comes back into the Discord thread
-(`src/bot/starts.ts`, `src/bot/runs.ts`). The run has the permission mode its
+and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
+BB thread, and posts nothing of the run after that. The run has the permission mode its
 ceilings allow; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`).

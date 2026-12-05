@@ -26,7 +26,7 @@ export const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
   keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [PETER, AK, NO_RECORD],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
+  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
 };
 export const ceiling = { seats: ['ui-author', 'chores-reviews', 'hard-backend'], permissionMode: 'full', pullRequest: 'ready' } as const;
 export const peter: PersonInput = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { ...ceiling, seats: [...ceiling.seats] } };
@@ -34,7 +34,7 @@ export const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak
 
 /**
  * Every call that would start or reach a BB thread. With starting runs off the bot makes none, and
- * `stop()` asserts it. With it on (`extra.live`), spawns go to the fake BB below; sends never happen.
+ * `stop()` asserts it. With it on (`extra.live`), spawns go to the fake BB below; sends and stops never happen.
  */
 export interface World {
   spawns: unknown[]; sends: unknown[];
@@ -49,11 +49,11 @@ export interface FakeThread {
   visibility: 'visible'; metadata: Record<string, unknown>;
   /** Archived in BB: listed only when archived threads are asked for. */
   archived?: boolean;
-  /** BB's status for the thread; unset is `active`. `emit` sets it as the event it delivers says. */
+  /** BB's status for the thread; unset is `active`. A test sets `idle` or `error` when the run's work is over. */
   status?: string;
 }
-export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[]; attachments: { id: string; fileName: string; mime: string; sizeBytes: number; createdAt: string; bytes: Uint8Array; threadId?: string | null }[] }
-/** BB as the plugin sees it when starting runs: threads, the tasks plugin and the PR status plugin. */
+export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[] }
+/** BB as the plugin sees it when starting runs: threads, machines, logins and the tasks plugin. */
 export interface FakeBb {
   threads: FakeThread[];
   /** What the next spawn calls do: answer; fail and create nothing; create the thread but lose the answer; create it and never answer. */
@@ -62,26 +62,13 @@ export interface FakeBb {
   hold: Promise<void> | null;
   /** While set, BB's machine list waits for it: the start's last read before its gate. */
   hostsHold: Promise<void> | null;
-  /** Called with the number of each machine-list read, before it answers: a test holds one read, or moves the clock inside it. */
+  /** Called with the number of each machine-list read, before it answers: a test holds one read, or moves a clock inside it. */
   hostsGate: ((call: number) => Promise<void> | void) | null;
   hostsCalls: number;
+  /** Every call that would stop a thread. The bot makes none. */
   stops: string[];
-  /** How many of the next stop calls BB refuses. */
-  stopFails: number;
-  /** While set, the PR status plugin's reads wait for it. */
-  prsHold: Promise<void> | null;
-  /** The event that names a thread's newest turn, as `threads.events.list` reports it; unset is a turn started at seq 2. */
-  turns: Record<string, { seq: number; type: string }>;
-  /** The turn (by its seq) BB recorded as completed, per thread: `emit('thread.idle')` sets it. */
-  completed: Record<string, number>;
-  /** The thread's final output, as `threads.output` reports it: `emit` sets it from the event's text. */
-  outputs: Record<string, string | null>;
-  /** While set, `threads.interactions.list` waits for it. */
-  interactionsHold: Promise<void> | null;
   /** Pending interactions per thread, as `threads.interactions.list` reports them. */
   interactions: Record<string, { id: string; status: string }[]>;
-  /** While set, the task image listing waits for it. */
-  imagesHold: Promise<void> | null;
   /** While set, a task's facts (`getTaskByKey`) wait for it. */
   tasksHold: Promise<void> | null;
   /** While set, the provider states wait for it. */
@@ -90,7 +77,6 @@ export interface FakeBb {
   tasks: Record<string, FakeTask>;
   /** While set, the tasks plugin's calls fail. */
   tasksDown: boolean;
-  prs: Record<string, unknown>;
   /** Paths that exist on a machine. */
   paths: Set<string>;
   hostCalls: { method: string; input: unknown; hostId: string }[];
@@ -141,10 +127,9 @@ export type Host = Awaited<ReturnType<typeof setupWith>>;
 
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; spawnMs?: number }) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopFails: 0, prsHold: null, turns: {}, completed: {}, outputs: {},
-    interactionsHold: null, interactions: {}, imagesHold: null, tasksHold: null, loginsHold: null,
-    trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }],
-    tasks: {}, tasksDown: false, prs: {}, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], interactions: {}, tasksHold: null, loginsHold: null,
+    trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
+    tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
   };
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false }, bb: bbWorld };
@@ -166,7 +151,6 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     }
     const task = Object.values(bbWorld.tasks).find(t => t.id === input.taskId);
     if (method === 'listTaskThreads') return { taskThreads: task?.threads ?? [] };
-    if (method === 'listAttachments') return { attachments: (task?.attachments ?? []).map(({ bytes: _b, ...a }) => ({ ...a, isImage: true })) };
     throw new Error(`no tasks method ${method}`);
   };
   const sdk = {
@@ -188,25 +172,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     },
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
-        if (pluginId === 'bb--github-pr-status' && bbWorld.prsHold) await bbWorld.prsHold;
         if (pluginId === 'tasks' && method === 'getTaskByKey' && bbWorld.tasksHold) await bbWorld.tasksHold;
-        const out = pluginId === 'tasks' ? tasksRpc(method, input)
-          : pluginId === 'bb--github-pr-status' ? Object.fromEntries((input.keys as string[]).map(k => [k, bbWorld.prs[k] ?? { outcome: 'absent' }]))
-            : (() => { throw new Error(`no plugin ${pluginId}`); })();
+        const out = pluginId === 'tasks' ? tasksRpc(method, input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
         return outputSchema ? outputSchema.parse(out) : out;
       },
     },
     threads: {
-      interactions: { list: ({ threadId }: { threadId: string }) => (world.dead.interactions ? never() : (bbWorld.interactionsHold ?? Promise.resolve()).then(() => bbWorld.interactions[threadId] ?? [])) },
-      // Newest first, as the plugin asks: the turn's completion when BB recorded one, then the event that names the turn.
-      events: { list: async ({ threadId, types, limit }: { threadId: string; types?: string[]; limit?: string }) => {
-        const turn = bbWorld.turns[threadId] ?? (bbWorld.threads.some(t => t.id === threadId) ? { seq: 2, type: 'turn/started' } : null);
-        // `none`: the thread has no turn event at all, as when it failed while its environment was being made.
-        if (!turn || turn.type === 'none') return [];
-        const all = [...(bbWorld.completed[threadId] === turn.seq && turn.type === 'turn/started' ? [{ seq: turn.seq + 1, type: 'turn/completed' }] : []), turn];
-        return all.filter(e => !types || types.includes(e.type)).slice(0, Number(limit ?? 100));
-      } },
-      output: async ({ threadId }: { threadId: string }) => ({ output: bbWorld.outputs[threadId] ?? null }),
+      interactions: { list: ({ threadId }: { threadId: string }) => (world.dead.interactions ? never() : Promise.resolve(bbWorld.interactions[threadId] ?? [])) },
       spawn: async (args: { projectId: string; title: string; pluginMetadata?: Record<string, unknown> }) => {
         world.spawns.push(args);
         if (!extra.live) throw new Error('the bot must never start a thread');
@@ -228,11 +200,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         world.dead.threads ? Promise.reject(new Error('BB is not answering')) : bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId) && !!t.archived === (archived ?? false))
           .slice(offset ?? 0, (offset ?? 0) + (limit ?? 1000)).map(({ metadata: _m, archived: _a, ...t }) => ({ ...t, status: t.status ?? 'active' })),
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
-      stop: async ({ threadId }: { threadId: string }) => {
-        bbWorld.stops.push(threadId);
-        if (bbWorld.stopFails > 0) { bbWorld.stopFails--; throw new Error('BB refused the stop'); }
-        return {};
-      },
+      stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); throw new Error('the bot must never stop a thread'); },
       send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
     },
   };
@@ -251,11 +219,10 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
   }
   const { live: _live, ...seams } = extra;
-  const taskImages = {
-    list: async (key: string) => { if (bbWorld.imagesHold) await bbWorld.imagesHold; return (bbWorld.tasks[key]?.attachments ?? []).map(({ bytes: _b, ...a }) => a); },
-    read: async (id: string) => { for (const t of Object.values(bbWorld.tasks)) { const a = t.attachments.find(x => x.id === id); if (a) return a.bytes; } throw new Error('no attachment'); },
-  };
-  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, taskImages, ...seams };
+  // The forward-only clock a start times its reads of BB on. A test moves it on; nothing moves it back.
+  let monoAhead = 0;
+  const mono = () => performance.now() + monoAhead;
+  const deps = { socket: gw.factory, fetch: http.fetch, backoff: { min: 1, max: 4 }, random: () => 0.5, mono, ...seams };
   // The alert webhook uses the runtime's fetch: in a test it reaches the fake, never Discord.
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
@@ -308,6 +275,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   };
   return {
     world, gw, http, rpc, send, drain, repliesIn, jevCalls, pastSlack,
+    /** Moves the forward-only clock on by `ms`, as if that much time had passed. */
+    monoOn(ms: number) { monoAhead += ms; },
     /** Makes the plugin's short caches of BB's project and machine lists stale, so the next message asks BB again. */
     ageCaches() { const at = Date.now(); Date.now = () => realNow() + (at - realNow()) + 120_000; },
     /** Tells one service to stop and returns in the same turn, before anything it awaits can run. */
@@ -343,15 +312,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     /** A BB thread event for a thread the fake BB holds, as the host delivers it. */
     async emit(type: 'thread.created' | 'thread.idle' | 'thread.failed' | 'interaction.pending', threadId: string, rest: Record<string, unknown> = {}) {
       const t = bbWorld.threads.find(x => x.id === threadId)!;
-      // BB's own record changes before it tells anyone: the thread rests, its turn is completed, its output is the closing text.
-      if (type === 'thread.idle' || type === 'thread.failed') {
-        t.status = type === 'thread.idle' ? 'idle' : 'error';
-        t.updatedAt = Date.now() + 1;
-        if (type === 'thread.idle') {
-          bbWorld.completed[threadId] = (bbWorld.turns[threadId] ?? { seq: 2 }).seq;
-          bbWorld.outputs[threadId] = typeof rest.lastAssistantText === 'string' ? rest.lastAssistantText : null;
-        }
-      }
+      // BB's own record changes before it tells anyone.
+      if (type === 'thread.idle' || type === 'thread.failed') { t.status = type === 'thread.idle' ? 'idle' : 'error'; t.updatedAt = Date.now() + 1; }
       const { metadata: _m, ...thread } = t;
       return host.harness.behavior.emitThreadEvent(type, { thread: { ...thread, titleFallback: null, status: 'idle' }, ...rest });
     },
@@ -367,7 +329,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       await host.harness.lifecycle.dispose();
       globalThis.fetch = realFetch;
       Date.now = realNow;
-      if (extra.live) assert.deepEqual(world.sends, [], 'the bot sent into no BB thread');
+      if (extra.live) assert.deepEqual([world.sends, bbWorld.stops], [[], []], 'the bot sent into no BB thread and stopped none');
       else assert.deepEqual([world.spawns, world.sends], [[], []], 'the bot started nothing and sent into nothing');
     },
   };

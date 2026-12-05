@@ -12,11 +12,9 @@ import { configuredSecrets } from './src/intake/secrets.ts';
 import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
-import { prStatusSource } from './src/bot/runs.ts';
 import { providerLoginSource } from './src/bot/logins.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
-import { bbTaskImageSource } from './src/discord/screenshots.ts';
 import { bbTaskSource } from './src/intake/tasks.ts';
 import { BOT } from './src/bot/seam.ts';
 import { bounded, untilStopped } from './src/lifecycle.ts';
@@ -85,14 +83,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
     // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
     discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
-      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project and with a work type the channel allows, within the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
+      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project and with a work type the channel allows, within the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and posts nothing of the run after that. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
     startsPerDay: { type: 'number', label: 'Runs from Discord a day, across channels', default: 5,
       experimental_schema: z.number().int().min(0).max(100) },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
+      description: 'A run counts as going while BB shows its thread working. A start BB never confirmed counts until BB shows its thread or you clear it.',
       experimental_schema: z.number().int().min(0).max(20) },
-    maxRunMinutes: { type: 'number', label: 'Longest run from Discord, in minutes', default: 120,
-      description: 'A run still going after this long is stopped. A channel can set a shorter time.',
-      experimental_schema: z.number().int().min(5).max(1440) },
     projectEnvironments: { type: 'string', label: 'Environment command per project (JSON)', default: '',
       description: 'Where a run from Discord works. Empty: BB\'s own new worktree, for every project. Otherwise a map from BB project id to {"command", "needsTask", "timeoutMinutes"}: the command runs on the run\'s machine, in the project\'s checkout, with BB_THREAD_ID, BB_TASK_KEY and BB_TASK_NUMBER set, and its last line of output is {"path": "/absolute/path"}.',
       experimental_schema: z.string().refine(value => {
@@ -106,7 +102,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, maxRunMinutes: s.maxRunMinutes, environments: parseProjectEnvironments(s.projectEnvironments) },
+    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments) },
     imageMaxMiB: s.intakeImageMaxMiB,
   });
   /**
@@ -155,10 +151,6 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       spawn: args => bb.sdk.threads.spawn(args),
       list: args => bb.sdk.threads.list(args),
       getPluginMetadata: args => bb.sdk.threads.getPluginMetadata(args),
-      stop: args => bb.sdk.threads.stop(args),
-      output: args => bb.sdk.threads.output(args),
-      events: { list: args => bb.sdk.threads.events.list(args) },
-      interactions: { list: args => bb.sdk.threads.interactions.list(args) },
     },
     hosts: async signal => {
       try {
@@ -171,9 +163,6 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     },
     logins: providerLoginSource(bb),
     tasks: bbTaskSource(bb),
-    pullRequest: prStatusSource(bb),
-    screenshots: { tasks: bbTaskSource(bb), images: deps.taskImages ?? bbTaskImageSource(bb) },
-    signal: lifecycle.signal,
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
   // A project with an environment command gets its worktree from that command, on the run's machine (`workspace.ts`).
@@ -215,7 +204,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }
 
   function eligible(thread: Thread) {
-    // A run the bot started reports into its own Discord thread (`src/bot/runs.ts`), never as an alert as well.
+    // A run the bot started raises no alert: its owner was told which BB thread it is, and follows it there.
     return current.enabled && !!current.webhookUrl && validateWebhook(current.webhookUrl)
       && (current.includeHiddenThreads || thread.visibility !== 'hidden') && thread.originPluginId !== BOT_PLUGIN_ID;
   }
@@ -331,7 +320,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
             : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, within the channel\'s work types and the caps; everyone else gets the route only'
               : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
-        starts: { on: current.discordStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce, maxRunMinutes: current.maxRunMinutes,
+        starts: { on: current.discordStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce,
           environments: (() => { const e = parseProjectEnvironments(current.projectEnvironments); return e instanceof Error ? e.message : Object.keys(e); })() },
         askedByChannel: intake.channels.list().map(c => ({ channel: c.name, ...intake.askedRate(c.id) })),
         bot: bot.status(),
@@ -401,7 +390,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         },
       }),
       'clear-start': cliCommand({
-        summary: 'Say that a start BB never confirmed did not happen. It leaves the runs going and frees its task; if BB shows its thread later, that thread is stopped.',
+        summary: 'Say that a start BB never confirmed no longer counts. It leaves the runs going and frees its task. If BB shows its thread after all, it is an ordinary BB thread: it counts while BB shows it working, and you stop it in BB.',
         positionals: [{ name: 'request', description: 'The request id from the "Not confirmed" reply: the Discord message id', required: true }],
         options: { json },
         run(input) {
@@ -409,10 +398,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           if (!/^\d{1,20}$/.test(id)) return fail(new Error('Give the request id from the "Not confirmed" reply'), 'invalid_request');
           const r = bot.clearStart(id);
           if (!r.cleared) {
-            return fail(new Error(r.state === null ? `No start is recorded for ${id}` : r.state === 'confirmed' ? 'BB shows that run; it is not cleared. Stop it in BB if it should not run.'
+            return fail(new Error(r.state === null ? `No start is recorded for ${id}` : r.state === 'confirmed' ? 'BB shows that run; there is nothing to clear. It counts only while BB shows it working. Stop it in BB if it should not run.'
               : r.state === 'cleared' ? 'That start is already cleared' : 'That start is still being made; try again in a minute'), 'not_cleared');
           }
-          return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify({ requestId: id, state: r.state })}\n` : `Cleared ${id}. If BB shows its thread later, the plugin stops it.\n` };
+          return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify({ requestId: id, state: r.state })}\n` : `Cleared ${id}. It no longer counts as a run going. If BB shows its thread after all, it counts while BB shows it working; stop it in BB.\n` };
         },
       }),
       classify: cliCommand({

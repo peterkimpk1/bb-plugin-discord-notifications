@@ -6,6 +6,7 @@
  * With it on, the owner's own message can start one ordinary BB thread; every other reply says why
  * nothing was started. No reply says a pull-request limit or any other line of the brief is
  * enforced: the run has the permission mode it was started with, and the brief is only a brief.
+ * No reply repeats anything a run wrote.
  */
 import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
@@ -62,15 +63,16 @@ export function question(options: Candidate[], machine: MachineNote): string {
 }
 
 /**
- * The owner's question when the answer starts the run, worded for someone who does not know the
- * work types: what each kind of work is, in plain words, and that answering starts it.
+ * The owner's question when starting is on, worded for someone who does not know the work types:
+ * what each kind of work is, in plain words. No answer starts a run: the request is sent again with
+ * its tag.
  */
-export function startQuestion(options: Candidate[], plain: (work: string) => string, machine: MachineNote): string {
+export function unsure(options: Candidate[], plain: (work: string) => string, machine: MachineNote): string {
   return [
-    '**Which kind of work is this?** I am not sure enough to pick, so I will not guess. Reply here with the number.',
-    ...options.map((c, i) => `${i + 1}. ${plain(c.work)} (${c.work})`),
+    '**Which kind of work is this?** I am not sure enough to pick, so nothing was started.',
+    ...options.map((c, i) => `${i + 1}. ${plain(c.work)} (\`#${c.work}\`)`),
     machineLine(machine),
-    'Your answer starts the run.',
+    `To start it, send it again in the channel with the tag of the one you mean, for example \`#${options[0]?.work ?? 'work'}\`. A number replied here shows that route and starts nothing.`,
   ].join('\n');
 }
 
@@ -103,52 +105,24 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
 };
 
 /**
- * The run as it was started. The permission mode is the one BB runs it with. The pull-request limit
- * is said to be what it is: a line in the brief.
+ * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
+ * text over trusted fields: the route, the checked task key, the name the plugin gave the thread and
+ * BB's id for it. The permission mode is the one BB runs it with. The pull-request limit is said to
+ * be what it is: a line in the brief.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; title: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
+export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
   return [
     `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`,
-    `Thread: ${s.title}`,
+    ...(s.task ? [`Task: ${s.task}`] : []),
+    `BB thread: ${s.title} (\`${s.threadId}\`)`,
     `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
-    'Its closing reply will be posted here when it ends its turn.',
+    'Nothing more is posted here: follow the run in BB.',
   ].join('\n');
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string, maxRunMinutes: number, requestId: string) =>
-  `**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; waiting does not free it. If it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here. If BB has no such thread, clear it with \`bb discord-notifications clear-start ${requestId}\`.`;
-
-/** A start that was not confirmed at first, found in BB later. */
-export const startedLate = (title: string, machine: string) =>
-  `**Started after all.** BB now shows the run: ${title} on ${machine}. Its closing reply will be posted here when it ends its turn.`;
-
-/** A request whose start was already made. Nothing new was started. */
-export const alreadyStarted = (title: string) => `**Already started.** This request already has its run: ${title}. Nothing new was started.`;
-
-/** Where a run stands when its turn ends. */
-export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out' | 'cleared' | 'gone';
-export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
-
-/** The run's closing reply, with how it ended and its pull request. The reply is the agent's own text. */
-export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes: number; pullRequest: PullRequestNote | null }): string {
-  const head = {
-    done: '**Done.** The run ended its turn.',
-    failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
-    stopped: '**Stopped.** The run was stopped before it finished its turn.',
-    'timed-out': `**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`,
-    cleared: '**Stopped.** This start had been cleared as one that never happened. BB showed its thread afterwards, so the plugin stopped it.',
-    gone: '**Ended.** BB no longer has this run\'s thread: it was deleted there. It no longer counts as a run going.',
-  }[r.end];
-  if (r.end === 'gone') return head;
-  const pr = r.pullRequest
-    ? `Pull request: [#${r.pullRequest.number}](${r.pullRequest.url}) (${r.pullRequest.state}${r.pullRequest.checks ? `, checks ${r.pullRequest.checks}` : ''})`
-    : 'Pull request: none yet';
-  return [head, pr, '', r.reply?.trim() ? r.reply.trim() : '_The run left no closing reply._'].join('\n');
-}
-
-/** The run asked a question in BB. `detail` is the run's own text. */
-export const runAsks = (detail: string) => ['**Waiting for you in BB.** The run asked:', '', detail.trim(), '', 'Answer it in BB. A reply here does not reach the run.'].join('\n');
+export const unconfirmed = (s: { machine: string; title: string; task: string | null; requestId: string }) =>
+  `**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on ${s.machine}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`;
 
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 /** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */

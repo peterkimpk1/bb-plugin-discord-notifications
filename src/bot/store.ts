@@ -66,15 +66,8 @@ export interface BoundThread {
  * thread can hold a follow-up as well as its first message, so the question names its own request;
  * a pick is applied to that one and labels that one.
  */
-export interface OpenChoice {
-  options: string[]; request: string; messageId: string;
-  /**
-   * The question said the answer starts the run: decided when it was asked, for the owner's own typed
-   * request. A question that promised nothing starts nothing when answered, whatever changed since.
-   */
-  starts?: boolean;
-}
-const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/), starts: z.boolean().optional() });
+export interface OpenChoice { options: string[]; request: string; messageId: string }
+const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/) });
 const toChoice = (stored: string | null): OpenChoice | null => {
   if (!stored) return null;
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }

@@ -57,8 +57,6 @@ export const channelInputSchema = z.object({
   startWork: z.array(z.string().min(1).max(40)).max(30).default([]),
   /** Runs this channel's messages may have going at once. */
   runsAtOnce: z.number().int().min(0).max(20).default(1),
-  /** The longest a run started here may go before the plugin stops it. */
-  maxRunMinutes: z.number().int().min(5).max(1440).default(120),
 }).strict();
 export type ChannelInput = z.infer<typeof channelInputSchema>;
 export type Channel = ChannelInput & { isDefault: boolean; updatedAt: number };
@@ -68,7 +66,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
   };
 }
 

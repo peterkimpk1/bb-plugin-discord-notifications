@@ -53,7 +53,7 @@ let channels: ChannelView[] = [
   {
     id: 'default', name: 'general', area: 'Notifications and small asks', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '400000000000000004',
     keywords: [], allowedUserIds: [OWNER], ceiling: { seats: ['chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, isDefault: true, updatedAt: NOW - 50 * HOUR, webhookSet: true,
     stats: { messages: 41, today: 2, routed: 29, asked: 8, refused: 4 },
   },
   {
@@ -61,14 +61,14 @@ let channels: ChannelView[] = [
     discordChannelId: '500000000000000005',
     keywords: [{ word: 'css', work: 'ui-small' }, { word: 'copy', work: 'ui-small' }, { word: 'checkout', work: 'complex-backend' }],
     allowedUserIds: [OWNER, ANA, SAM], ceiling: { seats: ['ui-author', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: false,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, isDefault: false,
     updatedAt: NOW - 20 * HOUR, webhookSet: true, stats: { messages: 188, today: 6, routed: 131, asked: 39, refused: 18 },
   },
   {
     id: 'backend', name: 'backend', area: 'Database, sync and costing', projectId: 'proj_ops', otherProjectIds: [], discordChannelId: '',
     keywords: [{ word: 'migration', work: 'complex-backend' }, { word: 'rls', work: 'complex-backend' }, { word: 'flaky', work: 'chore' }],
     allowedUserIds: [OWNER], ceiling: { seats: ['hard-backend', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-    perUserDailyCap: 2, channelDailyCap: 6, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
+    perUserDailyCap: 2, channelDailyCap: 6, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, isDefault: false, updatedAt: NOW - 3 * HOUR, webhookSet: false,
     stats: { messages: 83, today: 1, routed: 61, asked: 17, refused: 5 },
   },
 ];
