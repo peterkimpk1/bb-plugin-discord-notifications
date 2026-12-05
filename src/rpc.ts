@@ -1,6 +1,7 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS } from './intake/channels.ts';
+import { GENERATED_NAME, IMAGE_MIMES } from './intake/images.ts';
 import { personInputSchema } from './intake/people.ts';
 
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
@@ -83,8 +84,21 @@ export const versionViewSchema = z.object({
   examples: z.array(z.object({ work: z.string(), text: z.string() })),
 });
 export type VersionView = z.infer<typeof versionViewSchema>;
+/** A past message's image as the Learning page shows it. `file` is the stored copy's generated name, or null when none is kept. */
+export const imageViewSchema = z.object({
+  position: z.number(), name: z.string(), state: z.enum(['stored', 'skipped', 'removed']),
+  file: z.string().nullable(), type: z.enum(IMAGE_MIMES).nullable(), bytes: z.number().nullable(),
+  width: z.number().nullable(), height: z.number().nullable(),
+});
+export type ImageView = z.infer<typeof imageViewSchema>;
+export const imageResultSchema = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), type: z.enum(IMAGE_MIMES), base64: z.string() }),
+  z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
+]);
+export type ImageResult = z.infer<typeof imageResultSchema>;
+
 export const signalViewSchema = z.object({
-  id: z.number(), kind: z.enum(['override', 'reroute', 'escalation', 'choice']), at: z.number(), text: z.string(),
+  id: z.number(), messageId: z.string(), kind: z.enum(['override', 'reroute', 'escalation', 'choice']), at: z.number(), text: z.string(),
   fromWork: z.string().nullable(), toWork: z.string().nullable(), fromSeat: z.string().nullable(), toSeat: z.string().nullable(), teaches: z.boolean(),
 });
 const bucketSchema = z.object({ total: z.number(), correct: z.number(), asked: z.number() });
@@ -92,6 +106,8 @@ export const learningSchema = z.object({
   mode: z.enum(['off', 'propose', 'apply']), minDiscord: z.number(), threshold: z.number(),
   counts: z.object({ messages: z.number(), labelled: z.number(), discordLabelled: z.number(), seedLabelled: z.number(), signals: z.number() }),
   activeId: z.number(), versions: z.array(versionViewSchema), signals: z.array(signalViewSchema),
+  /** The stored images of the messages `signals` names, by ledger message id. Read from the plugin's database, never from Discord. */
+  images: z.record(z.string(), z.array(imageViewSchema)),
   /** Discord and history seed are scored apart: briefs read differently from chat. */
   byWork: z.array(z.object({ work: z.string(), discord: bucketSchema, seed: bucketSchema })),
   lastRun: z.object({ at: z.number(), created: z.number() }).nullable(),
@@ -128,5 +144,7 @@ export const rpcContract = defineRpcContract({
   'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },
   'learning.apply': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
   'learning.revert': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
+  /** One stored image copy by its generated name. */
+  'learning.image': { input: z.object({ file: z.string().regex(GENERATED_NAME) }).strict(), output: imageResultSchema },
 });
 export type RpcContract = typeof rpcContract;

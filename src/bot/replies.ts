@@ -8,6 +8,7 @@
  * enforced: the run has the permission mode it was started with, and the brief is only a brief.
  */
 import type { PullRequestLimit } from '../intake/channels.ts';
+import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
@@ -154,3 +155,36 @@ export const pickAgain = (count: number) => `Reply with a number from 1 to ${cou
 export const setupUnavailable = (live = false) => `**No route.** The bot could not read its routing setup, so it cannot route this. ${nothing(live)} The owner can check the routing registry path in the plugin settings, then send it again.`;
 /** A reply, a forward or a quote may carry someone else's words. Fixed text: nothing of the message is repeated. */
 export const typedOnly = (live = false) => `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${nothing(live)}`;
+
+/**
+ * The one way a sender's file name goes into a reply. The name is untrusted text: one line, cut
+ * short, shown as code so it can carry no link and no formatting. The formatter's sealer still runs
+ * over the whole reply and no reply can ping (`allowed_mentions` is empty). Where a reply goes is
+ * decided from gateway ids alone, so a name cannot change it.
+ */
+export function fileName(name: string): string {
+  const line = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/`/g, '\'').replace(/\s+/g, ' ').trim();
+  if (!line) return 'an attachment';
+  return `\`${line.length > 80 ? `${line.slice(0, 79)}…` : line}\``;
+}
+
+const MIB = 1024 * 1024;
+function skipWords(reason: SkipReason, maxBytes: number): string {
+  switch (reason) {
+    case 'too-large': return `too large (the limit is ${Math.floor(maxBytes / MIB)} MiB)`;
+    case 'oversize': return `too many pixels (the limit is ${MAX_PIXELS / 1_000_000} megapixels)`;
+    case 'not-image': return 'not an image type (PNG, JPEG, WebP or GIF)';
+    case 'failed': return 'download failed';
+    case 'lost': return 'not downloaded before the bot restarted; send it again';
+    case 'busy': return 'too many images were waiting to download; send it again later';
+    case 'no-room': return 'image storage is full';
+    case 'bad-name': return 'its name has path characters';
+    case 'too-many': return `more than ${MAX_IMAGES} files in one message`;
+    case 'unread': return 'not read';
+  }
+}
+
+/** The files the bot did not keep, each named with the reason in plain words. */
+export function skipped(files: { name: string; reason: SkipReason }[], maxBytes: number): string {
+  return [`**Skipped ${files.length === 1 ? '1 file' : `${files.length} files`}:**`, bullets(files.map(f => `${fileName(f.name)}: ${skipWords(f.reason, maxBytes)}`))].join('\n');
+}

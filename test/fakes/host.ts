@@ -135,11 +135,11 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; live?: boolean; spawnMs?: number } = {}) =>
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; spawnMs?: number } = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; live?: boolean; spawnMs?: number }) {
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; spawnMs?: number }) {
   const bbWorld: FakeBb = {
     threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopFails: 0, prsHold: null, turns: {}, completed: {}, outputs: {},
     interactionsHold: null, interactions: {}, imagesHold: null, tasksHold: null, loginsHold: null,

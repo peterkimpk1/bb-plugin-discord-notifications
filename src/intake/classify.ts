@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
 import type { Sealer } from '../egress.ts';
 import type { Channel, ChannelStore } from './channels.ts';
+import { keptCount, type MessageImage } from './images.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
 import type { Predictor } from './learn.ts';
@@ -22,6 +23,11 @@ export interface IntakeContext {
   personOf(discordUserId: string): Person | null;
   /** The plugin's one sealer. A request passes through it before it is read, sent to Jev or stored. */
   seal: Sealer;
+  /**
+   * A past message's images, from the stored copies (`ImageStore.of`). A replay reads its count
+   * here, as the live classification did, and never asks Discord.
+   */
+  images(messageId: string): MessageImage[];
 }
 
 export interface Plan { seat: SeatRoute; command: string[]; brief: string }
@@ -69,6 +75,8 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
 
 export async function classify(ctx: IntakeContext, input: {
   text: string; channel: Channel; author: string | null; source: MessageRecord['source']; id?: string;
+  /** How many images the request carried that intake kept. The classifier sees the count, never an image. */
+  images?: number;
   /**
    * `true` writes the message to the ledger here. `'later'` writes nothing and returns the row as
    * `Classification.row`, for a caller that records it in a transaction with its other effects.
@@ -89,9 +97,10 @@ export async function classify(ctx: IntakeContext, input: {
 
   let jev: JevAnswers | null = null;
   let jevError: string | null = null;
+  const images = input.images ?? 0;
   if (ctx.jev && parsed.problems.length === 0 && parsed.text.trim()) {
     try {
-      const state = buildState(parsed.text, channel, parsed.keywordHits);
+      const state = buildState(parsed.text, channel, parsed.keywordHits, images);
       const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
       const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), input.signal);
       jev = answers;
@@ -105,7 +114,7 @@ export async function classify(ctx: IntakeContext, input: {
   const outcome = route({
     registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
     jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
-    replay: input.source === 'seed',
+    replay: input.source === 'seed', images,
   });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
@@ -131,11 +140,13 @@ export async function classify(ctx: IntakeContext, input: {
 export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => Channel, signal?: AbortSignal): Predictor {
   return async (message, learned) => {
     signal?.throwIfAborted();
+    // Only images: live, the person was asked, so a replay predicts nothing either.
+    if (!message.parsed.text.trim()) return null;
     const rule = matchRule(learned.rules, message.parsed.text);
     if (rule) return { work: rule.work, p: rule.precision };
     if (!ctx.jev) return null;
     const channel = channelFor(message.channel);
-    const state = buildState(message.parsed.text, channel, message.parsed.keywordHits);
+    const state = buildState(message.parsed.text, channel, message.parsed.keywordHits, keptCount(ctx.images(message.id)));
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
       const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);

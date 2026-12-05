@@ -9,6 +9,7 @@ import { createLimiter } from './src/discord/limiter.ts';
 import { makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
 import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
+import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
 import { prStatusSource } from './src/bot/runs.ts';
@@ -98,11 +99,15 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         if (value.trim() === '') return true;
         try { return projectEnvironmentsSchema.safeParse(JSON.parse(value)).success; } catch { return false; }
       }, 'Enter a JSON map from BB project id to {"command": "...", "needsTask": true|false}') },
+    intakeImageMaxMiB: { type: 'number', label: 'Largest image the bot keeps (MiB)', default: DEFAULT_IMAGE_MAX_MIB,
+      description: `An image over this is skipped and named in the reply. The default is Discord's own upload limit per file (${DEFAULT_IMAGE_MAX_MIB} MiB); the most is ${IMAGE_MAX_MIB_CEILING}, under the 35 MB a BB project attachment can hold.`,
+      experimental_schema: z.number().int().min(1).max(IMAGE_MAX_MIB_CEILING) },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
     starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, maxRunMinutes: s.maxRunMinutes, environments: parseProjectEnvironments(s.projectEnvironments) },
+    imageMaxMiB: s.intakeImageMaxMiB,
   });
   /**
    * What the sealer removes and relabels, from the current settings: every secret this plugin holds
@@ -311,6 +316,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
     'learning.revert': ({ id }) => intake.revertVersion(id),
+    'learning.image': ({ file }) => intake.image(file),
   });
 
   function status(test: { status: string; error: string | null } | null) {
@@ -331,6 +337,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
+        images: intake.images.usage(),
       },
     };
   }
