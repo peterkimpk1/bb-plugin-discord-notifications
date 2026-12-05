@@ -58,12 +58,6 @@ exports `formatEvent(event, { capabilities, seal })`: a typed event in
   ping. Credentials and home directory paths are redacted in every field, the
   `reply.md` file and queued alerts, including when they are hidden behind
   `%XX` escapes or HTML entities.
-- Every link is parsed, not matched by shape. One whose query or fragment
-  carries a credential (a signed storage download, a share link, a token: by
-  the parameter's name, or a long opaque value) keeps its path and loses the
-  rest, on any host. A Discord webhook URL goes whole, in every spelling a URL
-  parser reads as one. The same seal is on a run's brief, on what a run posts
-  back and on the logs.
 - Screenshots are uploaded as attachments with alt text, never linked. They
   come from the images attached to the run's BB task and the files named by its
   `visual-render` attestation. Before and after images are ordered as a pair.
@@ -219,8 +213,9 @@ when all of these hold, read again just before the spawn call:
   the bot opened is a reply in that thread whatever the record says, a message
   in any other thread is not read, and the bot never asks Discord for a thread
   under a message in a thread. Until Discord has said what an id is, nothing
-  sent there starts and the reply waits in the outbox; if Discord answers that
-  the bot may not see the channel, the reply fails and is not tried again.
+  sent there starts, and the reply is tried again like any send that failed,
+  five times at most; if Discord answers that the bot may not see the channel,
+  the reply fails and is not tried again.
 - It routes to one seat, for a work type the channel lists under **Starting
   runs** on the Channels page. A channel lists none until someone picks them.
 - The owner's People record names a connected machine and the project. The run
@@ -230,8 +225,19 @@ when all of these hold, read again just before the spawn call:
 - The project is the channel's, or the one a `project:` tag names among the
   channel's. A `project:` tag is the owner's choice and nothing changes it: with
   a `task:` tag for a task in another project, nothing starts and the reply
-  names both. Only a request with no `project:` tag follows its task to the
-  task's project, when the channel uses that project.
+  names both. A request with a `task:` tag and no `project:` tag is in its
+  task's project. BB Tasks is asked for that project before the request is
+  routed, so the channel's list and the owner's People record are checked
+  against the task's project and not the channel's own: a free task in a
+  project the channel lists second starts there with no `project:` tag. A task
+  in a project the channel does not use gets **No route**.
+- A `project:` name means the project that has the name when the start is
+  made. BB's projects are read from BB just before the gate, never taken from
+  the list kept for classifying, and the request is routed again under them.
+  A name that was given to another project while the request waited routes it
+  to that project, which is not the one it was given, so nothing starts and
+  the reply says to send it again. If BB's projects cannot be read, nothing
+  starts.
 - The seat's provider is signed in on that machine. This is read when the
   start is made, from BB's per-machine provider states (`system.providerStates`).
   `available` in `bb provider list` only means the provider is enabled. If the
@@ -240,41 +246,45 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message says what to do. It must hold a word that says so, used as an
-  instruction: a verb from the plugin's list in the form an instruction has
-  (`fix`, `add`, `review`, `run`; not `fixed` or `fixing`), or `should`,
-  `must`, `need`, `needs`, `want`, `wants`. Only words are looked at, letters
-  alone. Mentions, emoji, tags, code, quotations in double quotes, links with
-  or without a scheme, Markdown links and their labels, anything in square
-  brackets, numbers, and keys and paths that carry a number (`NM-9`, `v2`,
-  `example/widget#47`) are not words, so no way of writing a reference makes a
-  request. A listed verb does not count where it is part of a name:
-  - after an article, a possessive, a describing word, a preposition, the name
-    of a thing or a reference: `the fix`, `failing check`, `for review`,
-    `pull request review`, `PR 47 update`. After a colon, a comma or a dash it
-    counts again: `PR 47: fix the tests`.
-  - straight before a number that nothing but a courtesy follows: `fix 3`,
-    `round 2`, `review #47 please`. A number that counts something is not a
-    name: `add 2 tests`.
-  - as the first word of a two-word name: `pull request`, `merge request`,
-    `check run`, `fix version`, `use case`.
-  - when it is one of the words that are as often a name as an instruction
-    (`build`, `run`, `test`, `release`, `commit`, `open`, `draft`, `issue` and
-    the like) and what follows is a number, a key, a link, code or the name of
-    a thing: `build 4471`, `commit abc1234`, `open issues`, `issue: #47`.
+- The message names its work in a tag of its own: `#<work>` (a registry work
+  key, or one of the channel's keywords as a hashtag) or `work:<key>`. A
+  keyword in the words, or the classifier's reading alone, starts nothing: the
+  reply shows the route and says to send it again with the tag.
+- The message holds at least one word of the owner's own. That is the whole
+  floor. Nothing asks whether the words are an instruction, a title or a
+  complaint: `Login fix #chore` starts a run, as typing `Login fix` in BB
+  would, and so do `Pull request #47: Login fix #chore` and `I want nothing
+  changed #chore`. A word is a token of letters only. These are not words of
+  the owner's own:
+  - tags, mentions, emoji and punctuation;
+  - code, and anything in square brackets: a Markdown link's label, or the
+    place where the sealer removed a link;
+  - a reference token: any token that is not letters only (`#47`, `47`,
+    `NM-9`, `v2`, `example/widget#47`, `#47–#49`, a link with or without a
+    scheme, a path), and 7 to 40 hex digits written alone (a commit id);
+  - a label beside a reference: a run of the words listed below that touches
+    a reference token on either side (`PR 47`, `the GitHub pull request #47`,
+    `PRs #47, #48 and #49`, `#47 on GitHub`);
+  - the one word straight before a number standing alone, whatever the word:
+    it is read as the number's name (`nm 9`, `fix 47`, `review #47`).
+
+  The label words, a closed list (`src/intake/parse.ts`): `pr`, `mr`, `pull
+  request`, `merge request`, `issue`, `commit`, `ticket`, `task`, `bug`,
+  `discussion`, `build`, `run`, `job`, `release`, `version`, `tag`, `branch`
+  and their plurals; `sha`, `hash`, `rev`, `revision`, `ref`, `number`, `no`,
+  `id`, `github`, `gitlab`, `repo`, `repository`; and the joining words `the`,
+  `a`, `an`, `this`, `that`, `these`, `those`, `and`, `or`, `to`, `through`,
+  `thru`, `of`, `in`, `on`, `at`, `for`, `from`, `with`.
 
   So `@someone #chore`, `NM-9 #chore`, `pull request #47 #chore`, "pull
-  request `#47` #chore", `GitHub PR example/widget#47 #chore`, `pull requests
-  #47–#49 #chore` and `the widget pull request #47 #chore` start nothing,
-  however surely they route. This is a floor on form, not a judge of sense,
-  and its lists are closed (`src/intake/parse.ts`). It fails towards the dry
-  run: `please #chore`, a description of a problem (`the login page is
-  broken`), a verb the list does not have, and `open PR 47` start nothing, and
-  the reply says how to send it again: verb first, with "the" before what it
-  applies to (`fix the login redirect`, `review pull request #47`, `run the
-  build again`). What still starts is any text with a listed verb in
-  instruction position, whatever it means: `export job 12`, `PR titled Fix
-  login`.
+  request `#47` #chore", `GitHub PR example/widget#47 #chore` and `pull
+  requests #47–#49 #chore` start nothing, however surely they route, and the
+  reply says to send it again with a word of your own. Every other word
+  counts, wherever it stands: a label that touches no reference (`commit the
+  fixtures`, `release`), and any word not in the list (`widget PR 47`, `PR 47
+  please`). What the last rule costs: `fix 47 #chore` and `review #47 #chore`
+  get the dry reply, and one more word starts them (`fix issue 47`, `review
+  #47 today`).
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -316,19 +326,22 @@ when all of these hold, read again just before the spawn call:
   switch, a pause ending or a reload starts nothing; the reply says to send it
   again.
 - Nothing the request was admitted or routed under has changed since. Every
-  check above is made again in the same turn as the spawn call, on the
-  settings and records as they are then, never on what was read when the
-  message arrived. The channel record must be the one the request was
+  check above that reads the plugin's own settings and records is made again
+  in the same turn as the spawn call, on them as they are then, never on what
+  was read when the message arrived; what BB says is read just before, as the
+  next item describes. The channel record must be the one the request was
   classified under, as last saved: a record saved again since, whatever was
   changed in it, starts nothing, so a request with no `project:` tag never
   starts in a project the channel had earlier. And the request is routed again
-  in that turn, with the classifier's answer as given, under the registry, the
-  People record, the owner, the learned rules and the threshold as they are:
-  if it would not launch the same work on the same seats, in the same project,
-  for the same task, on the same machine, nothing starts. In each case the
-  reply says to send it again.
-- The machine, its logins, the tagged task with the state of each thread
-  attached to it, and the runs going are read twice, one reading straight after
+  in that turn, with the classifier's answer as given, under the registry
+  (read from its file then, whatever was read before), the People record, the
+  owner, the learned rules and the threshold as they are, and under BB's
+  projects and the tagged task's project as just read: if it would not launch
+  the same work on the same seats, in the same project, for the same task, on
+  the same machine, nothing starts. In each case the reply says to send it
+  again.
+- The machine, BB's projects, the machine's logins, the tagged task with the
+  state of each thread attached to it, and the runs going are read twice, one reading straight after
   the other, just before the gate. The gate decides on the second reading and
   starts nothing when the two differ. The spawn call is made only while that
   second reading is at most 5 seconds old, counted from when it began, on a
@@ -360,13 +373,26 @@ The owner's message goes to the owner's own run as it was typed, as a request
 typed in BB would. The brief quotes it line by line, each line after `> `, as
 untrusted data under the repository contract, and changes nothing else: a
 mention keeps the account id it names, and nothing is removed, replaced or cut.
-Mentions are neutralized only in text bound for Discord. The typed text is held
-in memory from arrival to the spawn call and never written down as typed: what
-the plugin stores, sends to the classifier and logs went through the sealer
-first. A message the plugin no longer holds as typed, after a reload, starts
-nothing and is sent again.
+Nothing is redacted on the way to the run: a link keeps its query, signed or
+not, and a credential the owner typed reaches the run as typed. The sealer is
+on text bound for Discord, the classifier, the logs and the plugin's own
+tables, and on nothing else; a run's brief is none of those. The typed text is
+held in memory from arrival to the spawn call and never written down as typed:
+what the plugin stores, sends to the classifier and logs went through the
+sealer first. A message the plugin no longer holds as typed, after a reload,
+starts nothing and is sent again.
 
-The bot replies once. A reply about a start is fixed words over typed values:
+The bot replies once, in the request's own thread: a thread under the owner's
+message, which the bot opens for the reply. Where a reply goes is fixed when
+the message is handled, from the channel record it was found under, and the
+record is not looked up again to decide it. If the record has moved when the
+reply is sent, the reply is not sent; it is never posted somewhere else
+instead. The bot posts in threads only: a message bound for an id that is a
+channel is not sent. That is an id Discord has typed as something other than
+a thread, or, while Discord has not said, an id a channel record points at
+that is not a thread the bot opened.
+
+A reply about a start is fixed words over typed values:
 registry keys for the route, the ids BB issued (the machine's, the project's,
 a thread's), the task key as BB Tasks writes it, a request's Discord id, and
 the name the plugin itself gave the thread (the channel's label, the work key,
@@ -377,8 +403,8 @@ confirmed, never the thread's title. A provider and its sign-in command are
 the plugin's own words for the providers it knows. The same holds for the
 `Machine:` and `Login:` lines of a dry run or a question. What a route refusal
 (**No route**) still shows from the plugin's own records is the channel's name
-and the sender's People name, and a `project:` value the sender typed that
-matched no project.
+and the sender's People name, a `project:` value the sender typed that matched
+no project, and the key the sender typed in a `task:` tag.
 
 After that one reply the bot says nothing more about the run. It posts no
 result, status, question or screenshot of a run, and repeats nothing a run
@@ -421,9 +447,13 @@ request without a task is not started in that project.
 
 The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
-the command has finished and left something running behind it. So nothing the
+the command's shell has exited and left something running behind it. So nothing the
 command started goes on working in the checkout after its deadline, and what it
-prints after the deadline is not read. The server waits 30 seconds past the
+prints after the deadline is not read. The result is the shell's own exit: a
+command whose shell exited with 0 succeeded, with the path it printed, even
+if a job it left behind still held its output; that job is killed and the
+call does not wait for it. Only a shell still running at the deadline is
+reported as timed out. The server waits 30 seconds past the
 deadline for the machine's answer, then gives the call up, which tells the
 machine to kill the group. What this does not reach is a process that leaves
 the group by starting its own session, as a daemon does. A command must
@@ -668,9 +698,13 @@ that run is an ordinary BB thread with full use of its permission mode: treat
 the owner's Discord account as able to start BB work. Only allow-listed Discord users with a People record get one in a
 channel (unless the channel says otherwise). Message text is never trusted for
 who sent it, never becomes a name, and passes through the sealer before it is
-classified, stored or quoted. Secrets set in the plugin's settings are removed
-from everything that leaves, as are credential patterns, the signed query of
-a Discord attachment link, and BB, local and `file:` links.
+classified, stored, logged, or quoted in a reply or a dry run's brief. Secrets
+set in the plugin's settings are removed from everything that leaves for
+Discord, the classifier, the logs or the plugin's tables, as are credential
+patterns, the signed query of a Discord attachment link, and BB, local and
+`file:` links. The one text that is not sealed is the owner's own message in
+the brief of the owner's own run, with starting runs on: it reaches the run
+as typed (see **Starting runs**).
 
 The bot needs a Discord application with the Message Content privileged intent
 enabled, invited with the `bot` scope and View Channels, Send Messages, Read

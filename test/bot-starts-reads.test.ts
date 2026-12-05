@@ -225,7 +225,12 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     await refused(t, 'Fix the button task:X-7 #chore', /X-7 is held by BB thread `thr_other`, which BB shows working/);
     await refused(t, 'Fix the button task:x-7 #chore', /X-7 is held by BB thread `thr_other`/);
     await refused(t, 'Fix the button task:nm-7 #chore', /NM-7 is held by BB thread `thr_other`/);
-    await refused(t, 'Fix the button task:OT-5 #chore', /OT-5 is in a project #factory does not use/);
+    // A task's project is the request's, so one the channel does not use is refused where the request is routed.
+    {
+      const m = t.send({ content: 'Fix the button task:OT-5 #chore' });
+      await until(() => t.repliesIn(m).length >= 1);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- OT-5 is in project proj_other, which #factory does not use$/);
+    }
     await refused(t, 'Fix the button task:X-404 #chore', /There is no task X-404\./);
     // Anything that is not a key as BB Tasks writes one is no tag value, so nothing starts under a guess.
     for (const value of ['NM%2D7', 'NM_7', 'NM7', 'NM–7', 'https://issues.example.test/browse/NM-7']) {
@@ -247,7 +252,7 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
   } finally { await t.stop(); }
 });
 
-test('a request is words saying what to do: mentions, tags, task keys, code and links of any form are not, so nothing starts on them (read 3, finding 4)', async () => {
+test('a request has a word of the owner\'s own: mentions, tags, task keys, code and links of any form are not, so nothing starts on them (read 3, finding 4)', async () => {
   const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5 });
   try {
     for (const key of ['NM-9', 'NM-10']) task(t, key, 'trk_nm');
@@ -264,7 +269,7 @@ test('a request is words saying what to do: mentions, tags, task keys, code and 
     for (const content of nothing) {
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /does not read as an instruction/, content);
+      assert.match(t.repliesIn(m)[0]!, /It has no word of your own/, content);
     }
     assert.deepEqual(t.world.spawns, []);
     // One word of its own beside the reference is a request.

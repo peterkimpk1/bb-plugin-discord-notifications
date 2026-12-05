@@ -99,13 +99,18 @@ decided by the machine's wall clock: a message's time and its start window's
 are both Discord's. Everything that allowed a start is read again in the same
 turn as the spawn call (the bot running with a usable token, the switch, a
 pause, the start window, the channel record as last saved, the owner, and the
-route itself, made again under the records as they are), so a request that
-waited starts nothing once any of it has changed. The run has the permission mode its
+route itself, made again under the registry file and the records as they are,
+and under BB's projects and the tagged task's project as read from BB just
+before), so a request that waited starts nothing once any of it has changed. A start needs an explicit
+work tag and one word of the owner's own; nothing judges what the words mean.
+The owner's message reaches the owner's run as typed: the brief is not sealed,
+so a link or a credential in it is not redacted on the way to BB. The reply
+goes only to the request's own thread, never to the channel itself. The run has the permission mode its
 ceilings allow; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
-in a process group of its own, which is killed whole when the call answers:
-`src/host/run.ts`).
+in a process group of its own, which is killed whole when the call answers;
+the result is the shell's own exit: `src/host/run.ts`).
 The message grammar, commands, settings and safety rules are in
 `skills/discord-notifications/SKILL.md`.
 
@@ -118,7 +123,8 @@ Three rules hold the bot together, each in one place:
   message and an outbound send each move through one durable state machine.
   Everything a handled message does is one database transaction.
 - One way out (`src/egress.ts`). Every string that leaves for Discord, the
-  classifier or the plugin's own tables passes through one sealer.
+  classifier or the plugin's own tables passes through one sealer. A run's
+  brief is not one of those exits.
 
 The bot's replies are rows in the same outbox as every other message,
 formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only

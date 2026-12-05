@@ -2,7 +2,8 @@
 # NM-3472 proof for review read 2 of the cut: run this checkout's tests of that read's seven
 # findings on 8231bed, the commit it reviewed, with this checkout's test fakes, in a throwaway copy
 # of that commit that borrows this checkout's node_modules. Every test is expected to fail there,
-# except the one control in test/host-command.test.ts: a command inside its deadline.
+# except the controls in test/host-command.test.ts (a command inside its deadline, and a shell
+# killed by a signal). That file also holds read 3's test, which fails there too.
 #   sh proof/cut-read2.sh
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)

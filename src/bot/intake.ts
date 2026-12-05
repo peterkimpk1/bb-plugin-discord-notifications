@@ -42,7 +42,7 @@ import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type S
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
-import { hasRequest } from '../intake/parse.ts';
+import { hasRequest, parseMessage } from '../intake/parse.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
@@ -70,7 +70,7 @@ export interface StartDeps {
 }
 
 export interface BotIntakeDeps {
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'routeContext' | 'hosts' | 'seal' | 'registry' | 'images'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'routeContext' | 'projectsNow' | 'hosts' | 'seal' | 'registry' | 'registryNow' | 'images'>;
   store: BotStore;
   delivery: Pick<DiscordDelivery, 'postPayloads'>;
   /** Downloads one image link (`attachments.ts`). Rejects only when `signal` aborts. */
@@ -234,7 +234,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id));
     if (signal.aborted) throw new Stopped('stopped');
-    const done = settled(e.id, commit(e, claim, plan));
+    const done = settled(e.id, commit(e, claim, plan, { channel, bound }));
     d.queued?.();
     return done;
   }
@@ -347,20 +347,35 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
       return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(on), label: none, row: null };
     }
-    const c = await classifyInTime(context, {
-      text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true,
-    }, signal);
     const owner = d.current().owner || null;
+    // A request that may start a run and tags a task is in its task's project unless it names one
+    // itself. BB Tasks is asked before routing, so the channel's list and the owner's access are
+    // checked against that project and not against the channel's own. A task BB Tasks cannot give
+    // leaves the channel's project standing, and the gate says what is wrong with the task. With
+    // starting off nothing is asked.
+    let taskProject: string | null = null;
+    if (on && d.starts && e.authorId === owner && !bound) {
+      const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords });
+      if (spec.task && !spec.project) {
+        try { taskProject = (await bounded(d.starts.tasks.facts(spec.task, signal), signal, TASKS_MS))?.bbProjectId ?? null; }
+        catch (error) { if (signal.aborted) throw error; }
+      }
+    }
+    const c = await classifyInTime(context, {
+      text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
+    }, signal);
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
     // Why this message starts nothing, when starting is on. Only the owner's own channel message may
-    // start a run, and only one with a word that says what to do, used as an instruction (`hasRequest`), read apart from the classifier.
+    // start a run, and only one that holds a word of the owner's own (`hasRequest`) and names its work
+    // in a tag of its own. Neither is the classifier's to decide: what it reads the words as is not asked.
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? 'thread'
-              : !hasRequest(c.parsed.text) ? 'no-request' : null;
+              : !hasRequest(c.parsed.text) ? 'no-request'
+                : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(context.criteria.work[work]?.what ?? work);
@@ -388,7 +403,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const ask: StartAsk = {
       message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, channelUpdatedAt: channel.updatedAt,
       request: typed.get(e.id) ?? null, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
-      classified: { text: c.text, jev: c.jev, jevError: c.jevError, images },
+      classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject },
     };
     return startFor(claim, ask, plan, signal);
   }
@@ -417,13 +432,16 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (signal.aborted) throw new Stopped('stopped');
     // From here to the spawn call nothing is awaited: the gate reads every setting and record as it
     // is now, and the request is routed again under them, with the classifier's answer as given.
-    const routing = d.intake.routeContext();
+    const routing = facts.projects && d.intake.routeContext(facts.projects);
     const channelNow = placeOf(ask.message.channelId, view()).channel;
-    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images }) : null;
+    // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
+    // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
+    const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
+    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow }) : null;
     const verdict = startGate(ask, facts, {
       routeNow: routeAgain,
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
-      person: id => d.intake.people.get(id), registry: () => d.intake.registry(), starts: s.store, window: d.store.windows,
+      person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
       running: d.current().running, kind: d.kinds.known(ask.message.channelId),
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
@@ -486,7 +504,7 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * Everything the gate needs from outside, read twice, one reading straight after the other, just
-   * before it: the machine list, the logins on the sender's machine, the tagged task with the live
+   * before it: the machine list, BB's projects, the logins on the sender's machine, the tagged task with the live
    * state of each thread attached to it, and this plugin's working threads, together.
    *
    * The gate decides on the second reading, and only when it shows what the first showed. A fact
@@ -511,8 +529,9 @@ export function createBotIntake(d: BotIntakeDeps) {
         const working = await workingAmong(s.threads, task.threads, signal);
         return working ? { ...task, working } : 'unreadable';
       };
-      const [hosts, logins, task, working] = await Promise.all([
+      const [hosts, projects, logins, task, working] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
+        d.intake.projectsNow(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
         taskKey ? taskNow(taskKey).catch(failed<'unreadable'>('unreadable')) : Promise.resolve(undefined),
         workingThreads(s.threads, signal, late),
@@ -521,11 +540,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       // What the gate reads of them, in one fixed order, so two readings compare as text.
       const shown = JSON.stringify({
         host: hosts && (hosts.find(h => h.id === hostId) ?? null),
+        projects: projects && projects.map(p => [p.id, p.name]).sort(),
         logins: logins && [logins.hostId, logins.logins && [...logins.logins].map(([id, l]) => [id, l.status]).sort()],
         task: task === undefined ? 'untagged' : task === null || task === 'unreadable' ? task : [task.taskId, task.key, task.bbProjectId, [...task.working].sort()],
         working: working && working.map(w => [w.threadId, w.channel, w.taskId]).sort(),
       });
-      return { facts: { hosts, logins, task, working }, shown, began, took: mono() - began };
+      return { facts: { hosts, projects, logins, task, working }, shown, began, took: mono() - began };
     };
     const first = await read();
     const second = await read();
@@ -634,8 +654,14 @@ export function createBotIntake(d: BotIntakeDeps) {
    * reply and no record, unless a start was made: its run exists, so its record and reply are kept,
    * and the reply row meets the same check again when it is sent. A throw undoes all of it and leaves
    * the message as it was.
+   *
+   * `place` is where the message was found when it was handled: its channel record, and the bot's
+   * thread if it was sent in one. A reply goes to the thread that follows from it and nowhere else:
+   * the thread the message was sent in, or a thread of its own under the message. The record is not
+   * looked up again to decide it, so a record that moved while a start was in flight sends the reply
+   * to no other place; and there is no case in which a reply is posted in the channel itself.
    */
-  function commit(e: Envelope, claim: string, plan: Plan): Handled {
+  function commit(e: Envelope, claim: string, plan: Plan, place: { channel: Channel; bound: BoundThread | null } | null = null): Handled {
     return d.store.transaction(() => {
       const revoked = plan.start ? null : allowed(e, view());
       const started = plan.start ? applyStart(plan.start) : null;
@@ -646,12 +672,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (plan.row) d.intake.ledger.record(plan.row);
       if (plan.learn) learn(plan.learn);
       if (reply === null) return done;
-      const channel = e.where === 'channel' ? d.intake.channels.byDiscordId(e.channelId) : null;
-      const target: ReplyTarget = channel
-        ? { threadId: e.id, under: { channelId: e.channelId, name: requestLabel({ channel: channel.name, ...plan.label, messageId: e.id }) } }
-        : { threadId: e.channelId, under: null };
+      if (!place) throw new Error('A reply was planned for a message with no place to reply in');
+      const target: ReplyTarget = place.bound
+        ? { threadId: place.bound.discordThreadId, under: null }
+        : { threadId: e.id, under: { channelId: e.channelId, name: requestLabel({ channel: place.channel.name, ...plan.label, messageId: e.id }) } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
-      if (channel) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
+      if (!place.bound) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
       enqueue(e.id, reply, target);
       return done;

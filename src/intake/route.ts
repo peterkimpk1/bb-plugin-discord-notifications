@@ -42,6 +42,13 @@ export interface RouteInput {
   questionWork: string;
   projects: { id: string; name: string }[];
   /**
+   * The BB project of the task the request tags, when the caller resolved it in BB Tasks. A request
+   * with a `task:` tag and no `project:` tag is in its task's project, and that is the project the
+   * channel's list and the sender's access are checked against. Null or absent: not resolved, and
+   * the channel's own project stands.
+   */
+  taskProject?: string | null;
+  /**
    * Scoring BB history, not a Discord message: the owner already ran this work inside BB, so the
    * daily caps and the production refusal do not apply. A production reading becomes a note instead.
    */
@@ -153,6 +160,10 @@ export function route(input: RouteInput): Outcome {
     if (!found) gate.push(`project ${spec.project} is not a BB project`);
     else if (!projectIds.includes(found.id)) gate.push(`#${channel.name} cannot start work in project ${found.id}`);
     else projectId = found.id;
+  } else if (spec.task && input.taskProject) {
+    // The task decides the project before anything is checked against one.
+    if (!projectIds.includes(input.taskProject)) gate.push(`${spec.task} is in project ${input.taskProject}, which #${channel.name} does not use`);
+    else projectId = input.taskProject;
   }
   if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
   else if (person && !person.projectIds.includes(projectId)) {

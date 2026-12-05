@@ -320,8 +320,15 @@ export function createBot(
       if (s.paused) return { refuse: 'Not sent: intake is paused' };
       const no = rowId === undefined ? null : handler.refusal(rowId);
       if (no) return { refuse: no };
-      // The transport asks what kind of channel a message is in before it starts a thread under it.
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kind: (id, signal) => kinds.of(id, signal), ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      // The transport asks what kind of channel a message is in before it starts a thread under it,
+      // and posts nothing into an id that is a channel: one Discord has typed as other than a thread,
+      // or, while Discord has not said, one a channel record points at that is not a thread the bot opened.
+      const isChannel = (id: string) => {
+        const kind = kinds.known(id);
+        if (kind) return kind !== 'thread';
+        return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
+      };
+      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kind: (id, signal) => kinds.of(id, signal), isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */

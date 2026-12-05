@@ -172,7 +172,7 @@ export interface StartAsk {
   channel: string;
   channelUpdatedAt: number;
   /** What the classification was made of, to route it again when the start is decided (`routeNow`). */
-  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number };
+  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null };
   /**
    * The request as the owner typed it, held in memory since it arrived, or null when this load of the
    * plugin no longer holds it. It goes to the owner's own run as it is; the brief quotes it as data.
@@ -185,7 +185,6 @@ export interface StartAsk {
 
 /** What the gate needs that only an outside call can tell, read just before it runs. */
 export interface StartFacts {
-  /** BB's machines, or null when they could not be read. */
   /** BB's machines: id, state and permission ceiling. The name BB has for one is not read: no reply could carry it. */
   hosts: { id: string; status: string; maxPermissionMode: string }[] | null;
   /**
@@ -193,6 +192,11 @@ export interface StartFacts {
    * task, 'unreadable' when BB Tasks or BB did not answer, undefined when the request tags none.
    */
   task: (TaskFacts & { working: string[] }) | null | 'unreadable' | undefined;
+  /**
+   * BB's projects, read now and never from a list kept earlier: what a `project:` name is resolved
+   * against when the request is routed again. Null when BB could not be read.
+   */
+  projects: { id: string; name: string }[] | null;
   /** The providers signed in on the sender's machine, read now; `logins` is null when BB could not say. */
   logins: { hostId: string; logins: Logins | null } | null;
   /** The threads this plugin started that BB shows working now, or null when BB could not be read to the end. */
@@ -295,8 +299,11 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The record itself, as last saved: the classifier read it, and routing took the project, the work
   // types and the ceilings from it. A record saved since is another record, whatever was changed in it.
   if (!channel || channel.id !== ask.channel || channel.updatedAt !== ask.channelUpdatedAt) return no('the channel settings for this Discord channel changed while this waited; send it again');
-  // Everything else routing read: the route this request gets now is the one it was given.
-  if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
+  // Everything else routing read: the route this request gets now is the one it was given. A
+  // `project:` name is resolved against BB's projects as just read, and a tagged task's project is
+  // the one BB Tasks just gave, so a name or a task that moved while this waited routes elsewhere.
+  if (!facts.projects) return no('BB\'s project list could not be read');
+  if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
   // A new message in a channel, by Discord's word for the id: never a message in a thread.
   if (place.bound) return no('a reply in a thread starts nothing');
   if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');
@@ -349,6 +356,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     task = t.key;
     taskId = t.taskId;
   }
+  if (!facts.projects.some(p => p.id === projectId)) return no(`project ${shownId(projectId)} is not a BB project now`);
   if (!person.projectIds.includes(projectId)) return no(`your People record does not include project ${shownId(projectId)}`);
   // Where it works: BB's own worktree, or the project's command. A setting that cannot be read starts nothing.
   if (v.settings.environments instanceof Error) return no('the projects\' environment setting could not be read');

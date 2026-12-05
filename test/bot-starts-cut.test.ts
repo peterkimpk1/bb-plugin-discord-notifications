@@ -261,21 +261,21 @@ test('a start BB did not confirm is found wherever BB lists its thread: archived
 });
 
 test('a number with the words that name it asks for nothing, however many words the name has: `pull request #47` starts no run (cut read 1, finding 7)', async () => {
-  // Nothing that says what to do: references, the words that name or accompany them, and a word that only names a number (the rule is in `hasRequest`).
+  // No word of the owner's own: references, the labels that name them, and the one word straight before a number (the rule is in `hasRequest`).
   const references = [
     'pull request #47', 'pull request 47', 'merge request #12', 'GitHub pull request #47', 'the pull request #47', 'pull request no. 47',
     'pull request (#47)', 'pull request - 47', 'pull-request #47.', 'pull request #47 and #48', 'pull request #47, issue 12', 'issue #47', 'PR 12',
     'nm 9', 'NM-9', 'nm9', 'NM\u22129', 'NM-9 a', 'X-7', 'example.test/issues/47', '[Build log](https://example.test/logs/47)', '[BB link]',
     'v2.3.1', '`fix the button`', 'NM-9 :wrench:', '\u{1F527}', '<@111111111111111111>', 'pull request \u{1F527} #47', '47', '#47',
-    // A courtesy beside a reference says nothing to do either, and a word straight before a number is its name.
-    'pull request #47 please', 'please', 'Fix 3', 'review #47 please',
+    // A word straight before a number is its name.
+    'Fix 3', 'review #47',
   ];
   for (const text of references) assert.equal(hasRequest(text), false, `"${text}" asks for nothing`);
-  // An instruction word, used as one: a request.
+  // One word of the owner's own beside the reference: a request. What the words mean is not asked (NM-3573, A).
   const requests = [
     'fix the save button', 'Fix NM-9', 'Add 2 tests', 'review pull request #47 today', 'Fix the layout shown in [BB link]',
     'Fix the layout shown in https://example.test/a?b=c', '<@111111111111111111> fix https://example.test/logs/47', 'don\'t break it', 'Set the limit to 30 requests',
-    'set the limit to 30',
+    'set the limit to 30', 'pull request #47 please', 'Pull request #47: Login fix',
   ];
   for (const text of requests) assert.equal(hasRequest(text), true, `"${text}" asks for something`);
 
@@ -283,7 +283,7 @@ test('a number with the words that name it asks for nothing, however many words 
   try {
     for (const content of ['pull request #47 #chore', 'GitHub pull request #47 #chore', 'pull request #47 and issue 12 #chore']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It does not read as an instruction\. [^\n]* Nothing was started\./, content);
+      assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\./, content);
     }
     assert.deepEqual(t.world.spawns, [], 'a reference started nothing');
     await started(t, 'Review pull request #47 today #chore');
