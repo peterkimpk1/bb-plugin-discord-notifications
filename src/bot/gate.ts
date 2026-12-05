@@ -23,11 +23,19 @@ export interface Envelope {
   channelId: string;
   authorId: string;
   where: 'channel' | 'thread';
-  /** The text as typed, without the bot's own mention. */
+  /** The text as typed, without the mention that addresses the bot (`withoutMention`). */
   text: string;
   /** It mentioned the bot's user. In a channel that reads every message, a mention addresses the bot. */
   mentioned?: boolean;
 }
+
+/**
+ * What every later check knows of a message: where it is, who sent it, and whether it mentioned the
+ * bot. Recorded when it arrived (`store.admit`, `store.dispose`) and read back for each check, so the
+ * answer never depends on which step is asking.
+ */
+export interface Asked { id: string; channelId: string; authorId: string; mentioned: boolean }
+export const askedOf = (e: Envelope): Asked => ({ id: e.id, channelId: e.channelId, authorId: e.authorId, mentioned: e.mentioned === true });
 
 export interface GateView {
   paused: boolean;
@@ -51,7 +59,7 @@ export type Admission =
    * Settled on arrival and never handled. `notice` is set when the sender is told, with fixed text,
    * in `thread`; `under` is set when that thread has to be started under their message first.
    */
-  | { kind: 'settle'; state: Refusal; why: string; notice: { threadId: string; under: { channelId: string; channel: string } | null } | null }
+  | { kind: 'settle'; state: Refusal; why: string; mentioned: boolean; notice: { threadId: string; under: { channelId: string } | null } | null }
   /**
    * `files` is what is recorded for each attachment. `links` are the signed links of those that wait
    * to be downloaded, by position: secrets the bot holds in memory until then, never stored.
@@ -68,11 +76,6 @@ const DISCORD_EPOCH_MS = 1_420_070_400_000;
 /** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
 export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
 
-/**
- * Whether this sender may be answered in this place right now. Null when they may. Reads settings
- * and the message's id only, so it gives the same answer for a message at admission, for its
- * envelope at the commit and for its reply row when that is sent.
- */
 /**
  * The channel record a Discord channel or bot thread is in right now, found the one way every check
  * finds it: by the Discord channel, or for a bot thread by its record, which must still point at the
@@ -92,7 +95,18 @@ export function placeOf(discordChannelId: string, view: Pick<GateView, 'channelB
   return { channel, bound };
 }
 
-export function allowed(at: { id: string; channelId: string; authorId: string }, view: GateView): { state: Refusal; why: string } | null {
+/** Said of a message that does not mention the bot, in a channel or thread that answers only a mention. */
+export const NOT_MENTIONED = 'the channel answers only when the bot is mentioned';
+
+/**
+ * Whether this message may be read, answered or reacted to in this place right now. Null when it
+ * may. Reads current settings, the message's id and what was recorded when it arrived, so it gives
+ * the same answer for a message at admission, for its envelope when it is classified, at the start
+ * gate and at the commit, and for each reply and reaction row when that is sent. The channel's
+ * trigger is one of those settings: a message that did not mention the bot counts only while its
+ * channel reads every message, however it was admitted.
+ */
+export function allowed(at: Asked, view: GateView): { state: Refusal; why: string } | null {
   if (view.paused) return { state: 'paused', why: 'intake is paused' };
   // A pause is not undone by ending it. A message sent during one and delivered late (the connection
   // was down, or Discord replayed it), or one still waiting when a pause came and went, stays unanswered.
@@ -101,6 +115,8 @@ export function allowed(at: { id: string; channelId: string; authorId: string },
   if (!place.channel) return { state: 'ignored', why: place.why };
   const { channel, bound } = place;
   if (!channel.allowedUserIds.includes(at.authorId)) return { state: 'ignored', why: 'the author is not on this channel\'s list' };
+  // A thread follows its channel's trigger, read now.
+  if (channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
   if (bound) {
     if (at.authorId !== view.owner || bound.authorId !== view.owner) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads are read' };
     return null;
@@ -110,13 +126,26 @@ export function allowed(at: { id: string; channelId: string; authorId: string },
   return null;
 }
 
+/**
+ * Why a message is skipped when it does not mention the bot and came on a connection without the
+ * Message Content intent: Discord sent it with no text. A channel is saved as reading every message
+ * only once the connection being read carries text (`service.ts`, `carryText`), so this is not
+ * reached by a change of trigger; the service logs it if it ever is.
+ */
+export const NO_TEXT = 'this connection does not carry the text of a message that does not mention the bot';
+
 /** Whether the message mentions the bot's own user. Unknown before READY, so nothing counts as one. */
 export const mentions = (m: Pick<DiscordMessage, 'mentions'>, self: string | null) => !!self && (m.mentions ?? []).some(u => u.id === self);
 
-/** The bot's own mention, `<@id>` or the older `<@!id>`, taken out of the text it reads. */
+/**
+ * The message without the mention that addresses the bot: one mention of the bot's own user, `<@id>`
+ * or the older `<@!id>`, at the very start, with the spaces around it. Nothing else is taken out or
+ * changed. A mention anywhere else is part of what the sender wrote, in a code span or outside one,
+ * and stays as typed: the owner's words reach the owner's run as they are.
+ */
 export function withoutMention(content: string, self: string | null): string {
   if (!self) return content;
-  return content.replace(new RegExp(`<@!?${self}>`, 'g'), '').replace(/^[ \t]+/, '');
+  return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
 /**
@@ -136,18 +165,21 @@ export function gate(m: DiscordMessage, view: GateView, carriesContent = true): 
   // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
   const mentioned = mentions(m, view.self);
-  if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: 'the channel answers only when the bot is mentioned' };
-  if (!mentioned && !carriesContent) return { kind: 'skip', why: 'this connection does not carry the text of a message that does not mention the bot' };
+  if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
+  if (!mentioned && !carriesContent) return { kind: 'skip', why: NO_TEXT };
   const content = withoutMention(m.content, view.self);
 
-  const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, notice });
-  const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, view);
+  const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });
+  const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned }, view);
   if (no) return settle(no.state, no.why);
   if (m.edited_timestamp) return settle('ignored', 'it was edited');
 
   // Only a message its author typed is read. A Discord reply, a forward and a quote all carry or
   // point at words someone else may have written, so none of them is read, whoever they point at.
-  const here = bound ? { threadId: m.channel_id, under: null } : { threadId: m.id, under: { channelId: m.channel_id, channel: channel!.name } };
+  // The sender is told so only when the message mentions the bot. Nothing reads such a message, so
+  // nothing else can tell one meant for the bot from people talking to each other, and where the
+  // channel reads every message the bot stays out of that.
+  const here = !mentioned ? null : bound ? { threadId: m.channel_id, under: null } : { threadId: m.id, under: { channelId: m.channel_id } };
   if (m.message_snapshots?.length || m.message_reference?.type === FORWARD) return settle('refused', 'it forwards another message', here);
   // People reply to each other in a channel all day; the bot stays out of that. In its own thread it says why.
   // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.

@@ -107,14 +107,16 @@ test('a request sent while the bot identifies with new intents is read on the ol
     assert.deepEqual(identifies(), [GUILDS | GUILD_MESSAGES]);
     // The last session start was a moment ago: Discord's 5-second spacing holds the new Identify for about two seconds.
     t.database().prepare('UPDATE bot_identify SET at=?').run(Date.now() - 3000);
-    await t.setChannel({ trigger: 'every' });
+    // The save waits for the connection that carries message text (read 2): until then the channel answers a mention only.
+    const saved = t.setChannel({ trigger: 'every' });
     const old = t.gw.sockets[0]!;
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
     assert.equal(identifies().length, 1, 'answered before the new connection identified');
     assert.equal(old.closedWith, null, 'the old connection is still reading');
 
-    await until(() => identifies().length === 2, 6000);
+    await saved;
+    assert.equal(identifies().length, 2);
     assert.equal(identifies()[1], GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT);
     await until(() => old.closedWith !== null);
     // The new connection reads what the old one could not: a message that does not mention the bot.
@@ -157,18 +159,22 @@ test('after Discord refuses Message Content, setting the channel back to mention
   const t = await setup();
   try {
     t.gw.refuseContent = true;
-    // Connected with mention intents, a channel switches to every message: the new connection is refused, the old one reads on.
+    // Connected with mention intents, a channel switches to every message: the new connection is refused,
+    // so the save is refused with Discord's reason (read 2), and the old connection reads on.
     t.database().prepare('UPDATE bot_identify SET at=0').run();
-    await t.setChannel({ trigger: 'every' });
-    await until(() => t.gw.sockets.some(s => s.closedWith === 4014));
-    await until(async () => /Message Content/.test((await t.status()).intake.bot.reason ?? ''));
+    const refused = await t.saveChannel({ trigger: 'every' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.problems!.join(' '), /Message Content intent.*Nothing was saved/);
+    assert.ok(t.gw.sockets.some(s => s.closedWith === 4014));
+    assert.equal((await t.rpc<{ channels: { id: string; trigger: string }[] }>('channels.list')).channels.find(c => c.id === 'factory')!.trigger, 'mention');
     assert.equal((await t.status()).intake.bot.state, 'ready');
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
 
-    // Started with the every-message channel: the only connection is refused and the bot stops.
+    // Saved as every message while the bot is not running, then started: the only connection is refused and the bot stops.
     await t.stopService('discord-bot');
     await t.stopService('deliver');
+    await t.setChannel({ trigger: 'every' });
     t.database().prepare('DELETE FROM bot_session').run();
     t.database().prepare('UPDATE bot_identify SET at=0').run();
     await t.reload();

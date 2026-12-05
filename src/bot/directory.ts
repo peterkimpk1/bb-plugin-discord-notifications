@@ -6,6 +6,12 @@
  * channels and say what the bot is missing in each. Nothing here holds or returns the token: rows
  * are keyed by its hash, so another bot's servers are never shown.
  *
+ * What is kept for a server is current only from the GUILD_CREATE the present session sent for it.
+ * A new session (READY) starts with none current: Discord sends each server again, and until it does
+ * the server's channels, roles and overwrites may have changed unseen. The same holds from the moment
+ * Discord reports a server unavailable. A server that is not current is shown as waiting, never with
+ * what was kept for it. A resumed session sends no READY, so what it had stays current.
+ *
  * Permissions are computed as Discord's Permissions page describes ("Permission Overwrites"): the
  * owner and an administrator have every permission; otherwise @everyone's and the bot's roles at the
  * server, then the channel's @everyone, role and member overwrites, each denied before allowed.
@@ -54,6 +60,8 @@ const guildSchema = z.object({
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
   id: z.string(), name: z.string(), ownerId: z.string(), roles: z.record(z.string(), z.string()), myRoles: z.array(z.string()).nullable(),
+  /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
+  session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
     id: z.string(), name: z.string(), type: z.number(), position: z.number(), parentId: z.string().nullable(),
     overwrites: z.array(overwriteSchema), obfuscated: z.boolean(),
@@ -104,8 +112,9 @@ export interface DirectoryView {
    */
   guilds: { id: string; name: string; channels: { id: string; name: string; label: string; missing: string[] }[] }[];
   /**
-   * Servers READY listed that Discord has not sent yet. READY names each server and sends it later
-   * in its own GUILD_CREATE, or not during an outage; until then the bot is in it but its channels are unknown.
+   * Servers the bot is in that Discord has not sent in this session. READY names each server and
+   * sends it later in its own GUILD_CREATE, or not during an outage; until then the bot is in it but
+   * its channels are unknown, whatever an earlier session kept for it.
    */
   waiting: number;
 }
@@ -132,6 +141,11 @@ export function createDirectory(db: Db, seal: Sealer) {
     const parsed = z.object({ guildIds: z.array(snowflake) }).safeParse(read(hash, 'member'));
     return parsed.success ? parsed.data.guildIds : null;
   };
+  /** The session the last READY started, or null before one was kept. */
+  const sessionOf = (hash: string): string | null => {
+    const parsed = z.object({ id: z.string().min(1) }).safeParse(read(hash, 'session'));
+    return parsed.success ? parsed.data.id : null;
+  };
   const change = (hash: string, id: string | null | undefined, now: number, edit: (g: Guild) => void) => {
     const g = id ? guild(hash, id) : null;
     if (!g) return;
@@ -148,8 +162,10 @@ export function createDirectory(db: Db, seal: Sealer) {
       const d = (data ?? {}) as Record<string, unknown>;
       switch (type) {
         case 'READY': {
-          const ready = z.object({ application: z.object({ id: snowflake }).optional(), guilds: z.array(z.object({ id: snowflake })).optional() }).safeParse(data);
+          const ready = z.object({ session_id: z.string().min(1), application: z.object({ id: snowflake }).optional(), guilds: z.array(z.object({ id: snowflake })).optional() }).safeParse(data);
           if (!ready.success) return;
+          // A new session: nothing kept for a server is current until this session sends it.
+          write(hash, 'session', { id: ready.data.session_id }, now);
           if (ready.data.application) write(hash, 'app', { applicationId: ready.data.application.id }, now);
           // A new session lists every server the bot is in. One no longer listed removed the bot while it was away.
           if (ready.data.guilds) {
@@ -171,7 +187,11 @@ export function createDirectory(db: Db, seal: Sealer) {
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
             myRoles: me ? me.roles : before?.myRoles ?? null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
+            session: sessionOf(hash),
           } satisfies Guild, now);
+          // A server the bot joined after READY is one it is in from now on.
+          const member = memberOf(hash);
+          if (member && !member.includes(g.data.id)) write(hash, 'member', { guildIds: [...member, g.data.id] }, now);
           return;
         }
         case 'GUILD_UPDATE': {
@@ -181,13 +201,14 @@ export function createDirectory(db: Db, seal: Sealer) {
           return;
         }
         case 'GUILD_DELETE': {
-          // `unavailable` is an outage: the bot is still in the server.
+          // `unavailable` is an outage: the bot is still in the server, and hears nothing of it until
+          // Discord sends it again. What is kept stops being current.
           const g = z.object({ id: snowflake, unavailable: z.boolean().optional() }).safeParse(data);
-          if (g.success && !g.data.unavailable) {
-            drop(hash, g.data.id);
-            const member = memberOf(hash);
-            if (member) write(hash, 'member', { guildIds: member.filter(id => id !== g.data.id) }, now);
-          }
+          if (!g.success) return;
+          if (g.data.unavailable) { change(hash, g.data.id, now, x => { x.session = null; }); return; }
+          drop(hash, g.data.id);
+          const member = memberOf(hash);
+          if (member) write(hash, 'member', { guildIds: member.filter(id => id !== g.data.id) }, now);
           return;
         }
         case 'GUILD_ROLE_CREATE':
@@ -225,15 +246,18 @@ export function createDirectory(db: Db, seal: Sealer) {
     view(hash: string, self: string | null): DirectoryView {
       const app = z.object({ applicationId: snowflake }).safeParse(read(hash, 'app'));
       const rows = db.prepare("SELECT body FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").all(hash) as { body: string }[];
-      const guilds = rows.flatMap(r => {
+      const session = sessionOf(hash);
+      const kept = rows.flatMap(r => {
         let parsed;
         try { parsed = storedSchema.safeParse(JSON.parse(r.body)); } catch { return []; }
         return parsed.success ? [parsed.data] : [];
-      }).sort((a, b) => a.name.localeCompare(b.name));
+      });
+      // Only what this session sent is shown. Anything else kept for a server counts as waiting.
+      const guilds = kept.filter(g => session !== null && g.session === session).sort((a, b) => a.name.localeCompare(b.name));
       const have = new Set(guilds.map(g => g.id));
       return {
         inviteUrl: app.success ? `https://discord.com/oauth2/authorize?client_id=${app.data.applicationId}&scope=bot&permissions=${INVITE_PERMISSIONS}` : null,
-        waiting: (memberOf(hash) ?? []).filter(id => !have.has(id)).length,
+        waiting: new Set([...(memberOf(hash) ?? []), ...kept.map(g => g.id)].filter(id => !have.has(id))).size,
         guilds: guilds.map(g => {
           const all = Object.values(g.channels);
           const category = (c: StoredChannel) => (c.parentId ? all.find(x => x.id === c.parentId && x.type === CATEGORY)?.position ?? -1 : -1);

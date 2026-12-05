@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
 import { INTENTS } from './discord.ts';
-import type { Envelope } from './gate.ts';
+import type { Asked, Envelope } from './gate.ts';
 import type { Session } from './gateway.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
@@ -24,6 +24,16 @@ export const BOT_MIGRATIONS: string[] = [
   // says it was sent: not one sent during a pause and delivered late, and not one that was waiting
   // (to be handled, or for its reply to go out) while a pause came and went.
   `CREATE TABLE bot_pauses (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
+];
+
+/**
+ * Appended after every other statement (`src/db.ts`). Whether a message mentioned the bot, kept on
+ * its row for as long as the row is: every check made after it arrived reads it there (`gate.ts`,
+ * `allowed`), a settled message's reply and reactions included. A row from before this column did
+ * not record it and reads as not mentioning the bot.
+ */
+export const MENTION_MIGRATIONS: string[] = [
+  `ALTER TABLE bot_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0`,
 ];
 
 /**
@@ -111,17 +121,17 @@ export function createBotStore(db: Db, seal: Sealer) {
       const e = open(seal.data(given));
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window)
-        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL))
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,mentioned)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, e.mentioned === true ? 1 : 0).changes === 1;
     },
     /**
      * Records a message the gate settled on arrival. Nothing of its content is stored. True only the
      * first time, so a duplicate delivery cannot tell its sender twice.
      */
-    dispose(m: { id: string; channelId: string; authorId: string }, state: Settled, why: string, now = Date.now()): boolean {
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now).changes === 1;
+    dispose(m: Asked, state: Settled, why: string, now = Date.now()): boolean {
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at,mentioned) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now, m.mentioned ? 1 : 0).changes === 1;
     },
     /**
      * Up to `limit` admitted messages not yet handled, oldest first: `ready` ones have no image still
@@ -180,10 +190,23 @@ export function createBotStore(db: Db, seal: Sealer) {
     waits(id: string): boolean {
       return !!db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='queued'").get(id);
     },
-    /** Where a recorded message came from, for the check made again when its reply is sent. */
-    origin(id: string): { id: string; channelId: string; authorId: string } | null {
-      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string } | undefined;
-      return row ?? null;
+    /** A recorded message as every later check reads it: where it came from, and whether it mentioned the bot. */
+    origin(id: string): Asked | null {
+      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId, mentioned FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string; mentioned: number } | undefined;
+      return row ? { id: row.id, channelId: row.channelId, authorId: row.authorId, mentioned: row.mentioned === 1 } : null;
+    },
+    /**
+     * Messages settled since `since` whose 👀 was queued and whose ending was not: each still shows
+     * as being read. The commit queues a message's ending with its settled state; this finds the ones
+     * settled any other way (handling failed, or was cut off too often, or its stored form could not
+     * be read), and any a crash left between the two.
+     */
+    unended(since: number, limit = 50): { id: string; channelId: string; state: Settled }[] {
+      return db.prepare(`SELECT m.id, m.discord_channel_id AS channelId, m.state FROM bot_messages m
+        WHERE m.state NOT IN ('queued','handling') AND m.updated_at>=?
+          AND EXISTS (SELECT 1 FROM notices n WHERE n.id = 'bot:' || m.id || '~seen#000')
+          AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.id = 'bot:' || m.id || '~answered#000')
+        ORDER BY m.updated_at LIMIT ?`).all(since, limit) as { id: string; channelId: string; state: Settled }[];
     },
     stateOf(id: string): MessageState | null {
       const row = db.prepare('SELECT state FROM bot_messages WHERE id=?').get(id) as { state: MessageState } | undefined;

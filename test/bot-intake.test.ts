@@ -34,7 +34,7 @@ test('a channel message gets a reply in a thread under it with the route, or the
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore #factory ${m.slice(-6)}`]]);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore ${m.slice(-6)}`]]);
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
@@ -173,7 +173,7 @@ test('request text never becomes a name: the Discord thread name comes from trus
     const hostile = 'https://peter.getbb.app/t/thr_secret $(touch /tmp/x); `rm -rf` --force ../../main\nfix the dated marketing test #chore task:nm-12';
     const m = t.send({ content: hostile });
     await until(() => t.repliesIn(m).length === 1);
-    const label = `Discord NM-12 chore #factory ${m.slice(-6)}`;
+    const label = `Discord NM-12 chore ${m.slice(-6)}`;
     assert.equal(t.http.threads()[0]!.body?.name, label);
     assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\//);
   } finally { await t.stop(); }
@@ -627,8 +627,8 @@ test('work left without a holder is settled while the plugin runs, not only at t
     const now = Date.now();
     const orphan = nextId();
     const db = t.database();
-    db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,attempts,claim,created_at,updated_at) VALUES(?,?,?,'handling',?,1,'gone',?,?)")
-      .run(orphan, CH, PETER, JSON.stringify({ id: orphan, channelId: CH, authorId: PETER, where: 'channel', text: 'Fix the dated marketing test #chore' }), now, now);
+    db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,attempts,claim,created_at,updated_at,mentioned) VALUES(?,?,?,'handling',?,1,'gone',?,?,1)")
+      .run(orphan, CH, PETER, JSON.stringify({ id: orphan, channelId: CH, authorId: PETER, where: 'channel', text: 'Fix the dated marketing test #chore', mentioned: true }), now, now);
     // An outbound row marked `sending` that nobody is sending, ahead of another row in its lane.
     db.prepare("INSERT INTO notices(id,notice,next_at,created_at,lane,status,attempts) VALUES('ghost#000',?,?,?,'bot:ghost','sending',1)")
       .run(JSON.stringify({ type: 'payload', destination: 'bot', payload: { part: 0, write: { kind: 'thread', threadId: '5', under: null }, body: { content: 'x', allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null } }), now, now);

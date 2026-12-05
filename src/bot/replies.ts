@@ -12,7 +12,12 @@
  * `renderSummary` is the only way one becomes text. A summary line is a fixed sentence of this file,
  * a route's work and seat names, a task key, a count or a fixed reason, each checked for its shape.
  * Nothing else can reach a summary channel: no reason in words, machine, BB title, link, file name or
- * anything else someone wrote, whatever a reply's full form holds.
+ * anything else someone wrote, whatever a reply's full form holds. The name of the Discord thread a
+ * reply goes into is a summary line too (`threadName`), in every channel: it is made of the task
+ * key, the work type and the message's digits, never of the channel's name or the request's words.
+ *
+ * A summary still says how to act on it. Where a reply asks for the request again with its work
+ * named, the summary says the work is named with a hashtag and shows one (`hashtag`).
  *
  * Every reply that asks for a message (an answer, a new request, the same one again) says, in a
  * channel that answers only when mentioned, that the message has to mention the bot (`Reach`).
@@ -69,13 +74,13 @@ const FIXED = {
   'which-dry': 'Dry run: your answer shows the route and starts nothing.',
   kind: '**Which kind of work is this?** Reply here with its number.',
   'kind-unsure': '**Which kind of work is this?** I am not sure enough to pick, so nothing was started.',
-  'answer-resend': 'To start it, send it again in the channel with the tag of the one you mean. A number replied here shows that route and starts nothing.',
+  'answer-resend': 'To start it, send it again in the channel with the hashtag of the one you mean. A number replied here shows that route and starts nothing.',
   'answer-dry-off': `Your answer shows the route. ${NOTHING_STARTED}`,
   'answer-dry-on': 'Your answer shows the route and starts nothing.',
   'answer-starts-nothing': 'This channel starts no work yet, so your answer shows the route and starts nothing. Its work types are set on the Channels page.',
   'answer-starts-other': 'This channel does not start every one of these, so your answer shows the route and starts nothing.',
-  'two-routes': '**Two possible routes.** Send it again in the channel with the one you mean.',
-  'possible-routes': '**Possible routes.** Send it again in the channel with the one you mean.',
+  'two-routes': '**Two possible routes.** Send it again in the channel with the hashtag of the one you mean.',
+  'possible-routes': '**Possible routes.** Send it again in the channel with the hashtag of the one you mean.',
   'routes-dry-off': `Dry run: ${NOTHING_STARTED}`,
   'routes-dry-on': `Dry run: ${DRY_WHY['not-owner']}`,
   'no-route-off': `**No route.** ${NOTHING_STARTED}`,
@@ -105,7 +110,17 @@ export type SummaryLine =
   /** How many options a question had, for the answer that was not one of them. */
   | { pick: number }
   /** The request a start was made for (its Discord message ID), for the command that clears a start BB never showed. */
-  | { clearStart: string };
+  | { clearStart: string }
+  /** How a work type is named in a message: `#` and its name. The example is one of the options listed. */
+  | { hashtag: string }
+  /** The name of the Discord thread a reply goes into. */
+  | { thread: ThreadLabel };
+
+/**
+ * What a Discord thread under a request is named from: the request's work type and task key, when it
+ * has them, and the message's own Discord ID. Never the channel's name, which someone wrote.
+ */
+export interface ThreadLabel { work: string | null; task: string | null; messageId: string }
 
 /** The only way summary lines become text. A value not shaped as its kind is left out or named as unnamed. */
 export function renderSummary(lines: SummaryLine[]): string {
@@ -120,9 +135,22 @@ export function renderSummary(lines: SummaryLine[]): string {
       return reasons.length ? [`**Skipped ${reasons.length === 1 ? '1 file' : `${reasons.length} files`}:**`, bullets(reasons.map(r => skipWords(r, max)))] : [];
     }
     if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
+    if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
+    if ('thread' in l) {
+      const task = summaryTask(l.thread.task);
+      const work = l.thread.work && NAME.test(l.thread.work) ? l.thread.work : 'request';
+      return [['Discord', task, work, /^\d{1,20}$/.test(l.thread.messageId) ? l.thread.messageId.slice(-6) : null].filter(Boolean).join(' ')];
+    }
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
 }
+
+/**
+ * The name of the Discord thread under a request, the same in a full and a summary channel: one
+ * summary line, so it holds nothing but fixed words and typed values. Discord allows 100 characters;
+ * the longest this can be is far shorter.
+ */
+export const threadName = (label: ThreadLabel): string => renderSummary([{ thread: label }]);
 
 export function render(reply: Reply, level: 'full' | 'summary'): string {
   return level === 'full' ? reply.full.join('\n') : renderSummary(reply.summary);
@@ -185,7 +213,7 @@ export type AnswerDoes = 'resend' | 'dry' | { startsNothing: true; channel: stri
 function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Reach): Reply {
   if (does === 'resend') {
     const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
-    return { full: [`To start it, send it again in the channel with the tag of the one you mean, for example \`${example}\`. A number replied here shows that route and starts nothing.`], summary: [{ say: 'answer-resend' }] };
+    return { full: [`To start it, send it again in the channel with the tag of the one you mean, for example \`${example}\`. A number replied here shows that route and starts nothing.`], summary: [{ say: 'answer-resend' }, ...hashtagOf(options)] };
   }
   if (does === 'dry') return fixed(live ? 'answer-dry-on' : 'answer-dry-off');
   if ('startsNothing' in does) {
@@ -193,6 +221,9 @@ function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Re
   }
   return { full: [`#${does.channel} starts only ${listOf(does.startsOnly)}, so your answer shows the route and starts nothing.`], summary: [{ say: 'answer-starts-other' }] };
 }
+
+/** The summary's example of a hashtag: the first option's, when there is one. */
+const hashtagOf = (options: Candidate[]): SummaryLine[] => (options[0] ? [{ hashtag: options[0].work }] : []);
 
 export function question(options: Candidate[], machine: MachineNote, r: Reach = null, does: AnswerDoes = 'dry'): Reply {
   return join(
@@ -244,7 +275,7 @@ export function twoRoutes(options: Candidate[], machine: MachineNote, live = fal
   const two = options.length === 2;
   const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
   return join(
-    { full: [`**${two ? 'Two possible routes.' : 'Possible routes.'}** Send it again in the channel with the one you mean, for example \`${example}\`.`], summary: [{ say: two ? 'two-routes' : 'possible-routes' }] },
+    { full: [`**${two ? 'Two possible routes.' : 'Possible routes.'}** Send it again in the channel with the one you mean, for example \`${example}\`.`], summary: [{ say: two ? 'two-routes' : 'possible-routes' }, ...hashtagOf(options)] },
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`], summary: [{ option: i + 1, route: routeOf(c) }] })),
     fullOnly(machineLine(machine)),
@@ -268,7 +299,6 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
 };
 
 /**
- * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
  * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
  * words over typed values: the route's registry keys, the machine's id, the task key BB Tasks gave,
  * the name the plugin itself gave the thread (channel label, work key, task key and message digits)

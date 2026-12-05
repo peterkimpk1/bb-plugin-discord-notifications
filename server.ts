@@ -291,17 +291,32 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     bb.log.info(`learning: ${result.created.length} version(s) ${result.problems.join('; ')}`.trim());
   });
 
+  /** Channel saves and removals run one at a time, in the order they were asked for. */
+  let channelChanges: Promise<unknown> = Promise.resolve();
+  const oneChannelChange = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = channelChanges.then(work, work);
+    channelChanges = run.catch(() => undefined);
+    return run;
+  };
+
   bb.rpc.register(rpcContract, {
     overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
     'channels.list': () => intake.listChannels(),
     // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
     // A saved or removed channel changes the intents the gateway asks for (`bot.channelsChanged`).
-    'channels.save': async ({ channel, expectedUpdatedAt }) => {
+    // A channel that reads every message is saved only once the connection being read carries message
+    // text (`bot.carryText`): until then it still answers only a mention, so no message is lost in between.
+    // One change at a time: each reads the channels as the one before it left them.
+    'channels.save': ({ channel, expectedUpdatedAt }) => oneChannelChange(async () => {
       const problem = await bot.channelProblem(channel.discordChannelId ?? '');
       if (problem) return { ok: false as const, problems: [problem] };
-      const r = await intake.saveChannel(channel, expectedUpdatedAt); bot.channelsChanged(); return r;
-    },
-    'channels.remove': async ({ id }) => { const r = await intake.removeChannel(id); bot.channelsChanged(); return r; },
+      if (channel.discordChannelId && channel.trigger === 'every') {
+        const unread = await bot.carryText();
+        if (unread) { bot.channelsChanged(); return { ok: false as const, problems: [unread] }; }
+      }
+      const r = intake.saveChannel(channel, expectedUpdatedAt); bot.channelsChanged(); return r;
+    }),
+    'channels.remove': ({ id }) => oneChannelChange(async () => { const r = await intake.removeChannel(id); bot.channelsChanged(); return r; }),
     'discord.channels': () => bot.directory(),
     'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
     'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),

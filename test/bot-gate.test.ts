@@ -91,7 +91,10 @@ test('a channel that answers only when mentioned skips every other message befor
 
   const text = (over: Record<string, unknown>) => { const a = gate(message(over), view()); return a.kind === 'admit' ? a.envelope.text : a.kind; };
   assert.equal(text({ content: `<@!${BOT}>   Fix it #chore` }), 'Fix it #chore', 'the nickname form too');
-  assert.equal(text({ content: `Fix it <@${BOT}> #chore` }), 'Fix it  #chore');
+  // Only the mention that addresses the bot is taken out: one at the very start. Any other is what the sender wrote.
+  assert.equal(text({ content: `Fix it <@${BOT}> #chore` }), `Fix it <@${BOT}> #chore`);
+  assert.equal(text({ content: `<@${BOT}> Replace the literal \`<@${BOT}>\` in the fixture #chore` }), `Replace the literal \`<@${BOT}>\` in the fixture #chore`);
+  assert.equal(text({ content: `<@${BOT}> <@${BOT}> twice` }), `<@${BOT}> twice`, 'one mention addresses the bot');
   assert.equal(kind({ content: `<@${BOT}>` }), 'ignored', 'a bare mention has no text');
 
   // A channel that reads every message admits an unmentioned one, and says whether it was mentioned.
@@ -103,11 +106,11 @@ test('a channel that answers only when mentioned skips every other message befor
 test('pause wins over everything the bot would otherwise record, and is never a reply', () => {
   const paused = view({ paused: true });
   for (const over of [{}, { author: { id: STRANGER } }, { channel_id: THREAD }, { edited_timestamp: 'x' }, { type: 19, message_reference: { message_id: '1' } }, { content: '> q\n1' }]) {
-    assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', notice: null });
+    assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', mentioned: true, notice: null });
   }
   assert.equal(kind({ channel_id: '555555555555555555' }, paused), 'skip', 'another channel is still none of the bot\'s business');
-  assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER }, paused), { state: 'paused', why: 'intake is paused' });
-  assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER }, view()), null);
+  assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, paused), { state: 'paused', why: 'intake is paused' });
+  assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, view()), null);
 
   // A pause is not undone by ending it: a message is judged by when Discord says it was sent, which is
   // in its id and nowhere in its text.
@@ -116,11 +119,11 @@ test('pause wins over everything the bot would otherwise record, and is never a 
   assert.equal(sentAt(id(at)), at);
   assert.equal(sentAt('175928847299117063'), 1_462_015_105_796, 'the example in Discord\'s reference');
   const was = view({ pauses: [[at - 60_000, at + 60_000]] });
-  const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', notice: null };
+  const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', mentioned: true, notice: null };
   assert.deepEqual(gate(message({ id: id(at) }), was), settled, 'sent during the pause, delivered after it');
   assert.deepEqual(gate(message({ id: id(at - 120_000) }), was), settled, 'sent before it, still waiting when it came and went');
   assert.equal(kind({ id: id(at + 60_000) }, was), 'admit', 'sent once the pause had ended');
-  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER }, was), { state: 'paused', why: 'intake was paused after it was sent' });
+  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER, mentioned: true }, was), { state: 'paused', why: 'intake was paused after it was sent' });
 });
 
 test('a reply, a forward and a quote are refused whoever they point at; a refusal never precedes the allow-list', () => {
@@ -141,7 +144,7 @@ test('a reply, a forward and a quote are refused whoever they point at; a refusa
   }
   // A notice names where it goes: the thread under a channel message, or the bot's thread itself.
   const inChannel = gate(message({ message_snapshots: [{}] }), view());
-  assert.deepEqual(inChannel.kind === 'settle' && inChannel.notice, { threadId: '900000000000000001', under: { channelId: CH, channel: 'factory' } });
+  assert.deepEqual(inChannel.kind === 'settle' && inChannel.notice, { threadId: '900000000000000001', under: { channelId: CH } });
   const inThread = gate(message({ channel_id: THREAD, message_snapshots: [{}] }), view());
   assert.deepEqual(inThread.kind === 'settle' && inThread.notice, { threadId: THREAD, under: null });
   // Someone not allowed gets no notice for anything.
@@ -160,8 +163,8 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     const envelope = { id: '1', channelId: CH, authorId: OWNER, where: 'channel' as const, text: `Fix it with ${secret} and ghp_${'d'.repeat(36)}` };
     assert.equal(store.admit(envelope), true);
     assert.equal(store.admit(envelope), false, 'a duplicate adds nothing');
-    assert.equal(store.dispose({ id: '1', channelId: CH, authorId: OWNER }, 'paused', 'x'), false, 'and cannot change what is recorded');
-    assert.equal(store.dispose({ id: '2', channelId: CH, authorId: OWNER }, 'paused', `paused ${secret}`), true);
+    assert.equal(store.dispose({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, 'paused', 'x'), false, 'and cannot change what is recorded');
+    assert.equal(store.dispose({ id: '2', channelId: CH, authorId: OWNER, mentioned: true }, 'paused', `paused ${secret}`), true);
     assert.equal(store.admit({ ...envelope, id: '2' }), false, 'a settled message is never admitted later');
     const raw = JSON.stringify(db.prepare('SELECT * FROM bot_messages').all());
     assert.ok(!raw.includes(secret) && !raw.includes('ghp_'), 'stored sealed');
@@ -198,7 +201,7 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     assert.equal(store.settle('3', pass.claim, 'replied', `ok ${secret}`), true);
     assert.equal(store.settle('3', pass.claim, 'failed', 'again'), false);
     assert.deepEqual(db.prepare('SELECT state, detail, body FROM bot_messages WHERE id=?').get('3'), { state: 'replied', detail: 'ok [redacted]', body: null });
-    assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER });
+    assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER, mentioned: false });
 
     // The pause record follows the setting. "Since" asks whether any pause was in effect from then until now.
     assert.equal(store.pauses.since(0), false);

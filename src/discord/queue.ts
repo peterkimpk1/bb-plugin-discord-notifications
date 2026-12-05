@@ -271,6 +271,15 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       return unknown;
     },
 
+    /**
+     * How many times a row was taken to be sent, or null when there is no such row. Zero for a row
+     * that was refused or skipped before any request was made for it.
+     */
+    attempts(id: string): number | null {
+      const row = db.prepare('SELECT attempts FROM notices WHERE id=? AND lane IS NOT NULL').get(id) as { attempts: number } | undefined;
+      return row?.attempts ?? null;
+    },
+
     /** Each row of an event, in order, for a command that reports what happened. */
     status(eventId: string) {
       return z.array(z.object({ id: z.string(), status: z.string(), error: z.string().nullable() }))

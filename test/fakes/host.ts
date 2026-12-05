@@ -296,10 +296,14 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   };
   const jevCalls = () => http.calls.filter(c => c.path === '/v1/systemone').length;
   const repliesIn = (thread: string) => http.replies().filter(r => r.thread === thread).map(r => r.content);
-  const setChannel = async (patch: Partial<ChannelInput>) => {
+  /** Saves the channel as the Channels page does, and returns what the page is told. */
+  const saveChannel = async (patch: Partial<ChannelInput>) => {
     const current = (await rpc<{ channels: ChannelView[] }>('channels.list')).channels.find(c => c.id === 'factory')!;
     const { isDefault: _d, updatedAt, webhookSet: _w, stats: _s, ...input } = current;
-    const r = await rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, ...patch }, expectedUpdatedAt: updatedAt });
+    return rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, ...patch }, expectedUpdatedAt: updatedAt });
+  };
+  const setChannel = async (patch: Partial<ChannelInput>) => {
+    const r = await saveChannel(patch);
     assert.equal(r.ok, true, r.problems?.join('; '));
   };
   const setPerson = async (id: string, patch: Partial<PersonInput>) => {
@@ -350,7 +354,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       svc = host.harness.behavior.runService('discord-bot');
       deliver = host.harness.behavior.runService('deliver');
       return async () => { for (const s of dead) { s.controller.abort(); await s.done; } };
-    }, setChannel, setPerson, status, online, logs,
+    }, setChannel, saveChannel, setPerson, status, online, logs,
     /** A BB thread event for a thread the fake BB holds, as the host delivers it. */
     async emit(type: 'thread.created' | 'thread.idle' | 'thread.failed' | 'interaction.pending', threadId: string, rest: Record<string, unknown> = {}) {
       const t = bbWorld.threads.find(x => x.id === threadId)!;

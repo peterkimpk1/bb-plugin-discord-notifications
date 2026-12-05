@@ -1,5 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { BOT_MIGRATIONS } from './bot/store.ts';
+import { BOT_MIGRATIONS, MENTION_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { IMAGE_MIGRATIONS } from './intake/images.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
@@ -37,6 +37,7 @@ export const MIGRATIONS: string[] = [
   ...START_MIGRATIONS,
   ...WORKSPACE_MIGRATIONS,
   ...DIRECTORY_MIGRATIONS,
+  ...MENTION_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

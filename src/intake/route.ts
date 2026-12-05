@@ -138,13 +138,19 @@ export function route(input: RouteInput): Outcome {
   const { registry: reg, channel, parsed, jev } = input;
   const { spec } = parsed;
 
-  // Without a classifier (no key, or no answer) nothing tells chatter from a request. In a channel
-  // that reads every message the bot then answers only a message meant for it: one that mentions it,
-  // or names its work with a hashtag or a channel keyword. That is decided first, so no refusal,
-  // `work:` or `project:` answers a message nobody addressed to the bot.
-  if (!jev?.work && channel.trigger === 'every' && input.addressed === false && !parsed.tagged && parsed.keywordHits.length === 0) {
-    const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
-    return { kind: 'ignore', why: [reason, 'in a channel that reads every message, only a hashtag, a keyword or a mention is answered'] };
+  // Whether the message is answered at all comes first, read from the channel as it is now, so no
+  // refusal, `work:` or `project:` answers a message nobody addressed to the bot.
+  if (input.addressed === false) {
+    // A channel that answers only a mention: a message that does not mention the bot is not read,
+    // whatever the channel was set to when it arrived.
+    if (channel.trigger === 'mention') return { kind: 'ignore', why: ['the channel answers only when the bot is mentioned'] };
+    // Without a classifier (no key, or no answer) nothing tells chatter from a request. In a channel
+    // that reads every message the bot then answers only a message meant for it: one that mentions
+    // it, or names its work with a hashtag or a channel keyword.
+    if (!jev?.work && !parsed.tagged && parsed.keywordHits.length === 0) {
+      const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
+      return { kind: 'ignore', why: [reason, 'in a channel that reads every message, only a hashtag, a keyword or a mention is answered'] };
+    }
   }
 
   // Refusals that do not depend on what the message means.
@@ -182,7 +188,13 @@ export function route(input: RouteInput): Outcome {
   if (forbidden) gate.push(forbidden);
   const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
   if (production && !input.replay) gate.push(production);
-  if (gate.length) return { kind: 'refused', why: gate };
+  if (gate.length) {
+    // What the classifier reads as chatter, from someone who did not address the bot, is left alone:
+    // a refusal is an answer too, and chatter gets none.
+    const first = ranked(jev?.intent)[0];
+    if (input.addressed === false && first?.option === 'chatter' && first.p >= input.threshold) return { kind: 'ignore', why: [`Jev reads chatter (${pct(first.p)})`] };
+    return { kind: 'refused', why: gate };
+  }
   const replayNote = production ? [`from Discord this would be refused: ${production}`] : [];
 
   const task = spec.task ?? null;

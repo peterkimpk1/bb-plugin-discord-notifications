@@ -34,6 +34,10 @@ export function createDiscordDelivery(bb: Pick<BbPluginApi, 'storage'>, outbox: 
     status(eventId: string) {
       return queue.status(eventId);
     },
+    /** How many times a row was taken to be sent; null when there is no such row. */
+    attempts(rowId: string) {
+      return queue.attempts(rowId);
+    },
     /** Queues payloads that were already formatted, such as the sample post. */
     postPayloads(eventId: string, lane: string, destination: string, payloads: DiscordPayload[], images: ReadonlyMap<string, Uint8Array>) {
       return queue.enqueue(eventId, lane, destination, payloads, images);

@@ -225,8 +225,10 @@ test('while Discord has not said what kind of channel an id is, nothing starts t
     const hidden = t.send({ content: 'Tidy the hidden fixture records #chore', channel_id: fresh });
     await settled(t, hidden);
     assert.equal(stateOf(t, hidden)!.state, 'refused');
-    await until(() => t.rows("SELECT 1 FROM notices WHERE status='failed' AND error LIKE '%Discord does not show the bot this channel%'").length === 1);
+    await until(() => t.rows("SELECT 1 FROM notices WHERE id = ? AND status='failed' AND error LIKE '%Discord does not show the bot this channel%'", `bot:${hidden}#000`).length === 1);
     assert.deepEqual([t.world.spawns, threadCalls(t)], [[], []]);
+    // A reaction is a write to the message too: none was put on either message.
+    assert.deepEqual([t.http.reactions(m), t.http.reactions(hidden)], [[], []]);
     // Discord answers: the next request there starts, and gets its thread.
     t.http.control.respond = null;
     const ok = await reply(t, 'Tidy the other fixture records #chore', undefined, fresh);

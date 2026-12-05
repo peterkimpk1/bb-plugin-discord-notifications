@@ -64,7 +64,7 @@ import type { JevAnswers } from '../intake/jev.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
-import { allowed, placeOf, sentAt, type GateView, type Refusal } from './gate.ts';
+import { allowed, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
@@ -170,7 +170,7 @@ function sameLaunch(now: Outcome | null, was: Extract<Outcome, { kind: 'route' }
 /** What the owner's message asks to start. */
 export interface StartAsk {
   /** The owner's own channel message: the request, and the message that asks for the start. */
-  message: { id: string; channelId: string; authorId: string };
+  message: Asked;
   /** The channel record the request was classified under, and when that record was last saved. */
   channel: string;
   channelUpdatedAt: number;

@@ -237,7 +237,7 @@ function RepliesCard({ overview, channel, onSaved }: { overview: Overview; chann
       </div>
       {d.draft.trigger === 'every' && (
         <Note tone="warn">
-          Every message needs the Message Content intent: in the Discord developer portal, open the bot's application, then Bot, and turn on Message Content Intent under Privileged Gateway Intents. Without it the bot stops and says so.
+          Every message needs the Message Content intent: in the Discord developer portal, open the bot's application, then Bot, and turn on Message Content Intent under Privileged Gateway Intents. Saving waits a few seconds for the bot to reconnect with it. Without it the save is refused and the channel keeps answering only mentions.
         </Note>
       )}
       {!overview.jevConfigured && <NoKeyNote every={d.draft.trigger === 'every'} />}

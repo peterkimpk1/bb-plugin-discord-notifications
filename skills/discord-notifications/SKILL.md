@@ -105,7 +105,8 @@ second root.
 
 A bot row can also end `skipped`: when its turn came it was not needed, and no
 request was made. That is the form of a reply its channel does not show, a ✅
-whose reply was not confirmed, or a ⚠️ whose reply was. A skipped row does not
+whose reply was not confirmed, a ⚠️ whose reply was, or the removal of a 👀
+that was never put on. A skipped row does not
 hold up its lane.
 
 ### Commands
@@ -224,27 +225,58 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   ledger row. Discord sends a bot the text of only the messages that mention it,
   so in a mention channel every reply that asks for a message (an answer, a new
   request, the same one again) says that message has to mention the bot.
+- The rule is the channel's as it is now, not as it was when the message
+  arrived. Each message is stored with whether it mentioned the bot, and the
+  rule is asked again when the message is handled, when a start is decided and
+  before each thing sent for it. An unmentioned request that waited while its
+  channel was set to *Only when mentioned* starts nothing and gets no reply.
+- Only the mention that addresses the bot is taken off the request: one direct
+  mention at its start. A mention anywhere else, in a code span or mid-sentence,
+  stays in the text as typed.
 - Only *Every message* needs the privileged Message Content intent. The bot
   asks Discord for it only while a linked channel reads every message. A
   resumed session keeps the intents it was started with, so when that changes a
   second connection identifies with the new intents while the first keeps
   reading; the first closes only once the second is READY. A message sent in
-  between arrives on the first, or on both, and is handled once. A connection
-  without Message Content leaves an unmentioned message alone for one that has
-  it. If the intent is not enabled in the developer portal, Discord closes with
-  4014: a bot still connected keeps reading with its old intents and its status
-  says why; a bot with no other connection stops and says so. Saving any
-  channel tries again, so setting the channel back to *Only when mentioned*, or
-  enabling the intent and saving, brings it back.
+  between arrives on the first, or on both, and is handled once.
+- A new session gets nothing sent before it was READY, and a connection without
+  Message Content gets an unmentioned message with no text. So saving a channel
+  as *Every message* waits (up to 20 seconds) until the connection being read
+  carries message text, and only then saves. Until the save answers, the channel
+  still answers only a mention, so no message it would read is on a connection
+  that cannot read it. If the intent is not enabled in the developer portal,
+  Discord closes the new connection with 4014 and the save is refused with that
+  reason: nothing is saved, and the bot keeps reading as before.
+- A bot that starts with a channel already set to *Every message* and is refused
+  the intent stops and says so. Saving any channel tries again, so setting the
+  channel back to *Only when mentioned*, or enabling the intent and saving,
+  brings it back. A 4014 close ends the connection it came on and nothing else:
+  when a connection that no longer asks for the intent is on its way, that one
+  is read next and the bot stays up.
 - **Reactions**: 👀 as soon as a message is admitted, before it is classified.
-  Once it is settled the bot adds ✅ (a route or a start), ❓ (a question) or
-  🚫 (a refusal), then takes 👀 off. A message refused on arrival (a forward or
-  a quote) gets only 🚫. One read as chatter just loses its 👀. Reactions are
-  outbox rows like replies, in the same lane as the message's replies and on the
-  same rate limit, honoring `retry_after`. The new mark goes out after the reply
-  it marks, and only when Discord confirmed every part of that reply. When the
-  reply failed, or may not have been posted, the bot adds ⚠️ instead; 👀 comes
-  off either way.
+  Once it is settled the bot adds ✅ (a route or a start), ❓ (a question),
+  🚫 (a refusal) or ⚠️ (a start BB did not confirm, or a message that failed),
+  then takes 👀 off. Every way a message settles ends its 👀, including one
+  settled outside a reply: the worker queues the ending for any settled message
+  that still has only 👀. A message refused on arrival (a forward or a quote
+  that mentions the bot) gets only 🚫. One read as chatter, paused or no longer
+  allowed just loses its 👀. Reactions are outbox rows like replies, in the same
+  lane as the message's replies and on the same rate limit, honoring
+  `retry_after`. The new mark goes out after the reply it marks, and only when
+  Discord confirmed every part of that reply. When the reply failed, or may not
+  have been posted, the bot adds ⚠️ instead; 👀 comes off either way. Taking 👀
+  off is the one write a pause or a changed channel does not stop, and it is
+  not asked for when 👀 was never put on.
+- A reaction is a write to the message, so it waits for the same answer a
+  thread does: Discord's word that the channel is a text or announcement
+  channel, or that the message is in a thread the bot opened. In a channel
+  Discord has not described yet, nothing is written; in someone else's thread,
+  never.
+- Only a message meant for the bot is answered. In a channel that reads every
+  message, an unmentioned forward or quote, an unmentioned message whose only
+  content is a file the bot skips, and unmentioned chatter under an open
+  question get no reply. The owner's number under an open question is an
+  answer, mentioned or not; so is any mentioned message there.
 - An edit or a delete after a message was routed changes nothing: the bot
   ignores `MESSAGE_UPDATE` and `MESSAGE_DELETE`.
 - **Replies show**: *Everything* or *A summary*. The level covers the bot's
@@ -254,7 +286,9 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   Discord message ID, for the `clear-start` command, and a summary of files the
   bot did not keep gives the reasons without the file names. Nothing else can
   reach it: no reasons in words, machine names, BB thread names or ids, links,
-  repository paths or file names.
+  repository paths or file names. A summary of choices says to send the request
+  again with the hashtag of the one meant and shows one; every option is sent,
+  in as many messages as it takes.
 - Which form goes is decided when each part is about to be sent, from the
   channel as it is then. Every reply is queued in both forms; the one the
   channel does not show is settled as `skipped`. Switching a channel to
@@ -268,7 +302,10 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 The **Where** card lists the text channels the bot can see, by server. The list
 comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
 events) and is kept in the plugin database, because a resumed session does not
-send `GUILD_CREATE` again. Next to each channel it shows what the bot is missing
+send `GUILD_CREATE` again. A server's channels are shown only once the bot's
+current session has sent them: after a new session starts, or Discord marks a
+server unavailable, that server is shown as not sent yet until its next
+`GUILD_CREATE`, never with what an earlier session knew. Next to each channel it shows what the bot is missing
 there, and how to fix it in Discord: Edit Channel, Permissions, Add members or
 roles. A bot in no server gets the invite steps; the invite link asks for the
 `bot` scope and the permissions below. A server Discord listed in READY and has
@@ -658,8 +695,9 @@ Handling a queued message:
 - A correction (`#work` in the thread) or a pick from the question teaches
   learning only when the reply shows a route for exactly that work. A refused
   or unknown work type teaches nothing.
-- The message never becomes a name: the Discord thread name is built from the
-  channel, the work type, a checked task key and the message id. No reply
+- The message never becomes a name, and neither does the channel's: the Discord
+  thread name is a summary line, built from the work type, a checked task key
+  and the message id, the same in a full and a summary channel. No reply
   carries a BB link or pings anyone.
 
 ### Images
