@@ -14,7 +14,7 @@ import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { hostContract } from '../host/contract.ts';
 import { TASK_KEY } from '../intake/tasks.ts';
-import { bounded } from '../lifecycle.ts';
+import { bounded, Stopped } from '../lifecycle.ts';
 
 /** The environment provider's id. Provider ids are unique across running plugins. */
 export const ENVIRONMENT_PROVIDER_ID = 'discord-project-command';
@@ -122,12 +122,19 @@ export function workspaceOperations(d: WorkspaceDeps) {
       if (known && await d.pathsExist(ctx.hostId, known.path, ctx.signal).catch(() => false)) return { status: 'created', path: known.path, ownsPath: false };
       ctx.report.step('Running the project\'s environment command');
       let result: Awaited<ReturnType<HostClient['call']>>;
+      // The machine kills the command's whole process group at the deadline (`src/host/run.ts`). This
+      // side waits a little longer for its answer and then gives the call up, which tells the machine
+      // to kill the group too: a machine that never answers does not leave the command running unasked.
+      const timeoutMs = c.timeoutMinutes * 60_000;
+      const call = new AbortController();
       try {
-        result = await d.host.call('runCommand', {
-          command: c.command, cwd: ctx.checkout, timeoutMs: c.timeoutMinutes * 60_000,
+        result = await bounded(d.host.call('runCommand', {
+          command: c.command, cwd: ctx.checkout, timeoutMs,
           env: commandEnv({ threadId: ctx.threadId, projectId: ctx.projectId, pathKey: ctx.pathKey, branch: ctx.branch, task: ctx.task, request: ctx.request }),
-        }, { hostId: ctx.hostId, signal: ctx.signal });
+        }, { hostId: ctx.hostId, signal: AbortSignal.any([ctx.signal, call.signal]) }), ctx.signal, timeoutMs + HOST_ANSWER_MS);
       } catch (error) {
+        call.abort();
+        if (error instanceof Stopped && error.reason === 'deadline') return failed(`The environment command did not finish within ${c.timeoutMinutes} minutes, and the machine did not say so; it was told to stop it`);
         return failed(`The environment command could not be run on the machine: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (result.stderr.trim()) ctx.report.log(d.seal.text(tail(result.stderr)));
@@ -145,6 +152,8 @@ export function workspaceOperations(d: WorkspaceDeps) {
 }
 
 const HOST_MS = 10_000;
+/** How long past the command's deadline this side waits for the machine to say the command timed out. */
+const HOST_ANSWER_MS = 30_000;
 
 /** Registers the provider. A project with no command never offers it. */
 export function registerWorkspaceProvider(bb: Pick<BbPluginApi, 'experimental_environments' | 'hosts' | 'sdk'>, d: Omit<WorkspaceDeps, 'host' | 'pathsExist'>) {

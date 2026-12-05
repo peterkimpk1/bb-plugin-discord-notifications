@@ -294,7 +294,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   bb.rpc.register(rpcContract, {
     overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
     'channels.list': () => intake.listChannels(),
-    'channels.save': ({ channel, expectedUpdatedAt }) => intake.saveChannel(channel, expectedUpdatedAt),
+    // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
+    'channels.save': async ({ channel, expectedUpdatedAt }) => {
+      const problem = await bot.channelProblem(channel.discordChannelId ?? '');
+      return problem ? { ok: false as const, problems: [problem] } : intake.saveChannel(channel, expectedUpdatedAt);
+    },
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
     'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),

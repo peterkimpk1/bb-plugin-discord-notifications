@@ -264,7 +264,7 @@ test('a request is words saying what to do: mentions, tags, task keys, code and 
     for (const content of nothing) {
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /asks for nothing in words/, content);
+      assert.match(t.repliesIn(m)[0]!, /does not read as an instruction/, content);
     }
     assert.deepEqual(t.world.spawns, []);
     // One word of its own beside the reference is a request.

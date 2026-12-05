@@ -11,7 +11,10 @@
  *
  * - `startGate`: whether this request may start now, read from current settings and state only.
  *   It is synchronous and the caller makes the spawn call in the same turn, with nothing awaited in
- *   between, so a setting changed while the request waited applies to it.
+ *   between, so a setting changed while the request waited applies to it. It reads again
+ *   everything admission checked and routing derived: the bot running with a usable token, the
+ *   switch, a pause, the start window, what kind of channel the id is, the channel record as last
+ *   saved, the owner, and the route itself, made again under the records as they are (`routeNow`).
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -57,8 +60,10 @@ import { buildBrief, requestLabel, SERVICE_TIER } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
+import type { JevAnswers } from '../intake/jev.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
+import type { ChannelKind } from '../discord/webhook.ts';
 import { allowed, placeOf, sentAt, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
@@ -76,8 +81,8 @@ export const START_MIGRATIONS: string[] = [
     model TEXT NOT NULL, effort TEXT NOT NULL, permission_mode TEXT NOT NULL, pull_request TEXT NOT NULL, workspace TEXT NOT NULL, task TEXT,
     task_id TEXT, title TEXT NOT NULL, run_thread_id TEXT, detail TEXT, sent_at INTEGER NOT NULL, confirmed_at INTEGER)`,
   `CREATE UNIQUE INDEX bot_starts_run ON bot_starts(run_thread_id) WHERE run_thread_id IS NOT NULL`,
-  // Start windows (`store.ts`): each stretch this plugin has seen starting runs on and intake not
-  // paused. A message records the window it arrived in, and starts a run only in that same window.
+  // Start windows (`store.ts`): each stretch this plugin has seen starting runs on, intake not paused
+  // and the bot with a usable token. A message records the window it arrived in, and starts a run only in that same window.
   // `discord_at` is Discord's own time, asked after the window opened; `opened_at` and `closed_at`
   // are this machine's and decide nothing.
   `CREATE TABLE bot_start_windows (seq INTEGER PRIMARY KEY AUTOINCREMENT, opened_at INTEGER NOT NULL, closed_at INTEGER, discord_at INTEGER)`,
@@ -148,12 +153,26 @@ export interface StartSettings {
   environments: ProjectEnvironments | Error;
 }
 
+/**
+ * Whether a route made now would launch what the route decided earlier launches: the same work, on
+ * the same seats with the same models and efforts, in the same project, for the same task, on the
+ * same machine. Why a route was chosen is not part of it.
+ */
+function sameLaunch(now: Outcome | null, was: Extract<Outcome, { kind: 'route' }>): boolean {
+  if (now?.kind !== 'route') return false;
+  const launch = (o: Extract<Outcome, { kind: 'route' }>) => JSON.stringify([o.work, o.seats, o.projectId, o.task, o.machine, o.dry, o.needsDecision]);
+  return launch(now) === launch(was);
+}
+
 /** What the owner's message asks to start. */
 export interface StartAsk {
   /** The owner's own channel message: the request, and the message that asks for the start. */
   message: { id: string; channelId: string; authorId: string };
-  /** The channel record the request was classified under. */
+  /** The channel record the request was classified under, and when that record was last saved. */
   channel: string;
+  channelUpdatedAt: number;
+  /** What the classification was made of, to route it again when the start is decided (`routeNow`). */
+  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number };
   /**
    * The request as the owner typed it, held in memory since it arrived, or null when this load of the
    * plugin no longer holds it. It goes to the owner's own run as it is; the brief quotes it as data.
@@ -193,6 +212,15 @@ export interface StartView {
   starts: StartStore;
   /** The start window open now with Discord's time for it, and the one a message arrived in (`store.ts`). */
   window: { current(): { seq: number; discordAt: number | null } | null; of(messageId: string): number | null };
+  /** The bot is running now: its service is, with a usable token, and Discord has not turned it away. */
+  running: boolean;
+  /**
+   * The request routed again, now, under the registry, the channel and People records, the owner,
+   * the learned rules and the threshold as they are (`routeNow`). Null when it could not be routed.
+   */
+  routeNow: Outcome | null;
+  /** What Discord says the request's channel is, or null while it has not said (`kinds.ts`). */
+  kind: ChannelKind | null;
 }
 
 export type Verdict =
@@ -204,6 +232,18 @@ export type Verdict =
 
 const DAY = 24 * 60 * 60 * 1000;
 export const startOfDay = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); };
+/**
+ * The one day a moment falls in, in the machine's time zone: from its midnight up to, and not
+ * including, the next. Every count "a day" is made over one of these, never from a midnight onward:
+ * a start of a later day is not a start of this one.
+ */
+export interface Day { from: number; to: number }
+export const dayOf = (moment: number): Day => {
+  const next = new Date(startOfDay(moment));
+  // By the calendar, so a day a clock change makes 23 or 25 hours long is still one day.
+  next.setDate(next.getDate() + 1);
+  return { from: startOfDay(moment), to: next.getTime() };
+};
 const listOf = (items: string[]) => items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 const lowerMode = (a: string, b: string): PermissionMode => {
   const rank = (m: string) => { const i = (PERMISSION_MODES as readonly string[]).indexOf(m); return i < 0 ? 0 : i; };
@@ -228,13 +268,16 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The same settings check every reply gets: pause, channel, list, a moved channel.
   const revoked = allowed(ask.message, v.gate);
   if (revoked) return { kind: 'revoked', ...revoked };
+  // The bot is running. A request that waited while its token was removed or Discord turned it away
+  // starts nothing: the bot could not even say what it started.
+  if (!v.running) return no('the bot was turned off or lost its token while this waited');
   // Starting is on, and has been without a break since the request arrived: it arrived in the window
   // that is open now. Read from what was recorded when it arrived, so a switch turned off and on
   // again, a pause or a reload in between ends it however short it was.
   const window = v.window.current();
   if (!v.settings.on || !window) return no('starting runs from Discord was turned off while this waited');
   if (v.window.of(ask.message.id) !== window.seq) {
-    return no('starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused or the plugin restarted; send it again');
+    return no('starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused, the bot\'s token changed or the plugin restarted; send it again');
   }
   // A message Discord delivered late may have been sent before the window opened, and arrive in it.
   // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
@@ -247,8 +290,17 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!v.owner || ask.message.authorId !== v.owner) return no('only the owner\'s messages start runs');
   if (ask.request === null) return no('the plugin no longer holds this message as you typed it; send it again');
   // The channel found the way the settings check above found it, and still the record it was classified under.
-  const channel = placeOf(ask.message.channelId, v.gate).channel;
-  if (!channel || channel.id !== ask.channel) return no('the channel settings for this Discord channel changed while this waited; send it again');
+  const place = placeOf(ask.message.channelId, v.gate);
+  const channel = place.channel;
+  // The record itself, as last saved: the classifier read it, and routing took the project, the work
+  // types and the ceilings from it. A record saved since is another record, whatever was changed in it.
+  if (!channel || channel.id !== ask.channel || channel.updatedAt !== ask.channelUpdatedAt) return no('the channel settings for this Discord channel changed while this waited; send it again');
+  // Everything else routing read: the route this request gets now is the one it was given.
+  if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
+  // A new message in a channel, by Discord's word for the id: never a message in a thread.
+  if (place.bound) return no('a reply in a thread starts nothing');
+  if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');
+  if (v.kind !== 'channel') return no('this Discord channel is a thread or holds no threads; a run starts only from a message in a text channel');
   const here = shownChannel(channel.name);
   const o = ask.route;
   if (o.seats.length !== 1) return no(`${o.work} needs ${o.seats.length} seats working together; start paired work in BB`);
@@ -329,7 +381,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
 
   // Caps. The day's are counted from the start records, by Discord's time for each request. The
   // runs going are BB's working threads from this plugin, and the starts BB has not shown yet.
-  const today = v.starts.today(channel.id, ask.message.authorId, startOfDay(sent));
+  const today = v.starts.today(channel.id, ask.message.authorId, dayOf(sent));
   if (today.channel >= channel.channelDailyCap) return no(`${here} has used today's ${channel.channelDailyCap} runs`, 'runs a day for the channel');
   if (today.author >= channel.perUserDailyCap) return no(`you have used today's ${channel.perUserDailyCap} runs in ${here}`, 'runs a day per person');
   if (today.all >= v.settings.perDay) return no(`today's ${v.settings.perDay} runs from Discord are used`, 'runs a day');
@@ -462,14 +514,14 @@ export function createStartStore(db: Db, seal: Sealer) {
       return thread ? { requestId: thread.request ?? '', threadId: thread.threadId } : null;
     },
     /**
-     * Starts whose request Discord dates at or after `since`, whatever became of them: an unconfirmed
-     * or cleared one still used its place in the day.
+     * Starts whose request Discord dates within `day`, whatever became of them: an unconfirmed or
+     * cleared one still used its place in the day. A start of another day, earlier or later, is not counted.
      */
-    today(channel: string, author: string, since: number) {
+    today(channel: string, author: string, day: Day) {
       return {
-        all: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=?', since),
-        channel: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND channel=?', since, channel),
-        author: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND channel=? AND author_id=?', since, channel, author),
+        all: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<?', day.from, day.to),
+        channel: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? AND channel=?', day.from, day.to, channel),
+        author: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? AND channel=? AND author_id=?', day.from, day.to, channel, author),
       };
     },
     /**
@@ -499,9 +551,9 @@ export function createStartStore(db: Db, seal: Sealer) {
     },
     /** The latest starts, newest first: what the end-to-end script follows. */
     recent(limit: number): StartRecord[] { return db.prepare('SELECT * FROM bot_starts ORDER BY sent_at DESC, request_id DESC LIMIT ?').all(limit).map(toRecord); },
-    /** Starts by state since `since`, for status. */
-    counts(since: number) {
-      const rows = db.prepare('SELECT state, count(*) AS n FROM bot_starts WHERE sent_at>=? GROUP BY state').all(since) as { state: string; n: number }[];
+    /** Starts by state within `day`, for status. */
+    counts(day: Day) {
+      const rows = db.prepare('SELECT state, count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? GROUP BY state').all(day.from, day.to) as { state: string; n: number }[];
       return Object.fromEntries(rows.map(r => [r.state, r.n])) as Partial<Record<StartState, number>>;
     },
     /**
@@ -524,6 +576,28 @@ const listedSchema = z.array(threadSchema);
 /** The longest one read of BB may take. The host's calls take no signal. */
 const HOST_MS = 10_000;
 const PAGE = 100;
+
+/**
+ * BB's own answer that it has no such thread: the `thread_not_found` code its thread reads give, or
+ * its 404 saying so. That is a fact about the thread, where a timeout or any other error is a read
+ * that failed. Only this one answer is read as "gone".
+ */
+export function isGone(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let e = error; typeof e === 'object' && e !== null && !seen.has(e); e = (e as { cause?: unknown }).cause) {
+    seen.add(e);
+    const { code, body, message } = e as { code?: unknown; body?: unknown; message?: unknown };
+    if (code === 'thread_not_found') return true;
+    if (typeof body === 'object' && body !== null && (body as { code?: unknown }).code === 'thread_not_found') return true;
+    if (typeof message === 'string' && /^HTTP 404: Thread not found\.?$/i.test(message.trim())) return true;
+  }
+  return false;
+}
+const GONE = Symbol('gone');
+/** One read of one thread: its answer, or `GONE` when BB says there is no such thread. Any other error is thrown. */
+const unlessGone = async <T>(read: () => Promise<T>): Promise<T | typeof GONE> => {
+  try { return await read(); } catch (error) { if (isGone(error)) return GONE; throw error; }
+};
 
 /**
  * Whether BB shows a thread working: it exists, is not archived, and is in a state other than at
@@ -558,7 +632,9 @@ export async function workingThreads(threads: Threads, signal: AbortSignal | und
     const working: Working[] = [];
     for (const t of (await everyPage(threads, { archived: false }, signal, late)).filter(isWorking)) {
       if (late()) return null;
-      const meta = await bounded(threads.getPluginMetadata({ threadId: t.id }), signal, HOST_MS);
+      const meta = await unlessGone(() => bounded(threads.getPluginMetadata({ threadId: t.id }), signal, HOST_MS));
+      // Deleted since BB listed it: it is not working.
+      if (meta === GONE) continue;
       working.push({ threadId: t.id, request: text(meta?.discordRequest), channel: text(meta?.channel), taskId: text(meta?.taskId) });
     }
     return working;
@@ -573,8 +649,9 @@ export async function workingThreads(threads: Threads, signal: AbortSignal | und
  */
 export async function workingAmong(threads: Threads, ids: readonly string[], signal: AbortSignal | undefined): Promise<string[] | null> {
   try {
-    const read = await Promise.all([...new Set(ids)].map(async threadId => threadSchema.parse(await bounded(threads.get({ threadId }), signal, HOST_MS))));
-    return read.filter(isWorking).map(t => t.id);
+    const read = await Promise.all([...new Set(ids)].map(threadId => unlessGone(async () => threadSchema.parse(await bounded(threads.get({ threadId }), signal, HOST_MS)))));
+    // A thread BB says it does not have holds nothing. Any other failure to read one is not an answer.
+    return read.filter(t => t !== GONE).filter(isWorking).map(t => t.id);
   } catch {
     return null;
   }
@@ -597,7 +674,9 @@ export async function findRun(threads: Threads, record: Pick<StartRecord, 'reque
     for (const archived of [false, true]) {
       for (const t of await everyPage(threads, { projectId: record.projectId, archived }, signal)) {
         if (known.has(t.id)) continue;
-        const meta = await bounded(threads.getPluginMetadata({ threadId: t.id }), signal, HOST_MS);
+        const meta = await unlessGone(() => bounded(threads.getPluginMetadata({ threadId: t.id }), signal, HOST_MS));
+        // Deleted since BB listed it: it is no start's thread any more.
+        if (meta === GONE) continue;
         if (typeof meta?.discordRequest === 'string') known.set(t.id, meta.discordRequest);
       }
       const threadId = match();

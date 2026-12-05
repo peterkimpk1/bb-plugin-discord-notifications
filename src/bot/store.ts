@@ -222,8 +222,9 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
 
     /**
-     * Start windows: each stretch during which this load of the plugin has seen starting runs on and
-     * intake not paused, without a break. They are numbered in order and never reused. A message
+     * Start windows: each stretch during which this load of the plugin has seen starting runs on,
+     * intake not paused and the bot with a usable token, without a break (`startsOpen` in
+     * `service.ts`). They are numbered in order and never reused. A message
      * carries the number of the window it arrived in (`admit`), and it may start a run only in that
      * same window, so the order of events decides. What order cannot tell, a message sent before a
      * window opened and delivered in it, is told by Discord's own time for both (`anchor`), never by

@@ -212,11 +212,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: async ({ originPluginId, projectId, limit, offset, archived }: { originPluginId?: string; projectId?: string; limit?: number; offset?: number; archived?: boolean } = {}) =>
         world.dead.threads ? Promise.reject(new Error('BB is not answering')) : bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId) && !!t.archived === (archived ?? false))
           .slice(offset ?? 0, (offset ?? 0) + (limit ?? 1000)).map(({ metadata: _m, archived: _a, ...t }) => ({ ...t, status: t.status ?? 'active' })),
-      // One thread as BB has it now, archived or not. A thread BB does not have is an error, as it is in BB.
+      // One thread as BB has it now, archived or not. A thread BB does not have is BB's `thread_not_found` error, as it is in BB.
       get: async ({ threadId }: { threadId: string }) => {
         await bbWorld.getGate?.(threadId);
         const t = bbWorld.threads.find(x => x.id === threadId);
-        if (world.dead.threads || bbWorld.getDown.has(threadId) || !t) throw new Error('BB is not answering for that thread');
+        if (world.dead.threads || bbWorld.getDown.has(threadId)) throw new Error('BB is not answering for that thread');
+        // BB's own answer for a thread it does not have: its HTTP error, with the code a caller can read.
+        if (!t) throw Object.assign(new Error('HTTP 404: Thread not found'), { name: 'BbHttpError', status: 404, code: 'thread_not_found', body: { code: 'thread_not_found', message: 'Thread not found' } });
         const { metadata: _m, archived, ...thread } = t;
         return { ...thread, status: t.status ?? 'active', archivedAt: archived ? t.updatedAt : null, deletedAt: null };
       },

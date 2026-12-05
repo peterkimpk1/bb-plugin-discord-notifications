@@ -34,6 +34,8 @@ export interface Plan { seat: SeatRoute; command: string[]; brief: string }
 export interface Classification {
   messageId: string | null;
   channel: { id: string; name: string };
+  /** The request as it was read: sealed, before the grammar took its specifiers out. */
+  text: string;
   parsed: Parsed;
   jev: JevAnswers | null;
   jevError: string | null;
@@ -111,11 +113,7 @@ export async function classify(ctx: IntakeContext, input: {
   }
 
   const person = input.author === null ? null : ctx.personOf(input.author);
-  const outcome = route({
-    registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
-    jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
-    replay: input.source === 'seed', images,
-  });
+  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
@@ -130,7 +128,33 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, askedDry: read.spec.dry, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, outcome, askedDry: read.spec.dry, plans, version: version.id, row: input.record === 'later' ? row : null };
+}
+
+/** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
+export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
+
+/** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
+function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number }): Outcome {
+  return route({
+    registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
+    usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
+    threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images,
+  });
+}
+
+/**
+ * The route a request the bot already classified gets under the records as `ctx` has them now: the
+ * registry, the channel record, the sender's People record, the owner, the learned rules and the
+ * threshold. The grammar is read again too, since the channel's keywords and the registry's work
+ * types are part of it. The classifier is not asked again: its answer is the one already given.
+ * Nothing is awaited and nothing is written, so a caller can decide on it in the same turn.
+ */
+export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'>, now: { channel: Channel; author: string; images: number }): Outcome {
+  const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords });
+  // As the bot classifies: a dry run whatever the message says.
+  const parsed = { ...read, spec: { ...read.spec, dry: true } };
+  return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images });
 }
 
 /**

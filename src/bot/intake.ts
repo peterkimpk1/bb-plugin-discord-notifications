@@ -37,7 +37,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import { requestLabel } from '../intake/brief.ts';
 import type { Channel } from '../intake/channels.ts';
-import { classify, type Classification, type IntakeContext } from '../intake/classify.ts';
+import { classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
@@ -49,6 +49,7 @@ import type { Fetched } from './attachments.ts';
 import type { DiscordMessage } from './discord.ts';
 import { allowed, gate, placeOf, type Envelope, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type LoginSource } from './logins.ts';
+import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
 import { BOT, repliedMessageId, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
@@ -69,15 +70,20 @@ export interface StartDeps {
 }
 
 export interface BotIntakeDeps {
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal' | 'registry' | 'images'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'routeContext' | 'hosts' | 'seal' | 'registry' | 'images'>;
   store: BotStore;
   delivery: Pick<DiscordDelivery, 'postPayloads'>;
   /** Downloads one image link (`attachments.ts`). Rejects only when `signal` aborts. */
   download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
-  /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
-  current(): { owner: string | null; paused: boolean; imageMaxBytes: number };
+  /**
+   * Read on every decision, never cached: a setting changed mid-request applies to that request.
+   * `running`: the bot's service is running with a usable token and Discord has not turned it away.
+   */
+  current(): { owner: string | null; paused: boolean; imageMaxBytes: number; running: boolean };
+  /** What kind of Discord channel an id is (`kinds.ts`). */
+  kinds: Kinds;
   starts?: StartDeps;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
@@ -217,6 +223,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     // Found exactly as the gate finds it, so classification and every check read the same record.
     const { channel, bound } = placeOf(e.channelId, view());
     if (!channel) return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'not a channel the bot reads' })));
+    // A message taken as a new request in a channel: Discord is asked what the id in the channel
+    // record is. In a thread, or anything else that holds no thread under a message, it is not a new
+    // request and gets no thread. While Discord has not said, nothing starts (`startGate`), and the
+    // reply waits in the outbox until it has (`botTransport`).
+    if (!bound) {
+      const kind = await d.kinds.of(e.channelId, signal);
+      if (signal.aborted) throw new Stopped('stopped');
+      if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
+    }
     const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id));
     if (signal.aborted) throw new Stopped('stopped');
     const done = settled(e.id, commit(e, claim, plan));
@@ -339,7 +354,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
     // Why this message starts nothing, when starting is on. Only the owner's own channel message may
-    // start a run, and only one that says what to do in words of its own, read apart from the classifier.
+    // start a run, and only one with a word that says what to do, used as an instruction (`hasRequest`), read apart from the classifier.
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
@@ -371,8 +386,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
-      message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, request: typed.get(e.id) ?? null, route: c.outcome,
-      projectTagged: c.parsed.spec.project !== undefined,
+      message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, channelUpdatedAt: channel.updatedAt,
+      request: typed.get(e.id) ?? null, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
+      classified: { text: c.text, jev: c.jev, jevError: c.jevError, images },
     };
     return startFor(claim, ask, plan, signal);
   }
@@ -399,10 +415,16 @@ export function createBotIntake(d: BotIntakeDeps) {
     await settleUnshown(signal);
     const { facts, began } = await startFacts(route.task, ask.message.authorId, signal);
     if (signal.aborted) throw new Stopped('stopped');
-    // From here to the spawn call nothing is awaited: the gate reads settings as they are now.
+    // From here to the spawn call nothing is awaited: the gate reads every setting and record as it
+    // is now, and the request is routed again under them, with the classifier's answer as given.
+    const routing = d.intake.routeContext();
+    const channelNow = placeOf(ask.message.channelId, view()).channel;
+    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images }) : null;
     const verdict = startGate(ask, facts, {
+      routeNow: routeAgain,
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registry(), starts: s.store, window: d.store.windows,
+      running: d.current().running, kind: d.kinds.known(ask.message.channelId),
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);

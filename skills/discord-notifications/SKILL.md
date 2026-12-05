@@ -210,6 +210,17 @@ when all of these hold, read again just before the spawn call:
   channel. A Discord reply, forward, quote, edit, webhook, bot or `#dry` starts
   nothing. So does every reply in a thread, an answer to the bot's question
   included, and nothing typed in a run's Discord thread reaches the run.
+- The configured channel is a text or announcement channel, by Discord's own
+  word for its id (`GET /channels/{id}`, asked once per id and load). A thread
+  has an id like a channel's, so the Channels page refuses to save a record
+  that points at a thread the bot opened, at an id Discord says is a thread, or
+  at a channel that holds no threads. A record that points at one all the same
+  (saved while Discord did not answer) starts nothing: a message in a thread
+  the bot opened is a reply in that thread whatever the record says, a message
+  in any other thread is not read, and the bot never asks Discord for a thread
+  under a message in a thread. Until Discord has said what an id is, nothing
+  sent there starts and the reply waits in the outbox; if Discord answers that
+  the bot may not see the channel, the reply fails and is not tried again.
 - It routes to one seat, for a work type the channel lists under **Starting
   runs** on the Channels page. A channel lists none until someone picks them.
 - The owner's People record names a connected machine and the project. The run
@@ -229,21 +240,41 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message asks for something in words. A word is letters only, two or
-  more, standing by itself: `fix`, `don't`. Mentions, emoji, tags, code, links
-  with or without a scheme, Markdown links and their labels, anything in square
-  brackets and a key that carries its own number (`NM-9`, `nm9`, `v2`) are
-  references, not words. A number standing alone (`47`, `#47`) is a reference
-  too, and so is every word that leads straight into it, however many there
-  are: `issue #47`, `PR 12`, `nm 9`, `pull request #47`, `GitHub pull request
-  #47`. So `@someone #chore`, `NM-9 #chore`, `pull request #47 #chore` and
-  `example.test/issues/47 #chore` start nothing, however surely they route.
-  This is a floor on form, not a judge of sense, and its limits are these.
-  `please #chore` has a word and starts. A word beside a reference that is not
-  a number's name counts: `thanks` after `#47`, `log` before a link. And a
-  request whose every word leads into a number, such as `set the limit to 30`,
-  is not read as a request: put a word after the number (`set the limit to 30
-  requests`). The reply says so.
+- The message says what to do. It must hold a word that says so, used as an
+  instruction: a verb from the plugin's list in the form an instruction has
+  (`fix`, `add`, `review`, `run`; not `fixed` or `fixing`), or `should`,
+  `must`, `need`, `needs`, `want`, `wants`. Only words are looked at, letters
+  alone. Mentions, emoji, tags, code, quotations in double quotes, links with
+  or without a scheme, Markdown links and their labels, anything in square
+  brackets, numbers, and keys and paths that carry a number (`NM-9`, `v2`,
+  `example/widget#47`) are not words, so no way of writing a reference makes a
+  request. A listed verb does not count where it is part of a name:
+  - after an article, a possessive, a describing word, a preposition, the name
+    of a thing or a reference: `the fix`, `failing check`, `for review`,
+    `pull request review`, `PR 47 update`. After a colon, a comma or a dash it
+    counts again: `PR 47: fix the tests`.
+  - straight before a number that nothing but a courtesy follows: `fix 3`,
+    `round 2`, `review #47 please`. A number that counts something is not a
+    name: `add 2 tests`.
+  - as the first word of a two-word name: `pull request`, `merge request`,
+    `check run`, `fix version`, `use case`.
+  - when it is one of the words that are as often a name as an instruction
+    (`build`, `run`, `test`, `release`, `commit`, `open`, `draft`, `issue` and
+    the like) and what follows is a number, a key, a link, code or the name of
+    a thing: `build 4471`, `commit abc1234`, `open issues`, `issue: #47`.
+
+  So `@someone #chore`, `NM-9 #chore`, `pull request #47 #chore`, "pull
+  request `#47` #chore", `GitHub PR example/widget#47 #chore`, `pull requests
+  #47–#49 #chore` and `the widget pull request #47 #chore` start nothing,
+  however surely they route. This is a floor on form, not a judge of sense,
+  and its lists are closed (`src/intake/parse.ts`). It fails towards the dry
+  run: `please #chore`, a description of a problem (`the login page is
+  broken`), a verb the list does not have, and `open PR 47` start nothing, and
+  the reply says how to send it again: verb first, with "the" before what it
+  applies to (`fix the login redirect`, `review pull request #47`, `run the
+  build again`). What still starts is any text with a listed verb in
+  instruction position, whatever it means: `export job 12`, `PR titled Fix
+  login`.
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -259,14 +290,21 @@ when all of these hold, read again just before the spawn call:
   decided. What BB Tasks last recorded about an attachment is not used: it can
   still say failed after the thread was started again. One of this plugin's own
   runs for the task holds it the same way, and so does a start BB has not
-  confirmed. If BB cannot say for one attached thread, the task could not be
-  checked and nothing starts; an attachment to a thread BB no longer has is
-  removed with `bb tasks detach <KEY> --thread <id>`.
+  confirmed. A thread BB says it does not have holds nothing: BB Tasks keeps
+  the attachment of a deleted thread, and BB answers `thread_not_found` for
+  it. Only that answer is read as "gone". If BB cannot say for an attached
+  thread for any other reason (an error, no answer in time), the task could
+  not be checked and nothing starts.
 - Starting runs has been on without a break since the message arrived. The
-  plugin numbers each stretch in which starts are on and intake is not paused,
-  and records on every message the stretch it arrived in. A message starts a
-  run only in the stretch it arrived in: the switch off and on again, a pause
-  or a plugin reload ends the stretch, however short the break.
+  plugin numbers each stretch in which starts are on, intake is not paused and
+  the bot has a usable token, and records on every message the stretch it
+  arrived in. A message starts a run only in the stretch it arrived in: the
+  switch off and on again, a pause, the token removed or replaced, the bot's
+  service stopping or a plugin reload ends the stretch, however short the
+  break.
+- The bot is running when the start is decided: its service is, with a usable
+  token, and Discord has not turned the token away. A request that waited
+  while the bot was shut off starts nothing, and nothing is posted for it.
 - The message was sent at least a minute after that stretch began, by
   Discord's clock for both. Discord can deliver a message late, so one sent
   while starts were off can arrive in a stretch. The message's time is the one
@@ -277,8 +315,18 @@ when all of these hold, read again just before the spawn call:
   for the stretch, nothing sent in it starts. The first minute after the
   switch, a pause ending or a reload starts nothing; the reply says to send it
   again.
-- The channel record for the Discord channel is still the one it was
-  classified under.
+- Nothing the request was admitted or routed under has changed since. Every
+  check above is made again in the same turn as the spawn call, on the
+  settings and records as they are then, never on what was read when the
+  message arrived. The channel record must be the one the request was
+  classified under, as last saved: a record saved again since, whatever was
+  changed in it, starts nothing, so a request with no `project:` tag never
+  starts in a project the channel had earlier. And the request is routed again
+  in that turn, with the classifier's answer as given, under the registry, the
+  People record, the owner, the learned rules and the threshold as they are:
+  if it would not launch the same work on the same seats, in the same project,
+  for the same task, on the same machine, nothing starts. In each case the
+  reply says to send it again.
 - The machine, its logins, the tagged task with the state of each thread
   attached to it, and the runs going are read twice, one reading straight after
   the other, just before the gate. The gate decides on the second reading and
@@ -294,7 +342,10 @@ when all of these hold, read again just before the spawn call:
 - Caps: runs a day for the channel and per person (Ceiling card), runs at once
   for the channel, and across channels `startsPerDay` and `startsAtOnce`.
   A refusal names the cap. A run belongs to the day of its request, by
-  Discord's time for the request (the machine's time zone, never its clock).
+  Discord's time for the request (the machine's time zone, never its clock),
+  and a day's caps count that day's runs only, from midnight to the next
+  midnight: a run started just after midnight uses nothing of the day before,
+  for a request of that day delivered late.
 
 Which runs are going is BB's to say, read each time a start is decided: a
 thread this plugin started counts while BB lists it, not archived, in any
@@ -367,6 +418,17 @@ thread; it gets `BB_THREAD_ID`, `BB_TASK_KEY`, `BB_TASK_NUMBER`,
 `BB_PROJECT_ID`, `BB_PATH_KEY`, `BB_BRANCH_NAME` and `DISCORD_REQUEST_ID`, and its
 last line of output is `{"path": "/absolute/path"}`. With `"needsTask": true` a
 request without a task is not started in that project.
+
+The command runs in a process group of its own. When the call answers, the
+whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
+the command has finished and left something running behind it. So nothing the
+command started goes on working in the checkout after its deadline, and what it
+prints after the deadline is not read. The server waits 30 seconds past the
+deadline for the machine's answer, then gives the call up, which tells the
+machine to kill the group. What this does not reach is a process that leaves
+the group by starting its own session, as a daemon does. A command must
+therefore do its work in the foreground: a job it leaves in the background is
+stopped when the command returns.
 
 ```json
 {"proj_cfjgcdt9xc": {"command": "git fetch -q origin main && npm run -s worktree:create:external -- --head \"$(git rev-parse origin/main)\" --name \"nm-$BB_TASK_NUMBER-$BB_THREAD_ID\" --deps", "needsTask": true, "timeoutMinutes": 30}}

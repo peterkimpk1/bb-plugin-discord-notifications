@@ -41,7 +41,7 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It asks for nothing in words of its own: only mentions, tags, links, code, or numbers with the words that name them. Nothing was started. Say what to do; if the request ends in a number, put a word after it.',
+  'no-request': 'It does not read as an instruction. A request needs a verb that says what to do, used as one. Mentions, tags, links, code, quotations, numbers and the names of things are not a request, and neither is a description of a problem. A word straight before a number or the name of a thing can be read as part of that name (build 4471, open issues, review #47). Nothing was started. Send it again verb first, with "the" before what it applies to: fix the login redirect, review pull request #47, run the build again.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
