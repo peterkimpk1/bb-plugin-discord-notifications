@@ -44,7 +44,7 @@ const flag = (name: string) => { const i = args.indexOf(`--${name}`); return i >
 interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[]; trigger?: 'mention' | 'every' }
 type Delivery = 'failed' | 'unknown' | 'pending' | 'sending' | 'sent' | 'skipped' | null;
 interface Start {
-  requestId: string; channel: string; state: string; title: string; seat: string; hostName: string; task: string | null; runThreadId: string | null; detail: string | null;
+  requestId: string; channel: string; state: string; title: string; seat: string; hostId: string; task: string | null; runThreadId: string | null; detail: string | null;
   sentAt: number; confirmedAt: number | null;
   /** What the reply said: `started`, or `unconfirmed` when BB had not named the thread by then. */
   message: string | null;
@@ -135,7 +135,7 @@ async function follow(message: string, channelId: string, waitMinutes: number): 
     if (s) {
       if (s.channel !== channelId) { console.log(`FAIL: that message's start is in ${s.channel}, not ${channelId}.`); return false; }
       const line = `${s.state} thread=${s.runThreadId ?? '-'} sent=${at(s.sentAt)} confirmed=${at(s.confirmedAt)} reply=${s.message ?? '-'}, Discord ${s.reply.delivery ?? 'not queued yet'}${s.detail ? ` (${s.detail})` : ''}`;
-      if (line !== last) { last = line; console.log(`${at(Date.now())}  ${s.title} → ${s.seat} on ${s.hostName}${s.task ? `, ${s.task}` : ''}: ${line}`); }
+      if (line !== last) { last = line; console.log(`${at(Date.now())}  ${s.title} → ${s.seat} on ${s.hostId}${s.task ? `, ${s.task}` : ''}: ${line}`); }
       // Sent means Discord took every part of the reply. Not written, and not queued.
       if (s.reply.delivery === 'failed' || s.reply.delivery === 'unknown') { console.log(`FAIL: Discord did not take the reply (${s.reply.delivery}): ${s.reply.error ?? 'no reason recorded'}`); return false; }
       // The reply is written once. One that said "Not confirmed" is not a started reply, even if BB showed the thread later.

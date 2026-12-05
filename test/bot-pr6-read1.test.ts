@@ -69,14 +69,14 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   const route = { kind: 'route' as const, source: 'specifier' as const, work: 'ui-small', confidence: 1, seats: [{ seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', provider: 'claude-code' }], projectId: 'proj_npi', task: 'NM-9', dry: false, needsDecision: false, machine: 'host_peter', why: [hostile] } as never;
   const option = { work: 'ui-small', seats: [{ seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high' }], refusals: [], confidence: 0 } as never;
   const reach = say.reachOf(true, 'factory-bot');
-  const machine = { name: hostile, logins: [hostile] };
+  const machine = { hostId: hostile, logins: [hostile] };
   const replies: say.Reply[] = [
     say.dryRoute(route, machine, 'thread', reach), say.dryRoute(route, machine, null),
     say.question([option], machine, reach), say.unsure([option], () => hostile, machine, reach),
     say.pickKind([option], () => hostile, machine, { startsNothing: true, channel: hostile }, true, reach),
     say.twoRoutes([option], machine, true, reach), say.refused([hostile], true, reach), say.notStarted(hostile, route, reach),
-    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', machine: hostile, title: hostile, threadId: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
-    say.unconfirmed({ machine: hostile, title: hostile, task: 'NM-9', requestId: hostile }), say.bbRefused(reach),
+    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', hostId: hostile, title: hostile, threadId: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
+    say.unconfirmed({ hostId: hostile, title: hostile, task: 'NM-9', requestId: hostile }), say.bbRefused(reach),
     say.pickAgain(3, reach), say.setupUnavailable(true, reach), say.typedOnly(true, reach), say.skipped([{ name: hostile, reason: 'failed' }], 1024),
   ];
   for (const r of replies) {
@@ -85,7 +85,7 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
     assert.doesNotMatch(summary, /specimen|Peter's mini|github|\/Users|\.env|claude-opus/, summary);
   }
   // The command a "Not confirmed" reply gives works as written in both forms: the request's ID is a typed value.
-  for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed({ machine: 'Peter\'s mini', title: 'Discord request', task: 'NM-9', requestId: '900000000000000301' }), level), /`bb discord-notifications clear-start 900000000000000301`/);
+  for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed({ hostId: 'host_peter', title: 'Discord request', task: 'NM-9', requestId: '900000000000000301' }), level), /`bb discord-notifications clear-start 900000000000000301`/);
   // The next step the owner's question gives works as written: in a mention channel its example carries the mention,
   // and it is offered only when the channel starts every kind listed.
   const resend = say.render(say.unsure([option], () => 'UI work', machine, reach, 'resend'), 'full');
@@ -142,7 +142,7 @@ test('an unmentioned message that a connection without message text delivers is 
     }, seal);
     // No People record here: the channel answers such a sender as a dry run.
     assert.equal((await intake.saveChannel({ ...factory, trigger: 'every', unknownSenders: 'dry-run' }, null)).ok, true);
-    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, bot: BOT_USER }), delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
+    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, running: true, bot: BOT_USER }), kinds: { known: () => 'channel', of: async () => 'channel' }, delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
     // Discord sends a connection without Message Content this message with its text blanked.
     const m = messageSchema.parse({ id: '900000000000000301', channel_id: CH, author: { id: PETER }, type: 0, content: '', mentions: [], edited_timestamp: null });
     assert.equal(handler.admit(m, false).kind, 'skip', 'left for the connection that carries text');

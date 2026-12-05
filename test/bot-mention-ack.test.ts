@@ -251,7 +251,7 @@ test('no reply, reaction or thread ever goes to a channel other than the request
     // Saved without the new fields: they default. No People record here, so the owner is answered as a dry run.
     const { trigger: _t, level: _l, ...older } = factory;
     assert.equal((await intake.saveChannel({ ...older, unknownSenders: 'dry-run' } as typeof factory, null)).ok, true);
-    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, bot: BOT_USER }), delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
+    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, running: true, bot: BOT_USER }), kinds: { known: () => 'channel', of: async () => 'channel' }, delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
     const m = '900000000000000201';
     const OTHER = '555555555555555555';
     const admitted = handler.admit(messageSchema.parse({ id: m, channel_id: CH, author: { id: PETER }, type: 0, content: `<@${BOT}> Fix it #chore`, mentions: [BOT_USER], edited_timestamp: null }));

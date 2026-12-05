@@ -142,19 +142,30 @@ const BOT_WAITS: { name: string; settings?: Record<string, string>; arrange(t: H
     },
     clear(t) { t.world.dead.projects = false; },
   },
-  {
-    name: 'BB\'s machine list',
-    async arrange(t) {
-      t.ageCaches();
-      t.world.dead.hosts = true;
-      const id = t.send({ content: 'Fix the dated marketing test #chore' });
-      await until(() => state(t, id) === 'handling');
-      await new Promise(r => setTimeout(r, 20));
-      return id;
-    },
-    clear(t) { t.world.dead.hosts = false; },
-  },
 ];
+
+// A dry reply names the sender's machine by its id and reads nothing of BB's machine list. A start does read it.
+test('the bot service stops at once while a start waits on BB\'s machine list, and the next load starts nothing for the request', async () => {
+  const t = await setup({ discordStarts: true }, { startWork: ['chore'] }, { live: true });
+  try {
+    t.world.dead.hosts = true;
+    const id = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => state(t, id) === 'handling');
+    await new Promise(r => setTimeout(r, 20));
+    const took = await t.stopService('discord-bot');
+    assert.ok(took < AT_ONCE_MS, `stopped in ${Math.round(took)} ms`);
+    await until(() => state(t, id) === 'queued');
+    assert.deepEqual([t.http.threads().length, t.http.replies().length, replyRow(t, id)], [0, 0, undefined]);
+    await t.stopService('deliver');
+    t.world.dead.hosts = false;
+    await t.reload();
+    await t.online();
+    // It is handled again, in a new start window: it is told to send again, and nothing starts.
+    await until(() => t.repliesIn(id).length === 1);
+    assert.match(t.repliesIn(id)[0]!, /^\*\*Not started\.\*\* Starting runs from Discord has not been on without a break since this arrived/);
+    assert.deepEqual(t.world.spawns, []);
+  } finally { await t.stop(); }
+});
 
 for (const wait of BOT_WAITS) {
   test(`the bot service stops at once while waiting on ${wait.name}, and the next load carries on`, async () => {

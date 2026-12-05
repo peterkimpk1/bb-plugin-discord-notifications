@@ -99,3 +99,28 @@ test('the host entry runs the command in the given directory with the given vari
     await harness.experimental_dispose();
   }
 });
+
+test('a machine that never answers for the command is told to stop it: thirty seconds past the command\'s own deadline the call is given up, and the create fails (cut read 2)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const db = new Database(':memory:') as unknown as Db;
+  for (const sql of WORKSPACE_MIGRATIONS) db.exec(sql);
+  let asked: { timeoutMs: number; signal: AbortSignal } | null = null;
+  const o = workspaceOperations({
+    db, seal, environments: () => parseProjectEnvironments('{"proj_npi":{"command":"make-worktree"}}'),
+    // The machine takes the call and never answers it.
+    host: { call: (_m, input, options) => { asked = { timeoutMs: (input as { timeoutMs: number }).timeoutMs, signal: options.signal }; return new Promise(() => undefined); } },
+    pathsExist: async () => false,
+  });
+  const creating = o.create(ctx());
+  await new Promise(r => setImmediate(r));
+  assert.equal(asked!.timeoutMs, 20 * 60_000, 'the machine was given the command\'s deadline');
+  // Up to the command's deadline and a little past it, the machine's own answer is waited for.
+  t.mock.timers.tick(20 * 60_000 + 29_000);
+  await new Promise(r => setImmediate(r));
+  assert.equal(asked!.signal.aborted, false);
+  t.mock.timers.tick(1_000);
+  const r = await creating;
+  assert.equal(r.status, 'failed');
+  assert.match((r as { message: string }).message, /did not finish within 20 minutes, and the machine did not say so; it was told to stop it/);
+  assert.equal(asked!.signal.aborted, true, 'giving the call up tells the machine to kill the command\'s process group');
+});

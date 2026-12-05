@@ -16,11 +16,14 @@
  *
  * Every reply that asks for a message (an answer, a new request, the same one again) says, in a
  * channel that answers only when mentioned, that the message has to mention the bot (`Reach`).
- * No reply repeats anything a run wrote.
+ * No reply repeats anything a run wrote. What a reply about a start is made of is fixed words and
+ * typed values (`starts.ts`): a thread, a machine or a project is named by its id, never by a name
+ * or title BB or anyone else wrote.
  */
 import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
+import { shownId } from './starts.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -47,7 +50,7 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run' | 'starts-nothing';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It asks for nothing in words, only mentions, tags, links or task keys, so nothing was started. Say what to do.',
+  'no-request': 'It does not read as an instruction. A request needs a verb that says what to do, used as one. Mentions, tags, links, code, quotations, numbers and the names of things are not a request, and neither is a description of a problem. A word straight before a number or the name of a thing can be read as part of that name (build 4471, open issues, review #47). Nothing was started. Send it again verb first, with "the" before what it applies to: fix the login redirect, review pull request #47, run the build again.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',
@@ -131,12 +134,13 @@ const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!
 const routeOf = (o: { work: string; seats: { seat: string }[] }): RouteName => ({ work: o.work, seats: o.seats.map(s => s.seat) });
 
 /**
- * The sender's own machine from their People record, or why they have none; with each login a seat
- * shown would need there.
+ * The sender's own machine from their People record, named by its BB id, or why they have none; with
+ * each login a seat shown would need there. The name BB has for the machine is BB's text and is not
+ * repeated.
  */
-export type MachineNote = { name: string; logins?: string[] } | { none: 'no-record' | 'no-machine' };
+export type MachineNote = { hostId: string; logins?: string[] } | { none: 'no-record' | 'no-machine' };
 function machineLine(m: MachineNote): string {
-  if ('name' in m) return [`Machine: ${m.name}`, ...(m.logins ?? []).map(l => `Login: ${sentence(l)}`)].join('\n');
+  if ('hostId' in m) return [`Machine: ${shownId(m.hostId)}`, ...(m.logins ?? []).map(l => `Login: ${sentence(l)}`)].join('\n');
   return m.none === 'no-record' ? 'Machine: none. You have no People record.' : 'Machine: none. Your People record names no machine.';
 }
 
@@ -265,16 +269,19 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
 
 /**
  * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
- * text over trusted fields: the route, the checked task key, the name the plugin gave the thread and
- * BB's id for it. The permission mode is the one BB runs it with. The pull-request limit is said to
- * be what it is: a line in the brief. The machine, the thread's name and its id are full-only.
+ * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
+ * words over typed values: the route's registry keys, the machine's id, the task key BB Tasks gave,
+ * the name the plugin itself gave the thread (channel label, work key, task key and message digits)
+ * and BB's id for it. No name or title BB or anyone else wrote. The permission mode is the one BB
+ * runs it with. The pull-request limit is said to be what it is: a line in the brief. The machine,
+ * the thread's name and its id are full-only.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
+export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
   return join(
-    { full: [`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
+    { full: [`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
     taskLine(s.task),
     fullOnly(
-      `BB thread: ${s.title} (\`${s.threadId}\`)`,
+      `BB thread: ${s.title} (${shownId(s.threadId)})`,
       `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
     ),
     fixed('follow-in-bb'),
@@ -282,8 +289,8 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (s: { machine: string; title: string; task: string | null; requestId: string }): Reply => ({
-  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on ${s.machine}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`],
+export const unconfirmed = (s: { hostId: string; title: string; task: string | null; requestId: string }): Reply => ({
+  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on your machine ${shownId(s.hostId)}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`],
   summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }],
 });
 

@@ -183,7 +183,16 @@ const SNOWFLAKE = /^\d{1,20}$/;
  * shares the bot's limiter scope with the gateway lookup, so a limit Discord puts on the bot holds all
  * of them, and a 429's `retry_after` holds the route it names.
  */
-export function botTransport(options: { token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch }): DiscordTransport {
+export function botTransport(options: {
+  token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch;
+  /**
+   * What kind of Discord channel an id is (`botChannel`): `unseen` when Discord answers that the bot
+   * may not see such a channel, null when Discord has not said. With it, a thread is started only
+   * under a message in a channel that can hold one: never under a message in a thread, and never
+   * before the kind is known.
+   */
+  kind?: (channelId: string, signal: AbortSignal) => Promise<ChannelKind | 'unseen' | null>;
+}): DiscordTransport {
   const scope = botScope(options.token);
   const sender = (route: string): Sender => ({
     limiter: options.limiter, scope, route, headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -205,6 +214,14 @@ export function botTransport(options: { token: string; capabilities: DeliveryCap
     async startThread(request, signal) {
       const { channelId, messageId, name } = open(request);
       if (!SNOWFLAKE.test(channelId) || !SNOWFLAKE.test(messageId)) return { ok: false, retryMs: null, error: 'Stored message id is invalid', code: null };
+      if (options.kind) {
+        const kind = await options.kind(channelId, signal);
+        // Not known yet: the request is not made, and the row is tried again like any failed send.
+        // Known not to be a channel, or not shown to the bot: it is not tried again.
+        if (kind === null) return { ok: false, retryMs: KIND_RETRY_MS, error: 'Discord has not said what kind of channel this is, so no thread is started under its message yet', code: null };
+        if (kind === 'unseen') return { ok: false, retryMs: null, error: 'Not sent: Discord does not show the bot this channel', code: null };
+        if (kind !== 'channel') return { ok: false, retryMs: null, error: 'Not sent: the Discord channel is a thread or holds no threads, and no thread is started under a message there', code: null };
+      }
       const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages/${messageId}/threads`), 'POST',
         { name, auto_archive_duration: THREAD_ARCHIVE_MINUTES }, [], signal, sender(`threads:${channelId}`));
       // A message has at most one thread and its id is the message's id, so "already exists" is success.
@@ -234,6 +251,31 @@ export function botTransport(options: { token: string; capabilities: DeliveryCap
 const REACTION_EMOJI = /^[^\x00-\x7f]{1,8}$/u;
 
 /** Where the bot connects, and how many session starts Discord still allows it today. */
+/** Where a thread can be started under a message: in a text or announcement channel. Not in a thread, and not in any other kind. */
+export type ChannelKind = 'channel' | 'thread' | 'other';
+/** Discord's channel types: 0 text and 5 announcement; 10, 11 and 12 are threads. */
+export const channelKind = (type: number): ChannelKind => (type === 0 || type === 5 ? 'channel' : type === 10 || type === 11 || type === 12 ? 'thread' : 'other');
+/** How long a reply waits, at least, before Discord is asked again what kind of channel its message is in. */
+const KIND_RETRY_MS = 15_000;
+const channelSchema = z.object({ id: z.string(), type: z.number().int() }).passthrough();
+export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; status: number | null; retryMs: number | null; error: string };
+
+/**
+ * `GET /channels/{id}`: what kind of channel an id is, as Discord has it. A read with no body, on
+ * the bot's own limiter scope. It never sleeps and never retries.
+ */
+export async function botChannel(options: { token: string; limiter: Limiter; fetch?: typeof fetch }, channelId: string, signal: AbortSignal): Promise<ChannelLookup> {
+  if (!SNOWFLAKE.test(channelId)) return { ok: false, status: null, retryMs: null, error: 'The channel id is not a Discord id' };
+  const outcome = await discordRequest(new URL(`${API}/channels/${channelId}`), 'GET', null, [], signal, {
+    limiter: options.limiter, scope: botScope(options.token), route: `channel:${channelId}`,
+    headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
+  });
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error };
+  const parsed = channelSchema.safeParse(outcome.json);
+  if (!parsed.success || parsed.data.id !== channelId) return { ok: false, status: null, retryMs: null, error: 'Discord returned no channel' };
+  return { ok: true, kind: channelKind(parsed.data.type) };
+}
+
 export type GatewayLookup =
   | { ok: true; url: string; remaining: number; resetAfterMs: number }
   | { ok: false; status: number | null; retryMs: number | null; error: string };

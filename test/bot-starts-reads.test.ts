@@ -39,7 +39,12 @@ const refused = async (t: Host, content: string, why: RegExp, id?: string, withi
   assert.match(t.repliesIn(m)[0]!, why, content);
   return m;
 };
+/** A thread BB has that this plugin did not start. */
+const other = (t: Host, id: string, title: string, status = 'active') => {
+  t.world.bb.threads.push({ id, projectId: 'proj_npi', title, createdAt: 1, updatedAt: 1, environmentId: `env_${id}`, originPluginId: null, visibility: 'visible', metadata: {}, status });
+};
 const task = (t: Host, key: string, tracker: string, holder?: string) => {
+  if (holder && !t.world.bb.threads.some(x => x.id === 'thr_other')) other(t, 'thr_other', holder);
   t.world.bb.tasks[key] = { id: `tsk_${key}`, tracker, threads: holder ? [{ threadId: 'thr_other', title: holder, liveStatus: 'working' }] : [] };
 };
 /** Everything the plugin sent to Discord, as one text. */
@@ -88,7 +93,7 @@ test('a request waiting while starts go off and on again, or sent while they wer
     assert.deepEqual(t.world.spawns, []);
     for (const id of [first, second]) assert.match(t.repliesIn(id)[0]!, /has not been on without a break since this arrived/);
     // Sent clearly after starts came on again, a request starts.
-    t.pastSlack();
+    await t.pastSlack();
     await started(t, 'Rename the stale fixture #chore');
   } finally { await t.stop(); }
 });
@@ -134,7 +139,7 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     gate.open();
     t.world.bb.hostsHold = null;
     await until(() => t.repliesIn(m).length >= 1);
-    assert.match(t.repliesIn(m)[0]!, /Codex login on your BB \(Peter's mini\) has expired/);
+    assert.match(t.repliesIn(m)[0]!, /Codex login on your BB machine has expired/);
     assert.deepEqual(t.world.spawns, []);
     // 2. Another BB thread takes the task while the machine list is held.
     t.world.bb.logins.host_peter = {};
@@ -145,11 +150,12 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     const n = t.send({ content: 'Fix the test task:NM-8 #chore' });
     await until(() => t.world.bb.loginReads.length >= reads + 2);
     await pause(100);
+    other(t, 'thr_other', 'Rework the inventory list');
     t.world.bb.tasks['NM-8']!.threads.push({ threadId: 'thr_other', title: 'Rework the inventory list', liveStatus: 'working' });
     gate.open();
     t.world.bb.hostsHold = null;
     await until(() => t.repliesIn(n).length >= 1);
-    assert.match(t.repliesIn(n)[0]!, /NM-8 is held by the run "Rework the inventory list"/);
+    assert.match(t.repliesIn(n)[0]!, /NM-8 is held by BB thread `thr_other`, which BB shows working/);
     assert.deepEqual(t.world.spawns, []);
     t.world.bb.tasks['NM-8']!.threads.length = 0;
     // 3. The two readings differ, and the second alone would pass: still nothing starts.
@@ -216,9 +222,9 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     task(t, 'NM-8', 'trk_nm');
     task(t, 'OT-5', 'trk_ot');
     // The tag: a one-letter tracker, any case, and each check in turn.
-    await refused(t, 'Fix the button task:X-7 #chore', /X-7 is held by the run "Rework the inventory list", which is still working/);
-    await refused(t, 'Fix the button task:x-7 #chore', /X-7 is held by the run "Rework the inventory list"/);
-    await refused(t, 'Fix the button task:nm-7 #chore', /NM-7 is held by the run "Rework the inventory list"/);
+    await refused(t, 'Fix the button task:X-7 #chore', /X-7 is held by BB thread `thr_other`, which BB shows working/);
+    await refused(t, 'Fix the button task:x-7 #chore', /X-7 is held by BB thread `thr_other`/);
+    await refused(t, 'Fix the button task:nm-7 #chore', /NM-7 is held by BB thread `thr_other`/);
     await refused(t, 'Fix the button task:OT-5 #chore', /OT-5 is in a project #factory does not use/);
     await refused(t, 'Fix the button task:X-404 #chore', /There is no task X-404\./);
     // Anything that is not a key as BB Tasks writes one is no tag value, so nothing starts under a guess.
@@ -258,7 +264,7 @@ test('a request is words saying what to do: mentions, tags, task keys, code and 
     for (const content of nothing) {
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /asks for nothing in words/, content);
+      assert.match(t.repliesIn(m)[0]!, /does not read as an instruction/, content);
     }
     assert.deepEqual(t.world.spawns, []);
     // One word of its own beside the reference is a request.
@@ -282,11 +288,11 @@ test('a start BB never confirmed keeps its place and its task however long ago i
     step(32 * 24 * 3_600_000);
     await t.restart();
     await t.online();
-    t.pastSlack();
+    await t.pastSlack();
     assert.equal(startOf(t, m)!.state, 'unknown', 'a month and a reload later it is still there');
     await refused(t, 'Tidy the old fixtures #chore', /1 run is already going from Discord, the most at once/);
     await t.harness.behavior.setSettings({ startsAtOnce: 5 });
-    await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by the run "Discord NM-8 chore #factory \d{6}", which is still working/);
+    await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a start BB has not confirmed, request `\d+`; it holds the task until BB shows its thread or you clear it/);
     await t.harness.behavior.setSettings({ startsAtOnce: 1 });
     // BB shows the thread, at rest by now, with no event: the next start's read finds it, and its place is free.
     t.world.bb.threads.push({ id: 'thr_late', projectId: 'proj_npi', title: 'late', createdAt: Date.now(), updatedAt: Date.now(), environmentId: 'env_late', originPluginId: 'discord-notifications', visibility: 'visible', metadata: { discordRequest: m, channel: 'factory' }, status: 'idle' });
@@ -314,7 +320,7 @@ test('a start BB never confirmed keeps its place and its task however long ago i
     await until(() => u.world.bb.threads.some(x => x.metadata.discordRequest === m));
     await refused(u, 'Tidy the old fixtures #chore', /#factory already has 1 run going, its most at once/);
     await u.setChannel({ runsAtOnce: 5 });
-    await refused(u, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by the run "Discord NM-8 chore #factory \d{6}", which is still working/);
+    await refused(u, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a run this bot started, BB thread `thr_run\d+`, which BB shows working/);
     assert.equal(startOf(u, m)!.state, 'cleared', 'clearing is the owner\'s word about the reservation, and stays');
     // It rests: its place and its task are free.
     u.world.bb.threads.find(x => x.metadata.discordRequest === m)!.status = 'idle';
@@ -372,7 +378,7 @@ test('nothing of a request and nothing a run writes is ever sent to Discord: eve
     const other = t.send({ content: `Fix the layout shown in ${link} zebra-marker #chore`, author: { id: AK } });
     await until(() => t.repliesIn(other).length >= 1);
     // The run writes the link back, asks a question with it and fails with it.
-    const run = t.world.bb.threads[0]!.id;
+    const run = t.world.bb.threads.find(x => x.originPluginId)!.id;
     t.world.bb.interactions[run] = [{ id: 'int_1', status: 'pending' }];
     await t.emit('interaction.pending', run, { interaction: { id: 'int_1', status: 'pending', payload: { kind: 'user_question', questions: [{ prompt: `Keep ${link} zebra-marker?` }] } } });
     t.world.bb.interactions[run] = [];

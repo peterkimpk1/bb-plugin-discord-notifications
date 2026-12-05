@@ -243,7 +243,8 @@ test('everything a message does is one transaction: when the last step fails, no
     let broken = false;
     const queued: string[] = [];
     const handler = createBotIntake({
-      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, bot: { id: BOT, username: 'factory-bot' } }),
+      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, running: true, bot: { id: BOT, username: 'factory-bot' } }),
+      kinds: { known: () => 'channel', of: async () => 'channel' },
       download: () => { throw new Error('these messages carry no image'); },
       delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
     });

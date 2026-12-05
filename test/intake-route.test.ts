@@ -146,7 +146,7 @@ test('an unlisted Discord user and an over-ceiling request are refused', () => {
   assert.equal(classified.kind, 'refused');
 
   const otherProject = route(input('Fix it #chore project:GTM'));
-  assert.deepEqual(otherProject, { kind: 'refused', why: ['#factory cannot start work in GTM'] });
+  assert.deepEqual(otherProject, { kind: 'refused', why: ['#factory cannot start work in project proj_gtm'] });
   const allowedProject = route(input('Fix it #chore project:plugins'));
   assert.equal(allowedProject.kind === 'route' && allowedProject.projectId, 'proj_plugins');
 
@@ -183,7 +183,7 @@ test('a run uses the sender\'s own machine from their People record, and never a
 
 test('a person\'s projects and ceiling narrow the channel\'s', () => {
   const narrow = person(PETER, 'Peter', { projectIds: ['proj_plugins'], ceiling: { seats: ['chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' } });
-  assert.match(route(input('Repair the date test #chore', { person: narrow })).why.join(' '), /Peter may not start work in npi-manager/);
+  assert.match(route(input('Repair the date test #chore', { person: narrow })).why.join(' '), /Peter may not start work in project proj_npi/);
   const elsewhere = route(input('Repair the date test #chore project:plugins', { person: narrow }));
   assert.equal(elsewhere.kind, 'route');
   assert.match(route(input('Polish the toast #ui-small project:plugins', { person: narrow })).why.join(' '), /Peter cannot start ui-author work; their ceiling allows chores-reviews/);

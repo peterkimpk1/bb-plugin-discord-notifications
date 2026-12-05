@@ -99,10 +99,19 @@ missing in each, from the bot's own gateway connection (`src/bot/directory.ts`).
 **the bot starts nothing**. With it on, the owner's own typed message can start
 one ordinary BB thread on the owner's machine, within the channel's work types
 and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
-BB thread, and posts nothing of the run after that. The run has the permission mode its
+BB thread, in fixed words over ids and registry keys, never a name or title BB
+or anyone else wrote, and posts nothing of the run after that. No start is
+decided by the machine's wall clock: a message's time and its start window's
+are both Discord's. Everything that allowed a start is read again in the same
+turn as the spawn call (the bot running with a usable token, the switch, a
+pause, the start window, the channel record as last saved, the owner, and the
+route itself, made again under the records as they are), so a request that
+waited starts nothing once any of it has changed. The run has the permission mode its
 ceilings allow; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own
-environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`).
+environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
+in a process group of its own, which is killed whole when the call answers:
+`src/host/run.ts`).
 The message grammar, commands, settings and safety rules are in
 `skills/discord-notifications/SKILL.md`.
 
@@ -119,7 +128,10 @@ Three rules hold the bot together, each in one place:
 
 The bot's replies are rows in the same outbox as every other message,
 formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only
-requests of its own download a request's image attachments from Discord's
+requests of its own ask Discord the time when a start window opens (`GET
+/gateway`, with no token), ask Discord what kind of channel a configured id is
+(`GET /channels/{id}`, once per id and load: a thread is not a channel, and no
+thread is started under a message in one) and download a request's image attachments from Discord's
 attachment hosts into the plugin database (`src/bot/attachments.ts`,
 `src/intake/images.ts`): up to 10 a message, at most `intakeImageMaxMiB` each,
 apart from handling so a slow download holds up only its own message, and

@@ -87,7 +87,7 @@ const installed = (patch: Record<string, unknown> = {}) => ({
   ...patch,
 });
 const start = (patch: Record<string, unknown> = {}) => ({
-  requestId: MESSAGE, channel: 'factory-test', state: 'confirmed', title: 'Discord chore', seat: 'chores-reviews', hostName: 'mini', task: 'NM-1', runThreadId: 'thr_1', detail: null,
+  requestId: MESSAGE, channel: 'factory-test', state: 'confirmed', title: 'Discord chore', seat: 'chores-reviews', hostId: 'host_mini', task: 'NM-1', runThreadId: 'thr_1', detail: null,
   confirmedAt: 1, message: 'started', reply: { delivery: 'sent', error: null }, ...patch,
 });
 

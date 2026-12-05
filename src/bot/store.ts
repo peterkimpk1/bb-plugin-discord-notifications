@@ -225,10 +225,13 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
 
     /**
-     * Start windows: each stretch during which this load of the plugin has seen starting runs on and
-     * intake not paused, without a break. They are numbered in order and never reused. A message
+     * Start windows: each stretch during which this load of the plugin has seen starting runs on,
+     * intake not paused and the bot with a usable token, without a break (`startsOpen` in
+     * `service.ts`). They are numbered in order and never reused. A message
      * carries the number of the window it arrived in (`admit`), and it may start a run only in that
-     * same window, so the order of events decides and no two clocks are compared to find it.
+     * same window, so the order of events decides. What order cannot tell, a message sent before a
+     * window opened and delivered in it, is told by Discord's own time for both (`anchor`), never by
+     * this machine's clock: `opened_at` and `closed_at` are kept for reading and decide nothing.
      */
     windows: {
       /** When the plugin loads: whatever was open ends, since no load was watching in between. */
@@ -243,10 +246,17 @@ export function createBotStore(db: Db, seal: Sealer) {
         if (open && !current) db.prepare('INSERT INTO bot_start_windows(opened_at) VALUES(?)').run(now);
         if (!open && current) db.prepare('UPDATE bot_start_windows SET closed_at=? WHERE closed_at IS NULL').run(now);
       },
-      /** The window open now, or null. */
-      current(): { seq: number; openedAt: number } | null {
-        const row = db.prepare('SELECT seq, opened_at AS openedAt FROM bot_start_windows WHERE closed_at IS NULL').get() as { seq: number; openedAt: number } | undefined;
+      /** The window open now, with Discord's time for it once that is known, or null. */
+      current(): { seq: number; discordAt: number | null } | null {
+        const row = db.prepare('SELECT seq, discord_at AS discordAt FROM bot_start_windows WHERE closed_at IS NULL').get() as { seq: number; discordAt: number | null } | undefined;
         return row ?? null;
+      },
+      /**
+       * Records Discord's time for window `seq`, once, while it is still the open one. The caller asked
+       * Discord after the window opened, so this time is not before the opening, by Discord's clock.
+       */
+      anchor(seq: number, discordAt: number) {
+        db.prepare('UPDATE bot_start_windows SET discord_at=? WHERE seq=? AND closed_at IS NULL AND discord_at IS NULL').run(discordAt, seq);
       },
       /** The window message `id` arrived in; null when none was open then, or the message is not recorded. */
       of(id: string): number | null {

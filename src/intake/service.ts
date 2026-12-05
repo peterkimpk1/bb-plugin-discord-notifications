@@ -8,7 +8,7 @@ import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
 } from './channels.ts';
-import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
+import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext, type RouteContext } from './classify.ts';
 import { shellQuote } from './brief.ts';
 import { createImageStore, type MessageImage } from './images.ts';
 import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
@@ -99,6 +99,20 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     };
   }
 
+  /**
+   * What routing reads, as it is now, with BB's project list as last read. It awaits nothing, so a
+   * caller can route and act in one turn (`routeNow`). Null when the registry cannot be read.
+   */
+  function routeContext(): RouteContext | null {
+    const reg = registry();
+    if (reg instanceof RegistryError) return null;
+    const s = settings.current();
+    return {
+      registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: projectCache?.list ?? [],
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+    };
+  }
+
   /** What the Learning page shows of a past message's images: never the link, which is gone. */
   const imageView = (i: MessageImage): ImageView[] => i.state === 'pending' ? []
     : [{ position: i.position, name: i.name, state: i.state, file: i.state === 'stored' ? i.file : null, type: i.type, bytes: i.bytes, width: i.width, height: i.height }];
@@ -146,7 +160,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, people, images, registry, requireRegistry, context, hosts, seal,
+    db, ledger, channels, people, images, registry, requireRegistry, context, routeContext, hosts, seal,
 
     /** One stored copy for the Learning page, from the plugin's database. Never a request to Discord. */
     image(file: string): ImageResult {

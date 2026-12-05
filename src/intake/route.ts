@@ -167,12 +167,12 @@ export function route(input: RouteInput): Outcome {
     const want = spec.project.toLowerCase();
     const found = input.projects.find(p => p.id === want || p.name.toLowerCase() === want);
     if (!found) gate.push(`project ${spec.project} is not a BB project`);
-    else if (!projectIds.includes(found.id)) gate.push(`#${channel.name} cannot start work in ${found.name}`);
+    else if (!projectIds.includes(found.id)) gate.push(`#${channel.name} cannot start work in project ${found.id}`);
     else projectId = found.id;
   }
   if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
   else if (person && !person.projectIds.includes(projectId)) {
-    gate.push(`${person.name} may not start work in ${input.projects.find(p => p.id === projectId)?.name ?? projectId}`);
+    gate.push(`${person.name} may not start work in project ${projectId}`);
   }
   if (!spec.dry && !input.replay) {
     if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);

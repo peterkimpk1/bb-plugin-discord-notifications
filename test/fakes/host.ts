@@ -52,7 +52,10 @@ export interface FakeThread {
   /** BB's status for the thread; unset is `active`. A test sets `idle` or `error` when the run's work is over. */
   status?: string;
 }
+/** A BB Tasks task. `liveStatus` is what BB Tasks recorded about an attachment, which may lag BB's own state for the thread. */
 export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[] }
+/** A task key as BB Tasks writes it: `nm-007` is `NM-7`. */
+const canonicalKey = (key: string) => key.toUpperCase().replace(/-0+(?=\d)/, '-');
 /** BB as the plugin sees it when starting runs: threads, machines, logins and the tasks plugin. */
 export interface FakeBb {
   threads: FakeThread[];
@@ -67,6 +70,14 @@ export interface FakeBb {
   hostsCalls: number;
   /** Every call that would stop a thread. The bot makes none. */
   stops: string[];
+  /** While set, every free text BB supplies about a machine, a project or a provider carries it: names, display names, login commands. */
+  planted: string | null;
+  /** Called with each thread id BB is asked about one by one (`threads.get`), before it answers. */
+  getGate: ((threadId: string) => Promise<void> | void) | null;
+  /** Thread ids BB cannot answer for when asked one by one. */
+  getDown: Set<string>;
+  /** Machines BB shows disconnected. */
+  offline: Set<string>;
   /** Pending interactions per thread, as `threads.interactions.list` reports them. */
   interactions: Record<string, { id: string; status: string }[]>;
   /** While set, a task's facts (`getTaskByKey`) wait for it. */
@@ -127,7 +138,7 @@ export type Host = Awaited<ReturnType<typeof setupWith>>;
 
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; spawnMs?: number }) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], interactions: {}, tasksHold: null, loginsHold: null,
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
@@ -137,24 +148,26 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   const never = <T>() => new Promise<T>(() => undefined);
   const gw = new FakeGateway();
   const http = fakeDiscordHttp();
+  const planted = () => (bbWorld.planted ? ` ${bbWorld.planted}` : '');
   const hosts = () => [
-    { id: 'host_peter', name: 'Peter\'s mini', status: 'connected', maxPermissionMode: 'full' },
-    { id: 'host_ak', name: 'AK\'s mini', status: 'connected', maxPermissionMode: 'full' },
+    { id: 'host_peter', name: `Peter's mini${planted()}`, status: bbWorld.offline.has('host_peter') ? 'disconnected' : 'connected', maxPermissionMode: 'full' },
+    { id: 'host_ak', name: `AK's mini${planted()}`, status: 'connected', maxPermissionMode: 'full' },
   ];
   const tasksRpc = (method: string, input: Record<string, unknown>) => {
     if (bbWorld.tasksDown) throw new Error('the tasks plugin is not answering');
     if (method === 'listProjects') return { projects: bbWorld.trackers };
     if (method === 'getTaskByKey') {
-      // BB Tasks reads a key in either case.
-      const t = bbWorld.tasks[String(input.taskKey).toUpperCase()];
-      return { task: t ? { id: t.id, projectId: t.tracker, key: input.taskKey } : null };
+      // BB Tasks reads a key in either case and with leading zeros, and answers with the key as it writes it.
+      const key = canonicalKey(String(input.taskKey));
+      const t = bbWorld.tasks[key];
+      return { task: t ? { id: t.id, projectId: t.tracker, key } : null };
     }
     const task = Object.values(bbWorld.tasks).find(t => t.id === input.taskId);
     if (method === 'listTaskThreads') return { taskThreads: task?.threads ?? [] };
     throw new Error(`no tasks method ${method}`);
   };
   const sdk = {
-    projects: { list: () => (world.dead.projects ? never() : Promise.resolve([{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }])) },
+    projects: { list: () => (world.dead.projects ? never() : Promise.resolve([{ id: 'proj_npi', name: `npi-manager${planted()}` }, { id: 'proj_other', name: `other${planted()}` }])) },
     hosts: {
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
@@ -165,7 +178,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         if (bbWorld.loginsHold) await bbWorld.loginsHold;
         if (bbWorld.loginsDown) throw new Error('provider states are not answering');
         return { providers: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']].map(([providerId, displayName, loginCommand]) => ({
-          providerId, displayName, loginCommand, status: bbWorld.logins[hostId]?.[providerId!] ?? 'ready',
+          providerId, displayName: `${displayName}${planted()}`, loginCommand: `${loginCommand}${planted()}`, status: bbWorld.logins[hostId]?.[providerId!] ?? 'ready',
           accountEmail: null, canInstall: false, canUpdate: false, installedVersion: '1.0.0', minimumSupportedVersion: null, planLabel: null, statusMessage: null,
         })) };
       },
@@ -199,6 +212,16 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: async ({ originPluginId, projectId, limit, offset, archived }: { originPluginId?: string; projectId?: string; limit?: number; offset?: number; archived?: boolean } = {}) =>
         world.dead.threads ? Promise.reject(new Error('BB is not answering')) : bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId) && !!t.archived === (archived ?? false))
           .slice(offset ?? 0, (offset ?? 0) + (limit ?? 1000)).map(({ metadata: _m, archived: _a, ...t }) => ({ ...t, status: t.status ?? 'active' })),
+      // One thread as BB has it now, archived or not. A thread BB does not have is BB's `thread_not_found` error, as it is in BB.
+      get: async ({ threadId }: { threadId: string }) => {
+        await bbWorld.getGate?.(threadId);
+        const t = bbWorld.threads.find(x => x.id === threadId);
+        if (world.dead.threads || bbWorld.getDown.has(threadId)) throw new Error('BB is not answering for that thread');
+        // BB's own answer for a thread it does not have: its HTTP error, with the code a caller can read.
+        if (!t) throw Object.assign(new Error('HTTP 404: Thread not found'), { name: 'BbHttpError', status: 404, code: 'thread_not_found', body: { code: 'thread_not_found', message: 'Thread not found' } });
+        const { metadata: _m, archived, ...thread } = t;
+        return { ...thread, status: t.status ?? 'active', archivedAt: archived ? t.updatedAt : null, deletedAt: null };
+      },
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
       stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); throw new Error('the bot must never stop a thread'); },
       send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
@@ -241,15 +264,27 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   const online = () => until(async () => (await status()).intake.bot.state === 'ready');
   if (settings.discordBotToken === undefined) await online();
   /**
-   * Moves the clock on by more than the slack a start allows between this machine's clock and
-   * Discord's (`CLOCK_SLACK_MS`), and lets it keep running. A request starts a run only when it was
-   * sent clearly after starting came on, so a test sends its first request after this.
+   * Lets more than `CLOCK_SLACK_MS` pass, for Discord and for this machine, and lets the clocks keep
+   * running. A request starts a run only when it was sent clearly after starting came on, so a test
+   * sends its first request after this.
    */
-  const pastSlack = () => { const base = Date.now; Date.now = () => base() + 61_000; };
-  if (extra.live) pastSlack();
+  // Discord's clock. It runs with the plugin's machine's until a test steps that one alone (`wallStep`).
+  let discordAhead = 0;
+  const discordNow = () => Date.now() + discordAhead;
+  http.control.clock = discordNow;
+  const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + BigInt(++snow % 4_000_000));
+  const pastSlack = async () => {
+    // A plugin that asks Discord the time for a start window has its answer first: the minute counts from there.
+    const db = host.bb.storage.database();
+    const asks = (db.prepare('PRAGMA table_info(bot_start_windows)').all() as { name: string }[]).some(c => c.name === 'discord_at');
+    if (asks) await until(() => !db.prepare('SELECT 1 FROM bot_start_windows WHERE closed_at IS NULL AND discord_at IS NULL').get());
+    const base = Date.now;
+    Date.now = () => base() + 61_000;
+  };
+  if (extra.live) await pastSlack();
 
   const send = (m: { content: string; author?: Record<string, unknown>; channel_id?: string } & Record<string, unknown>) => {
-    const id = nextId();
+    const id = idAt(discordNow());
     gw.message({ id, author: { id: PETER }, ...m });
     return id;
   };
@@ -282,7 +317,14 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     /** Tells one service to stop and returns in the same turn, before anything it awaits can run. */
     abortService(name: 'discord-bot' | 'deliver') { (name === 'deliver' ? deliver : svc).controller.abort(); },
     /** A Discord message id for a message sent `ms` from now, the way Discord encodes the time in it. */
-    idSentAt(ms: number) { return String((BigInt(Date.now() + ms - 1_420_070_400_000) << 22n) + BigInt(++snow % 4_000_000)); },
+    idSentAt(ms: number) { return idAt(discordNow() + ms); },
+    /** Time passes, for the plugin's machine and for Discord alike. */
+    step(ms: number) { const base = Date.now; Date.now = () => base() + ms; },
+    /**
+     * Sets the plugin's machine's clock forward or back by `ms`, as an operator or a time sync does.
+     * Discord's clock is not this machine's and does not move.
+     */
+    wallStep(ms: number) { const base = Date.now; Date.now = () => base() + ms; discordAhead -= ms; },
     /** Stops one service and reports how long its `start` took to return. */
     async stopService(name: 'discord-bot' | 'deliver') {
       const s = name === 'deliver' ? deliver : svc;

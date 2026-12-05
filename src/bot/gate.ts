@@ -80,9 +80,11 @@ export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + 
  */
 export function placeOf(discordChannelId: string, view: Pick<GateView, 'channelByDiscordId' | 'thread' | 'channel'>):
   { channel: Channel; bound: BoundThread | null } | { channel: null; bound: BoundThread | null; why: string } {
-  const direct = view.channelByDiscordId(discordChannelId);
-  if (direct) return { channel: direct, bound: null };
+  // A thread the bot opened is a thread, whatever a channel record says about its id: a record
+  // pointed at a thread's id never makes a message in that thread a new request in a channel.
   const bound = view.thread(discordChannelId);
+  const direct = bound ? null : view.channelByDiscordId(discordChannelId);
+  if (direct) return { channel: direct, bound: null };
   const channel = bound ? view.channel(bound.channel) : null;
   if (!channel) return { channel: null, bound, why: bound ? 'the thread\'s channel was removed' : 'not a channel the bot reads' };
   // Read now, not when the thread was opened.
@@ -124,8 +126,9 @@ export function withoutMention(content: string, self: string | null): string {
  * that carries text: during a change of intents both connections deliver it (`service.ts`).
  */
 export function gate(m: DiscordMessage, view: GateView, carriesContent = true): Admission {
-  const channel = view.channelByDiscordId(m.channel_id);
-  const bound = channel ? null : view.thread(m.channel_id);
+  // The same order as `placeOf`: a thread the bot opened first, so its id is never read as a channel's.
+  const bound = view.thread(m.channel_id);
+  const channel = bound ? null : view.channelByDiscordId(m.channel_id);
   if (!channel && !bound) return { kind: 'skip', why: 'not a channel or thread the bot reads' };
   if (m.webhook_id) return { kind: 'skip', why: 'a webhook posted it' };
   if (m.author.bot || m.author.system) return { kind: 'skip', why: 'a bot posted it' };
