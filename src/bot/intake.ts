@@ -1,15 +1,21 @@
 /**
  * What the bot does with one Discord message. It replies with the route the message would take and
- * starts nothing: this module has no way to start a BB thread or to send into one, and makes no
- * Discord request. Only gateway fields decide who sent a message (`gate.ts`); its text is only
- * classified.
+ * starts nothing: this module has no way to start a BB thread or to send into one. Its only Discord
+ * requests are the image downloads it asks `download` for. Only gateway fields decide who sent a
+ * message (`gate.ts`); its text is only classified.
  *
  * - `admit` runs when the gateway delivers a message, before the gateway's cursor moves past it. It
  *   asks the gate, and either stores a sealed envelope to handle or settles the message for good.
- * - `handle` classifies one admitted message, then commits everything it does in one transaction:
- *   the ledger row, the learning signal, the thread binding, the reply rows in the outbox and the
- *   message's settled state. Before that commit nothing has happened, so a stop or a crash only
- *   means it is handled again; after it, the message is settled and its reply is queued exactly once.
+ * - `fetch` downloads an admitted message's images, apart from handling, so a slow download never
+ *   holds up another message. Each image settles on its own as it ends. A message is handled only
+ *   once none of its images still waits (`store.queued(…, 'ready')`).
+ * - `handle` classifies it, then commits everything it does in one transaction: the ledger row, the
+ *   learning signal, the thread binding, the reply rows in the outbox and the message's settled
+ *   state. Before that commit nothing anyone can see has happened, so a stop or a crash only means
+ *   it is handled again; after it, the message is settled and its reply is queued exactly once.
+ *
+ * An image's signed link is held only in this module's memory, from admission to its download. A
+ * restart loses it: such an image is skipped as `lost` and named, never fetched from a stored link.
  *
  * A message in a configured channel gets its reply in a thread under it: the route, the two-option
  * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
@@ -19,26 +25,32 @@ import type { DiscordDelivery } from '../discord/delivery.ts';
 import { requestLabel } from '../intake/brief.ts';
 import type { Channel } from '../intake/channels.ts';
 import { classify, type Classification, type IntakeContext } from '../intake/classify.ts';
+import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
+import type { Fetched } from './attachments.ts';
 import type { DiscordMessage } from './discord.ts';
-import { allowed, gate, type Envelope, type GateView } from './gate.ts';
+import { allowed, gate, type Envelope, type GateView, type Refusal } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, repliedMessageId, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
 export interface BotIntakeDeps {
-  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal'>;
+  intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'hosts' | 'seal' | 'images'>;
   store: BotStore;
   delivery: Pick<DiscordDelivery, 'postPayloads'>;
+  /** Downloads one image link (`attachments.ts`). Rejects only when `signal` aborts. */
+  download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
   /** Read on every decision, never cached: a setting changed mid-request applies to that request. */
-  current(): { owner: string | null; paused: boolean };
+  current(): { owner: string | null; paused: boolean; imageMaxBytes: number };
   now?: () => number;
   classifyMs?: number;
+  /** How long all of one message's downloads get together. */
+  imagesMs?: number;
 }
 
 export type Handled = { action: Settled; why: string };
@@ -50,6 +62,13 @@ const SETUP_UNAVAILABLE = 'the routing registry or the project list could not be
  * classifier were unavailable, so its sender still hears back and the next message is not held up.
  */
 export const CLASSIFY_MS = 60_000;
+/**
+ * How long one message's downloads get together, three at a time. An image not done by then is
+ * skipped as failed and named, so ten slow images hold up only their own message, and only this long.
+ */
+export const IMAGES_MS = 60_000;
+/** Images of one message downloaded at once. */
+const DOWNLOADS_AT_ONCE = 3;
 
 /** What a handled message will do, decided before the commit and applied inside it. */
 interface Plan {
@@ -88,7 +107,20 @@ export function createBotIntake(d: BotIntakeDeps) {
   function admit(m: DiscordMessage): { kind: 'skip' | 'duplicate' | 'admitted' } | { kind: 'settled'; state: Settled; why: string } {
     const a = gate(m, view());
     if (a.kind === 'skip') return { kind: 'skip' };
-    if (a.kind === 'admit') return { kind: d.store.admit(a.envelope, now()) ? 'admitted' : 'duplicate' };
+    if (a.kind === 'admit') {
+      // Its attachments are recorded with it, once: a duplicate delivery or a replay records and fetches nothing.
+      const first = d.store.transaction(() => {
+        if (!d.store.admit(a.envelope, now())) return false;
+        d.intake.images.record(a.envelope.id, withinBacklog(a.files, d.intake.images.waiting()), now());
+        return true;
+      });
+      if (first) {
+        const pending = new Set(d.intake.images.pending(a.envelope.id));
+        const waiting = new Map([...a.links].filter(([position]) => pending.has(position)));
+        if (waiting.size) links.set(a.envelope.id, waiting);
+      }
+      return { kind: first ? 'admitted' : 'duplicate' };
+    }
     const first = d.store.transaction(() => {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, a.state, a.why, now())) return false;
       if (a.notice) {
@@ -108,15 +140,100 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function handle(e: Envelope, claim: string, signal: AbortSignal): Promise<Handled> {
     // Asked again at the commit; asked here first so a message that no longer counts costs no outside call.
     const early = allowed(e, view());
-    if (early) return commit(e, claim, { state: early.state, why: early.why, reply: null, label: { work: null, task: null }, row: null });
+    if (early) return settled(e.id, commit(e, claim, quiet(early)));
     const bound = e.where === 'thread' ? d.store.thread(e.channelId) : null;
     const channel = bound ? d.intake.channels.get(bound.channel) : d.intake.channels.byDiscordId(e.channelId);
-    if (!channel) return commit(e, claim, { state: 'ignored', why: 'not a channel the bot reads', reply: null, label: { work: null, task: null }, row: null });
-    const plan = await planFor(e, channel, bound, signal);
+    if (!channel) return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'not a channel the bot reads' })));
+    const plan = withSkipped(await planFor(e, channel, bound, signal), d.intake.images.of(e.id));
     if (signal.aborted) throw new Stopped('stopped');
-    const done = commit(e, claim, plan);
+    const done = settled(e.id, commit(e, claim, plan));
     d.queued?.();
     return done;
+  }
+
+  /** After a commit: the images of a message nothing will read again go (`ImageStore.tidy`). */
+  function settled(id: string, done: Handled): Handled {
+    links.delete(id);
+    d.intake.images.tidy();
+    return done;
+  }
+  const quiet = (no: { state: Refusal; why: string }): Plan => ({ state: no.state, why: no.why, reply: null, label: { work: null, task: null }, row: null });
+
+  /** Signed links of images still to download, by message and position. Never written anywhere. */
+  const links = new Map<string, Map<number, string>>();
+  /** Downloads in progress; a pause aborts them all (`interrupt`). */
+  const inFlight = new Set<AbortController>();
+
+  /** The first images that fit under `MAX_WAITING_IMAGES` wait; the rest are skipped as `busy`. */
+  function withinBacklog(files: NewImage[], waiting: number): NewImage[] {
+    let room = Math.max(0, MAX_WAITING_IMAGES - waiting);
+    return files.map(f => (f.state !== 'pending' ? f : room-- > 0 ? f : { ...f, state: 'skipped', reason: 'busy' }));
+  }
+
+  /**
+   * Downloads a queued message's waiting images, three at a time, within `IMAGES_MS` together. Each
+   * is written only if the message still waits and the gate would still read it, checked in the
+   * transaction that writes it. A pause or a removal settles the rest unread and stores nothing
+   * more, so the message goes on to be settled quietly. Rejects only when `signal` aborts; whatever
+   * was not done then still waits.
+   */
+  async function fetch(e: Envelope, signal: AbortSignal): Promise<void> {
+    const waiting = d.intake.images.pending(e.id);
+    if (!waiting.length) return;
+    const held = links.get(e.id);
+    const deadline = AbortSignal.timeout(d.imagesMs ?? IMAGES_MS);
+    const started = now();
+    const write = (position: number, got: Fetched | 'lost' | 'late') => d.store.transaction(() => {
+      if (!d.store.waits(e.id)) return;
+      // A pause, or a removal, since it was admitted: nothing more of it is kept.
+      if (allowed(e, view())) { for (const p of d.intake.images.pending(e.id)) d.intake.images.skip(e.id, p, 'unread', now()); return; }
+      if (got === 'lost') d.intake.images.skip(e.id, position, 'lost', now());
+      else if (got === 'late') d.intake.images.skip(e.id, position, 'failed', now());
+      else if (got.ok) d.intake.images.keep(e.id, position, got.data, got.info, now());
+      else d.intake.images.skip(e.id, position, got.reason, now());
+    });
+    const queue = [...waiting];
+    const one = async () => {
+      for (let position = queue.shift(); position !== undefined; position = queue.shift()) {
+        if (signal.aborted) throw new Stopped('stopped');
+        const link = held?.get(position);
+        held?.delete(position);
+        if (!link) { write(position, 'lost'); continue; }
+        if (allowed(e, view()) || deadline.aborted) { write(position, 'late'); continue; }
+        const stop = new AbortController();
+        inFlight.add(stop);
+        try {
+          const left = Math.max(1, (d.imagesMs ?? IMAGES_MS) - (now() - started));
+          const cut = AbortSignal.any([signal, stop.signal, deadline]);
+          // Bounded as well as cancelled: a download that ignores its signal cannot hold the message, a pause or a stop.
+          const got = await bounded(d.download(link, d.current().imageMaxBytes, cut, left), cut, left);
+          write(position, got);
+        } catch (error) {
+          if (signal.aborted) { held?.set(position, link); throw error; }
+          // Cut off by a pause or by the message's deadline: the write decides which.
+          write(position, 'late');
+        } finally {
+          inFlight.delete(stop);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(DOWNLOADS_AT_ONCE, queue.length) }, one));
+    if (!held?.size) links.delete(e.id);
+  }
+
+  /** A setting changed: every download in progress stops now, and its message is checked again before anything is kept. */
+  function interrupt() {
+    for (const stop of inFlight) stop.abort();
+  }
+
+  /** A file the bot did not keep is named in the reply, whatever else it says. */
+  function withSkipped(plan: Plan, own: MessageImage[]): Plan {
+    const skipped = own.flatMap(i => (i.state === 'skipped' && i.reason !== null && i.reason !== 'retention' ? [{ name: i.name, reason: i.reason as SkipReason }] : []));
+    const kept = keptCount(own);
+    const tally = own.length ? `; images: ${kept} kept${skipped.length ? `, ${skipped.length} skipped` : ''}` : '';
+    if (!skipped.length) return { ...plan, why: plan.why + tally };
+    const note = say.skipped(skipped, d.current().imageMaxBytes);
+    return { ...plan, why: plan.why + tally, reply: plan.reply === null ? note : `${plan.reply}\n\n${note}` };
   }
 
   async function planFor(e: Envelope, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
@@ -131,6 +248,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       // The request the question was asked about, now with the work the owner picked; routing checks it like any message.
       text = `${asked.request} #${pick}`;
     }
+    // The images of the request being routed: this message's, or the stored copies of the one a pick answers.
+    const images = keptCount(d.intake.images.of(asked ? asked.messageId : e.id));
     let context: IntakeContext;
     try { context = await d.intake.context(signal); }
     catch (error) {
@@ -139,7 +258,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable, label: none, row: null };
     }
     const c = await classifyInTime(context, {
-      text, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true,
+      text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true,
     }, signal);
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const plan = await replyFor(c, e.authorId, asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id }, signal);
@@ -253,6 +372,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     return no ? `Not sent: ${no.why}` : null;
   }
 
-  return { admit, handle, refusal };
+  return { admit, fetch, handle, interrupt, refusal };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

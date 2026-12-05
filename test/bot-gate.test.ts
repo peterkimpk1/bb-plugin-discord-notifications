@@ -50,8 +50,12 @@ const kind = (over: Record<string, unknown> = {}, v: GateView = view()) => {
 
 test('the gate admits only a plain message a listed person typed, and keeps five fields of it', () => {
   const a = gate(message({ attachments: [{ url: 'https://x' }], embeds: [{}], mentions: [{ id: AK }], member: { nick: 'n' } }), view());
-  assert.deepEqual(a, { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' } });
-  assert.deepEqual(gate(message({ channel_id: THREAD, content: '2' }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2' } });
+  // An attachment with no file name or size is still named, as unreadable, and never fetched.
+  assert.deepEqual(a, {
+    kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' },
+    files: [{ position: 0, name: '', state: 'skipped', reason: 'failed' }], links: new Map(),
+  });
+  assert.deepEqual(gate(message({ channel_id: THREAD, content: '2' }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2' }, files: [], links: new Map() });
 
   // Not the bot's to record at all.
   assert.equal(kind({ channel_id: '555555555555555555' }), 'skip');
@@ -215,7 +219,8 @@ test('everything a message does is one transaction: when the last step fails, no
     let broken = false;
     const queued: string[] = [];
     const handler = createBotIntake({
-      intake, store, current: () => ({ owner: OWNER, paused: false }),
+      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024 }),
+      download: () => { throw new Error('these messages carry no image'); },
       delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
     });
     const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;

@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
-import type { ChannelView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import type { ChannelView, ImageResult, ImageView, LearningView, TryResult, VersionView } from '../rpc.ts';
 import type { Sealer } from '../egress.ts';
 import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
@@ -10,6 +10,7 @@ import {
 } from './channels.ts';
 import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
 import { shellQuote } from './brief.ts';
+import { createImageStore, type MessageImage } from './images.ts';
 import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
@@ -37,6 +38,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   channels.ensureDefault();
   const ledger = createLedger(db, seal);
   const people = createPeopleStore(db);
+  const images = createImageStore(db, seal);
 
   let cached: { path: string; mtime: number; value: Registry | RegistryError } | null = null;
   function registry(): Registry | RegistryError {
@@ -92,9 +94,20 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return {
       seal,
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
-      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id), images: images.of,
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, seal, cache: ledger.cache() }) : null,
     };
+  }
+
+  /** What the Learning page shows of a past message's images: never the link, which is gone. */
+  const imageView = (i: MessageImage): ImageView[] => i.state === 'pending' ? []
+    : [{ position: i.position, name: i.name, state: i.state, file: i.state === 'stored' ? i.file : null, type: i.type, bytes: i.bytes, width: i.width, height: i.height }];
+  /** Images of the past messages a page shows, by ledger message id; a message with none is left out. */
+  function imagesFor(messageIds: readonly string[]): Record<string, ImageView[]> {
+    return Object.fromEntries(messageIds.flatMap(id => {
+      const shown = images.of(id).flatMap(imageView);
+      return shown.length ? [[id, shown]] : [];
+    }));
   }
 
   const webhookSet = (id: string) => {
@@ -133,7 +146,13 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, people, registry, requireRegistry, context, hosts, seal,
+    db, ledger, channels, people, images, registry, requireRegistry, context, hosts, seal,
+
+    /** One stored copy for the Learning page, from the plugin's database. Never a request to Discord. */
+    image(file: string): ImageResult {
+      const copy = images.read(file);
+      return copy ? { ok: true, type: copy.type, base64: Buffer.from(copy.data).toString('base64') } : { ok: false, problems: ['That image is no longer kept.'] };
+    },
 
     async overview() {
       const r = registry();
@@ -259,12 +278,14 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         byWork.set(m.label, row);
       }
       const counts = ledger.counts();
+      const signals = ledger.signals(30);
       return {
         mode: s.learningMode, minDiscord: s.learningMinDiscord, threshold: s.routeThreshold,
         counts: { ...counts, discordLabelled: labelled.filter(m => m.source === 'discord').length, seedLabelled: labelled.filter(m => m.source !== 'discord').length },
         activeId: active,
         versions: ledger.versions().map(v => versionView(v, active)),
-        signals: ledger.signals(30).map(x => ({ id: x.id, kind: x.kind, at: x.at, text: x.text.slice(0, 200), fromWork: x.from_work, toWork: x.to_work, fromSeat: x.from_seat, toSeat: x.to_seat, teaches: x.kind !== 'escalation' && !!x.to_work })),
+        signals: signals.map(x => ({ id: x.id, messageId: x.message_id, kind: x.kind, at: x.at, text: x.text.slice(0, 200), fromWork: x.from_work, toWork: x.to_work, fromSeat: x.from_seat, toSeat: x.to_seat, teaches: x.kind !== 'escalation' && !!x.to_work })),
+        images: imagesFor([...new Set(signals.map(x => x.message_id))]),
         byWork: [...byWork.values()].sort((a, b) => b.discord.total + b.seed.total - a.discord.total - a.seed.total),
         lastRun: lastRun(),
       };

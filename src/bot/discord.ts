@@ -86,6 +86,11 @@ export const messageSchema = z.object({
   /** Present on a Discord reply. Only its presence is read; nothing inside it is. */
   referenced_message: z.unknown().optional(),
   message_snapshots: z.array(z.unknown()).optional(),
+  /**
+   * The files on the message. Each is read on its own in `attachments.ts`, so one this schema did
+   * not expect is skipped and named, never a reason to drop the message.
+   */
+  attachments: z.array(z.unknown()).optional(),
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
 

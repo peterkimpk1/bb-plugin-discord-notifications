@@ -23,6 +23,7 @@ import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
 import { createChannelStore } from '../src/intake/channels.ts';
 import { classify, formatClassification, historyChannel, type IntakeContext } from '../src/intake/classify.ts';
+import { createImageStore } from '../src/intake/images.ts';
 import { BASE_CRITERIA, createJevClient, JEV_MODEL } from '../src/intake/jev.ts';
 import { createLedger } from '../src/intake/ledger.ts';
 import { loadRegistry } from '../src/intake/registry.ts';
@@ -66,6 +67,7 @@ const projects = (() => {
 })();
 const ctx: IntakeContext = {
   registry, criteria: BASE_CRITERIA, ledger, threshold: Number(flag('threshold') ?? 0.7), projects, owner: flag('owner') ?? null, personOf: () => null, seal,
+  images: createImageStore(db, seal).of,
   jev: key ? createJevClient({ apiKey: key, seal, cache: ledger.cache() }) : null,
 };
 const history = { ...historyChannel(registry), projectId: projects[0]?.id ?? 'proj_history' };

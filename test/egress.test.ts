@@ -41,6 +41,44 @@ test('the link rule covers every scheme whose host is private, and leaves the we
   assert.equal(s.text('profile: x, file: notes, the file:line pair'), 'profile: x, file: notes, the file:line pair', 'prose that only mentions a file is left alone');
 });
 
+test('a signed Discord attachment link loses its signed query wherever it would leave, and keeps its path', () => {
+  const hm = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0';
+  const link = `https://cdn.discordapp.com/attachments/123/456/shot.png?ex=6750a1b2&is=674f5032&hm=${hm}&`;
+  const cases: [string, string][] = [
+    [`see ${link} now`, 'see https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted] now'],
+    [`[shot](${link})`, '[shot](https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted])'],
+    [`${link.replace('cdn.discordapp.com', 'media.discordapp.net')}width=100`, 'https://media.discordapp.net/attachments/123/456/shot.png?[redacted]'],
+    [encodeURIComponent(link), 'https://cdn.discordapp.com/attachments/123/456/shot.png?[redacted]'],
+  ];
+  for (const [text, sealed] of cases) {
+    assert.equal(seal.text(text), sealed);
+    assert.equal(seal.text(sealed), sealed, 'sealing it again changes nothing');
+  }
+  assert.equal(seal.text('https://cdn.discordapp.com/embed/avatars/0.png'), 'https://cdn.discordapp.com/embed/avatars/0.png', 'a link with no query is left alone');
+});
+
+test('a Discord secret link is sealed in every spelling a URL parser accepts, and a bare signature is sealed alone', () => {
+  // Read 1, finding 1: matching a secret link by one literal spelling lets an equal URL past.
+  const hm = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0';
+  const query = `?ex=6750a1b2&is=674f5032&hm=${hm}&`;
+  for (const origin of ['https://cdn.discordapp.com:443', 'https://cdn.discordapp.com:', 'https://someone@cdn.discordapp.com', 'https://a:b@media.discordapp.net',
+    'https://cdn.discordapp.com.', 'HTTPS://CDN.DISCORDAPP.COM.:443', 'http://media.discordapp.net']) {
+    const sealed = seal.text(`see ${origin}/attachments/1/2/x.png${query} now`);
+    assert.ok(!sealed.includes(hm) && !sealed.includes('ex=6750a1b2'), `${origin}: ${sealed}`);
+    assert.ok(sealed.endsWith('/attachments/1/2/x.png?[redacted] now'), `${origin}: the path stays: ${sealed}`);
+    assert.equal(seal.text(sealed), sealed);
+  }
+  // The signature is a secret however the link around it was cut or rewritten.
+  for (const text of [`hm=${hm}`, `https://cdn.discordapp.com%3A443/attachments/1/2/x.png${query}`, `https://images-ext-1.discordapp.net/external/q/https/cdn.discordapp.com/a.png${query}`]) {
+    assert.ok(!seal.text(text).includes(hm), text);
+  }
+  assert.equal(seal.text('hm=no, hmm=12'), 'hm=no, hmm=12', 'words that only look like it stay');
+  // The webhook rule is the same class: its URL is the credential.
+  for (const hook of ['https://discord.com:443/api/webhooks/1/tok', 'https://x@discord.com/api/webhooks/1/tok', 'https://discord.com./api/v10/webhooks/1/tok', 'HTTPS://PTB.DISCORD.COM/api/webhooks/1/tok', 'http://discordapp.com/api/webhooks/1/tok']) {
+    assert.ok(!seal.text(`hook ${hook} end`).includes('tok'), hook);
+  }
+});
+
 test('a configured secret is removed in literal and escaped text, and sealing sealed text changes nothing', () => {
   const s = sealer(['peter.getbb.app'], [KEY]);
   const hostile = [

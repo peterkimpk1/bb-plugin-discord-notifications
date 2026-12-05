@@ -9,6 +9,7 @@ import { createLimiter } from './src/discord/limiter.ts';
 import { makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
 import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
+import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { createBot, type BotDeps, type BotSettings } from './src/bot/service.ts';
 import { BOT } from './src/bot/seam.ts';
@@ -76,10 +77,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
+    intakeImageMaxMiB: { type: 'number', label: 'Largest image the bot keeps (MiB)', default: DEFAULT_IMAGE_MAX_MIB,
+      description: `An image over this is skipped and named in the reply. The default is Discord's own upload limit per file (${DEFAULT_IMAGE_MAX_MIB} MiB); the most is ${IMAGE_MAX_MIB_CEILING}, under the 35 MB a BB project attachment can hold.`,
+      experimental_schema: z.number().int().min(1).max(IMAGE_MAX_MIB_CEILING) },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
+    imageMaxMiB: s.intakeImageMaxMiB,
   });
   /**
    * What the sealer removes and relabels, from the current settings: every secret this plugin holds
@@ -258,6 +263,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
     'learning.revert': ({ id }) => intake.revertVersion(id),
+    'learning.image': ({ file }) => intake.image(file),
   });
 
   function status(test: { status: string; error: string | null } | null) {
@@ -274,6 +280,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         bot: bot.status(),
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
+        images: intake.images.usage(),
       },
     };
   }

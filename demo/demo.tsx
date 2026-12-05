@@ -144,17 +144,27 @@ let versions: VersionView[] = [
 ];
 let activeId = 2;
 
+/** A small made-up screenshot: the Learning page shows a past message's stored copy. */
+const SCREENSHOT = 'iVBORw0KGgoAAAANSUhEUgAAAGAAAAA8CAIAAAAWtijjAAAAoUlEQVR42u3ZsQ1AQBSAYUOpDHC12iRGNIQBREShEg2lQqKg8dz38k/wFXfvckVZJd1UIAAECBAgQIB+CzSM8+P2DAYQIECAAAECdE7Tdl8OECBAgAABAmQPAgQIECBAgABdZl23iAECFAVompeIAQIE6CdADmlAgADZg7K/xfo6vQ8QoIhADmlAgADZg7zm4wL51QAECBAgQIAAAQKUA9ABKDVmr9+WcxsAAAAASUVORK5CYII=';
+
 const learning = (): LearningView => ({
   mode: 'propose', minDiscord: 100, threshold: 0.7,
   counts: { messages: 408, labelled: 134, discordLabelled: 38, seedLabelled: 96, signals: 29 },
   activeId, versions: versions.map(v => ({ ...v, stale: v.status === 'proposed' && v.parent !== activeId })).reverse(),
   signals: [
-    { id: 9, kind: 'override', at: NOW - 2 * HOUR, text: 'the refund total on the order page is off by tax', fromWork: 'ui-small', toWork: 'complex-backend', fromSeat: null, toSeat: null, teaches: true },
-    { id: 8, kind: 'choice', at: NOW - 5 * HOUR, text: 'make the shipping banner less shouty', fromWork: null, toWork: 'ui-small', fromSeat: null, toSeat: null, teaches: true },
-    { id: 7, kind: 'escalation', at: NOW - 26 * HOUR, text: 'rebuild the bundle builder page', fromWork: null, toWork: null, fromSeat: 'light', toSeat: 'ui-author', teaches: false },
-    { id: 6, kind: 'reroute', at: NOW - 30 * HOUR, text: 'tidy up the old promo code paths', fromWork: 'planning', toWork: 'chore', fromSeat: null, toSeat: null, teaches: true },
-    { id: 5, kind: 'override', at: NOW - 50 * HOUR, text: 'check whether the nightly inventory sync ran', fromWork: 'complex-backend', toWork: 'triage', fromSeat: null, toSeat: null, teaches: true },
+    { id: 9, messageId: 'discord:1311000000000000009', kind: 'override', at: NOW - 2 * HOUR, text: 'the refund total on the order page is off by tax', fromWork: 'ui-small', toWork: 'complex-backend', fromSeat: null, toSeat: null, teaches: true },
+    { id: 8, messageId: 'discord:1311000000000000008', kind: 'choice', at: NOW - 5 * HOUR, text: 'make the shipping banner less shouty', fromWork: null, toWork: 'ui-small', fromSeat: null, toSeat: null, teaches: true },
+    { id: 7, messageId: 'discord:1311000000000000007', kind: 'escalation', at: NOW - 26 * HOUR, text: 'rebuild the bundle builder page', fromWork: null, toWork: null, fromSeat: 'light', toSeat: 'ui-author', teaches: false },
+    { id: 6, messageId: 'discord:1311000000000000006', kind: 'reroute', at: NOW - 30 * HOUR, text: 'tidy up the old promo code paths', fromWork: 'planning', toWork: 'chore', fromSeat: null, toSeat: null, teaches: true },
+    { id: 5, messageId: 'discord:1311000000000000005', kind: 'override', at: NOW - 50 * HOUR, text: 'check whether the nightly inventory sync ran', fromWork: 'complex-backend', toWork: 'triage', fromSeat: null, toSeat: null, teaches: true },
   ],
+  images: {
+    'discord:1311000000000000009': [
+      { position: 0, name: 'order page.png', state: 'stored', file: '1311000000000000009-1.png', type: 'image/png', bytes: SCREENSHOT.length * 3 / 4, width: 96, height: 60 },
+      { position: 1, name: 'screen recording.mov', state: 'skipped', file: null, type: null, bytes: null, width: null, height: null },
+    ],
+    'discord:1311000000000000006': [{ position: 0, name: 'promo codes.png', state: 'removed', file: null, type: 'image/png', bytes: 4_200_000, width: 2880, height: 1800 }],
+  },
   byWork: [
     { work: 'ui-small', discord: { total: 11, correct: 8, asked: 2 }, seed: { total: 6, correct: 4, asked: 1 } },
     { work: 'complex-backend', discord: { total: 9, correct: 6, asked: 2 }, seed: { total: 14, correct: 10, asked: 2 } },
@@ -254,6 +264,7 @@ const api: Api = {
         return { ok: true, problems: [] };
       }
       case 'learning.get': return learning();
+      case 'learning.image': return i.file === '1311000000000000009-1.png' ? { ok: true, type: 'image/png', base64: SCREENSHOT } : { ok: false, problems: ['That image is no longer kept.'] };
       case 'learning.run': {
         await wait(900);
         const id = Math.max(...versions.map(v => v.id)) + 1;

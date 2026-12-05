@@ -46,6 +46,8 @@ export interface RouteInput {
    * daily caps and the production refusal do not apply. A production reading becomes a note instead.
    */
   replay?: boolean;
+  /** Images the message carried that intake kept. With no words, they decide nothing: the person picks. */
+  images?: number;
 }
 
 const pct = (p: number) => `${Math.round(p * 100)}%`;
@@ -194,7 +196,22 @@ export function route(input: RouteInput): Outcome {
     return { ...c, seats, refusals: seats.flatMap(s => checkDispatch(reg, s.seat, c.work, s.model, s.effort)) };
   };
 
-  // 2. A learned keyword rule that survived replay.
+  // 2. No words to read. The bot reads no image, so a message that is only images is never guessed at:
+  //    the person picks from the channel's keyword work types, then the registry's, that the ceiling allows.
+  //    Classifying asks Jev nothing without words; a replay that carries Jev's recorded answer is read on.
+  if (!parsed.text.trim() && !input.jev) {
+    const images = input.images ?? 0;
+    if (images === 0) return { kind: 'refused', why: ['the message has no text, and no image the bot could keep', 'add a few words, or #<work>, and send it again'] };
+    const order = [...new Set([...channel.keywords.map(k => k.work), ...Object.keys(reg.work)])].filter(w => reg.work[w]);
+    const options = order.map(w => withEffort(candidateFor(reg, w, 0)))
+      .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
+      .slice(0, 2);
+    const only = `the message is only ${images === 1 ? 'an image' : `${images} images`}, and the bot reads no image, so it does not guess the work`;
+    if (options.length === 0) return { kind: 'refused', why: [only, `no work type fits #${channel.name}'s ceiling`] };
+    return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [only, 'pick the work it is'] };
+  }
+
+  // 3. A learned keyword rule that survived replay.
   const rule = matchRule(input.rules, parsed.text);
   if (rule && reg.work[rule.work]) {
     const c = withEffort(candidateFor(reg, rule.work, rule.precision));
@@ -202,7 +219,7 @@ export function route(input: RouteInput): Outcome {
     return finish('rule', rule.work, rule.precision, c.seats, [`learned rule "${rule.phrase}" → ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
   }
 
-  // 3. Jev.
+  // 4. Jev.
   if (!jev?.work) {
     const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => reg.work[w]);
     const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0);
@@ -232,7 +249,7 @@ export function route(input: RouteInput): Outcome {
     return finish('jev', top.option, top.p, c.seats, [`Jev reads ${top.option} (${pct(top.p)}), a request (${pct(requestP)})`, ...hintNote]);
   }
 
-  // 4. Below the threshold: never guess. Offer the two most likely routes this channel allows.
+  // 5. Below the threshold: never guess. Offer the two most likely routes this channel allows.
   const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
     .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
     .slice(0, 2);

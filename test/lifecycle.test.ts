@@ -120,6 +120,18 @@ const BOT_WAITS: { name: string; settings?: Record<string, string>; arrange(t: H
     clear(t) { t.http.control.dead = null; },
   },
   {
+    name: 'an image download that never returns',
+    async arrange(t) {
+      t.http.control.dead = /^\/attachments\//;
+      const path = '/attachments/123456789012345678/1/file';
+      t.http.cdn.set(path, Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]));
+      const id = t.send({ content: 'Fix the dated marketing test #chore', attachments: [{ id: '1', filename: 'shot.png', size: 12, content_type: 'image/png', url: `https://cdn.discordapp.com${path}?ex=1&is=2&hm=ab` }] });
+      await until(() => t.http.downloads().length === 1);
+      return id;
+    },
+    clear(t) { t.http.control.dead = null; },
+  },
+  {
     name: 'BB\'s project list',
     async arrange(t) {
       t.ageCaches();

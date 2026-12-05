@@ -47,13 +47,21 @@ export interface JevState {
   message: string;
   channel: { name: string; area: string };
   keyword_hints: string[];
+  /**
+   * How many images came with the message. Jev is not sent the images themselves: TypeSafe's docs
+   * (docs.typesafe.ai/images, read 2026-12-02) take only PNG and JPEG, 280 to 1568 pixels a side,
+   * never resized, behind a `TypeSafe-Danger-Zone-Images` header they call not ready for
+   * production. Absent when there are none, so a text message's state and cached answer are as before.
+   */
+  attached_images?: number;
 }
 
-export function buildState(text: string, channel: { name: string; area: string }, hints: { word: string; work: string }[]): JevState {
+export function buildState(text: string, channel: { name: string; area: string }, hints: { word: string; work: string }[], images = 0): JevState {
   return {
     message: text.length > MESSAGE_LIMIT ? `${text.slice(0, MESSAGE_LIMIT)}…` : text,
     channel: { name: channel.name, area: channel.area },
     keyword_hints: hints.map(h => `"${h.word}" usually means ${h.work}`),
+    ...(images > 0 ? { attached_images: images } : {}),
   };
 }
 

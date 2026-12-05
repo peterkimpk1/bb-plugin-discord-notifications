@@ -35,7 +35,10 @@ export const BOT_MIGRATIONS: string[] = [
  *
  * Everything a handled message does (its reply rows in the outbox, its thread binding, its learning
  * signal and its own settled state) is written in one transaction. So `handling` always means "no
- * effect yet", and such a message can safely be handled again after a stop or a crash.
+ * effect anyone can see yet", and such a message can safely be handled again after a stop or a crash.
+ * Its images are downloaded while it is still `queued`, before it is handled, each settling on its
+ * own (`src/intake/images.ts`). Whatever is still pending when the message settles, however it
+ * settles, is settled with it.
  */
 export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
 export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
@@ -112,12 +115,15 @@ export function createBotStore(db: Db, seal: Sealer) {
         ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now).changes === 1;
     },
     /**
-     * Up to `limit` admitted messages not yet handled, oldest first. A stored body that no longer
-     * parses is settled as failed and skipped, so one bad row never hides the messages behind it.
+     * Up to `limit` admitted messages not yet handled, oldest first: `ready` ones have no image still
+     * to download, `fetching` ones do. A stored body that no longer parses is settled as failed and
+     * skipped, so one bad row never hides the messages behind it.
      */
-    queued(now = Date.now(), limit = 1000): Envelope[] {
+    queued(now = Date.now(), limit = 1000, which: 'all' | 'ready' | 'fetching' = 'all'): Envelope[] {
+      const images = "EXISTS (SELECT 1 FROM intake_images i WHERE i.message_id=bot_messages.id AND i.state='pending')";
+      const filter = which === 'ready' ? `AND NOT ${images}` : which === 'fetching' ? `AND ${images}` : '';
       for (;;) {
-        const rows = db.prepare("SELECT id, body FROM bot_messages WHERE state='queued' ORDER BY created_at, rowid LIMIT ?").all(limit) as { id: string; body: string | null }[];
+        const rows = db.prepare(`SELECT id, body FROM bot_messages WHERE state='queued' ${filter} ORDER BY created_at, rowid LIMIT ?`).all(limit) as { id: string; body: string | null }[];
         const readable = rows.flatMap(r => {
           let parsed: ReturnType<typeof envelopeSchema.safeParse>;
           try { parsed = envelopeSchema.safeParse(JSON.parse(r.body ?? 'null')); } catch { parsed = envelopeSchema.safeParse(null); }
@@ -160,6 +166,10 @@ export function createBotStore(db: Db, seal: Sealer) {
     settle(id: string, claim: string, state: Settled, detail: string, now = Date.now()): boolean {
       return db.prepare("UPDATE bot_messages SET state=?, detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=? AND state='handling' AND claim=?")
         .run(state, seal.text(detail).slice(0, 500), now, id, claim).changes === 1;
+    },
+    /** Whether the message still waits to be handled: an image download writes only then. */
+    waits(id: string): boolean {
+      return !!db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='queued'").get(id);
     },
     /** Where a recorded message came from, for the check made again when its reply is sent. */
     origin(id: string): { id: string; channelId: string; authorId: string } | null {
