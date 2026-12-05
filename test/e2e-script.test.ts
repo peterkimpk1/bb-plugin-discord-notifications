@@ -1,7 +1,8 @@
 /**
  * The end-to-end script (`scripts/e2e-live-start.ts`) against a fake `bb` on PATH: nothing live runs
  * and nothing reaches Discord. The fake records every call, so a test can show the script only read.
- * Review read 2 of PR #5, findings 11, 12 and 13.
+ * Review read 2 of PR #5, findings 11, 12 and 13, and read 3, finding 8: the check is the start and
+ * the one reply that names it, and nothing of the run.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -47,14 +48,14 @@ if (argv[0] === 'plugin' && argv[1] === 'rpc' && argv[2] === 'call') {
   }
   if (method === 'overview') out({ registry: { ok: true, work: [{ key: 'chore' }] }, bot: { state: 'ready' } });
   if (method === 'people.list') out({ people: [{ discordUserId: 'owner1', hostId: 'host1', projectIds: ['${PROJECT}'] }] });
-  if (method === 'starts.recent') out({ starts: s.starts.map(x => ({ ...x, sentAt: Date.now() })) });
+  if (method === 'starts.recent') out({ starts: s.starts.map(x => ({ sentAt: Date.now(), ...x })) });
 }
 fail('fake bb has no answer for: ' + argv.join(' '));
 `;
 
 const testChannel = (patch: Record<string, unknown> = {}) => ({
   id: 'factory-test', name: 'factory-test', discordChannelId: TEST_CHANNEL, projectId: PROJECT, allowedUserIds: ['owner1'],
-  startWork: [], runsAtOnce: 1, maxRunMinutes: 60, updatedAt: 5, ...patch,
+  startWork: [], runsAtOnce: 1, updatedAt: 5, ...patch,
 });
 const otherChannel = { ...testChannel(), id: 'factory', name: 'factory', discordChannelId: '1500000000000000001' };
 
@@ -80,15 +81,14 @@ function harness(state: Record<string, unknown>) {
 }
 
 const installed = (patch: Record<string, unknown> = {}) => ({
-  schema: { discordStarts: { default: false }, startsPerDay: { default: 1 }, startsAtOnce: { default: 1 }, maxRunMinutes: { default: 60 }, projectEnvironments: { default: '' } },
-  values: { discordBotToken: { set: true }, ownerDiscordUserId: 'owner1', intakePaused: false, discordStarts: false, startsPerDay: 3, maxRunMinutes: 60, projectEnvironments: '' },
+  schema: { discordStarts: { default: false }, startsPerDay: { default: 1 }, startsAtOnce: { default: 1 }, projectEnvironments: { default: '' } },
+  values: { discordBotToken: { set: true }, ownerDiscordUserId: 'owner1', intakePaused: false, discordStarts: false, startsPerDay: 3, projectEnvironments: '' },
   channels: [testChannel()],
   ...patch,
 });
 const start = (patch: Record<string, unknown> = {}) => ({
   requestId: MESSAGE, channel: 'factory-test', state: 'confirmed', title: 'Discord chore', seat: 'chores-reviews', hostName: 'mini', task: 'NM-1', runThreadId: 'thr_1', detail: null,
-  confirmedAt: 1, endedAt: 2, resultAt: 3, started: { delivery: 'sent', error: null },
-  result: { turn: 'turn-1', end: 'done', state: 'queued', delivery: 'sent', error: null }, ...patch,
+  confirmedAt: 1, message: 'started', reply: { delivery: 'sent', error: null }, ...patch,
 });
 
 test('the check changes no setting and no channel: it says what the owner sets by hand, and the old --go and --restore are refused (PR 5 read 2, findings 11 and 12)', () => {
@@ -141,19 +141,27 @@ test('the check follows one Discord message: another request in the channel does
   }
 });
 
-test('the check passes only when Discord took the reply, the card, the result and the card edit (PR 5 read 2, finding 13)', () => {
+test('the check passes only when BB named the thread and Discord took the reply that says so; a reply that said "Not confirmed" never passes, whatever BB showed later (PR 5 read 2, finding 13; read 3, finding 8)', () => {
   const cases = [
-    [start(), 0, /PASS: this message started one run/],
-    [start({ result: { turn: 'turn-1', end: 'done', state: 'queued', delivery: 'failed', error: 'Discord HTTP 403' } }), 1, /FAIL: Discord did not take the result and its status card edit \(failed\): Discord HTTP 403/],
-    [start({ started: { delivery: 'failed', error: 'Discord HTTP 403' } }), 1, /FAIL: Discord did not take the start's reply and status card \(failed\)/],
-    [start({ result: { turn: 'turn-1', end: 'timed-out', state: 'queued', delivery: 'sent', error: null } }), 1, /FAIL: the run ended as "timed-out", not done/],
-    [start({ state: 'unknown', detail: 'no answer from BB', result: null }), 1, /FAIL: BB did not confirm the start/],
+    [start(), 0, /PASS: this message started one run, BB thread thr_1, and Discord took the reply that names it/],
+    [start({ reply: { delivery: 'failed', error: 'Discord HTTP 403' } }), 1, /FAIL: Discord did not take the reply \(failed\): Discord HTTP 403/],
+    [start({ reply: { delivery: 'unknown', error: null } }), 1, /FAIL: Discord did not take the reply \(unknown\)/],
+    [start({ state: 'unknown', runThreadId: null, message: 'unconfirmed', detail: 'no answer from BB' }), 1, /FAIL: BB did not confirm the start in time for the reply \(no answer from BB\)/],
+    // BB showed the thread after the reply was written: the reply Discord took says "Not confirmed".
+    [start({ message: 'unconfirmed' }), 1, /FAIL: BB did not confirm the start in time for the reply/],
+    [start({ state: 'cleared', runThreadId: null, message: 'unconfirmed' }), 1, /FAIL: BB did not confirm the start in time for the reply/],
   ] as const;
   for (const [s, status, said] of cases) {
     const h = harness(installed({ starts: [s] }));
     const r = h.run('--message', LINK);
     assert.equal(r.status, status, r.stdout + r.stderr);
     assert.match(r.stdout, said);
+    if (status) assert.doesNotMatch(r.stdout, /PASS/);
     assert.deepEqual(h.writes(), []);
   }
+  // A reply still on its way is waited for, and not for ever.
+  const waiting = harness(installed({ starts: [start({ sentAt: Date.now() - 3 * 60_000, reply: { delivery: 'pending', error: null } })] }));
+  const r = waiting.run('--message', LINK);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /FAIL: Discord had not taken the started reply within 2 minutes of the start/);
 });

@@ -10,14 +10,16 @@
  * A reply has two forms. `full` is free Markdown, for a channel that shows everything. `summary` is
  * for a channel that shows summaries only, and it is not text: it is a list of typed lines, and
  * `renderSummary` is the only way one becomes text. A summary line is a fixed sentence of this file,
- * a route's work and seat names, a task key or a pull request number, each checked for its shape.
- * Nothing else can reach a summary channel: no reason, machine, BB title, link, run output or
+ * a route's work and seat names, a task key, a count or a fixed reason, each checked for its shape.
+ * Nothing else can reach a summary channel: no reason in words, machine, BB title, link, file name or
  * anything else someone wrote, whatever a reply's full form holds.
  *
  * Every reply that asks for a message (an answer, a new request, the same one again) says, in a
  * channel that answers only when mentioned, that the message has to mention the bot (`Reach`).
+ * No reply repeats anything a run wrote.
  */
 import type { PullRequestLimit } from '../intake/channels.ts';
+import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
@@ -63,8 +65,8 @@ const FIXED = {
   which: '**Which is it?** Reply in this thread with the number.',
   'which-dry': 'Dry run: your answer shows the route and starts nothing.',
   kind: '**Which kind of work is this?** Reply here with its number.',
-  'kind-unsure': '**Which kind of work is this?** I am not sure enough to pick, so I will not guess. Reply here with the number.',
-  'answer-starts': 'Your answer starts the run.',
+  'kind-unsure': '**Which kind of work is this?** I am not sure enough to pick, so nothing was started.',
+  'answer-resend': 'To start it, send it again in the channel with the tag of the one you mean. A number replied here shows that route and starts nothing.',
   'answer-dry-off': `Your answer shows the route. ${NOTHING_STARTED}`,
   'answer-dry-on': 'Your answer shows the route and starts nothing.',
   'answer-starts-nothing': 'This channel starts no work yet, so your answer shows the route and starts nothing. Its work types are set on the Channels page.',
@@ -78,21 +80,9 @@ const FIXED = {
   'reason-in-bb': REASON_IN_BB,
   'not-started': `**Not started.** ${REASON_IN_BB}`,
   started: '**Started.**',
-  'report-later': 'How it ended and its pull request will be posted here when it ends its turn.',
-  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; if it did start, its result is posted here.',
+  'follow-in-bb': 'Nothing more is posted here: follow the run in BB.',
+  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It will not be started again. It counts as a run going, and holds its task, until BB shows its thread or you clear it; waiting does not free it.',
   'bb-refused': '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.',
-  'started-late': '**Started after all.** BB now shows the run. Its result will be posted here when it ends its turn.',
-  'already-started': '**Already started.** This request already has its run. Nothing new was started.',
-  done: '**Done.** The run ended its turn.',
-  failed: '**Failed.** The run stopped with an error. Open it in BB to see why.',
-  stopped: '**Stopped.** The run was stopped before it finished its turn.',
-  'timed-out': '**Stopped.** The run reached its longest run time, and the plugin stopped it.',
-  cleared: '**Stopped.** This start had been cleared as one that never happened. BB showed its thread afterwards, so the plugin stopped it.',
-  gone: '**Ended.** BB no longer has this run\'s thread: it was deleted there. It no longer counts as a run going.',
-  'no-pull-request': 'Pull request: none yet',
-  'reply-in-bb': 'Its closing reply is in BB: this channel shows summaries only.',
-  asks: '**Waiting for you in BB.** The run asked a question.',
-  'answer-in-bb': 'Answer it in BB. A reply here does not reach the run.',
   'setup-off': `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`,
   'setup-on': `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_WAS_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`,
   'typed-off': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_STARTED}`,
@@ -107,7 +97,8 @@ export type SummaryLine =
   | { route: RouteName }
   | { option: number; route: RouteName }
   | { task: string | null }
-  | { pullRequest: number }
+  /** The reasons files were not kept, without their names; the size limit in bytes. */
+  | { skippedFiles: SkipReason[]; maxBytes: number }
   /** How many options a question had, for the answer that was not one of them. */
   | { pick: number }
   /** The request a start was made for (its Discord message ID), for the command that clears a start BB never showed. */
@@ -120,7 +111,11 @@ export function renderSummary(lines: SummaryLine[]): string {
     if ('option' in l) return Number.isSafeInteger(l.option) && l.option > 0 ? [`${l.option}. ${summaryRoute(l.route)}`] : [];
     if ('route' in l) return [`Route: ${summaryRoute(l.route)}`];
     if ('task' in l) { const t = summaryTask(l.task); return t ? [`Task: ${t}`] : []; }
-    if ('pullRequest' in l) return Number.isSafeInteger(l.pullRequest) && l.pullRequest > 0 ? [`Pull request: #${l.pullRequest}`] : [];
+    if ('skippedFiles' in l) {
+      const reasons = l.skippedFiles.filter(r => SKIP_REASONS.includes(r));
+      const max = Number.isSafeInteger(l.maxBytes) && l.maxBytes > 0 ? l.maxBytes : 0;
+      return reasons.length ? [`**Skipped ${reasons.length === 1 ? '1 file' : `${reasons.length} files`}:**`, bullets(reasons.map(r => skipWords(r, max)))] : [];
+    }
     if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
@@ -178,10 +173,16 @@ export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: Machin
   );
 }
 
-/** What a question says its answer does. */
-export type AnswerDoes = 'starts' | 'dry' | { startsNothing: true; channel: string } | { startsOnly: string[]; channel: string };
-function answerLine(does: AnswerDoes, live: boolean): Reply {
-  if (does === 'starts') return fixed('answer-starts');
+/**
+ * What a question says its answer does. No answer starts a run: `resend` says the request sent again
+ * with its tag starts it, which holds only when the channel starts every kind the question lists.
+ */
+export type AnswerDoes = 'resend' | 'dry' | { startsNothing: true; channel: string } | { startsOnly: string[]; channel: string };
+function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Reach): Reply {
+  if (does === 'resend') {
+    const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
+    return { full: [`To start it, send it again in the channel with the tag of the one you mean, for example \`${example}\`. A number replied here shows that route and starts nothing.`], summary: [{ say: 'answer-resend' }] };
+  }
   if (does === 'dry') return fixed(live ? 'answer-dry-on' : 'answer-dry-off');
   if ('startsNothing' in does) {
     return { full: [`#${does.channel} starts no work yet, so your answer shows the route and starts nothing. Its work types are set on the Channels page.`], summary: [{ say: 'answer-starts-nothing' }] };
@@ -195,29 +196,31 @@ export function question(options: Candidate[], machine: MachineNote, r: Reach = 
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`], summary: [{ option: i + 1, route: routeOf(c) }] })),
     fullOnly(machineLine(machine)),
-    does === 'dry' ? fixed('which-dry') : answerLine(does, true),
+    does === 'dry' ? fixed('which-dry') : answerLine(does, true, options, r),
   );
 }
 
 /**
- * The owner's question when the answer starts the run, worded for someone who does not know the
- * work types: what each kind of work is, in plain words, and that answering starts it.
+ * The owner's question when starting is on, worded for someone who does not know the work types:
+ * what each kind of work is, in plain words. No answer starts a run: the request is sent again with
+ * its tag, and the question says so only when the channel starts every kind it lists.
  */
-export function startQuestion(options: Candidate[], plain: (work: string) => string, machine: MachineNote, r: Reach = null): Reply {
+export function unsure(options: Candidate[], plain: (work: string) => string, machine: MachineNote, r: Reach = null, does: AnswerDoes = 'resend'): Reply {
   return join(
     fixed('kind-unsure'),
     reach(r),
-    ...options.map((c, i) => ({ full: [`${i + 1}. ${plain(c.work)} (${c.work})`], summary: [{ option: i + 1, route: { work: c.work, seats: [] } }] })),
+    ...options.map((c, i) => ({ full: [`${i + 1}. ${plain(c.work)} (\`#${c.work}\`)`], summary: [{ option: i + 1, route: { work: c.work, seats: [] } }] })),
     fullOnly(machineLine(machine)),
-    fixed('answer-starts'),
+    answerLine(does, true, options, r),
   );
 }
 
 /**
  * The question when nothing read what the request means: no hashtag, keyword or learned rule picked
  * the work, and no classifier answered. It lists the kinds of work this channel takes, in plain words,
- * and names no classifier and no setting, so a plain request never ends without a way on. It says the
- * answer starts the run only when this channel starts every kind it lists.
+ * and names no classifier and no setting, so a plain request never ends without a way on. No answer
+ * starts a run; it says sending the request again with its tag does only when this channel starts
+ * every kind it lists.
  */
 export function pickKind(options: Candidate[], plain: (work: string) => string, machine: MachineNote, does: AnswerDoes, live: boolean, r: Reach = null): Reply {
   return join(
@@ -225,7 +228,7 @@ export function pickKind(options: Candidate[], plain: (work: string) => string, 
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${plain(c.work)} (${c.work})`], summary: [{ option: i + 1, route: { work: c.work, seats: [] } }] })),
     fullOnly(machineLine(machine)),
-    answerLine(does, live),
+    answerLine(does, live, options, r),
   );
 }
 
@@ -261,74 +264,31 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
 };
 
 /**
- * The run as it was started. The permission mode is the one BB runs it with. The pull-request limit
- * is said to be what it is: a line in the brief. The machine and the BB title are full-only.
+ * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
+ * text over trusted fields: the route, the checked task key, the name the plugin gave the thread and
+ * BB's id for it. The permission mode is the one BB runs it with. The pull-request limit is said to
+ * be what it is: a line in the brief. The machine, the thread's name and its id are full-only.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; title: string; task: string | null; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
+export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
   return join(
     { full: [`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
-    fullOnly(`Thread: ${s.title}`),
     taskLine(s.task),
     fullOnly(
+      `BB thread: ${s.title} (\`${s.threadId}\`)`,
       `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
-      'Its closing reply will be posted here when it ends its turn.',
     ),
-    summaryOnly({ say: 'report-later' }),
+    fixed('follow-in-bb'),
   );
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (machine: string, maxRunMinutes: number, requestId: string): Reply => ({
-  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show it. It may still have started on ${machine}. It will not be started again. It keeps its place among the runs going, and holds its task, until BB shows it or you clear it; waiting does not free it. If it appears, it is stopped ${maxRunMinutes} minutes after it was sent, and its result is posted here. If BB has no such thread, clear it with \`bb discord-notifications clear-start ${requestId}\`.`],
-  summary: [{ say: 'not-confirmed' }, { clearStart: requestId }],
+export const unconfirmed = (s: { machine: string; title: string; task: string | null; requestId: string }): Reply => ({
+  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on ${s.machine}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`],
+  summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }],
 });
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
 export const bbRefused = (r: Reach = null): Reply => join(fixed('bb-refused'), reach(r));
-
-/** A start that was not confirmed at first, found in BB later. */
-export const startedLate = (title: string, machine: string): Reply => ({
-  full: [`**Started after all.** BB now shows the run: ${title} on ${machine}. Its result will be posted here when it ends its turn.`],
-  summary: [{ say: 'started-late' }],
-});
-
-/** A request whose start was already made. Nothing new was started. */
-export const alreadyStarted = (title: string): Reply => ({
-  full: [`**Already started.** This request already has its run: ${title}. Nothing new was started.`],
-  summary: [{ say: 'already-started' }],
-});
-
-/** Where a run stands when its turn ends. */
-export type RunEnd = 'done' | 'failed' | 'stopped' | 'timed-out' | 'cleared' | 'gone';
-export interface PullRequestNote { number: number; url: string; state: string; checks: string | null }
-
-/**
- * The run's closing reply, with how it ended and its pull request. The reply is the agent's own text,
- * so a summary channel gets how it ended, the task key and the pull request's number: not its link,
- * whose address names the repository, nor its state.
- */
-export function runResult(r: { end: RunEnd; reply: string | null; maxRunMinutes: number; pullRequest: PullRequestNote | null; task?: string | null }): Reply {
-  const head = r.end === 'timed-out'
-    ? { full: [`**Stopped.** The run reached its longest run time, ${r.maxRunMinutes} minutes, and the plugin stopped it.`], summary: [{ say: 'timed-out' as const }] }
-    : fixed(r.end);
-  if (r.end === 'gone') return head;
-  const pr = r.pullRequest;
-  const state = pr ? ` (${pr.state}${pr.checks ? `, checks ${pr.checks}` : ''})` : '';
-  return join(
-    head,
-    summaryOnly(...(r.task ? [{ task: r.task }] : [])),
-    pr ? { full: [`Pull request: [#${pr.number}](${pr.url})${state}`], summary: [{ pullRequest: pr.number }] } : fixed('no-pull-request'),
-    fullOnly('', r.reply?.trim() ? r.reply.trim() : '_The run left no closing reply._'),
-    summaryOnly({ say: 'reply-in-bb' }),
-  );
-}
-
-/** The run asked a question in BB. `detail` is the run's own text, which a summary channel does not show. */
-export const runAsks = (detail: string): Reply => join(
-  fullOnly('**Waiting for you in BB.** The run asked:', '', detail.trim(), ''),
-  summaryOnly({ say: 'asks' }),
-  fixed('answer-in-bb'),
-);
 
 export const pickAgain = (count: number, r: Reach = null): Reply => join(
   { full: [`Reply with a number from 1 to ${count}, or post a new message in the channel.`], summary: [{ pick: count }] },
@@ -340,3 +300,43 @@ export const setupUnavailable = (live = false, r: Reach = null): Reply => join(f
 export const typedOnly = (live = false, r: Reach = null): Reply => join(fixed(live ? 'typed-on' : 'typed-off'), reach(r));
 
 const listOf = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
+
+/**
+ * The one way a sender's file name goes into a reply. The name is untrusted text: one line, cut
+ * short, shown as code so it can carry no link and no formatting. The formatter's sealer still runs
+ * over the whole reply and no reply can ping (`allowed_mentions` is empty). Where a reply goes is
+ * decided from gateway ids alone, so a name cannot change it.
+ */
+export function fileName(name: string): string {
+  const line = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').replace(/`/g, '\'').replace(/\s+/g, ' ').trim();
+  if (!line) return 'an attachment';
+  return `\`${line.length > 80 ? `${line.slice(0, 79)}…` : line}\``;
+}
+
+const MIB = 1024 * 1024;
+const SKIP_REASONS: readonly SkipReason[] = ['too-large', 'oversize', 'not-image', 'failed', 'lost', 'busy', 'no-room', 'bad-name', 'too-many', 'unread'];
+function skipWords(reason: SkipReason, maxBytes: number): string {
+  switch (reason) {
+    case 'too-large': return `too large (the limit is ${Math.floor(maxBytes / MIB)} MiB)`;
+    case 'oversize': return `too many pixels (the limit is ${MAX_PIXELS / 1_000_000} megapixels)`;
+    case 'not-image': return 'not an image type (PNG, JPEG, WebP or GIF)';
+    case 'failed': return 'download failed';
+    case 'lost': return 'not downloaded before the bot restarted; send it again';
+    case 'busy': return 'too many images were waiting to download; send it again later';
+    case 'no-room': return 'image storage is full';
+    case 'bad-name': return 'its name has path characters';
+    case 'too-many': return `more than ${MAX_IMAGES} files in one message`;
+    case 'unread': return 'not read';
+  }
+}
+
+/**
+ * The files the bot did not keep, each named with the reason in plain words. A summary channel gets
+ * the reasons without the names: a file name is something the sender wrote.
+ */
+export function skipped(files: { name: string; reason: SkipReason }[], maxBytes: number): Reply {
+  return {
+    full: [`**Skipped ${files.length === 1 ? '1 file' : `${files.length} files`}:**`, bullets(files.map(f => `${fileName(f.name)}: ${skipWords(f.reason, maxBytes)}`))],
+    summary: [{ skippedFiles: files.map(f => f.reason), maxBytes }],
+  };
+}

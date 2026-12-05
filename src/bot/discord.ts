@@ -109,6 +109,11 @@ export const messageSchema = z.object({
    * and poll). A role mention is not in it, and Discord does not say a role mention delivers content.
    */
   mentions: z.array(z.object({ id: snowflake })).optional(),
+  /**
+   * The files on the message. Each is read on its own in `attachments.ts`, so one this schema did
+   * not expect is skipped and named, never a reason to drop the message.
+   */
+  attachments: z.array(z.unknown()).optional(),
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
 

@@ -18,8 +18,6 @@ export interface TaskImage {
   mime: string;
   sizeBytes: number;
   createdAt: string;
-  /** The BB thread whose comment added it; absent or null when no comment names one. */
-  threadId?: string | null;
 }
 
 export interface TaskImageSource {
@@ -75,8 +73,7 @@ export async function collectScreenshots(source: TaskImageSource, options: Colle
   return { shots: found.map(f => f.shot), images };
 }
 
-const attachmentSchema = z.object({ id: z.string(), fileName: z.string(), mime: z.string(), sizeBytes: z.number(), isImage: z.boolean(), createdAt: z.string(), commentId: z.string().nullable().optional() });
-const commentsSchema = z.object({ comments: z.array(z.object({ id: z.string(), threadId: z.string().nullable().optional() }).passthrough()) });
+const attachmentSchema = z.object({ id: z.string(), fileName: z.string(), mime: z.string(), sizeBytes: z.number(), isImage: z.boolean(), createdAt: z.string() });
 
 /**
  * Lists through the tasks plugin's RPC, as the Factory plugin does, and reads
@@ -90,10 +87,7 @@ export function bbTaskImageSource(bb: Pick<BbPluginApi, 'sdk'>, cli = process.en
       if (!task) return [];
       const { attachments } = await bb.sdk.plugins.callRpc({ pluginId: 'tasks', method: 'listAttachments', input: { taskId: task.id }, signal,
         outputSchema: z.object({ attachments: z.array(attachmentSchema.passthrough()) }) });
-      // Who added each file: the thread that wrote the comment it came with.
-      const { comments } = await bb.sdk.plugins.callRpc({ pluginId: 'tasks', method: 'listComments', input: { taskId: task.id }, signal, outputSchema: commentsSchema });
-      const by = new Map(comments.map(c => [c.id, c.threadId ?? null]));
-      return attachments.filter(a => a.isImage).map(a => ({ id: a.id, fileName: a.fileName, mime: a.mime, sizeBytes: a.sizeBytes, createdAt: a.createdAt, threadId: a.commentId ? by.get(a.commentId) ?? null : null }));
+      return attachments.filter(a => a.isImage);
     },
     async read(attachmentId, signal) {
       if (!/^[0-9A-Za-z]{10,40}$/.test(attachmentId)) throw new Error('Invalid attachment id');

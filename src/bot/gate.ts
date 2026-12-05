@@ -7,7 +7,9 @@
  * setting changed while a message waited still applies.
  */
 import type { Channel } from '../intake/channels.ts';
+import type { NewImage } from '../intake/images.ts';
 import type { Person } from '../intake/people.ts';
+import { admitFiles, carriesFile } from './attachments.ts';
 import { PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
 import type { BoundThread } from './store.ts';
 
@@ -50,7 +52,11 @@ export type Admission =
    * in `thread`; `under` is set when that thread has to be started under their message first.
    */
   | { kind: 'settle'; state: Refusal; why: string; notice: { threadId: string; under: { channelId: string; channel: string } | null } | null }
-  | { kind: 'admit'; envelope: Envelope };
+  /**
+   * `files` is what is recorded for each attachment. `links` are the signed links of those that wait
+   * to be downloaded, by position: secrets the bot holds in memory until then, never stored.
+   */
+  | { kind: 'admit'; envelope: Envelope; files: NewImage[]; links: Map<number, string> };
 
 /** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
 const QUOTE_LINE = /^\s*>{1,3}\s/m;
@@ -144,7 +150,12 @@ export function gate(m: DiscordMessage, view: GateView, carriesContent = true): 
   // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
   if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
   if (QUOTE_LINE.test(stripCode(content))) return settle('refused', 'it quotes text', here);
-  if (!content.trim()) return settle('ignored', 'it has no text');
+  // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
+  if (!content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 
-  return { kind: 'admit', envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}) } };
+  return {
+    kind: 'admit',
+    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}) },
+    ...admitFiles(m.attachments),
+  };
 }

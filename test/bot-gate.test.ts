@@ -26,7 +26,7 @@ const BOT = '999999999999999999';
 const channel: Channel = {
   id: 'factory', name: 'factory', area: '', projectId: 'proj', otherProjectIds: [], discordChannelId: CH, keywords: [],
   allowedUserIds: [OWNER, AK, NO_RECORD], ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, trigger: 'mention', level: 'full', isDefault: false, updatedAt: 0,
+  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full', isDefault: false, updatedAt: 0,
 };
 const bound: BoundThread = { discordThreadId: THREAD, originMessageId: THREAD, channel: 'factory', parentChannelId: CH, authorId: OWNER, request: 'x', choice: { options: ['a', 'b'], request: 'x', messageId: THREAD } };
 const person = (id: string) => ({ discordUserId: id, name: 'p' }) as unknown as Person;
@@ -51,8 +51,12 @@ const kind = (over: Record<string, unknown> = {}, v: GateView = view()) => {
 
 test('the gate admits only a plain message a listed person typed, and keeps five fields of it', () => {
   const a = gate(message({ attachments: [{ url: 'https://x' }], embeds: [{}], mentions: [{ id: AK }, { id: BOT }], member: { nick: 'n' } }), view());
-  assert.deepEqual(a, { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true } });
-  assert.deepEqual(gate(message({ channel_id: THREAD, content: `<@${BOT}> 2` }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2', mentioned: true } });
+  // An attachment with no file name or size is still named, as unreadable, and never fetched.
+  assert.deepEqual(a, {
+    kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true },
+    files: [{ position: 0, name: '', state: 'skipped', reason: 'failed' }], links: new Map(),
+  });
+  assert.deepEqual(gate(message({ channel_id: THREAD, content: `<@${BOT}> 2` }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2', mentioned: true }, files: [], links: new Map() });
 
   // Not the bot's to record at all.
   assert.equal(kind({ channel_id: '555555555555555555' }), 'skip');
@@ -92,8 +96,8 @@ test('a channel that answers only when mentioned skips every other message befor
 
   // A channel that reads every message admits an unmentioned one, and says whether it was mentioned.
   const every = view({ channel: { ...channel, trigger: 'every' } });
-  assert.deepEqual(gate(message(plain), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' } });
-  assert.deepEqual(gate(message({}), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true } });
+  assert.deepEqual(gate(message(plain), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' }, files: [], links: new Map() });
+  assert.deepEqual(gate(message({}), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true }, files: [], links: new Map() });
 });
 
 test('pause wins over everything the bot would otherwise record, and is never a reply', () => {
@@ -230,7 +234,7 @@ test('everything a message does is one transaction: when the last step fails, no
       id: 'factory', name: 'factory', area: 'Factory', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
       keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [OWNER],
       ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run', startWork: [], runsAtOnce: 1, maxRunMinutes: 120, trigger: 'mention', level: 'full',
+      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full',
     }, null);
     assert.equal(saved.ok, true, JSON.stringify(saved));
     const db = intake.db;
@@ -239,7 +243,8 @@ test('everything a message does is one transaction: when the last step fails, no
     let broken = false;
     const queued: string[] = [];
     const handler = createBotIntake({
-      intake, store, current: () => ({ owner: OWNER, paused: false, bot: { id: BOT, username: 'factory-bot' } }),
+      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, bot: { id: BOT, username: 'factory-bot' } }),
+      download: () => { throw new Error('these messages carry no image'); },
       delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
     });
     const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;

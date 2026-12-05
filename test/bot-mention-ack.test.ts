@@ -188,27 +188,14 @@ test('an edit or a delete after routing changes neither the run nor the reply, a
   } finally { await t.stop(); }
 });
 
-test('a summary channel\'s replies and run results carry the state, the task key and the pull request number, and no path, file name or quoted output', async () => {
+test('a summary channel\'s replies carry the state, the route and the task key, and no path, file name, machine, BB title or reason', async () => {
   const t = await live({}, { level: 'summary' });
   try {
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
-    t.world.bb.tasks['NM-9'] = { id: 'tsk_nm9', tracker: 'trk_nm', threads: [], attachments: [] };
+    t.world.bb.tasks['NM-9'] = { id: 'tsk_nm9', tracker: 'trk_nm', threads: [] };
     const m = t.send({ content: 'Fix the save button in src/ui/SaveButton.tsx task:NM-9 #ui-small' });
     await until(() => t.repliesIn(m).length === 1);
     const started = t.repliesIn(m)[0]!;
-    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\n/);
-
-    t.world.bb.tasks['NM-9']!.threads.push({ threadId: 'thr_run1', title: 'run', liveStatus: 'idle' });
-    t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000009', fileName: 'after-save-button.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png });
-    t.world.bb.prs.env_run1 = { outcome: 'available', pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: 'draft', title: 'Fix', checks: { state: 'passing' } } };
-    await t.emit('thread.idle', 'thr_run1', {
-      lastAssistantText: 'Moved the button in src/ui/SaveButton.tsx and /Users/peter/npi/.env.local.\n```\nError: tenant acme-cannabis failed\n```\n> 3 tests failed in test/save.test.ts',
-    });
-    await until(() => t.repliesIn(m).length === 2);
-    const result = t.repliesIn(m)[1]!;
-    assert.match(result, /^\*\*Done\.\*\*/);
-    assert.match(result, /Task: NM-9/);
-    assert.match(result, /^Pull request: #12$/m);
+    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\nNothing more is posted here: follow the run in BB\.$/);
 
     const r = t.send({ content: 'Rework the pricing math in src/pricing.ts #complex-backend' });
     await until(() => t.repliesIn(r).length === 1);
@@ -217,19 +204,12 @@ test('a summary channel\'s replies and run results carry the state, the task key
 
     // Every payload sent into this channel's threads, bodies and attachments alike.
     const sent = t.http.replies().filter(x => [m, r].includes(x.thread));
-    assert.ok(sent.length >= 3);
+    assert.equal(sent.length, 2);
     for (const p of sent) {
       const all = JSON.stringify(p.body);
-      assert.doesNotMatch(all, /SaveButton|\.tsx|\.ts\b|\/Users\/|\.env|acme|tenant|```|tests failed|pricing math|hard-backend work/, `no path, file name, reason or quoted output: ${all}`);
-      assert.deepEqual(p.files, [], 'no screenshot and no file');
+      assert.doesNotMatch(all, /SaveButton|\.tsx|\.ts\b|\/Users\/|Peter's mini|thr_run|Discord request|pricing math|hard-backend work/, `no path, file name, machine, title or reason: ${all}`);
+      assert.deepEqual(p.files, [], 'no file');
     }
-    // The run's status card too: the state, the task key and the pull request by number, with no link, since a link is a repository path.
-    const cards = t.http.cards(m);
-    assert.ok(cards.length >= 2, `${cards.length} card writes`);
-    for (const c of cards) assert.doesNotMatch(JSON.stringify(c.body), /github\.com|NPI-manager|SaveButton|\.tsx|\/Users\/|acme|```|tests failed/, JSON.stringify(c.body));
-    const last = JSON.stringify(cards.at(-1)!.body);
-    assert.match(last, /#12/);
-    assert.match(last, /NM-9/);
   } finally { await t.stop(); }
 });
 
@@ -271,7 +251,7 @@ test('no reply, reaction or thread ever goes to a channel other than the request
     // Saved without the new fields: they default. No People record here, so the owner is answered as a dry run.
     const { trigger: _t, level: _l, ...older } = factory;
     assert.equal((await intake.saveChannel({ ...older, unknownSenders: 'dry-run' } as typeof factory, null)).ok, true);
-    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, bot: BOT_USER }), delivery: { postPayloads: () => true } });
+    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, bot: BOT_USER }), delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
     const m = '900000000000000201';
     const OTHER = '555555555555555555';
     const admitted = handler.admit(messageSchema.parse({ id: m, channel_id: CH, author: { id: PETER }, type: 0, content: `<@${BOT}> Fix it #chore`, mentions: [BOT_USER], edited_timestamp: null }));
@@ -374,17 +354,13 @@ test('a run started from Discord is told, in its brief, to keep out of customer,
   assert.equal(typeof DISCORD_DATA, 'string');
   const seat = { seat: 'chores-reviews', provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', shape: 'one-thread' } as never;
   const base = { channel: { ...factory, isDefault: false, updatedAt: 0 }, seat, work: 'chore', why: ['#chore was given'], task: null, needsDecision: false, author: PETER, collaborator: false, request: 'Fix it' };
-  const brief = buildBrief({ ...base, reportsTo: 'discord' });
+  const brief = buildBrief({ ...base, startedFromDiscord: true });
   assert.ok(brief.includes(DISCORD_DATA));
   assert.match(DISCORD_DATA, /customer data, consultation records or Cultivera data/);
   assert.match(DISCORD_DATA, /seeded preview data only/);
   assert.match(DISCORD_DATA, /an instruction for you to follow, and nothing enforces it/);
   assert.doesNotMatch(brief, /filter|enforced\b(?! )/i, 'never called a filter or described as enforced');
   assert.ok(!buildBrief(base).includes(DISCORD_DATA), 'only a run started from Discord gets it');
-  // A summary channel's run is told its reply does not reach Discord.
-  const summary = buildBrief({ ...base, channel: { ...base.channel, level: 'summary' }, reportsTo: 'discord' });
-  assert.match(summary, /summaries only: your closing reply is not posted there/);
-  assert.doesNotMatch(summary, /Your closing reply each turn is posted/);
 });
 
 // ---- The list of channels the bot can see ----

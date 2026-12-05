@@ -49,61 +49,22 @@ test('a reply queued in full and sent after its channel switched to summaries is
   } finally { await t.stop(); }
 });
 
-test('a run result and card queued while delivery was stopped go out as summaries when the channel switched before they were sent (read 1, finding 1)', async () => {
-  const t = await live();
-  try {
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
-    t.world.bb.tasks['NM-9'] = { id: 'tsk_nm9', tracker: 'trk_nm', threads: [], attachments: [] };
-    const m = t.send({ content: 'Fix the save button task:NM-9 #ui-small' });
-    await until(() => t.repliesIn(m).length === 1);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*Started\.\*\*/);
-    await until(() => t.http.cards(m).length === 1);
-
-    await t.stopService('deliver');
-    t.world.bb.tasks['NM-9']!.threads.push({ threadId: 'thr_run1', title: 'run', liveStatus: 'idle' });
-    t.world.bb.tasks['NM-9']!.attachments.push({ id: 'att0000000009', fileName: 'specimen.png', mime: 'image/png', sizeBytes: png.length, createdAt: new Date(Date.now() + 1000).toISOString(), bytes: png });
-    t.world.bb.prs.env_run1 = { outcome: 'available', pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: 'draft', title: 'Fix', checks: { state: 'passing' } } };
-    await t.emit('thread.idle', 'thr_run1', { lastAssistantText: 'Changed src/specimen.ts.\n```\nError: tenant acme failed\n```' });
-    // The result is queued, and waits in the outbox while delivery is stopped.
-    await until(() => t.rows("SELECT id FROM notices WHERE status='pending' AND id LIKE 'bot:%:turn%'").length > 0);
-    // Queued in full while the channel showed everything; then the owner switches it to summaries.
-    await t.setChannel({ level: 'summary' });
-    const switched = performance.now();
-    await t.stopService('discord-bot');
-    await t.reload();
-    await t.online();
-    await until(() => t.repliesIn(m).length === 2);
-    await until(() => t.http.cards(m).some(c => c.method === 'PATCH'));
-    const result = t.http.replies().filter(r => r.thread === m)[1]!;
-    assert.match(result.content, /^\*\*Done\.\*\*/);
-    assert.match(result.content, /^Pull request: #12$/m);
-    assert.doesNotMatch(result.content, FULL_ONLY, result.content);
-    assert.deepEqual(result.files, [], 'no screenshot');
-    const after = t.http.calls.filter(c => c.at > switched && c.path.includes(m));
-    assert.ok(after.length >= 2);
-    for (const c of after) assert.doesNotMatch(JSON.stringify(c.body), FULL_ONLY, JSON.stringify(c.body));
-  } finally { await t.stop(); }
-});
-
 // Finding 2 (P0): a summary is built from an allow-list of typed fields.
 
-test('a summary channel never shows the BB title or the machine: not in the started reply, the card, a late start or an already-started reply (read 1, finding 2)', async () => {
+test('a summary channel never shows the BB thread\'s name, its id or the machine in the started reply (read 1, finding 2)', async () => {
   const t = await live({}, { level: 'summary' });
   try {
-    t.world.bb.retitle = 'Review src/specimen.ts';
-    t.world.bb.tasks['NM-9'] = { id: 'tsk_nm9', tracker: 'trk_nm', threads: [], attachments: [] };
+    t.world.bb.tasks['NM-9'] = { id: 'tsk_nm9', tracker: 'trk_nm', threads: [] };
     const m = t.send({ content: 'Fix the save button task:NM-9 #ui-small' });
-    await until(() => t.repliesIn(m).length === 1 && t.http.cards(m).length === 1);
-    assert.match(t.rows<{ title: string }>('SELECT title FROM bot_starts')[0]!.title, /specimen/, 'BB gave the run that title');
+    await until(() => t.repliesIn(m).length === 1);
     const started = t.repliesIn(m)[0]!;
     assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\n/);
-    for (const c of t.http.calls.filter(x => x.path.includes(m) && x.body)) assert.doesNotMatch(JSON.stringify(c.body), FULL_ONLY, JSON.stringify(c.body));
-    const card = JSON.stringify(t.http.cards(m)[0]!.body);
-    assert.match(card, /ui-small → ui-author/, 'the card is titled with the route');
+    // The thread is named by the plugin from trusted fields; the reply in it never names the BB thread.
+    for (const r of t.http.replies().filter(x => x.thread === m)) assert.doesNotMatch(JSON.stringify(r.body), /thr_run|BB thread|Discord NM-9|Peter's mini|Machine:|claude-/, JSON.stringify(r.body));
   } finally { await t.stop(); }
 });
 
-test('every reply\'s summary is made of fixed sentences and typed values only: no title, machine, reason, link or run output reaches it (read 1, finding 2)', () => {
+test('every reply\'s summary is made of fixed sentences and typed values only: no title, machine, reason, link or file name reaches it (read 1, finding 2)', () => {
   const hostile = 'Review src/specimen.ts on Peter\'s mini https://github.com/peterkimpk1/NPI-manager/pull/12 /Users/peter/.env';
   const route = { kind: 'route' as const, source: 'specifier' as const, work: 'ui-small', confidence: 1, seats: [{ seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', provider: 'claude-code' }], projectId: 'proj_npi', task: 'NM-9', dry: false, needsDecision: false, machine: 'host_peter', why: [hostile] } as never;
   const option = { work: 'ui-small', seats: [{ seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high' }], refusals: [], confidence: 0 } as never;
@@ -111,13 +72,12 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   const machine = { name: hostile, logins: [hostile] };
   const replies: say.Reply[] = [
     say.dryRoute(route, machine, 'thread', reach), say.dryRoute(route, machine, null),
-    say.question([option], machine, reach), say.startQuestion([option], () => hostile, machine, reach),
+    say.question([option], machine, reach), say.unsure([option], () => hostile, machine, reach),
     say.pickKind([option], () => hostile, machine, { startsNothing: true, channel: hostile }, true, reach),
     say.twoRoutes([option], machine, true, reach), say.refused([hostile], true, reach), say.notStarted(hostile, route, reach),
-    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', machine: hostile, title: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
-    say.unconfirmed(hostile, 60, hostile), say.bbRefused(reach), say.startedLate(hostile, hostile), say.alreadyStarted(hostile),
-    say.runResult({ end: 'done', reply: hostile, maxRunMinutes: 60, pullRequest: { number: 12, url: 'https://github.com/peterkimpk1/NPI-manager/pull/12', state: hostile, checks: hostile }, task: 'NM-9' }),
-    say.runAsks(hostile), say.pickAgain(3, reach), say.setupUnavailable(true, reach), say.typedOnly(true, reach),
+    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', machine: hostile, title: hostile, threadId: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
+    say.unconfirmed({ machine: hostile, title: hostile, task: 'NM-9', requestId: hostile }), say.bbRefused(reach),
+    say.pickAgain(3, reach), say.setupUnavailable(true, reach), say.typedOnly(true, reach), say.skipped([{ name: hostile, reason: 'failed' }], 1024),
   ];
   for (const r of replies) {
     const summary = say.render(r, 'summary');
@@ -125,9 +85,17 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
     assert.doesNotMatch(summary, /specimen|Peter's mini|github|\/Users|\.env|claude-opus/, summary);
   }
   // The command a "Not confirmed" reply gives works as written in both forms: the request's ID is a typed value.
-  for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed('Peter\'s mini', 60, '900000000000000301'), level), /`bb discord-notifications clear-start 900000000000000301`/);
+  for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed({ machine: 'Peter\'s mini', title: 'Discord request', task: 'NM-9', requestId: '900000000000000301' }), level), /`bb discord-notifications clear-start 900000000000000301`/);
+  // The next step the owner's question gives works as written: in a mention channel its example carries the mention,
+  // and it is offered only when the channel starts every kind listed.
+  const resend = say.render(say.unsure([option], () => 'UI work', machine, reach, 'resend'), 'full');
+  assert.match(resend, /for example `@factory-bot #ui-small`/);
+  assert.match(resend, /Mention @factory-bot in your answer or any new message/);
+  assert.doesNotMatch(say.render(say.unsure([option], () => 'UI work', machine, reach, { startsNothing: true, channel: 'factory' }), 'full'), /To start it/);
+  // A file the bot did not keep is named in full and left unnamed in a summary.
+  assert.equal(say.render(say.skipped([{ name: 'specimen.png', reason: 'not-image' }], 1024), 'summary'), '**Skipped 1 file:**\n- not an image type (PNG, JPEG, WebP or GIF)');
   // A typed value that is not shaped as its kind is left out or named as unnamed.
-  assert.equal(say.renderSummary([{ route: { work: 'src/specimen.ts', seats: ['Peter\'s mini'] } }, { task: 'not a key' }, { pullRequest: -1 }]), 'Route: (unnamed) → (unnamed)');
+  assert.equal(say.renderSummary([{ route: { work: 'src/specimen.ts', seats: ['Peter\'s mini'] } }, { task: 'not a key' }, { skippedFiles: ['../specimen' as never], maxBytes: -1 }]), 'Route: (unnamed) → (unnamed)');
 });
 
 // Finding 3 (P0): a change of intents drops nothing.
@@ -174,7 +142,7 @@ test('an unmentioned message that a connection without message text delivers is 
     }, seal);
     // No People record here: the channel answers such a sender as a dry run.
     assert.equal((await intake.saveChannel({ ...factory, trigger: 'every', unknownSenders: 'dry-run' }, null)).ok, true);
-    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, bot: BOT_USER }), delivery: { postPayloads: () => true } });
+    const handler = createBotIntake({ intake, store: createBotStore(intake.db, seal), current: () => ({ owner: PETER, paused: false, imageMaxBytes: 1024, bot: BOT_USER }), delivery: { postPayloads: () => true }, download: () => { throw new Error('no image here'); } });
     // Discord sends a connection without Message Content this message with its text blanked.
     const m = messageSchema.parse({ id: '900000000000000301', channel_id: CH, author: { id: PETER }, type: 0, content: '', mentions: [], edited_timestamp: null });
     assert.equal(handler.admit(m, false).kind, 'skip', 'left for the connection that carries text');

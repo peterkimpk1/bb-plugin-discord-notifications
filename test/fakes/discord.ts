@@ -113,20 +113,33 @@ export class FakeGateway {
 }
 
 const REACTION_PATH = /^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/;
-export interface DiscordCall { method: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[]; at: number }
+export interface DiscordCall {
+  method: string; host: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[];
+  /** The whole URL and the redirect mode, for requests to the attachment hosts. */
+  url: string; redirect: RequestRedirect | null;
+  /** When the request was made, on `performance.now()`'s clock. */
+  at: number;
+}
 
-/** The REST side: gateway URL, threads from messages (the thread id is the message id) and messages. */
-/** A run's status card: an embed and no text. */
-const isCard = (body: Record<string, unknown> | null | undefined) => !!body && Array.isArray(body.embeds) && (body.embeds as unknown[]).length > 0 && !body.content;
+/** Discord's attachment hosts. The fake serves what a test put in `cdn`, by path, and 404 for the rest. */
+const CDN = /^(?:cdn\.discordapp\.com|media\.discordapp\.net)$/;
 
+/**
+ * The REST side: gateway URL, threads from messages (the thread id is the message id) and messages.
+ * Any other host answers here too, so a request the plugin should never make is recorded, not sent.
+ */
 export function fakeDiscordHttp() {
   const calls: DiscordCall[] = [];
+  /** What the attachment hosts serve, by path: bytes, or a response made per request. */
+  const cdn = new Map<string, Uint8Array | ((call: DiscordCall) => Response)>();
   /** While set, a matching request never answers: it settles only when its signal aborts, like a stalled connection. */
   /** `dead`: a matching request never settles at all, even when its signal aborts, like a call into code that ignores cancellation. */
   const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall) => Response | Promise<Response> | undefined) | null } = { hang: null, dead: null, respond: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
-    const path = new URL(String(url)).pathname.replace('/api/v10', '');
+    const parsed = new URL(String(url));
+    const host = parsed.hostname;
+    const path = parsed.pathname.replace('/api/v10', '');
     const method = init?.method ?? 'GET';
     const headers = (init?.headers ?? {}) as Record<string, string>;
     // A multipart body carries the JSON in payload_json and one part per file.
@@ -138,7 +151,7 @@ export function fakeDiscordHttp() {
       body = JSON.parse(typeof json === 'string' ? json : await (json as Blob).text()) as Record<string, unknown>;
       for (const [key, value] of init.body.entries()) if (key.startsWith('files[')) files.push((value as File).name);
     }
-    calls.push({ method, path, body, auth: headers.Authorization ?? null, files, at: performance.now() });
+    calls.push({ method, host, path, body, auth: headers.Authorization ?? null, files, url: parsed.href, redirect: init?.redirect ?? null, at: performance.now() });
     if (control.dead?.test(path)) return new Promise<Response>(() => undefined);
     if (control.hang?.test(path)) {
       return new Promise<Response>((_resolve, reject) => {
@@ -150,6 +163,11 @@ export function fakeDiscordHttp() {
     }
     const scripted = control.respond?.(calls.at(-1)!);
     if (scripted) return scripted;
+    if (CDN.test(host)) {
+      const served = cdn.get(path);
+      if (!served) return new Response('Not Found', { status: 404 });
+      return typeof served === 'function' ? served(calls.at(-1)!) : new Response(served.slice(), { status: 200, headers: { 'content-length': String(served.length) } });
+    }
     if (path === '/gateway/bot') return json({ url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 990, reset_after: 1000, max_concurrency: 1 } });
     const thread = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/);
     if (thread) return json({ id: thread[2], type: 11, parent_id: thread[1] });
@@ -161,10 +179,11 @@ export function fakeDiscordHttp() {
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
-    calls, fetch, control,
+    calls, fetch, control, cdn,
+    /** Requests to Discord's attachment hosts, and to any host that is not Discord's API or Jev. */
+    downloads: () => calls.filter(c => c.host !== 'discord.com' && c.host !== 'api.typesafe.ai'),
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
-    // A run's status card is an embed with no text; `cards` reads it, so the replies stay the replies.
-    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path) && !isCard(c.body))
+    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
@@ -174,8 +193,5 @@ export function fakeDiscordHttp() {
       if (!m || (c.method !== 'PUT' && c.method !== 'DELETE') || (message && m[2] !== message)) return [];
       return [{ channel: m[1]!, message: m[2]!, emoji: decodeURIComponent(m[3]!), add: c.method === 'PUT', sign: `${c.method === 'PUT' ? '+' : '-'}${decodeURIComponent(m[3]!)}` }];
     }),
-    /** Each status card write in a thread, in order: the create, then its edits, with the card's first line. */
-    cards: (thread: string) => calls.filter(c => isCard(c.body) && c.path.split('/')[2] === thread && /\/messages(\/\d+)?$/.test(c.path))
-      .map(c => ({ method: c.method, message: c.path.split('/')[4] ?? null, status: String((c.body!.embeds as { description?: string }[])[0]?.description ?? '').split('\n')[0]!, body: c.body! })),
   };
 }

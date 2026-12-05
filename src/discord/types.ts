@@ -138,11 +138,7 @@ export type PayloadWrite =
    * comes back `ambiguous` is never repeated: the run's root stays unconfirmed
    * and every later write for that run fails instead of posting a second root.
    */
-  | {
-      kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean;
-      /** Bot only: the Discord thread the root is created in, and edited in. No thread is started for it. */
-      in?: string;
-    }
+  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean }
   /**
    * A new message in the thread `threadId` (bot only). With `under`, the thread is the one on the
    * channel message with that same id, and it is started first when it does not exist yet. Starting

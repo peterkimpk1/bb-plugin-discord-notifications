@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { BOT_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
+import { IMAGE_MIGRATIONS } from './intake/images.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
 import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
 import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
@@ -32,6 +33,7 @@ export const MIGRATIONS: string[] = [
   ...PEOPLE_MIGRATIONS,
   ...LIMITER_MIGRATIONS,
   ...CLAIM_MIGRATIONS,
+  ...IMAGE_MIGRATIONS,
   ...START_MIGRATIONS,
   ...WORKSPACE_MIGRATIONS,
   ...DIRECTORY_MIGRATIONS,

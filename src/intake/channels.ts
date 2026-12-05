@@ -46,8 +46,8 @@ export const TRIGGERS = ['mention', 'every'] as const;
 export type Trigger = typeof TRIGGERS[number];
 
 /**
- * What a reply here may show. `summary`: the state, the route, the task key and the pull request
- * number, and nothing anyone wrote: no reasons, no paths, no file names, no run output, no screenshots.
+ * What a reply here may show. `summary`: the state, the route and the task key, and nothing anyone
+ * wrote: no reasons, no machine or BB thread names, no paths, no file names.
  */
 export const LEVELS = ['full', 'summary'] as const;
 export type Level = typeof LEVELS[number];
@@ -72,8 +72,6 @@ export const channelInputSchema = z.object({
   startWork: z.array(z.string().min(1).max(40)).max(30).default([]),
   /** Runs this channel's messages may have going at once. */
   runsAtOnce: z.number().int().min(0).max(20).default(1),
-  /** The longest a run started here may go before the plugin stops it. */
-  maxRunMinutes: z.number().int().min(5).max(1440).default(120),
   trigger: z.enum(TRIGGERS).default('mention'),
   level: z.enum(LEVELS).default('full'),
 }).strict();
@@ -85,7 +83,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, maxRunMinutes: 120,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
     trigger: 'mention', level: 'full',
   };
 }
