@@ -27,7 +27,7 @@ export type BotStatus = z.infer<typeof botStatusSchema>;
  * `reply.delivery` is `sent`: Discord took every part.
  */
 export const startViewSchema = z.object({
-  requestId: z.string(), channel: z.string(), state: z.string(), title: z.string(), work: z.string(), seat: z.string(), hostName: z.string(),
+  requestId: z.string(), channel: z.string(), state: z.string(), title: z.string(), work: z.string(), seat: z.string(), hostId: z.string(),
   task: z.string().nullable(), workspace: z.string(), runThreadId: z.string().nullable(), detail: z.string().nullable(),
   sentAt: z.number(), confirmedAt: z.number().nullable(),
   /** How the request's message was settled, which is what its reply said: `started`, or `unconfirmed` when BB had not named the thread by then. */

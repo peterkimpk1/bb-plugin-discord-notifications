@@ -93,7 +93,10 @@ with the route the message would take. With `discordStarts` off (the default)
 **the bot starts nothing**. With it on, the owner's own typed message can start
 one ordinary BB thread on the owner's machine, within the channel's work types
 and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
-BB thread, and posts nothing of the run after that. The run has the permission mode its
+BB thread, in fixed words over ids and registry keys, never a name or title BB
+or anyone else wrote, and posts nothing of the run after that. No start is
+decided by the machine's wall clock: a message's time and its start window's
+are both Discord's. The run has the permission mode its
 ceilings allow; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`).
@@ -113,7 +116,8 @@ Three rules hold the bot together, each in one place:
 
 The bot's replies are rows in the same outbox as every other message,
 formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only
-requests of its own download a request's image attachments from Discord's
+requests of its own ask Discord the time when a start window opens (`GET
+/gateway`, with no token) and download a request's image attachments from Discord's
 attachment hosts into the plugin database (`src/bot/attachments.ts`,
 `src/intake/images.ts`): up to 10 a message, at most `intakeImageMaxMiB` each,
 apart from handling so a slow download holds up only its own message, and

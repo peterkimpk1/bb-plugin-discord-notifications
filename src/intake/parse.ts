@@ -114,11 +114,8 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
 
 /** Anything in square brackets: a Markdown link's label, or a placeholder the sealer left where a link or a secret was. */
 const BRACKETED = /\[[^[\]]*\]/g;
-/**
- * A name followed by a number: a task key in any spelling (`NM-9`, `nm 9`, `nm9`, `NM_9`), an
- * issue, a pull request, a page. It points at something; it does not say what to do.
- */
-const NUMBERED = /\p{L}[\p{L}\p{N}]*[\s\p{Cf}\p{Pd}\u2212_#]*\p{N}+/gu;
+/** What code and bracketed text become: a token of its own that is neither a word nor a number. */
+const TAKEN_OUT = ' \u241f ';
 /**
  * A word of a request: letters only, two at least, with nothing around it but the punctuation and
  * the Markdown emphasis a sentence carries. Whatever holds a digit, a dot, a slash, a colon, `@`,
@@ -126,22 +123,40 @@ const NUMBERED = /\p{L}[\p{L}\p{N}]*[\s\p{Cf}\p{Pd}\u2212_#]*\p{N}+/gu;
  * word, however it is spelled.
  */
 const WORD = /^[("'\u201c\u2018*_~|]*\p{L}[\p{L}\p{M}]+(?:['\u2019-][\p{L}\p{M}]+)*[)"'\u201d\u2019*_~|.,!?;\u2026]*$/u;
+/** A number standing alone, as it is written when it points at something: `47`, `#47`, `(#47)`, `2.3.1`, `47.` */
+const NUMBER = /^[#\u2116([{"'\u201c\u2018*_~|]*\p{N}+(?:[.,:/\p{Pd}\u2212]\p{N}+)*[)\]}"'\u201d\u2019*_~|.,;:!?\u2026]*$/u;
+/** Nothing to read: punctuation, symbols and emoji with no letter and no digit, or one letter alone. */
+const INERT = /^(?:[^\p{L}\p{N}]*\p{L}?[^\p{L}\p{N}]*)$/u;
 
 /**
  * Whether a parsed request (`Parsed.text`, specifiers already removed) says what to do in words of
- * its own: at least one word is left once code, bracketed labels and numbered names are taken out.
- * It is read apart from the classifier, so its confidence alone never makes a start out of
+ * its own. It is read apart from the classifier, so its confidence alone never makes a start out of
  * `@someone #chore`, `NM-9 #chore` or a link. A word is defined by what it is made of, not by a
  * list of the references it is not, so a new spelling of a link does not become a request.
  *
- * It is a floor, not a judgment: `please` is a word. Whether the words ask for something sensible
- * is the run's to say.
+ * A number that stands alone points at something, and the words that lead straight into it are its
+ * name, however many they are: `issue 47`, `pull request #47`, `nm 9`. None of them is a word of the
+ * request. Only punctuation and emoji may stand between them. A token that carries its own name
+ * (`NM-9`, `v2`), a link, a mention or code is a reference by itself and takes no words with it.
+ *
+ * It is a floor on form, not a judgment of sense: `please` is a word, and so is a word beside a
+ * reference that is not a number's name (`thanks` after `#47`, `log` before a link). What it costs:
+ * a request whose every word leads straight into a number (`set the limit to 30`) is not read as
+ * one, and its reply says to put a word after the number.
  */
 export function hasRequest(text: string): boolean {
-  let rest = text.replace(CODE, ' 0 ');
-  // Innermost first, so a label holding brackets goes whole. What is left of a link stays one token.
-  for (let before = ''; before !== rest;) { before = rest; rest = rest.replace(BRACKETED, '0'); }
-  return rest.replace(NUMBERED, '0').split(/\s+/u).some(token => WORD.test(token));
+  let rest = text.replace(CODE, TAKEN_OUT);
+  // Innermost first, so a label holding brackets goes whole.
+  for (let before = ''; before !== rest;) { before = rest; rest = rest.replace(BRACKETED, TAKEN_OUT); }
+  // Words wait until what follows them is known: a number takes them all as its name.
+  let waiting = 0;
+  for (const token of rest.split(/\s+/u)) {
+    if (WORD.test(token)) waiting++;
+    else if (NUMBER.test(token)) waiting = 0;
+    else if (INERT.test(token)) continue;
+    else if (waiting) return true;
+  }
+  return waiting > 0;
 }
 
 /** The words a learned rule can match: lowercase letters and digits, as in `parseMessage` prose. */

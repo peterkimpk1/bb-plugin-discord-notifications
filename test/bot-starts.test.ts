@@ -58,7 +58,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
     assert.match(brief, /Fix the dated marketing test/);
     assert.doesNotMatch(brief, /posted into the Discord thread|visual-render/, 'the brief promises no report into Discord');
 
-    assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on Peter's mini\./);
+    assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\./);
     assert.match(reply, new RegExp(`BB thread: Discord chore #factory ${m.slice(-6)} \\(\`?thr_run1\`?\\)`));
     assert.match(reply, /ordinary BB thread with the accept-edits permission mode/);
     assert.match(reply, /Nothing more is posted here: follow the run in BB\./);
@@ -144,7 +144,7 @@ test('one start per message: a duplicate, a resume replay, a restart and a crash
     assert.equal(spawned(t).length, 1, 'duplicates and a restart start nothing more');
     assert.equal(t.repliesIn(m).length, 1);
     // The restart opened a new start window; a request starts once it is clearly sent after that.
-    t.pastSlack();
+    await t.pastSlack();
 
     // A crash while BB is creating the thread: the next load finds the start record and reads BB.
     const gate = release();
@@ -217,13 +217,17 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
   const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5 });
   try {
     t.world.bb.tasks['OT-5'] = { id: 'tsk_ot5', tracker: 'trk_ot', threads: [] };
+    // Two threads BB has, not this plugin's: one working, one at rest.
+    for (const [id, status] of [['thr_other', 'active'], ['thr_done', 'idle']] as const) {
+      t.world.bb.threads.push({ id, projectId: 'proj_npi', title: 'Rework the inventory list', createdAt: 1, updatedAt: 1, environmentId: `env_${id}`, originPluginId: null, visibility: 'visible', metadata: {}, status });
+    }
     t.world.bb.tasks['NM-7'] = { id: 'tsk_nm7', tracker: 'trk_nm', threads: [{ threadId: 'thr_other', title: 'Rework the inventory list', liveStatus: 'working' }] };
     t.world.bb.tasks['NM-8'] = { id: 'tsk_nm8', tracker: 'trk_nm', threads: [{ threadId: 'thr_done', title: 'Old run', liveStatus: 'completed' }] };
     const cases: [string, RegExp][] = [
       ['Fix the test task:OT-5 #chore', /OT-5 is in a project #factory does not use/],
       ['Fix the test task:NM-404 #chore', /There is no task NM-404\./],
-      ['Fix the test task:NM-7 #chore', /NM-7 is held by the run "Rework the inventory list", which is still working/],
-      ['Fix the test task:nm-7 #chore', /NM-7 is held by the run "Rework the inventory list", which is still working/],
+      ['Fix the test task:NM-7 #chore', /NM-7 is held by BB thread `thr_other`, which BB shows working/],
+      ['Fix the test task:nm-7 #chore', /NM-7 is held by BB thread `thr_other`, which BB shows working/],
     ];
     for (const [text, why] of cases) {
       const { reply } = await said(t, text);
@@ -237,13 +241,13 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
     assert.match(spawned(t)[0]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end for NM-8\./);
     // The plugin's own run holds NM-8 while BB shows its thread working, and no longer once it rests.
     const again = await said(t, 'Fix more of it task:NM-8 #chore');
-    assert.match(again.reply, /NM-8 is held by the run "Discord NM-8 chore #factory \d{6}", which is still working/);
+    assert.match(again.reply, /NM-8 is held by a run this bot started, BB thread `thr_run\d+`, which BB shows working/);
     t.world.bb.tasksDown = true;
     const down = await said(t, 'Fix the test task:NM-8 #chore');
     assert.match(down.reply, /NM-8 could not be checked in BB Tasks/);
     t.world.bb.tasksDown = false;
     assert.equal(spawned(t).length, 1);
-    t.world.bb.threads[0]!.status = 'idle';
+    t.world.bb.threads.find(x => x.originPluginId)!.status = 'idle';
     const free = await said(t, 'Fix the rest of it task:NM-8 #chore');
     assert.match(free.reply, /^\*\*Started\.\*\*/);
   } finally { await t.stop(); }
@@ -312,16 +316,16 @@ test('a route whose seat\'s provider is not signed in on the owner\'s machine st
   try {
     t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
     const { m, reply } = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(reply, /^\*\*Not started\.\*\* This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\./);
+    assert.match(reply, /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\./);
     assert.deepEqual(t.world.spawns, [], 'no other seat or provider is tried');
     assert.match(stateOf(t, m)!.detail, /needs a Codex login/);
     // Only that provider is out: a Claude Code seat still starts.
     assert.match((await said(t, 'Nudge the save button #ui-small')).reply, /^\*\*Started\.\*\* ui-small → ui-author/);
     // An expired login, and states BB cannot read, start nothing either.
     t.world.bb.logins.host_peter = { codex: 'expired' };
-    assert.match((await said(t, 'Tidy the old fixtures #chore')).reply, /The Codex login on your BB \(Peter's mini\) has expired, and chore work runs on the chores-reviews seat/);
+    assert.match((await said(t, 'Tidy the old fixtures #chore')).reply, /The Codex login on your BB machine has expired, and chore work runs on the chores-reviews seat[^\n]*Your machine is `host_peter`\./);
     t.world.bb.loginsDown = true;
-    assert.match((await said(t, 'Tidy the newer fixtures #chore')).reply, /BB could not say whether Codex is signed in on Peter's mini/);
+    assert.match((await said(t, 'Tidy the newer fixtures #chore')).reply, /BB could not say whether Codex is signed in on your BB machine[^\n]*Your machine is `host_peter`\./);
     assert.equal(spawned(t).length, 1);
   } finally { await t.stop(); }
 });
@@ -331,10 +335,10 @@ test('the dry-run reply names the login a start would need, before starting runs
   try {
     t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
     const { reply } = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(reply, /^\*\*Dry run\.\*\* This bot starts nothing\.\nRoute: chore → chores-reviews[^\n]*\nMachine: Peter's mini\nLogin: This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat, which uses Codex\./);
+    assert.match(reply, /^\*\*Dry run\.\*\* This bot starts nothing\.\nRoute: chore → chores-reviews[^\n]*\nMachine: `host_peter`\nLogin: This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\./);
     // A question names the login for each option that needs one.
     const q = await said(t, 'Fix the css cleanup on the dashboard');
-    assert.match(q.reply, /Login: This needs a Codex login on your BB \(Peter's mini\): chore work runs on the chores-reviews seat/);
+    assert.match(q.reply, /Login: This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat/);
     assert.doesNotMatch(q.reply, /Claude Code/, 'a signed-in provider is not mentioned');
     assert.deepEqual(t.world.spawns, []);
   } finally { await t.stop(); }
@@ -462,7 +466,7 @@ test('a project with an environment command gets its worktree from that command 
   const t = await live({ projectEnvironments: JSON.stringify({ proj_npi: { command, needsTask: true } }), startsAtOnce: 5 }, { runsAtOnce: 5 });
   try {
     const none = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(none.reply, /Each worktree in npi-manager is named after its task, and this request tags none; add a task tag, such as task:ABC-12\./);
+    assert.match(none.reply, /Each worktree in project `proj_npi` is named after its task, and this request tags none; add a task tag, such as task:ABC-12\./);
     t.world.bb.tasks['NM-11'] = { id: 'tsk_nm11', tracker: 'trk_nm', threads: [] };
     const { m } = await said(t, 'Fix the dated marketing test task:NM-11 #chore');
     assert.deepEqual(spawned(t)[0]!.environment, {

@@ -25,7 +25,7 @@ import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, startOfDay, type StartSettings } from './starts.ts';
-import { createRest, safeReason } from './rest.ts';
+import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore } from './store.ts';
 
@@ -97,7 +97,10 @@ export function createBot(
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024 };
     },
-    ...(live ? { starts: { store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks } } : {}),
+    ...(live ? { starts: {
+      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
+      discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
+    } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
     download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
   });
@@ -111,11 +114,17 @@ export function createBot(
   // A start window opens only while starting is on and intake is not paused, and never spans a load.
   const startsOpen = (s: BotSettings) => s.starts.on && !s.paused;
   store.windows.load(startsOpen(settings.current()));
+  /**
+   * A start window has just opened, or may have: Discord is asked the time for it now, so a message
+   * sent a minute later can start. Nothing waits on it; a call that gets no answer is made again when
+   * a start is next decided.
+   */
+  const anchorWindow = () => { void handler.anchor(AbortSignal.timeout(15_000)).catch(() => undefined); };
+  anchorWindow();
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
   intake.images.tidy();
-  starts.prune(Date.now());
 
   function tokenChanged(signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -285,6 +294,7 @@ export function createBot(
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       store.windows.sync(startsOpen(next));
+      anchorWindow();
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
@@ -294,7 +304,7 @@ export function createBot(
     /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
     recentStarts(limit: number) {
       return starts.recent(limit).map(r => ({
-        requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostName: r.hostName,
+        requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostId: r.hostId,
         task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail, sentAt: r.sentAt, confirmedAt: r.confirmedAt,
         // What the reply said: `started` only when BB had named the thread by then. A start BB showed later stays `unconfirmed` here.
         message: store.stateOf(r.requestId), reply: starts.delivery([replyEventId(r.requestId)]),

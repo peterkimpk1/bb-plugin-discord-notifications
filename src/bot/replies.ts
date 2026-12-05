@@ -6,23 +6,27 @@
  * With it on, the owner's own message can start one ordinary BB thread; every other reply says why
  * nothing was started. No reply says a pull-request limit or any other line of the brief is
  * enforced: the run has the permission mode it was started with, and the brief is only a brief.
- * No reply repeats anything a run wrote.
+ * No reply repeats anything a run wrote. What a reply about a start is made of is fixed words and
+ * typed values (`starts.ts`): a thread, a machine or a project is named by its id, never by a name
+ * or title BB or anyone else wrote.
  */
 import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
+import { shownId } from './starts.ts';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? '' : '.'}`;
 
 /**
- * The sender's own machine from their People record, or why they have none; with each login a seat
- * shown would need there.
+ * The sender's own machine from their People record, named by its BB id, or why they have none; with
+ * each login a seat shown would need there. The name BB has for the machine is BB's text and is not
+ * repeated.
  */
-export type MachineNote = { name: string; logins?: string[] } | { none: 'no-record' | 'no-machine' };
+export type MachineNote = { hostId: string; logins?: string[] } | { none: 'no-record' | 'no-machine' };
 function machineLine(m: MachineNote): string {
-  if ('name' in m) return [`Machine: ${m.name}`, ...(m.logins ?? []).map(l => `Login: ${sentence(l)}`)].join('\n');
+  if ('hostId' in m) return [`Machine: ${shownId(m.hostId)}`, ...(m.logins ?? []).map(l => `Login: ${sentence(l)}`)].join('\n');
   return m.none === 'no-record' ? 'Machine: none. You have no People record.' : 'Machine: none. Your People record names no machine.';
 }
 
@@ -37,7 +41,7 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It asks for nothing in words, only mentions, tags, links or task keys, so nothing was started. Say what to do.',
+  'no-request': 'It asks for nothing in words of its own: only mentions, tags, links, code, or numbers with the words that name them. Nothing was started. Say what to do; if the request ends in a number, put a word after it.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
@@ -106,23 +110,24 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
 
 /**
  * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
- * text over trusted fields: the route, the checked task key, the name the plugin gave the thread and
- * BB's id for it. The permission mode is the one BB runs it with. The pull-request limit is said to
- * be what it is: a line in the brief.
+ * words over typed values: the route's registry keys, the machine's id, the task key BB Tasks gave,
+ * the name the plugin itself gave the thread (channel label, work key, task key and message digits)
+ * and BB's id for it. No name or title BB or anyone else wrote. The permission mode is the one BB
+ * runs it with. The pull-request limit is said to be what it is: a line in the brief.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; machine: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
+export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): string {
   return [
-    `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on ${s.machine}.`,
+    `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`,
     ...(s.task ? [`Task: ${s.task}`] : []),
-    `BB thread: ${s.title} (\`${s.threadId}\`)`,
+    `BB thread: ${s.title} (${shownId(s.threadId)})`,
     `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
     'Nothing more is posted here: follow the run in BB.',
   ].join('\n');
 }
 
 /** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (s: { machine: string; title: string; task: string | null; requestId: string }) =>
-  `**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on ${s.machine}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`;
+export const unconfirmed = (s: { hostId: string; title: string; task: string | null; requestId: string }) =>
+  `**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on your machine ${shownId(s.hostId)}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`;
 
 export const pickAgain = (count: number) => `Reply with a number from 1 to ${count}, or post a new message in the channel.`;
 /** The routing registry or BB's project list could not be read. Fixed text: never a path or an error body. */

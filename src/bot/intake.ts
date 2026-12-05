@@ -52,7 +52,7 @@ import { loginProblem, type LoginSource } from './logins.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
 import { BOT, repliedMessageId, replyEventId, replyLane, replyPayloads, type ReplyTarget } from './seam.ts';
-import { findRun, spawnRequest, startGate, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
+import { findRun, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
 /** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
@@ -60,10 +60,12 @@ export interface StartDeps {
   store: StartStore;
   /** Read on every decision, never cached. */
   settings(): StartSettings;
-  threads: Pick<BbPluginApi['sdk']['threads'], 'spawn' | 'list' | 'getPluginMetadata'>;
+  threads: Pick<BbPluginApi['sdk']['threads'], 'spawn' | 'list' | 'get' | 'getPluginMetadata'>;
   /** BB's machines, read now; null when they could not be read. */
   hosts(signal: AbortSignal): Promise<StartFacts['hosts']>;
   tasks: TaskSource;
+  /** Discord's own time, asked now; null when Discord did not give one (`rest.ts`). Never this machine's clock. */
+  discordTime(signal: AbortSignal): Promise<number | null>;
 }
 
 export interface BotIntakeDeps {
@@ -370,32 +372,53 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
       message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, request: typed.get(e.id) ?? null, route: c.outcome,
+      projectTagged: c.parsed.spec.project !== undefined,
     };
-    return startFor(claim, ask, context, plan, signal);
+    return startFor(claim, ask, plan, signal);
+  }
+
+  /**
+   * Asks Discord the time for the open start window when it has none yet. The call is made after the
+   * window opened, so the time Discord answers with is not before the opening, by Discord's clock:
+   * what a message's own Discord time is held against (`startGate`). Run when a window opens, and
+   * again before a start is decided in case that first call got no answer.
+   */
+  async function anchor(signal: AbortSignal): Promise<void> {
+    const open = d.store.windows.current();
+    if (!d.starts || !open || open.discordAt !== null) return;
+    const at = await d.starts.discordTime(signal);
+    if (at !== null) d.store.windows.anchor(open.seq, at);
   }
 
   /** Reads what the start gate needs from outside, then decides and makes the spawn call in one turn. */
-  async function startFor(claim: string, ask: StartAsk, context: IntakeContext, plan: Plan, signal: AbortSignal): Promise<Plan> {
+  async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
+    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route) });
+    await anchor(signal);
     await settleUnshown(signal);
-    const facts = await startFacts(route.task, ask.message.authorId, signal);
+    const { facts, began } = await startFacts(route.task, ask.message.authorId, signal);
     if (signal.aborted) throw new Stopped('stopped');
     // From here to the spawn call nothing is awaited: the gate reads settings as they are now.
     const verdict = startGate(ask, facts, {
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
-      person: id => d.intake.people.get(id), registry: () => d.intake.registry(),
-      projectName: id => context.projects.find(p => p.id === id)?.name ?? id, starts: s.store, window: d.store.windows, now: now(),
+      person: id => d.intake.people.get(id), registry: () => d.intake.registry(), starts: s.store, window: d.store.windows,
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
-    if (verdict.kind === 'refused') {
-      return { ...plan, state: 'refused', why: `not started: ${verdict.why}${verdict.cap ? ` (cap: ${verdict.cap})` : ''}`, reply: say.notStarted(verdict.why, route) };
-    }
+    if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
     const requestId = verdict.plan.requestId;
-    const reserved = s.store.reserve(verdict.plan, claim, now());
+    const args = spawnRequest(verdict.plan);
+    const reserved = s.store.reserve(verdict.plan, claim);
     if (reserved === 'lost') throw new Error('The message is no longer this pass\'s to settle');
     if (reserved === 'exists') return { ...plan, start: { requestId, outcome: await reconcile(s.store.get(requestId)!, null, signal) } };
-    const call = s.threads.spawn(spawnRequest(verdict.plan));
+    // The last thing before the call: how old the reading the gate decided on is now. The gate read
+    // the registry and the reservation was written since it was taken, and either can be slow. Past
+    // the limit no call is made, so the reservation is taken back. Nothing comes between this and the call.
+    if (mono() - began > FRESH_MS) {
+      s.store.unreserve(requestId);
+      return refused(SLOW);
+    }
+    const call = s.threads.spawn(args);
     let outcome: SpawnOutcome;
     try {
       outcome = { kind: 'confirmed', threadId: (await bounded(call, signal, d.spawnMs ?? SPAWN_MS)).id };
@@ -407,8 +430,8 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { ...plan, label: { work: route.work, task: verdict.plan.task }, start: { requestId, outcome } };
   }
 
-  /** A thread already known as some start's run is never taken for another's. */
-  const taken = (threadId: string) => d.starts!.store.byRun(threadId) !== null;
+  /** Which request each of this plugin's threads read so far was started for (`findRun`). Lasts this load. */
+  const known = new Map<string, string>();
 
   /**
    * Settles a start whose answer this pass does not have by reading BB. `error` is what the spawn
@@ -418,7 +441,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    */
   async function reconcile(record: StartRecord, error: unknown, signal: AbortSignal): Promise<SpawnOutcome> {
     if (record.state === 'confirmed' && record.runThreadId) return { kind: 'confirmed', threadId: record.runThreadId };
-    const found = await findRun(d.starts!.threads, record, signal, taken);
+    const found = await findRun(d.starts!.threads, record, signal, known);
     if (signal.aborted) throw new Stopped('stopped');
     if (found.kind === 'found') return { kind: 'confirmed', threadId: found.threadId };
     return { kind: 'unknown', detail: error === null ? 'an earlier pass was cut off after its spawn call' : `BB did not confirm it: ${safeReason(error)}` };
@@ -433,7 +456,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function settleUnshown(signal: AbortSignal) {
     const s = d.starts!;
     for (const record of s.store.unshown()) {
-      const found = await findRun(s.threads, record, signal, taken);
+      const found = await findRun(s.threads, record, signal, known);
       if (signal.aborted) throw new Stopped('stopped');
       if (found.kind === 'found') s.store.confirm(record.requestId, found.threadId, now());
     }
@@ -441,41 +464,50 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * Everything the gate needs from outside, read twice, one reading straight after the other, just
-   * before it: the machine list, the logins on the sender's machine, the tagged task and this
-   * plugin's working threads, together.
+   * before it: the machine list, the logins on the sender's machine, the tagged task with the live
+   * state of each thread attached to it, and this plugin's working threads, together.
    *
    * The gate decides on the second reading, and only when it shows what the first showed. A fact
    * that changed while another was still being read (a login that expired behind a slow machine
    * list, a task taken behind a slow login read) differs between the two, so it refuses. What two
-   * readings cannot show is a change made while the second itself is on its way: no read of BB is
-   * one step with the spawn call. That reading is refused when it takes longer than `FRESH_MS`, by
-   * a clock that only goes forward, so that is the longest such a change can go unseen.
+   * readings cannot show is a change made after the second began: no read of BB is one step with the
+   * spawn call. `began` is when the second reading began, on a clock that only goes forward. The
+   * spawn call is made only while that reading is no older than `FRESH_MS` (`startFor`), so that is
+   * the longest such a change can go unseen.
    */
-  async function startFacts(taskKey: string | null, author: string, signal: AbortSignal): Promise<StartFacts> {
+  async function startFacts(taskKey: string | null, author: string, signal: AbortSignal): Promise<{ facts: StartFacts; began: number }> {
     const s = d.starts!;
     const failed = <T>(fallback: T) => (e: unknown): T => { if (signal.aborted) throw e; return fallback; };
     const read = async () => {
       const began = mono();
+      const late = () => mono() - began > FRESH_MS;
       const hostId = d.intake.people.get(author)?.hostId ?? null;
+      // The task, then which of its attached threads BB shows working now: BB's word, not BB Tasks' record of it.
+      const taskNow = async (key: string): Promise<StartFacts['task']> => {
+        const task = await bounded(s.tasks.facts(key, signal), signal, TASKS_MS);
+        if (!task) return null;
+        const working = await workingAmong(s.threads, task.threads, signal);
+        return working ? { ...task, working } : 'unreadable';
+      };
       const [hosts, logins, task, working] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
-        taskKey ? bounded(s.tasks.facts(taskKey, signal), signal, TASKS_MS).catch(failed<'unreadable'>('unreadable')) : Promise.resolve(undefined),
-        workingThreads(s.threads, signal, () => mono() - began > FRESH_MS),
+        taskKey ? taskNow(taskKey).catch(failed<'unreadable'>('unreadable')) : Promise.resolve(undefined),
+        workingThreads(s.threads, signal, late),
       ]);
       if (signal.aborted) throw new Stopped('stopped');
       // What the gate reads of them, in one fixed order, so two readings compare as text.
       const shown = JSON.stringify({
         host: hosts && (hosts.find(h => h.id === hostId) ?? null),
         logins: logins && [logins.hostId, logins.logins && [...logins.logins].map(([id, l]) => [id, l.status]).sort()],
-        task: task === undefined ? 'untagged' : task === null || task === 'unreadable' ? task : [task.taskId, task.bbProjectId, task.working.map(w => w.threadId).sort()],
-        working: working && working.map(w => w.threadId).sort(),
+        task: task === undefined ? 'untagged' : task === null || task === 'unreadable' ? task : [task.taskId, task.key, task.bbProjectId, [...task.working].sort()],
+        working: working && working.map(w => [w.threadId, w.channel, w.taskId]).sort(),
       });
-      return { facts: { hosts, logins, task, working }, shown, took: mono() - began };
+      return { facts: { hosts, logins, task, working }, shown, began, took: mono() - began };
     };
     const first = await read();
     const second = await read();
-    return { ...second.facts, changed: first.shown !== second.shown, stale: second.took > FRESH_MS };
+    return { facts: { ...second.facts, changed: first.shown !== second.shown, stale: second.took > FRESH_MS }, began: second.began };
   }
 
   /**
@@ -504,12 +536,11 @@ export function createBotIntake(d: BotIntakeDeps) {
     const person = d.intake.people.get(author);
     if (!person) return { none: 'no-record' };
     if (!person.hostId) return { none: 'no-machine' };
-    const host = (await d.intake.hosts(signal)).find(h => h.id === person.hostId);
-    const name = host?.name ?? person.hostId;
-    if (!d.logins) return { name };
-    const logins = await d.logins(person.hostId, signal);
-    const needs = shown.flatMap(o => o.seats.map(s => loginProblem(logins, { provider: s.provider, seat: s.seat, work: o.work, machine: name })));
-    return { name, logins: [...new Set(needs.filter(n => n !== null))] };
+    const hostId = person.hostId;
+    if (!d.logins) return { hostId };
+    const logins = await d.logins(hostId, signal);
+    const needs = shown.flatMap(o => o.seats.map(s => loginProblem(logins, { provider: s.provider, seat: s.seat, work: o.work })));
+    return { hostId, logins: [...new Set(needs.filter(n => n !== null))] };
   }
 
   /**
@@ -562,17 +593,17 @@ export function createBotIntake(d: BotIntakeDeps) {
     const o = start.outcome;
     if (o.kind === 'confirmed') s.confirm(start.requestId, o.threadId, now());
     else s.unknown(start.requestId, o.detail);
-    s.prune(now());
     const r = s.get(start.requestId);
     if (!r) throw new Error('The start record is missing');
+    s.prune(r.sentAt);
     if (r.state === 'confirmed' && r.runThreadId) {
       return {
-        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostName} as ${r.runThreadId}`,
-        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, machine: r.hostName, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
+        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
-    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed({ machine: r.hostName, title: r.title, task: r.task, requestId: r.requestId }) };
+    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId }) };
   }
 
   /**
@@ -617,6 +648,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     return no ? `Not sent: ${no.why}` : null;
   }
 
-  return { admit, fetch, handle, interrupt, refusal };
+  return { admit, fetch, handle, interrupt, refusal, anchor };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

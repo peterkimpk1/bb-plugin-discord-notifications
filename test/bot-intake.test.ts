@@ -38,7 +38,7 @@ test('a channel message gets a reply in a thread under it with the route, or the
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
-    assert.match(reply!, /Machine: Peter's mini/);
+    assert.match(reply!, /Machine: `host_peter`/);
     const body = t.http.replies()[0]!.body;
     assert.deepEqual(body.allowed_mentions, { parse: [], users: [] }, 'no reply can ping');
     assert.doesNotMatch(reply!, /https?:\/\//, 'no BB link');
@@ -125,8 +125,8 @@ test('the author comes from the gateway event, never the text, and only a listed
     t.gw.dispatch('MESSAGE_UPDATE', { id: nextId(), channel_id: CH, author: { id: PETER }, type: 0, content: 'Fix it #chore', edited_timestamp: '2026-12-01T20:00:00.000Z' });
     await t.drain();
 
-    assert.match(t.repliesIn(a)[0]!, /^\*\*Dry run\.\*\* This bot starts nothing\.[\s\S]*Machine: AK's mini/);
-    assert.match(t.repliesIn(posing)[0]!, /Machine: AK's mini/, 'the machine is the sender\'s, whoever the text names');
+    assert.match(t.repliesIn(a)[0]!, /^\*\*Dry run\.\*\* This bot starts nothing\.[\s\S]*Machine: `host_ak`/);
+    assert.match(t.repliesIn(posing)[0]!, /Machine: `host_ak`/, 'the machine is the sender\'s, whoever the text names');
     assert.match(t.repliesIn(none)[0]!, /Machine: none\. You have no People record/);
 
     // The owner answering a collaborator's thread does not act on the collaborator's request.
@@ -499,7 +499,7 @@ test('someone whose answer would not be read is shown both routes and is not ask
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
     assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `#ui-small`\./);
-    assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: AK's mini[\s\S]*starts nothing/);
+    assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: `host_ak`[\s\S]*starts nothing/);
     assert.doesNotMatch(reply, /Reply in this thread/);
     assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
     // The owner is asked, because the owner's answer is read.

@@ -150,12 +150,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     threads: {
       spawn: args => bb.sdk.threads.spawn(args),
       list: args => bb.sdk.threads.list(args),
+      get: args => bb.sdk.threads.get(args),
       getPluginMetadata: args => bb.sdk.threads.getPluginMetadata(args),
     },
     hosts: async signal => {
       try {
         const listed = await bounded(bb.sdk.hosts.list(), signal, HOST_MS);
-        return listed.map(h => ({ id: h.id, name: h.name, status: h.status, maxPermissionMode: h.maxPermissionMode }));
+        return listed.map(h => ({ id: h.id, status: h.status, maxPermissionMode: h.maxPermissionMode }));
       } catch (error) {
         if (signal.aborted) throw error;
         return null;

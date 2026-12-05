@@ -1,6 +1,6 @@
 /**
- * What a start needs to know about a BB Tasks task, read through the tasks plugin's RPC: which BB
- * project the task belongs to, and which threads attached to it are working now. Nothing here
+ * What a start needs to know about a BB Tasks task, read through the tasks plugin's RPC: which task
+ * a key names, which BB project it belongs to, and which threads are attached to it. Nothing here
  * writes to a task.
  *
  * A request names its task one way only: the `task:` tag. Nothing reads task keys out of prose.
@@ -17,12 +17,18 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 export const TASK_KEY = /^[A-Z][A-Z0-9]{0,9}-\d{1,9}$/;
 
 export interface TaskFacts {
+  /** The task's key as BB Tasks writes it now, whatever spelling it was asked by: `NM-007` and a key the task had before it moved both give the one it has. */
   key: string;
+  /** Its id in BB Tasks, which no spelling and no move changes: what a task is compared by. */
   taskId: string;
   /** The BB project its tracker project is linked to, or null when it is linked to none. */
   bbProjectId: string | null;
-  /** Attached threads that are starting or working right now. */
-  working: { threadId: string; title: string }[];
+  /**
+   * Every thread attached to it, whatever BB Tasks last recorded about each. Whether one is working
+   * is BB's to say, thread by thread (`workingAmong`): BB Tasks' own status for an attachment can
+   * stay `failed` after the thread was started again.
+   */
+  threads: string[];
 }
 
 export interface TaskSource {
@@ -32,11 +38,7 @@ export interface TaskSource {
 
 const projectsSchema = z.object({ projects: z.array(z.object({ id: z.string(), prefix: z.string(), linkedBbProjectId: z.string().nullable() }).passthrough()) });
 const taskSchema = z.object({ task: z.object({ id: z.string(), projectId: z.string(), key: z.string() }).passthrough().nullable() });
-const threadsSchema = z.object({
-  taskThreads: z.array(z.object({ threadId: z.string(), title: z.string(), liveStatus: z.string() }).passthrough()),
-});
-/** BB Tasks' live states for an attached thread. These two mean the thread is running now. */
-const WORKING = new Set(['starting', 'working']);
+const threadsSchema = z.object({ taskThreads: z.array(z.object({ threadId: z.string() }).passthrough()) });
 
 export function bbTaskSource(bb: Pick<BbPluginApi, 'sdk'>): TaskSource {
   const call = <T>(method: string, input: unknown, outputSchema: z.ZodType<T>, signal: AbortSignal) =>
@@ -48,10 +50,7 @@ export function bbTaskSource(bb: Pick<BbPluginApi, 'sdk'>): TaskSource {
       if (!task) return null;
       const tracker = (await call('listProjects', {}, projectsSchema, signal)).projects.find(p => p.id === task.projectId) ?? null;
       const { taskThreads } = await call('listTaskThreads', { taskId: task.id }, threadsSchema, signal);
-      return {
-        key, taskId: task.id, bbProjectId: tracker?.linkedBbProjectId ?? null,
-        working: taskThreads.filter(t => WORKING.has(t.liveStatus)).map(t => ({ threadId: t.threadId, title: t.title })),
-      };
+      return { key: task.key, taskId: task.id, bbProjectId: tracker?.linkedBbProjectId ?? null, threads: taskThreads.map(t => t.threadId) };
     },
   };
 }
