@@ -53,9 +53,10 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'thread' | 'thread-run' | 'starts-nothing';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'no-tag' | 'thread' | 'thread-run' | 'starts-nothing';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It does not read as an instruction. A request needs a verb that says what to do, used as one. Mentions, tags, links, code, quotations, numbers and the names of things are not a request, and neither is a description of a problem. A word straight before a number or the name of a thing can be read as part of that name (build 4471, open issues, review #47). Nothing was started. Send it again verb first, with "the" before what it applies to: fix the login redirect, review pull request #47, run the build again.',
+  'no-request': 'It has no word of your own. Tags, mentions, links, code and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
+  'no-tag': 'It carries no work tag, so nothing was started. A run starts only from a message that names its work itself, in a tag such as #ui or work:ui. The route below is the one I would pick; send the message again with the tag of the work you mean.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
   thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',

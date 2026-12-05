@@ -325,22 +325,16 @@ test('a day\'s caps count that day\'s starts and no other day\'s: a start just a
   }
 });
 
-test('a request has a word that says what to do, used as an instruction: a reference in any form, with the words that name, describe or accompany it, asks for nothing and starts nothing (cut read 2, read 1 finding 7 still open)', async () => {
+test('a reference in any form, with the labels that name it, is no word of the owner\'s own: it asks for nothing and starts nothing (cut read 2, read 1 finding 7 still open)', async () => {
   const nothing = [
     // The three forms read 2 started runs with.
     'pull request `#47`', 'GitHub PR example/widget#47', 'pull requests #47\u2013#49',
-    // The same class. The reference written as code, a path, a range, a list, a link, a key or a quotation.
+    // The same class. The reference written as code, a path, a range, a list, a link or a key, with its labels on either side.
     'pull request `47`', 'PR `example/widget#47`', 'GitHub PR example/widget!47', 'pull requests #47-#49', 'pull requests #47 \u2013 #49', 'pull requests 47..49', 'PRs #47, #48 and #49',
-    'the GitHub pull-request https://github.com/example/widget/pull/47', 'issue example/widget#12 and PR example/widget#47', 'GitLab MR example/widget!12', 'Jira ticket ABC-123', 'Linear issue ENG-42',
-    'commit `abc1234`', 'commits abc1234..def5678', 'pull request "Fix login"', 'PR titled \u201cFix login\u201d', 'build log [here](https://example.test/l/1)',
-    // Its name plural, hyphenated, possessive, spelled out, or with other names, describing words and courtesies around it.
-    'the latest commit', 'this branch', 'the PR\'s branch', 'failing build 4471', 'the failing pipeline run', 'the widget pull request #47', 'PR for the widget repo #47', 'pull request number forty-seven',
-    'pull request #47 by alice', 'pull request #47 urgent', 'flickering PR #47', 'pull request #47 please', 'please', 'thanks!', 'hi', 'PR', 'the issue', 'see pull request #47', 're: PR 47', 'PR #47 \u{1F64F}',
-    'the related tickets NM-9, NM-10', 'the login page is broken on mobile',
-    // A word that can be an instruction, used as part of a name.
-    'pull request review #47', 'pull request #47 (draft)', 'PR 47 fix', 'PR 47 update', 'PR #47 for review', 'PR 47 awaiting review', 'open pull requests #47\u2013#49', 'draft PR 47', 'open issues',
-    'check run 4471', 'test run 12', 'test failure #47', 'build 4471', 'run 12', 'issue: #47', 'change request 12', 'merge commit abc1234', 'release notes', 'release 2.3', 'tag v2.3.1', 'deploy log 12',
-    'code review #12', 'design review #12', 'fix version 2.3.1', 'review comment 3', 'GET request 47', 'use case 12', 'audit log 12', 'order 1234', 'round 2', 'review #47', 'fix #47.', 'the fix', 'a review', 'bug fix 12',
+    'the GitHub pull-request https://github.com/example/widget/pull/47', 'issue example/widget#12 and PR example/widget#47', 'GitLab MR example/widget!12',
+    'commit `abc1234`', 'commits abc1234..def5678', 'PR #47 \u{1F64F}', 'issue: #47', 'the PR 47', '#47 on GitHub', 'a commit in the repo example/widget',
+    // One word straight before a number standing alone is its name, whatever the word.
+    'build 4471', 'run 12', 'release 2.3', 'tag v2.3.1', 'order 1234', 'round 2', 'review #47', 'fix #47.', 'nm 9',
   ];
   for (const text of nothing) assert.equal(hasRequest(text), false, `"${text}" asks for nothing`);
   const requests = [
@@ -352,9 +346,9 @@ test('a request has a word that says what to do, used as an instruction: a refer
 
   const t = await live({ startsAtOnce: 9 }, { runsAtOnce: 9 });
   try {
-    for (const content of ['pull request `#47` #chore', 'GitHub PR example/widget#47 #chore', 'pull requests #47\u2013#49 #chore', 'the latest commit `abc1234` please #chore', 'failing build 4471 #chore', 'the widget pull request #47 #chore', 'pull request review #47 #chore']) {
+    for (const content of ['pull request `#47` #chore', 'GitHub PR example/widget#47 #chore', 'pull requests #47\u2013#49 #chore', 'the commit `abc1234` #chore', 'build 4471 #chore', 'PRs #47, #48 and #49 #chore']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It does not read as an instruction\. [^\n]* Nothing was started\./, content);
+      assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\./, content);
     }
     assert.deepEqual(t.world.spawns, [], 'a reference started nothing');
     await started(t, 'Review pull request `#47` #chore');

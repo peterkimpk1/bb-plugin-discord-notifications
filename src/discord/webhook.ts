@@ -197,6 +197,12 @@ export function botTransport(options: {
    * such a thread, or on one in a channel `kind` says can hold a thread, and nowhere else.
    */
   opened?: (channelId: string) => boolean;
+  /**
+   * Whether an id is known to be a channel and not a thread: a channel record points at it, or
+   * Discord has said so. The bot posts in threads only, so a message bound for such an id is not
+   * sent, whatever queued it.
+   */
+  isChannel?: (id: string) => boolean;
 }): DiscordTransport {
   const scope = botScope(options.token);
   const sender = (route: string): Sender => ({
@@ -208,6 +214,7 @@ export function botTransport(options: {
     async create(request, signal) {
       const { body, files, threadId } = open(request);
       if (!threadId || !SNOWFLAKE.test(threadId)) return { ok: false, retryMs: null, error: 'The bot posts only into a thread it was given', code: null };
+      if (options.isChannel?.(threadId)) return { ok: false, retryMs: null, error: 'Not sent: the bot posts only in a thread, and this id is a channel', code: null };
       // `username` is a webhook field. No intake reply may mention anyone.
       const { username: _webhookOnly, ...rest } = body;
       const json = { ...rest, allowed_mentions: { parse: [], users: [] } };

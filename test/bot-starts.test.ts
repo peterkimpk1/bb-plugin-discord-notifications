@@ -224,7 +224,6 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
     t.world.bb.tasks['NM-7'] = { id: 'tsk_nm7', tracker: 'trk_nm', threads: [{ threadId: 'thr_other', title: 'Rework the inventory list', liveStatus: 'working' }] };
     t.world.bb.tasks['NM-8'] = { id: 'tsk_nm8', tracker: 'trk_nm', threads: [{ threadId: 'thr_done', title: 'Old run', liveStatus: 'completed' }] };
     const cases: [string, RegExp][] = [
-      ['Fix the test task:OT-5 #chore', /OT-5 is in a project #factory does not use/],
       ['Fix the test task:NM-404 #chore', /There is no task NM-404\./],
       ['Fix the test task:NM-7 #chore', /NM-7 is held by BB thread `thr_other`, which BB shows working/],
       ['Fix the test task:nm-7 #chore', /NM-7 is held by BB thread `thr_other`, which BB shows working/],
@@ -234,6 +233,8 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
       assert.match(reply, /^\*\*Not started\.\*\*/, text);
       assert.match(reply, why, text);
     }
+    // A task's project is the request's, so one the channel does not use is refused where the request is routed.
+    assert.match((await said(t, 'Fix the test task:OT-5 #chore')).reply, /^\*\*No route\.\*\* Nothing was started\.\n\n- OT-5 is in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
     assert.deepEqual(t.world.spawns, []);
     const ok = await said(t, 'Fix the test task:NM-8 #chore');
     assert.match(ok.reply, /^\*\*Started\.\*\*[^\n]*\nTask: NM-8\nBB thread: Discord NM-8 chore #factory \d{6} /);

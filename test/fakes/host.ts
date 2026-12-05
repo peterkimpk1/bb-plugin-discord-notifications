@@ -85,6 +85,12 @@ export interface FakeBb {
   /** While set, the provider states wait for it. */
   loginsHold: Promise<void> | null;
   trackers: { id: string; prefix: string; linkedBbProjectId: string | null }[];
+  /** BB's projects, by id and name. A test renames one, or gives a name to another. */
+  projects: { id: string; name: string }[];
+  /** How many times BB's project list was read. */
+  projectCalls: number;
+  /** While set, BB's project list cannot be read. */
+  projectsDown: boolean;
   tasks: Record<string, FakeTask>;
   /** While set, the tasks plugin's calls fail. */
   tasksDown: boolean;
@@ -139,6 +145,7 @@ export type Host = Awaited<ReturnType<typeof setupWith>>;
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; spawnMs?: number }) {
   const bbWorld: FakeBb = {
     threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
+    projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
@@ -167,7 +174,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     throw new Error(`no tasks method ${method}`);
   };
   const sdk = {
-    projects: { list: () => (world.dead.projects ? never() : Promise.resolve([{ id: 'proj_npi', name: `npi-manager${planted()}` }, { id: 'proj_other', name: `other${planted()}` }])) },
+    projects: {
+      list: () => {
+        bbWorld.projectCalls++;
+        if (world.dead.projects) return never();
+        return bbWorld.projectsDown ? Promise.reject(new Error('BB is not answering')) : Promise.resolve(bbWorld.projects.map(p => ({ id: p.id, name: `${p.name}${planted()}` })));
+      },
+    },
     hosts: {
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),

@@ -51,6 +51,14 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     cached = { path, mtime, value };
     return value;
   }
+  /**
+   * The registry read from its file now, whatever was read before: a start decides on it, and a file
+   * replaced without a new modification time is still another file.
+   */
+  function registryNow(): Registry | RegistryError {
+    cached = null;
+    return registry();
+  }
   function requireRegistry(): Registry {
     const r = registry();
     if (r instanceof RegistryError) throw r;
@@ -74,6 +82,22 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       projectCache = { at: Date.now(), list: projectCache?.list ?? [] };
     }
     return projectCache.list;
+  }
+
+  /**
+   * BB's projects read now, never from the list kept above: a start resolves a `project:` name
+   * against it, and a name given to another project a moment ago names that one. Null when BB did not
+   * answer. A list read here is also the one kept, so the next message is classified under it.
+   */
+  async function projectsNow(signal: AbortSignal): Promise<{ id: string; name: string }[] | null> {
+    try {
+      const result = await bounded(bb.sdk.projects.list(), signal, HOST_MS);
+      projectCache = { at: Date.now(), list: result.map(p => ({ id: p.id, name: p.name })) };
+      return projectCache.list;
+    } catch (e) {
+      if (stopping(e) || signal.aborted) throw e;
+      return null;
+    }
   }
 
   let hostCache: { at: number; list: { id: string; name: string; status: 'connected' | 'disconnected' }[] } | null = null;
@@ -100,15 +124,17 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   }
 
   /**
-   * What routing reads, as it is now, with BB's project list as last read. It awaits nothing, so a
-   * caller can route and act in one turn (`routeNow`). Null when the registry cannot be read.
+   * What routing reads, as it is now: the registry from its file, the records and the settings.
+   * `projects` is BB's project list as the caller just read it (`projectsNow`); nothing here comes
+   * from a list kept earlier. It awaits nothing, so a caller can route and act in one turn
+   * (`routeNow`). Null when the registry cannot be read.
    */
-  function routeContext(): RouteContext | null {
-    const reg = registry();
+  function routeContext(projects: { id: string; name: string }[]): RouteContext | null {
+    const reg = registryNow();
     if (reg instanceof RegistryError) return null;
     const s = settings.current();
     return {
-      registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: projectCache?.list ?? [],
+      registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects,
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
     };
   }
@@ -160,7 +186,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, people, images, registry, requireRegistry, context, routeContext, hosts, seal,
+    db, ledger, channels, people, images, registry, registryNow, requireRegistry, context, routeContext, projectsNow, hosts, seal,
 
     /** One stored copy for the Learning page, from the plugin's database. Never a request to Discord. */
     image(file: string): ImageResult {
