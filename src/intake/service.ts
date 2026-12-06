@@ -136,7 +136,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     const s = settings.current();
     return {
       registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects,
-      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id), seal,
     };
   }
 

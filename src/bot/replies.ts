@@ -50,6 +50,13 @@ const DRY_WHY: Record<DryWhy, string> = {
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
 };
 
+/**
+ * Said in every reply to a message that has a tag before its end, whatever else the reply is: which
+ * tags and keys were not read, and where a tag goes. A route says it in its own lines.
+ */
+export const notRead = (misplaced: string[]) =>
+  `Not read: ${misplaced.join(', ')}. Tags are read only at the end of the message, each one whole with a space before it: \`Fix the login #chore\`, not \`Fix #chore the login\`.`;
+
 export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null): string {
   return [
     why ? `**Dry run.** ${DRY_WHY[why]}` : `**Dry run.** ${NOTHING_STARTED}`,

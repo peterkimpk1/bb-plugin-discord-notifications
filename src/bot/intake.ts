@@ -42,7 +42,7 @@ import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type S
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
-import { hasRequest, parseMessage } from '../intake/parse.ts';
+import { parseMessage } from '../intake/parse.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
@@ -155,8 +155,11 @@ export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? (() => Date.now());
   const mono = d.mono ?? (() => performance.now());
   /**
-   * Each of the owner's messages as typed, by message id, from admission until it is settled. Never
-   * written anywhere: a restart loses it, and a message admitted before one starts nothing anyway.
+   * Each admitted message as typed, by message id, from admission until it is settled. The stored
+   * copy is sealed, and the seal can take out what makes a start less likely (a `#dry` inside a link
+   * only this machine opens), so those checks read this one. Only the owner's goes anywhere: to the
+   * owner's own run. Never written anywhere: a restart loses it, and a message admitted before one
+   * starts nothing anyway.
    */
   const typed = new Map<string, string>();
   const view = (): GateView => {
@@ -192,11 +195,9 @@ export function createBotIntake(d: BotIntakeDeps) {
         const pending = new Set(d.intake.images.pending(a.envelope.id));
         const waiting = new Map([...a.links].filter(([position]) => pending.has(position)));
         if (waiting.size) links.set(a.envelope.id, waiting);
-        // Only the owner's message that arrived while starting was on can start a run, so only its words are held.
-        if (live() && a.envelope.authorId === d.current().owner) {
-          typed.set(a.envelope.id, a.envelope.text);
-          for (const id of typed.keys()) { if (typed.size <= TYPED_HELD) break; typed.delete(id); }
-        }
+        // Held whoever sent it and whether starting is on: the refusals and the dry run a message asks for are read from it either way.
+        typed.set(a.envelope.id, a.envelope.text);
+        for (const id of typed.keys()) { if (typed.size <= TYPED_HELD) break; typed.delete(id); }
       }
       return { kind: first ? 'admitted' : 'duplicate' };
     }
@@ -362,8 +363,11 @@ export function createBotIntake(d: BotIntakeDeps) {
         catch (error) { if (signal.aborted) throw error; }
       }
     }
+    // The message as typed, for everything that makes a start less likely. A pick is a number: the
+    // request it answers is read from its stored, sealed copy alone, and a pick starts nothing.
+    const held = asked ? null : typed.get(e.id) ?? null;
     const c = await classifyInTime(context, {
-      text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
+      text, typed: held, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
     }, signal);
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
@@ -371,13 +375,14 @@ export function createBotIntake(d: BotIntakeDeps) {
     // start a run, and only one that holds a word of the owner's own before its tags (`hasRequest`),
     // names its work in a tag at its end, and has no tag anywhere else: a tag typed before the end was
     // not read, so the message named something it would not get. None of this is the classifier's to
-    // decide: what it reads the words as is not asked.
+    // decide: what it reads the words as is not asked. All of it is read from the message as typed
+    // (`readTwice`), and the start gate reads it again.
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? 'thread'
-              : !hasRequest(c.parsed.text) ? 'no-request'
+              : !c.worded ? 'no-request'
                 : c.parsed.misplaced.length ? 'tag-place'
                   : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
@@ -406,7 +411,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
       message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, channelUpdatedAt: channel.updatedAt,
-      request: typed.get(e.id) ?? null, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
+      request: held, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject },
     };
     return startFor(claim, ask, plan, signal);
@@ -441,9 +446,11 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
     // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
-    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow }) : null;
+    const again = routing && channelNow && ask.request !== null
+      ? routeNow(routing, { ...ask.classified, typed: ask.request }, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow })
+      : null;
     const verdict = startGate(ask, facts, {
-      routeNow: routeAgain,
+      routeNow: again?.outcome ?? null, against: again?.against ?? null,
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
       running: d.current().running, kind: d.kinds.known(ask.message.channelId),
@@ -599,14 +606,17 @@ export function createBotIntake(d: BotIntakeDeps) {
   ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
-    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: say.refused(o.why, live.on), label: { work: null, task: null }, row };
+    // A tag before the end was not read, and every reply to such a message says so: a refusal and a
+    // question here, a route in its own lines (`dryRoute`, and the route's `why`).
+    const placed = (reply: string) => (c.parsed.misplaced.length ? `${reply}\n\n${say.notRead(c.parsed.misplaced)}` : reply);
+    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on)), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: o.task }, row };
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
       const machine = await machineNote(author, o.options, signal);
-      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, machine, live.on) };
-      return { ...base, state: 'asked', reply: live.on ? say.unsure(o.options, live.plain, machine) : say.question(o.options, machine), choice: { options, ...about } };
+      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on)) };
+      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, machine) : say.question(o.options, machine)), choice: { options, ...about } };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {

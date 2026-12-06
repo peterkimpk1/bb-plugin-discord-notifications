@@ -261,6 +261,21 @@ when all of these hold, read again just before the spawn call:
   fix #chore` start nothing.
 - `#dry` counts wherever it is typed, and so does a key the channel ceiling
   owns. When a message could be read either way, it is a dry run.
+- Whatever makes a start less likely is read from the message as it was typed:
+  `#dry`, a key the channel ceiling owns, a tag before the end, a key with a
+  value it cannot have, the words a Discord run may never act on (merge,
+  deploy, production, credentials, ceilings) and the floor below. The sealer
+  writes `[local link]` where a link only this machine or BB opens stood, and
+  what was typed inside that link still counts: `Fix login
+  https://localhost/log#dry #chore` is a dry run, and `Fix login
+  https://localhost/log?pr:none #chore` is refused. Replies, the classifier
+  and the tables still get the sealed text only. If the tags at the end read
+  differently in the two texts, the message is refused.
+- A key is the word and its colon, whatever follows. `project: other` and
+  `permission: plan` count like `project:other` and `permission:plan`: the
+  first is a key before the end and starts nothing, the second is refused.
+  The cost: prose that puts a colon after one of the key words (`Next task:
+  fix the login #chore`) gets the dry reply. Leave the colon out.
 - The message holds at least one word of the owner's own. That is the whole
   floor. Nothing asks whether the words are an instruction, a title or a
   complaint: `Login fix #chore` starts a run, as typing `Login fix` in BB
@@ -303,8 +318,15 @@ when all of these hold, read again just before the spawn call:
   as it was typed. The plugin does not read Markdown, so a word in a link's
   label or title, in square brackets or in code is a word of the owner's own
   like any other: "`fix the red button` #chore" and `[Build log](https://example.test/logs/47)
-  is red #chore` start a run. A link alone does not, because none of its
-  tokens is letters only.
+  is red #chore` start a run. A bracket, a quote mark or a backtick written
+  against a word is read past, so `[fix] #chore` and "`Fix login` #chore"
+  start a run too. A reference is no word however it is wrapped (`[#47]`,
+  "`NM-9`", `[PR 47]`). A bare link alone does not start one, and neither
+  does a link whose one-word label is written against it
+  (`[notes](https://example.test/log)`): each is one token, and it is not
+  letters only. A link with a label of two or more words has words in it
+  (`[Login page](https://example.test/log) #chore` starts a run). The label
+  the sealer writes for a link (`[local link]`) is not a word of the owner's.
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -399,8 +421,12 @@ on text bound for Discord, the classifier, the logs and the plugin's own
 tables, and on nothing else; a run's brief is none of those. The typed text is
 held in memory from arrival to the spawn call and never written down as typed:
 what the plugin stores, sends to the classifier and logs went through the
-sealer first. A message the plugin no longer holds as typed, after a reload,
-starts nothing and is sent again.
+sealer first. Every message the bot reads is held that way until it is
+settled, whoever sent it and whether starting is on, because the refusals and
+the dry run a message asks for are read from the typed text. Only the owner's
+goes anywhere, to the owner's own run. A message the plugin no longer holds as
+typed, after a reload, starts nothing and is sent again; its reply is made
+from the sealed text alone.
 
 The bot replies once, in the request's own thread: a thread under the owner's
 message, which the bot opens for the reply. Where a reply goes is fixed when
@@ -522,9 +548,16 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
 - Everything before the run is the request, as typed. Nothing in it is read
   as a tag. The plugin does not read Markdown: a link, square brackets and
   code are text like any other, and none of them hides or makes a tag.
-- A work tag or a specifier key before the run was not read. The reply says
-  which (`not read, because tags count only at the end of the message: #chore,
-  project:`), and with starting on nothing is started from that message.
+- A work tag or a specifier key before the run was not read. Every reply to
+  such a message says which: a route in its own line (`not read, because tags
+  count only at the end of the message: #chore, project:`), and a question,
+  the two routes or a refusal in a last line (`Not read: #css. Tags are read
+  only at the end of the message, …`). With starting on nothing is started
+  from that message.
+- A key is the word and its colon, whatever follows: `project:other`,
+  `project: other` and a bare `project:` are all the key. With a space after
+  the colon it is not a whole tag, so in the run at the end the run stops
+  there and the key is reported as not read.
 - `#dry` counts wherever it is typed: in the run, before it, inside a link, a
   title, brackets or code, and against punctuation or another token
   (`(#dry)`, `Login#dry`). `#dry-run`, `#dry_run` and `#dryrun` are the same,
@@ -534,8 +567,9 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
 - A channel keyword in plain prose (`css`) is only a hint to Jev.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
-  refused, wherever they are typed in the message). Only the Channels page
-  sets a channel's ceiling.
+  refused, wherever they are typed in the message, with or without a space
+  after the colon, and inside a link the sealer replaces). Only the Channels
+  page sets a channel's ceiling.
 
 ### Commands
 

@@ -19,8 +19,16 @@
  * - a key the channel ceiling owns (`mode:`, `pr:`, `deploy:` and the rest) anywhere is refused;
  * - a work tag or a specifier key before the run is listed in `Parsed.misplaced`. It was not read,
  *   so the message asked for something by name that it would not get, and nothing is started from it.
+ * A key is the word and its colon, whatever follows: `project:other`, `project: other` and a bare
+ * `project:` are all the key. A key with a space after its colon is not a whole tag, so the run
+ * ends there.
+ *
+ * A caller that holds both the sealed text and the one the sender typed reads each of these from
+ * the typed one too (`readTwice` in `classify.ts`): the seal can take out the link a `#dry` or a
+ * key stood in.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
+import { SEAL_LABELS } from '../discord/safety.ts';
 import { TASK_KEY } from './tasks.ts';
 
 export const SPEC_KEYS = ['seat', 'model', 'effort', 'project', 'task', 'work'] as const;
@@ -56,8 +64,11 @@ const VALUE = /^[A-Za-z0-9._-]{1,64}$/;
 const DRY_TAGS = new Set(['#dry', '#dry-run', '#dry_run', '#dryrun']);
 /** `#dry` or `#dryrun` wherever it stands: after anything, and before anything but a letter or a digit. `#dry-run` and `#dry_run` are `#dry` with more after it. */
 const DRY = /#dry(?![\p{L}\p{N}])|#dryrun(?![\p{L}\p{N}])/iu;
-/** A key of `keys` with something written straight after its colon, wherever it stands but inside a longer word. */
-const keyed = (keys: readonly string[]) => new RegExp(`(?<![\\p{L}\\p{N}_])(${keys.join('|')}):(?=\\S)`, 'giu');
+/**
+ * A key of `keys` and its colon, wherever they stand but inside a longer word, whatever follows the
+ * colon: a value, a space and then a value (`project: other`), or nothing.
+ */
+const keyed = (keys: readonly string[]) => new RegExp(`(?<![\\p{L}\\p{N}_])(${keys.join('|')}):`, 'giu');
 const CEILING = keyed(CEILING_KEYS);
 const SPECIFIER = keyed(SPEC_KEYS);
 
@@ -146,15 +157,26 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
 }
 
 /**
- * A word: letters only, with nothing around them but the punctuation and the Markdown emphasis a
- * sentence carries. Whatever holds a digit, a dot, a slash, a colon, `@`, `#` or `_` inside it is
- * not a word, however it is spelled.
+ * A word: letters only, with nothing around them but brackets, quote marks, backticks, the
+ * punctuation and the Markdown emphasis a sentence carries (`[fix]`, `"fix"`, `` `fix` ``). Whatever
+ * holds a digit, a dot, a slash, a colon, `@`, `#` or `_` inside it is not a word, however it is
+ * spelled or wrapped.
  */
-const WORD = /^[("'\u201c\u2018*_~|]*(\p{L}[\p{L}\p{M}]*(?:['\u2019-][\p{L}\p{M}]+)*)[)"'\u201d\u2019*_~|.,:;!?\u2026]*$/u;
+/** What may stand against a word and is no part of it: brackets, quote marks, backticks and Markdown emphasis before it, and those and a sentence's punctuation after it. */
+const OPEN = /[(\[{<"'`\u201c\u2018\u00ab*_~|]*/.source;
+const CLOSE = /[)\]}>"'`\u201d\u2019\u00bb*_~|.,:;!?\u2026]*/.source;
+const WORD = new RegExp(`^${OPEN}(${/\p{L}[\p{L}\p{M}]*(?:['\u2019-][\p{L}\p{M}]+)*/u.source})${CLOSE}$`, 'u');
 /** A mention, a tag, an emoji, or punctuation alone. It is no word and no reference: it is read past. */
 const ASIDE = /^(?:<[@#][!&]?\d+>|<a?:\w+:\d+>|@[\w.-]+|#\p{L}[\w-]*|:[\w+-]+:|[^\p{L}\p{N}]+)$/u;
 /** A number standing alone, as it is written when it points at something: `47`, `#47`, `(#47)`, `2.3.1`, `#47-#49`. */
-const NUMBER = /^[#\u2116([{"'*_~|]*\p{N}+(?:[.,:/\p{Pd}\u2212]#?\p{N}+)*[)\]}"'*_~|.,;:!?\u2026]*$/u;
+const NUMBER = /^[#\u2116([{<"'`*_~|]*\p{N}+(?:[.,:/\p{Pd}\u2212]#?\p{N}+)*[)\]}>"'`*_~|.,;:!?\u2026]*$/u;
+/**
+ * What the seal writes where a link or a secret stood (`[local link]`, `[redacted]`). It is read as
+ * the reference it stands for and never as words: `STOOD` is put in its place, a token that is no
+ * word, no number and no label.
+ */
+const SEALED = new RegExp(SEAL_LABELS.map(escapeRegExp).join('|'), 'g');
+const STOOD = ' \u00a70 ';
 /** A commit id written out: 7 to 40 hex digits and nothing else. */
 const SHA = /^[0-9a-f]{7,40}$/i;
 const words = (list: string) => new Set(list.split(/\s+/).filter(Boolean));
@@ -172,9 +194,9 @@ const LABELS = words(`
 /** Two-word labels, read as one: `pull request #47`, `merge requests 4 and 5`. A Map, so no word is a key by inheritance. */
 const LABEL_PAIRS = new Map([['pull', words('request requests')], ['merge', words('request requests')]]);
 /** The letters a token that is not a word begins with: `request` in `request:#47`, `request,#47` and `request/issue`. */
-const HEAD = /^[("'\u201c\u2018*_~|]*(\p{L}[\p{L}\p{M}]*)/u;
+const HEAD = new RegExp(`^${OPEN}(${/\p{L}[\p{L}\p{M}]*/u.source})`, 'u');
 /** The letters a token that is not a word ends with: `pull` in `#47:pull`. */
-const TAIL = /[^\p{L}\p{M}]([\p{L}][\p{L}\p{M}]*)[)"'\u201d\u2019*_~|.,:;!?\u2026]*$/u;
+const TAIL = new RegExp(`${/[^\p{L}\p{M}](\p{L}[\p{L}\p{M}]*)/u.source}${CLOSE}$`, 'u');
 
 /**
  * Whether a parsed request (`Parsed.text`: the message before its run of tags) holds at least one word of
@@ -184,7 +206,12 @@ const TAIL = /[^\p{L}\p{M}]([\p{L}][\p{L}\p{M}]*)[)"'\u201d\u2019*_~|.,:;!?\u202
  *
  * The text is read as it was typed, token by token between spaces. Nothing is taken out of it
  * first: a link's label, brackets and code are the sender's text like the rest, and a word in one
- * is a word.
+ * is a word, with the bracket, quote mark or backtick against it read past (`[fix]`,
+ * `` `Fix login` ``). A reference is no word however it is wrapped (`[#47]`, `` `NM-9` ``).
+ *
+ * The caller gives it the text as typed, not the sealed copy. Where it is given a sealed one, a
+ * label the seal wrote (`[local link]`, `[redacted]`) is a reference like the link it stands for,
+ * and its words are nobody's request.
  *
  * What is not a word of the sender's own:
  * - a tag or a mention, an emoji, punctuation;
@@ -206,7 +233,7 @@ export function hasRequest(text: string): boolean {
   // 'word', 'label' or 'reference' for each token that is read; mentions, tags and punctuation are read past.
   const kinds: ('word' | 'label' | 'reference')[] = [];
   let pairFirst: string | null = null;
-  for (const raw of text.split(/\s+/u)) {
+  for (const raw of text.replace(SEALED, STOOD).split(/\s+/u)) {
     if (!raw || ASIDE.test(raw)) continue;
     const last = kinds.length - 1;
     const word = WORD.exec(raw)?.[1]?.toLowerCase();

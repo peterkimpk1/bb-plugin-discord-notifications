@@ -108,6 +108,11 @@ tokens after the last word: write `Fix the login #chore`, not `Fix #chore the lo
 A tag typed anywhere else is not read, and a message that has one starts
 nothing. `#dry` counts wherever it is typed, even inside a link or code. The
 plugin does not read Markdown: a link, brackets and code are the owner's text.
+Whatever makes a start less likely is read from the message as it was typed,
+before the sealer writes `[local link]` where a link only this machine opens
+stood: `#dry`, a key the channel ceiling owns, a tag before the end, and the
+words a Discord run may never act on. A key is the word and its colon, so
+`project: other` counts like `project:other`.
 The owner's message reaches the owner's run as typed: the brief is not sealed,
 so a link or a credential in it is not redacted on the way to BB. The reply
 goes only to the request's own thread, never to the channel itself. The run has the permission mode its

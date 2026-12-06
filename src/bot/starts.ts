@@ -14,7 +14,9 @@
  *   between, so a setting changed while the request waited applies to it. It reads again
  *   everything admission checked and routing derived: the bot running with a usable token, the
  *   switch, a pause, the start window, what kind of channel the id is, the channel record as last
- *   saved, the owner, and the route itself, made again under the records as they are (`routeNow`).
+ *   saved, the owner, the route itself, made again under the records as they are (`routeNow`), and
+ *   what the message as typed says against a start: `#dry`, no word of the owner's, a tag before
+ *   its end, no work tag (`Against`).
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -61,6 +63,7 @@ import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRe
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
+import type { Against } from '../intake/classify.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
@@ -224,6 +227,11 @@ export interface StartView {
    * the learned rules and the threshold as they are (`routeNow`). Null when it could not be routed.
    */
   routeNow: Outcome | null;
+  /**
+   * What the message says against a start, read now from the text as the owner typed it, before
+   * the seal (`routeNow`). Null when it could not be read again; then nothing starts.
+   */
+  against: Against | null;
   /** What Discord says the request's channel is, or null while it has not said (`kinds.ts`). */
   kind: ChannelKind | null;
 }
@@ -305,6 +313,14 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // the one BB Tasks just gave, so a name or a task that moved while this waited routes elsewhere.
   if (!facts.projects) return no('BB\'s project list could not be read');
   if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
+  // What the message itself says against a start, read from the text as typed: a link the seal
+  // replaced can hold any of it, and the sealed text the route was made from would not show it.
+  const against = v.against;
+  if (!against) return no('the message could not be read again as you typed it; send it again');
+  if (against.dry) return no('#dry was given');
+  if (!against.worded) return no('it has no word of your own');
+  if (against.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
+  if (!against.tagged) return no('it carries no work tag');
   // A new message in a channel, by Discord's word for the id: never a message in a thread.
   if (place.bound) return no('a reply in a thread starts nothing');
   if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');

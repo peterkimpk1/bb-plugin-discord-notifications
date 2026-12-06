@@ -6,7 +6,7 @@ import { keptCount, type MessageImage } from './images.ts';
 import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
 import type { Predictor } from './learn.ts';
-import { parseMessage, type Parsed } from './parse.ts';
+import { hasRequest, parseMessage, SPEC_KEYS, type Parsed } from './parse.ts';
 import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
 import { own } from '../own.ts';
@@ -45,6 +45,8 @@ export interface Classification {
   outcome: Outcome;
   /** The sender wrote `#dry` themselves, as opposed to the caller classifying as a dry run. */
   askedDry: boolean;
+  /** The message as typed holds a word of the sender's own before its tags (`hasRequest`). */
+  worded: boolean;
   /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
@@ -89,6 +91,12 @@ export async function classify(ctx: IntakeContext, input: {
   record: boolean | 'later';
   /** Classify as a dry run whatever the message says. The Discord bot always sets it. */
   dry?: boolean;
+  /**
+   * The message as its sender typed it, when `text` is a copy the caller sealed already: the bot
+   * stores a message sealed and holds the typed one in memory. Whatever makes a start less likely
+   * is read from this (`readTwice`). Absent or null: `text` is all there is, and it is read as typed.
+   */
+  typed?: string | null;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
   /**
@@ -102,14 +110,9 @@ export async function classify(ctx: IntakeContext, input: {
   const channel = input.channel;
   // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
   const text = ctx.seal.text(input.text);
-  const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
-  // What makes a start less likely counts wherever it was typed, so it is looked for in the text
-  // as typed too: the seal can put a placeholder where a link stood, and a `#dry` or a tag inside
-  // that link must not go with it. Only fixed words come from the text as typed: whether it asks
-  // for a dry run, and which keys and work tags stand where none is read.
-  const typed = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
-  const askedDry = read.spec.dry || typed.spec.dry;
-  const parsed = { ...read, misplaced: [...new Set([...read.misplaced, ...typed.misplaced])], spec: { ...read.spec, dry: input.dry ? true : askedDry } };
+  const twice = readTwice(ctx, text, input.typed ?? input.text, channel);
+  const { askedDry, worded } = twice;
+  const parsed = { ...twice.parsed, spec: { ...twice.parsed.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -129,7 +132,7 @@ export async function classify(ctx: IntakeContext, input: {
 
   const person = input.author === null ? null : ctx.personOf(input.author);
   const taskProject = parsed.spec.task && !parsed.spec.project ? input.taskProject ?? null : null;
-  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject });
+  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject, typed: twice.typed });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
@@ -144,18 +147,62 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, worded, plans, version: version.id, row: input.record === 'later' ? row : null };
+}
+
+/** Said when the run of tags at the end is not the same in the two texts. Fixed words. */
+export const TAGS_CHANGED = 'the tags at the end of the message do not read the same once its links and secrets are hidden; nothing is routed from it';
+
+/**
+ * The grammar of one message, read from both of its texts: the sealed one, which is what the
+ * classifier, the ledger, the brief and every reply are made from, and the one its sender typed.
+ *
+ * The seal writes a label where a link only this machine can open stood, takes secrets out and
+ * decodes escapes, so the sealed text can lack what the typed one holds. Everything that makes a
+ * start less likely is therefore read from the typed text as well, and counts if either text has it:
+ * - `#dry`, anywhere;
+ * - every problem the grammar reports: a ceiling key, a key with a value it cannot have, a key
+ *   given twice. A problem found in the typed text is sealed before it joins the list, since it can
+ *   quote a value;
+ * - a work tag or a specifier key before the run of tags at the end;
+ * - the words a Discord run may never act on, which routing reads from `typed` (`RouteInput.typed`);
+ * - the request floor, which reads the typed text only: the seal's own labels are not the
+ *   sender's words.
+ * The tags themselves are taken from the sealed text. If the typed text gives any of them another
+ * value, or has one the sealed text lacks, the message is refused: no run starts on a tag its
+ * sender did not type as it was read.
+ *
+ * The typed text goes nowhere from here: what comes back of it is `typed`, for routing's one check,
+ * and fixed words.
+ */
+export function readTwice(ctx: Pick<IntakeContext, 'registry' | 'seal'>, sealed: string, asTyped: string, channel: Pick<Channel, 'keywords'>): {
+  parsed: Parsed; askedDry: boolean; worded: boolean; typed: string;
+} {
+  const context = { workKeys: Object.keys(ctx.registry.work), keywords: channel.keywords };
+  const read = parseMessage(sealed, context);
+  const typed = parseMessage(asTyped, context);
+  const same = SPEC_KEYS.every(key => read.spec[key] === typed.spec[key]);
+  const askedDry = read.spec.dry || typed.spec.dry;
+  return {
+    parsed: {
+      ...read,
+      spec: { ...read.spec, dry: askedDry },
+      problems: [...new Set([...read.problems, ...typed.problems.map(p => ctx.seal.text(p)), ...(same ? [] : [TAGS_CHANGED])])],
+      misplaced: [...new Set([...read.misplaced, ...typed.misplaced])],
+    },
+    askedDry, worded: hasRequest(typed.text), typed: typed.text,
+  };
 }
 
 /** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
-export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
+export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf' | 'seal'>;
 
 /** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
-function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null }): Outcome {
+function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; typed: string }): Outcome {
   return route({
     registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
     usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
-    threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject,
+    threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject, typed: m.typed,
   });
 }
 
@@ -164,15 +211,30 @@ function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; aut
  * registry, the channel record, the sender's People record, the owner, the learned rules and the
  * threshold, with BB's project list and the tagged task's project as the caller just read them. The
  * grammar is read again too, since the channel's keywords and the registry's work types are part
- * of it. The classifier is not asked again: its answer is the one already given.
+ * of it, and from both texts as the first time (`readTwice`): `typed` is the message as its sender
+ * typed it. The classifier is not asked again: its answer is the one already given.
  * Nothing is awaited and nothing is written, so a caller can decide on it in the same turn.
+ *
+ * `against` is what the message itself says against a start, read now, for the start gate to check
+ * apart from the route.
  */
-export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'>, now: { channel: Channel; author: string; images: number; taskProject: string | null }): Outcome {
-  const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords });
+export function routeNow(
+  ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'> & { typed: string },
+  now: { channel: Channel; author: string; images: number; taskProject: string | null },
+): { outcome: Outcome; against: Against } {
+  const twice = readTwice(ctx, was.text, was.typed, now.channel);
   // As the bot classifies: a dry run whatever the message says.
-  const parsed = { ...read, spec: { ...read.spec, dry: true } };
-  return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject });
+  const parsed = { ...twice.parsed, spec: { ...twice.parsed.spec, dry: true } };
+  const outcome = routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject, typed: twice.typed });
+  return { outcome, against: { dry: twice.askedDry, worded: twice.worded, misplaced: parsed.misplaced, tagged: parsed.spec.work !== undefined } };
 }
+
+/**
+ * What a message says against a start by itself, whatever it routes to: it asks for a dry run, it
+ * holds no word of its sender's own, it has a tag before its end, or it names no work in a tag.
+ * Fixed words and keys of the grammar: nothing of the typed text.
+ */
+export interface Against { dry: boolean; worded: boolean; misplaced: string[]; tagged: boolean }
 
 /**
  * Replays a recorded message under a learned state. A rule decides first, as in routing.

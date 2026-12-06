@@ -56,6 +56,12 @@ export interface RouteInput {
   replay?: boolean;
   /** Images the message carried that intake kept. With no words, they decide nothing: the person picks. */
   images?: number;
+  /**
+   * The request as it was typed, when the caller holds it apart from the sealed `parsed.text`. Read
+   * for one thing, the words a Discord run may never act on (`outOfBounds`), so one inside a link
+   * the seal replaced still refuses. Nothing of it goes into the outcome.
+   */
+  typed?: string | null;
 }
 
 const pct = (p: number) => `${Math.round(p * 100)}%`;
@@ -174,7 +180,7 @@ export function route(input: RouteInput): Outcome {
     if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);
     if (input.usage.channelToday >= channel.channelDailyCap) gate.push(`#${channel.name} has used today's ${channel.channelDailyCap} runs`);
   }
-  const forbidden = input.replay ? null : outOfBoundsWhy(parsed.text);
+  const forbidden = input.replay ? null : outOfBoundsWhy(input.typed ? `${parsed.text}\n${input.typed}` : parsed.text);
   if (forbidden) gate.push(forbidden);
   const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
   if (production && !input.replay) gate.push(production);

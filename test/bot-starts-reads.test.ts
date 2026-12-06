@@ -260,8 +260,8 @@ test('a request has a word of the owner\'s own: mentions, tags, task keys, code 
       // Read 3's three: a link with no scheme, a Markdown link whose label is the only text, and a BB link.
       'example.test/issues/47 #chore', '[Build log](https://example.test/logs/47) #chore', 'https://demo.getbb.app/threads/example #chore',
       // The same class: every way of pointing at something without saying what to do with it.
-      'https://example.test/fix-the-button #chore', '<https://example.test/logs/47> #chore', 'www.example.test/a/b?c=d #chore', '[NM-9](https://example.test/t/9) [logs] #chore',
-      'issue #47 #chore', 'PR 12 #chore', 'example.test #chore', 'src/app/page.tsx:12 #chore', 'v2.3.1 #chore', '`fix the button` #chore',
+      'https://example.test/fix-the-button #chore', '<https://example.test/logs/47> #chore', 'www.example.test/a/b?c=d #chore', '[NM-9](https://example.test/t/9) [#47] #chore',
+      'issue #47 #chore', 'PR 12 #chore', 'example.test #chore', 'src/app/page.tsx:12 #chore', 'v2.3.1 #chore', '`#47` #chore',
       // Reads 1 and 2: mentions, tags and task keys in every spelling.
       `<@${PETER}> #chore`, `<@${AK}> #chore task:NM-9`, `<@&123456789012345678> <#${CH}> #chore`, 'NM-9 #chore', 'nm 9 #chore', 'nm9 #chore', 'NM−9 #chore', 'task:NM-9 #chore',
       '`NM-9` #chore', 'NM-9, NM-10 #chore', 'NM-9 https://example.com/fix-the-button #chore', 'ABC-12 #chore', 'NM-9 :wrench: #chore', 'NM-9 a #chore', 'X-7 #chore', '\u{1F527} #chore',
