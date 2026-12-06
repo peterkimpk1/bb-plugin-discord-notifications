@@ -20,10 +20,10 @@ const HOST_MS = 10_000;
  * The providers this plugin can name and how each is signed in: fixed words of its own. BB's display
  * name and login command for a provider are text BB supplies, and no reply repeats them.
  */
-const KNOWN: Record<string, { name: string; signIn: string }> = {
-  codex: { name: 'Codex', signIn: 'codex login' },
-  'claude-code': { name: 'Claude Code', signIn: 'claude /login' },
-};
+const KNOWN = new Map<string, { name: string; signIn: string }>([
+  ['codex', { name: 'Codex', signIn: 'codex login' }],
+  ['claude-code', { name: 'Claude Code', signIn: 'claude /login' }],
+]);
 
 export function providerLoginSource(bb: Pick<BbPluginApi, 'sdk'>): LoginSource {
   return async (hostId, signal) => {
@@ -45,7 +45,7 @@ export function providerLoginSource(bb: Pick<BbPluginApi, 'sdk'>): LoginSource {
 export function loginProblem(logins: Logins | null, at: { provider: string; seat: string; work: string }): string | null {
   const login = logins?.get(at.provider);
   if (login?.status === 'ready') return null;
-  const known = KNOWN[at.provider];
+  const known = KNOWN.get(at.provider);
   const name = known?.name ?? 'its provider';
   const why = `${at.work} work runs on the ${at.seat} seat, which uses ${name}`;
   const signIn = known ? ` Sign in there with \`${known.signIn}\`.` : '';

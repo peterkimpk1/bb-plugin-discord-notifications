@@ -265,7 +265,9 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 - **Replies show**: *Everything* or *A summary*. The level covers the bot's
   replies, which are all it posts. A summary reply is built only from fixed
   sentences and typed fields: the state, the route and the task key, each
-  checked for its shape. A "Not confirmed" summary also gives the request's
+  checked for its shape. The task key is the one BB Tasks gave, so only a
+  reply about a start that went ahead has one: a dry route and a "Not started"
+  reply name no task, in either form. A "Not confirmed" summary also gives the request's
   Discord message ID, for the `clear-start` command, and a summary of files the
   bot did not keep gives the reasons without the file names. Nothing else can
   reach it: no reasons in words, machine names, BB thread names or ids, links,
@@ -388,10 +390,39 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message names its work in a tag of its own: `#<work>` (a registry work
-  key, or one of the channel's keywords as a hashtag) or `work:<key>`. A
+- The message names its work in a tag of its own, at its end: `#<work>` (a
+  registry work key, or one of the channel's keywords as a hashtag) or
+  `work:<key>`. A
   keyword in the words, or the classifier's reading alone, starts nothing: the
   reply shows the route and says to send it again with the tag.
+- Tags are read only at the end of the message: write `Fix the login #chore`,
+  not `Fix #chore the login`. The tags are the unbroken run of whole tokens
+  after the last word (see Message grammar). A work tag or a specifier key
+  typed anywhere before that run is not read, and a message that has one
+  starts nothing: the reply names what was not read and says to put every tag
+  after the last word. So `Login [see #chore](https://example.test/log)`,
+  `Login #chore[notes](https://example.test/log)` and `Login project:other
+  fix #chore` start nothing.
+- `#dry` counts wherever it is typed, and so does a key the channel ceiling
+  owns. When a message could be read either way, it is a dry run.
+- A message the sealer changed never starts a run. The sealer writes a label
+  where a link only this machine or BB opens stood (`[local link]`, `[BB
+  link]`, `[local file]`) and `[redacted]` where a credential, a home path or
+  a configured secret stood. If it changed anything at all, the reply is the
+  dry one with fixed words: "This message has a link or text the bot redacts,
+  so it cannot start a run. Send it again without that part." It does not say
+  which part. So `Fix login https://localhost/log#dry #chore`, `Fix login
+  https://localhost/log?pr:none #chore` and `Fix login in
+  /Users/me/notes.md #chore` start nothing, and the same message without that
+  part starts. Whether the sealer changed a message is recorded with it when
+  it is stored and read again in the same turn as the spawn call. A message
+  with no record, as one stored before the upgrade, starts nothing. With
+  starting off, such a message gets the dry route as before.
+- A key is the word and its colon, whatever follows. `project: other` and
+  `permission: plan` count like `project:other` and `permission:plan`: the
+  first is a key before the end and starts nothing, the second is refused.
+  The cost: prose that puts a colon after one of the key words (`Next task:
+  fix the login #chore`) gets the dry reply. Leave the colon out.
 - The message holds at least one word of the owner's own. That is the whole
   floor. Nothing asks whether the words are an instruction, a title or a
   complaint: `Login fix #chore` starts a run, as typing `Login fix` in BB
@@ -399,14 +430,16 @@ when all of these hold, read again just before the spawn call:
   changed #chore`. A word is a token of letters only. These are not words of
   the owner's own:
   - tags, mentions, emoji and punctuation;
-  - code, and anything in square brackets: a Markdown link's label, or the
-    place where the sealer removed a link;
   - a reference token: any token that is not letters only (`#47`, `47`,
     `NM-9`, `v2`, `example/widget#47`, `#47–#49`, a link with or without a
-    scheme, a path), and 7 to 40 hex digits written alone (a commit id);
+    scheme, a path), and 7 to 40 hex digits written alone (a commit id). A
+    label written against its number with no space is one such token,
+    whatever joins them: `PR#47`, `issue:#47`, `PR(#47)`, `PR,#47`;
   - a label beside a reference: a run of the words listed below that touches
     a reference token on either side (`PR 47`, `the GitHub pull request #47`,
-    `PRs #47, #48 and #49`, `#47 on GitHub`);
+    `PRs #47, #48 and #49`, `#47 on GitHub`). A two-word label counts when
+    its second word is written against the reference (`pull request:#47`) or
+    its first word is (`#47:pull request`);
   - the one word straight before a number standing alone, whatever the word:
     it is read as the number's name (`nm 9`, `fix 47`, `review #47`).
 
@@ -427,6 +460,23 @@ when all of these hold, read again just before the spawn call:
   please`). What the last rule costs: `fix 47 #chore` and `review #47 #chore`
   get the dry reply, and one more word starts them (`fix issue 47`, `review
   #47 today`).
+
+  The floor reads the request, which is the message before its run of tags,
+  as it was typed. The plugin does not read Markdown, so a word in a link's
+  label or title, in square brackets or in code is a word of the owner's own
+  like any other: "`fix the red button` #chore" and `[Build log](https://example.test/logs/47)
+  is red #chore` start a run. A bracket, a quote mark or a backtick written
+  against a word is read past, so `[fix] #chore` and "`Fix login` #chore"
+  start a run too. A reference is no word however it is wrapped (`[#47]`,
+  "`NM-9`", `[PR 47]`). A bare link alone does not start one, and neither
+  does a link whose one-word label is written against it
+  (`[notes](https://example.test/log)`): each is one token, and it is not
+  letters only. A link with a label of two or more words has words in it
+  (`[Login page](https://example.test/log) #chore` starts a run). A number
+  is a reference inside any of those marks too: `«NM 47» #chore` and
+  `[Widget “47”] #chore` have no word of the owner's. A message with a label
+  the sealer wrote starts nothing whatever its words (see above), so the floor
+  has no rule for those labels.
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -515,14 +565,21 @@ The owner's message goes to the owner's own run as it was typed, as a request
 typed in BB would. The brief quotes it line by line, each line after `> `, as
 untrusted data under the repository contract, and changes nothing else: a
 mention keeps the account id it names, and nothing is removed, replaced or cut.
-Nothing is redacted on the way to the run: a link keeps its query, signed or
-not, and a credential the owner typed reaches the run as typed. The sealer is
-on text bound for Discord, the classifier, the logs and the plugin's own
-tables, and on nothing else; a run's brief is none of those. The typed text is
-held in memory from arrival to the spawn call and never written down as typed:
-what the plugin stores, sends to the classifier and logs went through the
-sealer first. A message the plugin no longer holds as typed, after a reload,
-starts nothing and is sent again.
+There is one text, the one the sealer stored, and everything is made from it:
+replies, the classifier's input, the logs, the tables and the brief. A message
+reaches a brief only when the sealer changed nothing in it, so the stored text
+is the typed one. The plugin holds no second copy of a message, in memory or
+on disk, and a stored message loses its text when it is settled. A message the
+sealer changed starts nothing and is sent again without that part.
+
+A refusal names the key and never the value. `project:`, `task:`, `seat:`,
+`model:`, `effort:` and `work:` are named with what is wrong in fixed words
+(`project: names no BB project`, `task: has a value that is not a task key
+like NM-123`, `seat: is given twice with two values; give it once`). No reply,
+log line or ledger reason repeats a value or a word from the message. What a
+reply does name is the plugin's and BB's own: registry keys, the channel's
+keywords, BB project ids, and a task's key once BB Tasks has given the task.
+The name of a dry reply's thread carries the work type and no task key.
 
 The bot replies once, in the request's own thread: a thread under the owner's
 message, which the bot opens for the reply. Where a reply goes is fixed when
@@ -594,11 +651,14 @@ The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
 the command's shell has exited and left something running behind it. So nothing the
 command started goes on working in the checkout after its deadline, and what it
-prints after the deadline is not read. The result is the shell's own exit: a
-command whose shell exited with 0 succeeded, with the path it printed, even
-if a job it left behind still held its output; that job is killed and the
-call does not wait for it. Only a shell still running at the deadline is
-reported as timed out. The server waits 30 seconds past the
+prints after the deadline is not read. The result is the shell's own exit,
+seen before the deadline: a command whose shell exited with 0 succeeded, with
+the path it printed, even if a job it left behind still held its output; that
+job is killed and the call does not wait for it. The deadline is read off a
+monotonic clock when the exit is handled. An exit the plugin sees after the
+deadline is a timeout, whatever its exit code: a machine too busy to notice
+the exit in time cannot say the command finished in time, so the path it
+printed is not used. The server waits 30 seconds past the
 deadline for the machine's answer, then gives the call up, which tells the
 machine to kill the group. What this does not reach is a process that leaves
 the group by starting its own session, as a daemon does. A command must
@@ -625,21 +685,49 @@ run. Afterwards the owner turns the switch off again by hand.
 ### Message grammar
 
 ```text
-fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163 #dry
+fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
 ```
 
+- Tags are read only at the end of the message. The message is split on
+  spaces and line breaks, and the tags are the unbroken run of tokens at its
+  end that are each, whole, a tag from this list. Read backwards from the
+  last token, the run ends at the first token that is not one: a word, a tag
+  with anything written against it (`#chore.`, `#chore[notes](link)`), or a
+  key with a value it cannot have. Write `Fix the login #chore`, not `Fix
+  #chore the login`.
 - `#<work>` picks the work type: a registry work key (`#chore`, `#ui-small`)
   or one of the channel's keywords as a hashtag (`#css`).
-- A channel keyword in plain prose (`css`) is only a hint to Jev.
 - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the
   reason.
-- `#dry` is accepted and changes nothing: every Discord message is a dry run.
-- Text inside `code` or a ``` block is never read as a specifier.
+- Everything before the run is the request. Nothing in it is read
+  as a tag. The plugin does not read Markdown: a link, square brackets and
+  code are text like any other, and none of them hides or makes a tag.
+- A work tag or a specifier key before the run was not read. Every reply to
+  such a message says which: a route in its own line (`not read, because tags
+  count only at the end of the message: #chore, project:`), and a question,
+  the two routes or a refusal in a last line (`Not read: #css. Tags are read
+  only at the end of the message, …`). A summary says the same in fixed words
+  and names no tag (`Not read: a tag before the end of the message. …`), since
+  a channel's keyword is something someone wrote. With starting on nothing is
+  started from that message.
+- A key is the word and its colon, whatever follows: `project:other`,
+  `project: other` and a bare `project:` are all the key. With a space after
+  the colon it is not a whole tag, so in the run at the end the run stops
+  there and the key is reported as not read.
+- `#dry` counts wherever it is typed: in the run, before it, inside a link, a
+  title, brackets or code, and against punctuation or another token
+  (`(#dry)`, `Login#dry`). `#dry-run`, `#dry_run` and `#dryrun` are the same,
+  in any letter case. Only a letter or a digit straight after it makes it
+  another word (`#drywall`). With starting off it changes nothing: every
+  Discord message is a dry run.
+- A channel keyword in plain prose (`css`) is only a hint to Jev.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
-  refused). Only the Channels page sets a channel's ceiling.
+  refused, wherever they are typed in the message, with or without a space
+  after the colon, and inside a link the sealer replaces). Only the Channels
+  page sets a channel's ceiling.
 
 ### Commands
 
@@ -727,8 +815,9 @@ Handling a queued message:
   learning only when the reply shows a route for exactly that work. A refused
   or unknown work type teaches nothing.
 - The message never becomes a name, and neither does the channel's: the Discord
-  thread name is a summary line, built from the work type, a checked task key
-  and the message id, the same in a full and a summary channel. No reply
+  thread name is a summary line, built from the work type, the task key BB
+  Tasks gave for a started run (a dry reply's thread has none) and the message
+  id, the same in a full and a summary channel. No reply
   carries a BB link or pings anyone.
 
 ### Images
@@ -851,8 +940,8 @@ classified, stored, logged, or quoted in a reply or a dry run's brief. Secrets
 set in the plugin's settings are removed from everything that leaves for
 Discord, the classifier, the logs or the plugin's tables, as are credential
 patterns, the signed query of a Discord attachment link, and BB, local and
-`file:` links. The one text that is not sealed is the owner's own message in
-the brief of the owner's own run, with starting runs on: it reaches the run
+`file:` links. That holds for the brief of a started run too: a message the
+sealer changed starts no run, so a brief holds only a message the sealer left
 as typed (see **Starting runs**).
 
 The bot needs a Discord application invited with the `bot` scope and View

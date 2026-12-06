@@ -62,6 +62,9 @@ test('every way the command can fail is a failed create with a sealed reason, an
   const cases: [string, ReturnType<Parameters<typeof ops>[0]>, Set<string>, RegExp][] = [
     ['exit', { exitCode: 2, stdout: '', stderr: 'Use a task/thread name and exact commit SHA tsk-secret-value-0123456789', timedOut: false }, new Set(), /exited with 2: Use a task\/thread name/],
     ['timeout', { exitCode: null, stdout: '', stderr: '', timedOut: true }, new Set(), /did not finish within 20 minutes/],
+    // Read 4: a result marked timed out is a timeout, whatever else it carries. Its exit code and the path it printed are not used.
+    ['timeout with a path', { exitCode: 0, stdout: '{"path":"/Users/peter/trees/late"}\n', stderr: '', timedOut: true }, new Set(['/Users/peter/trees/late']), /did not finish within 20 minutes/],
+    ['timeout with a path and no code', { exitCode: null, stdout: '{"path":"/Users/peter/trees/late"}\n', stderr: '', timedOut: true }, new Set(['/Users/peter/trees/late']), /did not finish within 20 minutes/],
     ['no path', { exitCode: 0, stdout: 'done\n', stderr: '', timedOut: false }, new Set(), /printed no JSON line with an absolute "path"/],
     ['missing', { exitCode: 0, stdout: '{"path":"/nowhere"}\n', stderr: '', timedOut: false }, new Set(), /does not exist on the machine: \/nowhere/],
   ];

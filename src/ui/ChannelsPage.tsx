@@ -514,7 +514,7 @@ function KeywordsCard({ overview, channel, onSaved }: { overview: Overview; chan
   const rows = d.draft.keywords;
   const update = (i: number, patch: Partial<{ word: string; work: string }>) => d.set('keywords', rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   return (
-    <Card title="Keywords" description="A word in a message hints the work type to Jev. As a hashtag (#css) it picks the work outright." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}
+    <Card title="Keywords" description="A word in a message hints the work type to Jev. As a hashtag at the end of the message (#css) it picks the work outright." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}
       action={<Button size="sm" onClick={() => d.set('keywords', [...rows, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button>}>
       <Problems problems={d.problems} />
       {rows.length === 0 ? (

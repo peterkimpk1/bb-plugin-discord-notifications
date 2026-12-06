@@ -3,7 +3,7 @@
 # findings on 8231bed, the commit it reviewed, with this checkout's test fakes, in a throwaway copy
 # of that commit that borrows this checkout's node_modules. Every test is expected to fail there,
 # except the controls in test/host-command.test.ts (a command inside its deadline, and a shell
-# killed by a signal). That file also holds read 3's test, which fails there too.
+# killed by a signal). That file also holds read 3's and read 4's tests, which fail there too.
 #   sh proof/cut-read2.sh
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)

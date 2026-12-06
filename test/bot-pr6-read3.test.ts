@@ -294,7 +294,7 @@ test('every reply sentence that asks for a message carries the mention line in a
   const route = { kind: 'route' as const, work: 'chore', seats: [{ seat: 'chores-reviews', model: 'gpt-6.2-sol', effort: 'high' }], task: null, why: ['#chore was given'] };
   const ASKS = /\b(again|new message)\b/i;
   // Every reason a route is shown and not started; the type makes a new one fail to compile until it is listed.
-  const REASONS: Record<DryWhy, true> = { 'no-request': true, 'no-tag': true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true, 'starts-nothing': true };
+  const REASONS: Record<DryWhy, true> = { redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true, 'starts-nothing': true };
   let asking = 0;
   for (const why of Object.keys(REASONS) as DryWhy[]) {
     const reply = dryRoute(route as never, { hostId: 'host_peter' }, why, r);
@@ -308,7 +308,7 @@ test('every reply sentence that asks for a message carries the mention line in a
     assert.doesNotMatch(render(dryRoute(route as never, { hostId: 'host_peter' }, why, reachOf(false, 'factory-bot')), 'full'), MENTION);
   }
   // A file the bot did not keep: the reasons that ask for it again say how, the others do not.
-  assert.equal(asking, 4, 'no words, no tag, a reply in a thread, a reply in a run\'s thread');
+  assert.equal(asking, 6, 'a redacted part, no words, a tag before the end, no tag, a reply in a thread, a reply in a run\'s thread');
   const SKIPS: Record<SkipReason, true> = { 'too-large': true, oversize: true, 'not-image': true, failed: true, lost: true, busy: true, 'no-room': true, 'bad-name': true, 'too-many': true, unread: true };
   for (const reason of Object.keys(SKIPS) as SkipReason[]) {
     const note = skipped([{ name: 'shot.png', reason }], 8 * 1024 * 1024, r);

@@ -9,6 +9,7 @@ import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
 import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
+import { own } from '../own.ts';
 import type { Registry } from './registry.ts';
 
 export interface IntakeContext {
@@ -104,8 +105,11 @@ export async function classify(ctx: IntakeContext, input: {
   const channel = input.channel;
   // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
   const text = ctx.seal.text(input.text);
+  // The one text there is. A message the seal changed is read as sealed, and the bot starts no run
+  // from it (`BotStore.unchanged`), so nothing the seal took out can be what a start was decided on.
   const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
-  const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
+  const askedDry = read.spec.dry;
+  const parsed = { ...read, spec: { ...read.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -140,7 +144,7 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry: read.spec.dry, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, plans, version: version.id, row: input.record === 'later' ? row : null };
 }
 
 /** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
@@ -188,7 +192,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
       const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
-      const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
+      const top = ranked(answers.work).find(r => own(ctx.registry.work, r.option));
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {
       if (error instanceof JevError) return null;
@@ -210,6 +214,7 @@ export function formatClassification(c: Classification, registry: Registry): str
   row('Given', given.length ? given.join(' ') : 'nothing');
   row('Keywords', c.parsed.keywordHits.length ? c.parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ') : 'none hit');
   if (c.parsed.problems.length) row('Grammar', c.parsed.problems.join('; '));
+  if (c.parsed.misplaced.length) row('Not read', `${c.parsed.misplaced.join(', ')} (tags count only at the end of the message)`);
   if (c.jev) {
     row('Jev', `work ${ranked(c.jev.work).slice(0, 3).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
     row('', `intent ${ranked(c.jev.intent).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);

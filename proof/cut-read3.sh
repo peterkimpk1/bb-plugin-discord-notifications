@@ -2,10 +2,10 @@
 # NM-3472 proof for review read 3 of the cut: run this checkout's tests of that read's six findings
 # on 4105979, the commit it reviewed, with this checkout's test fakes, in a throwaway copy of that
 # commit that borrows this checkout's node_modules. Expected there: all six tests of
-# test/bot-starts-cut3.test.ts fail, and so do the two read 3 tests of test/host-command.test.ts (a
-# command whose shell exited and left a job behind, and a shell whose exit was seen after its
-# deadline). The other tests of that file pass there: they are read 2's, which 4105979 fixed, and
-# two controls.
+# test/bot-starts-cut3.test.ts fail, and so does the read 3 test of test/host-command.test.ts (a
+# command whose shell exited and left a job behind). That file's read 4 test (an exit seen after
+# the deadline) fails there too. The other tests of that file pass there: they are read 2's, which
+# 4105979 fixed, and two controls.
 #   sh proof/cut-read3.sh
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)

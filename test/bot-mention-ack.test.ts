@@ -428,3 +428,30 @@ test('reading the channel list changes nothing: picking a channel is saved only 
     assert.equal(JSON.stringify(await t.rpc('channels.list')), before);
   } finally { await t.stop(); }
 });
+
+test('a tag before the end of a message is reported in both forms of every reply: by name in full, in fixed words in a summary', async () => {
+  const NAMED = /\n\nNot read: #chore\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\.$/;
+  const FIXED = /Not read: a tag before the end of the message\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\./;
+  const t = await setup({}, { level: 'full' });
+  try {
+    // A question (nothing read what the request means) and a route (a tag at the end named the work).
+    const asked = t.send({ content: 'Fix #chore the login' });
+    await until(() => t.repliesIn(asked).length === 1);
+    assert.match(t.repliesIn(asked)[0]!, NAMED);
+    const routed = t.send({ content: 'Fix project: the login #chore' });
+    await until(() => t.repliesIn(routed).length === 1);
+    assert.match(t.repliesIn(routed)[0]!, /\n- not read, because tags count only at the end of the message: project:/);
+
+    await t.setChannel({ level: 'summary' });
+    const askedSummary = t.send({ content: 'Fix #chore the fixture' });
+    await until(() => t.repliesIn(askedSummary).length === 1);
+    assert.match(t.repliesIn(askedSummary)[0]!, FIXED);
+    assert.doesNotMatch(t.repliesIn(askedSummary)[0]!, /Not read: #/);
+    // A summary shows no reason of a route, so the route's summary carries the line itself.
+    const routedSummary = t.send({ content: 'Fix project: the fixture #chore' });
+    await until(() => t.repliesIn(routedSummary).length === 1);
+    assert.match(t.repliesIn(routedSummary)[0]!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
+    assert.match(t.repliesIn(routedSummary)[0]!, FIXED);
+    assert.doesNotMatch(t.repliesIn(routedSummary)[0]!, /project:/);
+  } finally { await t.stop(); }
+});

@@ -2,6 +2,7 @@ import { open, type Sealed, type Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { own } from '../own.ts';
 import { secretValue } from './secrets.ts';
 import baseCriteria from '../../routing/work-criteria.json' with { type: 'json' };
 
@@ -69,8 +70,8 @@ export function buildState(text: string, channel: { name: string; area: string }
 export function workCriteria(workKeys: string[], criteria: WorkCriteria, learnedExamples: Record<string, string[]> = {}) {
   const out: Record<string, { what: string; not_for?: string; examples: string[] } | null> = {};
   for (const key of workKeys) {
-    const base = criteria.work[key];
-    const learned = (learnedExamples[key] ?? []).map(e => e.slice(0, EXAMPLE_LIMIT));
+    const base = own(criteria.work, key);
+    const learned = (own(learnedExamples, key) ?? []).map(e => e.slice(0, EXAMPLE_LIMIT));
     if (!base && learned.length === 0) { out[key] = null; continue; }
     out[key] = { what: base?.what ?? key, ...(base?.not_for ? { not_for: base.not_for } : {}), examples: [...(base?.examples ?? []), ...learned] };
   }

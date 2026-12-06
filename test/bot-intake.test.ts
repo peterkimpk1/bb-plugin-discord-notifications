@@ -173,9 +173,10 @@ test('request text never becomes a name: the Discord thread name comes from trus
     const hostile = 'https://peter.getbb.app/t/thr_secret $(touch /tmp/x); `rm -rf` --force ../../main\nfix the dated marketing test #chore task:nm-12';
     const m = t.send({ content: hostile });
     await until(() => t.repliesIn(m).length === 1);
-    const label = `Discord NM-12 chore ${m.slice(-6)}`;
+    // The work is a registry key. The task key is the message's until BB Tasks has given the task, so it is not in the name.
+    const label = `Discord chore ${m.slice(-6)}`;
     assert.equal(t.http.threads()[0]!.body?.name, label);
-    assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\//);
+    assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\/|NM-12/);
   } finally { await t.stop(); }
 });
 

@@ -14,7 +14,10 @@
  *   between, so a setting changed while the request waited applies to it. It reads again
  *   everything admission checked and routing derived: the bot running with a usable token, the
  *   switch, a pause, the start window, what kind of channel the id is, the channel record as last
- *   saved, the owner, and the route itself, made again under the records as they are (`routeNow`).
+ *   saved, the owner, the route itself, made again under the records as they are (`routeNow`), and
+ *   the grammar of the message, read again from the same text: `#dry`, no word of the owner's, a
+ *   tag before its end, no work tag. A message the seal changed when it was stored starts nothing
+ *   (`REDACTED`): the text a start is decided on, and the text the run gets, is the one typed.
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -61,9 +64,11 @@ import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRe
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
+import { hasRequest, parseMessage } from '../intake/parse.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
+import { own } from '../own.ts';
 import { allowed, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
@@ -174,13 +179,12 @@ export interface StartAsk {
   /** The channel record the request was classified under, and when that record was last saved. */
   channel: string;
   channelUpdatedAt: number;
-  /** What the classification was made of, to route it again when the start is decided (`routeNow`). */
-  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null; addressed?: boolean };
   /**
-   * The request as the owner typed it, held in memory since it arrived, or null when this load of the
-   * plugin no longer holds it. It goes to the owner's own run as it is; the brief quotes it as data.
+   * What the classification was made of, to route it again when the start is decided (`routeNow`).
+   * `text` is the message's stored text, and the one text there is: the grammar is read from it, and
+   * it goes to the owner's own run as it is, quoted in the brief as data.
    */
-  request: string | null;
+  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null; addressed?: boolean };
   route: Extract<Outcome, { kind: 'route' }>;
   /** The request carried a `project:` tag: the project is the owner's choice, and nothing changes it. */
   projectTagged: boolean;
@@ -226,6 +230,11 @@ export interface StartView {
    * the learned rules and the threshold as they are (`routeNow`). Null when it could not be routed.
    */
   routeNow: Outcome | null;
+  /**
+   * The message's stored text is the text its sender typed: the seal changed nothing in it when it
+   * was stored (`BotStore.unchanged`). False for a row with no record of it.
+   */
+  unchanged: boolean;
   /** What Discord says the request's channel is, or null while it has not said (`kinds.ts`). */
   kind: ChannelKind | null;
 }
@@ -295,7 +304,9 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     return no('it was sent before starting runs from Discord had been on for a minute (after the switch, a pause ending or the plugin loading); send it again');
   }
   if (!v.owner || ask.message.authorId !== v.owner) return no('only the owner\'s messages start runs');
-  if (ask.request === null) return no('the plugin no longer holds this message as you typed it; send it again');
+  // The seal changed the message, so what is stored and read is not what the owner typed, and what
+  // it took out could be what would have stopped this start. Nothing of such a message starts a run.
+  if (!v.unchanged) return no(REDACTED);
   // The channel found the way the settings check above found it, and still the record it was classified under.
   const place = placeOf(ask.message.channelId, v.gate);
   const channel = place.channel;
@@ -342,9 +353,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   let taskId: string | null = null;
   if (o.task) {
     const t = facts.task;
-    if (t === undefined || t === 'unreadable') return no(`${o.task} could not be checked in BB Tasks and BB`);
-    if (t === null) return no(`there is no task ${o.task}`);
-    if (!TASK_KEY.test(t.key)) return no(`${o.task} could not be checked in BB Tasks and BB`);
+    // Until BB Tasks has given the task, it is named by its tag: the key in the message is the message's.
+    if (t === undefined || t === 'unreadable') return no(UNCHECKED_TASK);
+    if (t === null) return no('the task: tag names no task in BB Tasks');
+    if (!TASK_KEY.test(t.key)) return no(UNCHECKED_TASK);
     if (!t.bbProjectId || !allowedProjects.includes(t.bbProjectId)) return no(`${t.key} is in a project ${here} does not use`);
     // Held by a thread attached to it that BB shows working now, or by one of this plugin's own runs.
     if (t.working.length) return no(`${t.key} is held by BB thread ${shownId(t.working[0]!)}, which BB shows working`);
@@ -363,14 +375,21 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!person.projectIds.includes(projectId)) return no(`your People record does not include project ${shownId(projectId)}`);
   // Where it works: BB's own worktree, or the project's command. A setting that cannot be read starts nothing.
   if (v.settings.environments instanceof Error) return no('the projects\' environment setting could not be read');
-  const environment = v.settings.environments[projectId] ?? null;
+  const environment = own(v.settings.environments, projectId) ?? null;
   if (environment?.needsTask && !task) return no(`each worktree in project ${shownId(projectId)} is named after its task, and this request tags none; add a task tag, such as task:ABC-12`);
 
   // The registry, read now: the seat, its model and an effort the registry still lists.
   const reg = v.registry();
   if (reg instanceof Error) return no('the routing registry could not be read');
+  // The grammar, read again from the same text under the registry and the channel's keywords as they
+  // are now: a hashtag that became a work tag while this waited is a tag before the end.
+  const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords });
+  if (read.spec.dry) return no('#dry was given');
+  if (!hasRequest(read.text)) return no('it has no word of your own');
+  if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
+  if (read.spec.work === undefined) return no('it carries no work tag');
   const route = o.seats[0]!;
-  const seat = reg.seats[route.seat];
+  const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
   if (!isEffort(reg, route.effort)) return no(`effort ${route.effort} is no longer in the registry`);
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
@@ -410,19 +429,26 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
       brief: buildBrief({
         channel: seen, seat: route, work: o.work, why: o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
-        collaborator: false, request: ask.request, startedFromDiscord: true, asTyped: true,
+        collaborator: false, request: ask.classified.text, startedFromDiscord: true, whole: true,
       }),
     },
   };
 }
+
+/**
+ * Said for a message the seal changed when it was stored, by the gate and by the reply that shows
+ * its route. Fixed words: what the seal took out is not said, and neither is where it stood.
+ */
+export const REDACTED = 'This message has a link or text the bot redacts, so it cannot start a run. Send it again without that part.';
+const UNCHECKED_TASK = 'the task named by the task: tag could not be checked in BB Tasks and BB';
 
 /** Said when a reading of BB took too long to decide a start on. */
 export const SLOW = 'BB answered too slowly to be sure of the machine, its logins, the task and the runs going; nothing was started, so send it again';
 
 /**
  * The spawn call's arguments, built at the moment of the call. The brief is the one text input. It
- * goes to the owner's own BB thread as it is, with the owner's words as they typed them: only text
- * bound for Discord goes through the sealer. The title is made of trusted fields. The model, effort,
+ * goes to the owner's own BB thread with the owner's words as they typed them: a run starts only
+ * from a message the seal changed nothing in, so the stored text is the typed one. The title is made of trusted fields. The model, effort,
  * permission mode and service tier are marked explicit, so BB keeps them instead of a default.
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];

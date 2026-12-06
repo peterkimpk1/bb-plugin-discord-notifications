@@ -28,7 +28,7 @@
 import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
-import { shownId } from './starts.ts';
+import { REDACTED, shownId } from './starts.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -53,16 +53,21 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'no-tag' | 'thread' | 'thread-run' | 'starts-nothing';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'redacted' | 'no-request' | 'tag-place' | 'no-tag' | 'thread' | 'thread-run' | 'starts-nothing';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It has no word of your own. Tags, mentions, links, code and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
-  'no-tag': 'It carries no work tag, so nothing was started. A run starts only from a message that names its work itself, in a tag such as #ui or work:ui. The route below is the one I would pick; send the message again with the tag of the work you mean.',
+  'no-request': 'It has no word of your own. Tags, mentions, links and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
+  'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`. The route below was picked without the tags that were not read; send the message again with every tag after the last word.',
+  'no-tag': 'It carries no work tag, so nothing was started. A run starts only from a message that names its work itself, in a tag at its end such as #ui or work:ui: `Fix the login #ui`. The route below is the one I would pick; send the message again with the tag of the work you mean after the last word.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
+  redacted: REDACTED,
   thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
   'starts-nothing': 'This channel starts no work yet, so nothing was started. Its work types are set on the Channels page.',
 };
+
+/** Where a tag goes, said wherever a tag before the end was not read. */
+const TAG_PLACE = 'Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`.';
 
 /**
  * Every sentence a summary channel can be shown. A summary line names one of these or carries a
@@ -97,6 +102,7 @@ const FIXED = {
   'typed-off': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_STARTED}`,
   'typed-on': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_WAS_STARTED}`,
   reach: 'Mention the bot in your answer or any new message; here it reads only messages that mention it.',
+  'not-read': `Not read: a tag before the end of the message. ${TAG_PLACE}`,
 } as const;
 type Fixed = keyof typeof FIXED;
 
@@ -200,15 +206,32 @@ const routeLine = (o: { work: string; seats: SeatRoute[] }): Reply => ({ full: [
  * message sent as the reply asks, without the mention, would never be read.
  */
 const DRY_ASKS_FOR_MESSAGE: Record<DryWhy, boolean> = {
-  'no-request': true, 'no-tag': true, thread: true, 'thread-run': true,
+  redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, thread: true, 'thread-run': true,
   'not-owner': false, 'asked-dry': false, 'starts-nothing': false,
 };
+
+/**
+ * `reply`, with what is said in every reply to a message that has a tag before its end, whatever
+ * else the reply is: which tags and keys were not read, and where a tag goes. A route says it in
+ * its own lines. `misplaced` is the grammar's list: registry keys, channel keywords and keys of the
+ * grammar, never a value. A summary says that a tag was not read and where one goes, in fixed words:
+ * a channel's keyword is something someone wrote, and a summary names none.
+ */
+export const withNotRead = (reply: Reply, misplaced: string[]): Reply => (misplaced.length === 0 ? reply
+  : join(reply, { full: ['', `Not read: ${misplaced.join(', ')}. ${TAG_PLACE}`], summary: [{ say: 'not-read' }] }));
+
+/**
+ * A route's reply for a message with a tag before its end. Its full form already says which tags
+ * were not read, in the route's reasons; a summary shows no reason, so it gets the fixed line. Not
+ * when the reply's first sentence is that very thing (`tag-place`).
+ */
+export const notReadInSummary = (reply: Reply, misplaced: string[], why: DryWhy | null): Reply => (misplaced.length === 0 || why === 'tag-place' ? reply
+  : join(reply, summaryOnly({ say: 'not-read' })));
 
 export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null, r: Reach = null): Reply {
   return join(
     fixed(why ? `dry-${why}` : 'dry-off'),
     routeLine(o),
-    taskLine(o.task),
     fullOnly(machineLine(machine), bullets(o.why)),
     why && DRY_ASKS_FOR_MESSAGE[why] ? reach(r) : join(),
   );
@@ -296,9 +319,13 @@ export function refused(why: string[], live = false, r: Reach = null): Reply {
   return join(fixed(live ? 'no-route-on' : 'no-route-off'), fullOnly(bullets(why)), summaryOnly({ say: 'reason-in-bb' }), reach(r));
 }
 
-/** A route the gate did not start. The reason first, then the route it would have taken. */
+/**
+ * A route the gate did not start. The reason first, then the route it would have taken. It names no
+ * task, and neither does a dry route: a `task:` tag's value is the message's until BB Tasks has given
+ * the task, and only a start that went ahead has it (`started`, `unconfirmed`).
+ */
 export function notStarted(why: string, o: Extract<Outcome, { kind: 'route' }>, r: Reach = null): Reply {
-  return join(fullOnly(`**Not started.** ${sentence(why)}`), summaryOnly({ say: 'not-started' }), routeLine(o), taskLine(o.task), reach(r));
+  return join(fullOnly(`**Not started.** ${sentence(why)}`), summaryOnly({ say: 'not-started' }), routeLine(o), reach(r));
 }
 
 const PR_WORDS: Record<PullRequestLimit, string> = {

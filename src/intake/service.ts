@@ -17,6 +17,7 @@ import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, RegistryError, type Registry } from './registry.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
+import { own } from '../own.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 
 export interface IntakeSettings {
@@ -153,7 +154,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   const webhookSet = (id: string) => {
     const s = settings.current();
     if (id === DEFAULT_CHANNEL_ID) return !!s.webhookUrl && validateWebhook(s.webhookUrl);
-    return !!parseWebhookMap(s.channelWebhooks)[id];
+    return !!own(parseWebhookMap(s.channelWebhooks), id);
   };
 
   function view(c: Channel): ChannelView {
@@ -233,7 +234,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       const problems: string[] = [];
       const r = registry();
       if (!(r instanceof RegistryError)) {
-        for (const seat of parsed.data.ceiling.seats) if (!r.seats[seat]) problems.push(`Seat ${seat} is not in the registry`);
+        for (const seat of parsed.data.ceiling.seats) if (!own(r.seats, seat)) problems.push(`Seat ${seat} is not in the registry`);
       }
       const known = new Set((await projects()).map(p => p.id));
       for (const id of parsed.data.projectIds) if (known.size && !known.has(id)) problems.push(`Project ${id} is not a BB project`);
@@ -274,7 +275,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       try {
         const removed = channels.remove(id);
         const map = parseWebhookMap(settings.current().channelWebhooks);
-        if (map[id]) { delete map[id]; await settings.set({ channelWebhooks: JSON.stringify(map) }); }
+        if (own(map, id)) { delete map[id]; await settings.set({ channelWebhooks: JSON.stringify(map) }); }
         return { ok: removed, problems: removed ? [] : [`No channel ${id}`] };
       } catch (e) { return { ok: false, problems: [e instanceof Error ? e.message : String(e)] }; }
     },

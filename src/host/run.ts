@@ -8,10 +8,16 @@
  * working in the checkout. Signalling only the shell would leave its children running, and its pipes
  * open, for as long as they liked.
  *
- * The result is the shell's own exit. A shell that exited has its exit code, whatever it left
- * behind and whoever still holds its pipes: what it left is killed, and what the shell printed is
- * read to the end. Only a shell that had not exited when the group was killed at the deadline is
- * reported as timed out. The pipes closing decides nothing.
+ * The result is the shell's own exit, seen in time. A shell whose exit this process handled before
+ * the deadline has its exit code, whatever it left behind and whoever still holds its pipes: what
+ * it left is killed, and what the shell printed is read to the end. The pipes closing decides
+ * nothing.
+ *
+ * Every other command is reported as timed out, with no exit code. The deadline is read off a
+ * monotonic clock at the moment the exit is handled, so it does not depend on which of the two, the
+ * exit or the deadline's timer, this process got to first. A process too busy to notice an exit
+ * until after the deadline cannot say the command finished in time, and does not: an exit code 0
+ * seen late is a timeout like any other, and what the command printed is not a result.
  *
  * The group is signalled more than once, a few milliseconds apart, because one signal can miss a
  * process that was being forked as it was sent.
@@ -21,9 +27,8 @@
  * its ends of the pipes.
  */
 import { spawn } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 
-/** How long the call waits for the shell's exit after killing its group at the deadline. */
-const EXIT_WAIT_MS = 2_000;
 /** When the group is signalled again after it was killed, in ms: see `killGroup`. */
 const AGAIN_MS = [10, 40, 150];
 /** How long the call waits, after the shell exited, for pipes something outside its group still holds. */
@@ -39,6 +44,9 @@ export function runCommand(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    const started = performance.now();
+    /** Whether the deadline has passed, by a clock that only goes forward. */
+    const overdue = () => performance.now() - started >= run.timeoutMs;
     // `detached` makes the shell a session and group leader: its pid is the group's id.
     const child = spawn(run.shell, ['-lc', run.command], { cwd: run.cwd, env: run.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     /** Signals every process in the command's group now. A group with no member left is not an error. */
@@ -54,7 +62,6 @@ export function runCommand(
       signalGroup();
       for (const ms of AGAIN_MS) setTimeout(signalGroup, ms).unref();
     };
-    let overdue = false;
     let waiting: ReturnType<typeof setTimeout> | undefined;
     const finish = (exitCode: number | null, timedOut: boolean, error?: string) => {
       if (settled) return;
@@ -71,13 +78,8 @@ export function runCommand(
     };
     /** The caller gave up: the call answers now. */
     const stop = () => finish(null, false);
-    // The deadline: the group is killed, and the shell's exit, which follows at once, says whether it
-    // was still running. A shell that will not die is answered for as timed out all the same.
-    const timer = setTimeout(() => {
-      overdue = true;
-      killGroup();
-      waiting = setTimeout(() => finish(null, true), EXIT_WAIT_MS);
-    }, run.timeoutMs);
+    // The deadline: the call answers timed out now, and `finish` kills the group.
+    const timer = setTimeout(() => finish(null, true), run.timeoutMs);
     if (signal.aborted) stop();
     else signal.addEventListener('abort', stop, { once: true });
     child.stdout.on('data', (chunk: Buffer) => { if (!settled) stdout = (stdout + chunk.toString('utf8')).slice(-run.tail); });
@@ -86,11 +88,10 @@ export function runCommand(
     child.on('exit', code => {
       if (settled) return;
       clearTimeout(timer);
-      clearTimeout(waiting);
-      // Killed at the deadline: it had not finished. A code means the shell exited by itself, even
-      // if the deadline passed while its exit was on the way here.
-      if (overdue && code === null) { finish(null, true); return; }
-      // The shell is done, and this is its result. What it left running is stopped now, which closes
+      // An exit handled after the deadline is a timeout, whatever its code and even if the timer
+      // has not run yet: this process cannot tell a command that finished in time from one that did not.
+      if (overdue()) { finish(null, true); return; }
+      // The shell is done in time, and this is its result. What it left running is stopped now, which closes
       // the pipes they held, so `close` follows with everything the shell printed. A process outside
       // the group can hold a pipe open for good: the call waits for it no longer than `DRAIN_MS`.
       killGroup();

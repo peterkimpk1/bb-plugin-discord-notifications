@@ -37,9 +37,11 @@
  * An image's signed link is held only in this module's memory, from admission to its download. A
  * restart loses it: such an image is skipped as `lost` and named, never fetched from a stored link.
  *
- * The stored envelope's text went through the sealer, and everything bound for Discord, the
- * classifier or a log is made from that. The owner's own run gets the message as it was typed,
- * which is held in memory only (`typed`) from admission until the message is settled.
+ * The stored envelope's text went through the sealer, and it is the one text there is: everything
+ * bound for Discord, the classifier, a log or a run is made from it. Whether the seal changed
+ * anything is recorded with the message when it is stored (`BotStore.unchanged`), and a message it
+ * changed starts no run. So the text a start is decided on, and the text the owner's own run gets,
+ * is the text the owner typed, and nothing keeps the typed text apart from the stored one.
  *
  * A message in a configured channel gets its reply in a thread under it: the route, the two-option
  * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
@@ -64,6 +66,7 @@ import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
+import { own } from '../own.ts';
 import { BOT, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
 import { findRun, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
@@ -149,8 +152,6 @@ const TASKS_MS = 10_000;
  * forward.
  */
 export const FRESH_MS = 5_000;
-/** The most messages whose typed text is held at once. Past it the oldest goes, and that message starts nothing. */
-const TYPED_HELD = 500;
 
 /** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
 type SpawnOutcome = { kind: 'confirmed'; threadId: string } | { kind: 'unknown'; detail: string };
@@ -187,11 +188,6 @@ const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
 export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? (() => Date.now());
   const mono = d.mono ?? (() => performance.now());
-  /**
-   * Each of the owner's messages as typed, by message id, from admission until it is settled. Never
-   * written anywhere: a restart loses it, and a message admitted before one starts nothing anyway.
-   */
-  const typed = new Map<string, string>();
   const view = (): GateView => {
     const s = d.current();
     return {
@@ -265,11 +261,6 @@ export function createBotIntake(d: BotIntakeDeps) {
         const pending = new Set(d.intake.images.pending(a.envelope.id));
         const waiting = new Map([...a.links].filter(([position]) => pending.has(position)));
         if (waiting.size) links.set(a.envelope.id, waiting);
-        // Only the owner's message that arrived while starting was on can start a run, so only its words are held.
-        if (live() && a.envelope.authorId === d.current().owner) {
-          typed.set(a.envelope.id, a.envelope.text);
-          for (const id of typed.keys()) { if (typed.size <= TYPED_HELD) break; typed.delete(id); }
-        }
       }
       return { kind: first ? 'admitted' : 'duplicate' };
     }
@@ -278,7 +269,11 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (a.notice) {
         const under = a.notice.under && { channelId: a.notice.under.channelId, label: { work: null, task: null, messageId: m.id } };
         const home = homeOf({ channelId: m.channel_id, where: a.notice.under ? 'channel' : 'thread' });
-        enqueue(m.id, say.typedOnly(live(), reachFor(home)), { threadId: a.notice.threadId, under });
+        // The message is not read, and the sender is told to send it again. A tag before its end is
+        // named here too, so the message sent again is one whose tags are read: only the names of
+        // the grammar's own tags are taken from it (`Parsed.misplaced`), and none of its text.
+        const notRead = say.typedOnly(live(), reachFor(home));
+        enqueue(m.id, home ? early(notRead, m.content, home) : notRead, { threadId: a.notice.threadId, under });
         react({ id: m.id, channelId: m.channel_id }, a.notice.threadId, 'answered', 'refused');
       }
       return true;
@@ -318,7 +313,6 @@ export function createBotIntake(d: BotIntakeDeps) {
   /** After a commit: the images of a message nothing will read again go (`ImageStore.tidy`). */
   function settled(id: string, done: Handled): Handled {
     links.delete(id);
-    typed.delete(id);
     d.intake.images.tidy();
     return done;
   }
@@ -406,6 +400,17 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { ...plan, why: plan.why + tally, reply: { full: [...plan.reply.full, '', ...note.full], summary: [...plan.reply.summary, ...note.summary] } };
   }
 
+  /**
+   * A reply made before the message is classified says the same about a tag before the end as one
+   * made after (`replyFor`): the tags are found as classification finds them. With no registry to
+   * read, the channel's keywords and the keys of the grammar are still known. What it adds to the
+   * reply is names of the grammar's own tags, never a value or a word of the message.
+   */
+  function early(reply: say.Reply, text: string, channel: Channel): say.Reply {
+    const reg = d.intake.registry();
+    return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords }).misplaced);
+  }
+
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
@@ -414,7 +419,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const words = e.text.trim();
     const number = /^\d{1,3}[.)]?$/.test(words) ? Number(words.replace(/[.)]$/, '')) : null;
     const pick = open && number !== null ? open.options[number - 1] : undefined;
-    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: say.pickAgain(open!.options.length, reachFor(channel)), label: none, row: null });
+    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel)), e.text, channel), label: none, row: null });
     // A number that is none of the options, and anything that mentions the bot, is an answer that
     // missed: the question is asked again. Anything else said in the thread is a message of its own,
     // and routing decides below whether it is answered at all, as it does for every message.
@@ -434,7 +439,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Routing cannot run, so it cannot say whether this is chatter. Only a message meant for the bot is told.
       if (!meant) return { state: 'ignored', why: `${SETUP_UNAVAILABLE}, and the message was not addressed to the bot`, reply: null, label: none, row: null };
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
-      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(on, reachFor(channel)), label: none, row: null };
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on, reachFor(channel)), text, channel), label: none, row: null };
     }
     const owner = d.current().owner || null;
     // A request that may start a run and tags a task is in its task's project unless it names one
@@ -462,18 +467,30 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
     // Why this message starts nothing, when starting is on. Only the owner's own channel message may
-    // start a run, and only one that holds a word of the owner's own (`hasRequest`) and names its work
-    // in a tag of its own. Neither is the classifier's to decide: what it reads the words as is not asked.
+    // start a run, and only one that holds a word of the owner's own before its tags (`hasRequest`),
+    // names its work in a tag at its end, and has no tag anywhere else: a tag typed before the end was
+    // not read, so the message named something it would not get. None of this is the classifier's to
+    // decide: what it reads the words as is not asked. The start gate reads all of it again.
+    //
+    // All of it is read from the stored text, which the seal may have changed: a link only this
+    // machine opens, a secret, an escape. What the seal took out could be a `#dry` or a tag, so a
+    // message it changed starts nothing, whatever is left of it reads as. That is said before
+    // anything the remaining text would be told, since the rest could be wrong about what was typed.
+    // The classification seals the stored text once more; under a setting changed since, that can
+    // change it now, and then it is no longer the text that was typed either.
+    const unchanged = d.store.unchanged(e.id) && c.text === text;
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? (channel.startWork.length === 0 ? 'starts-nothing' : 'thread')
-              : !hasRequest(c.parsed.text) ? 'no-request'
-                : c.parsed.spec.work === undefined ? 'no-tag' : null;
+              : !unchanged ? 'redacted'
+                : !hasRequest(c.parsed.text) ? 'no-request'
+                  : c.parsed.misplaced.length ? 'tag-place'
+                    : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
-    const plain = (work: string) => firstSentence(context.criteria.work[work]?.what ?? work);
+    const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One with no tag of its own is exactly that message: the tag is what it lacks.
     const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel), channel }, signal);
@@ -499,7 +516,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
       message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt,
-      request: typed.get(e.id) ?? null, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
+      route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: e.mentioned === true },
     };
     return startFor(claim, ask, plan, signal);
@@ -536,7 +553,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
     const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow }) : null;
     const verdict = startGate(ask, facts, {
-      routeNow: routeAgain,
+      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
       running: d.current().running, kind: d.kinds.known(ask.message.channelId),
@@ -692,13 +709,21 @@ export function createBotIntake(d: BotIntakeDeps) {
   ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
-    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: say.refused(o.why, live.on, live.reach), label: { work: null, task: null }, row };
+    // A tag before the end was not read, and every reply to such a message says so: a refusal and a
+    // question here, a route in its own lines (`dryRoute`, and the route's `why`). A summary shows no
+    // reason of a route, so a route's summary gets the line too.
+    //
+    // The name of the reply's thread is made of the route's work, a registry key, and of no task: a
+    // `task:` tag's value is the message's until BB Tasks has given the task, which only a start
+    // asks for (`startFor`), and nothing of a message is written into a name the bot posts.
+    const placed = (reply: say.Reply) => say.withNotRead(reply, c.parsed.misplaced);
+    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on, live.reach)), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
-      const base = { why: options.join(' or '), label: { work: null, task: o.task }, row };
+      const base = { why: options.join(' or '), label: { work: null, task: null }, row };
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
       const machine = await machineNote(author, o.options, signal);
-      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: say.twoRoutes(o.options, machine, live.on, live.reach) };
+      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on, live.reach)) };
       // No answer starts a run. The question says the request sent again with its tag starts it only
       // when this channel starts every option on its own seat: the start gate refuses any other.
       const ch = live.channel;
@@ -707,13 +732,13 @@ export function createBotIntake(d: BotIntakeDeps) {
         : ch.startWork.length === 0 ? { startsNothing: true, channel: ch.name } : { startsOnly: ch.startWork, channel: ch.name };
       const choice = { options, ...about };
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
-      if (o.kinds) return { ...base, state: 'asked', reply: say.pickKind(o.options, live.plain, machine, does, live.on, live.reach), choice };
-      return { ...base, state: 'asked', reply: live.on ? say.unsure(o.options, live.plain, machine, live.reach, does) : say.question(o.options, machine, live.reach, does), choice };
+      if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };
+      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, machine, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
       state: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}`,
-      reply: say.dryRoute(o, await machineNote(author, [o], signal), live.why, live.reach), label: { work: o.work, task: o.task }, row,
+      reply: say.notReadInSummary(say.dryRoute(o, await machineNote(author, [o], signal), live.why, live.reach), c.parsed.misplaced, live.why), label: { work: o.work, task: null }, row,
     };
   }
 
