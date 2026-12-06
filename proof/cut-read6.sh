@@ -2,9 +2,11 @@
 # NM-3472 proof for review read 6 of the cut: run this checkout's tests of that read's four
 # findings (NM-3587, A) on cc031cc, the commit it reviewed, with this checkout's test fakes, in a
 # throwaway copy of that commit that borrows this checkout's node_modules. Expected there: all six
-# tests of test/bot-starts-cut6.test.ts fail. The first five fail on read 6's own inputs: the `#dry`
-# inside a local link (at the first pass and at the start gate), `permission: plan`, `[fix] #chore`,
-# and the question for `Please #css fix spacing`. The sixth reads the skill and the README.
+# tests of test/bot-starts-cut6.test.ts fail. The first five fail on read 6's own inputs or their
+# class: the `#dry` inside a local link, a tag that became one while the start waited (both start a
+# run there), `permission: plan`, `[fix] #chore`, and the question for `Please #css fix spacing`.
+# The sixth reads the skill and the README. The first test holds the same inputs by the rule that
+# replaced read 6's fix after read 7 (NM-3610, A): a message the sealer changed starts nothing.
 #   sh proof/cut-read6.sh
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)

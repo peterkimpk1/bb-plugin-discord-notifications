@@ -25,6 +25,13 @@ export const BOT_MIGRATIONS: string[] = [
   `CREATE TABLE bot_pauses (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
 ];
 
+/** Appended after every other statement of the plugin's one list (`db.ts`). Never edit a shipped statement. */
+export const SEAL_MIGRATIONS: string[] = [
+  // Whether the seal changed the message's text when it was stored: 0 for no, 1 for yes. It is all
+  // that is kept of the text as typed. A row from before this column has none, and reads as changed.
+  `ALTER TABLE bot_messages ADD COLUMN seal_changed INTEGER`,
+];
+
 /**
  * Every inbound message moves through one state machine and is answered at most once:
  *
@@ -106,11 +113,24 @@ export function createBotStore(db: Db, seal: Sealer) {
      */
     admit(given: Envelope, now = Date.now()): boolean {
       const e = open(seal.data(given));
+      // The one moment both texts are in hand. Whether they differ is kept, and the typed one is not:
+      // a message the seal changed starts no run (`unchanged`), so the stored text is the typed text
+      // wherever a start is decided.
+      const changed = e.text === given.text ? 0 : 1;
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window)
-        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL))
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed).changes === 1;
+    },
+    /**
+     * Whether the message's stored text is the text its sender typed: the seal changed nothing in
+     * it. False for a message the seal changed, for one stored before this was recorded, and for
+     * one that is not there. Only a true lets a run start.
+     */
+    unchanged(id: string): boolean {
+      const row = db.prepare('SELECT seal_changed AS changed FROM bot_messages WHERE id=?').get(id) as { changed: number | null } | undefined;
+      return row?.changed === 0;
     },
     /**
      * Records a message the gate settled on arrival. Nothing of its content is stored. True only the

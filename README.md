@@ -108,13 +108,21 @@ tokens after the last word: write `Fix the login #chore`, not `Fix #chore the lo
 A tag typed anywhere else is not read, and a message that has one starts
 nothing. `#dry` counts wherever it is typed, even inside a link or code. The
 plugin does not read Markdown: a link, brackets and code are the owner's text.
-Whatever makes a start less likely is read from the message as it was typed,
-before the sealer writes `[local link]` where a link only this machine opens
-stood: `#dry`, a key the channel ceiling owns, a tag before the end, and the
-words a Discord run may never act on. A key is the word and its colon, so
-`project: other` counts like `project:other`.
-The owner's message reaches the owner's run as typed: the brief is not sealed,
-so a link or a credential in it is not redacted on the way to BB. The reply
+A key is the word and its colon, so `project: other` counts like
+`project:other`. A number is a reference however it is wrapped (`«NM 47»`,
+`[Widget “47”]`), and no word of the owner's.
+There is one text: the one the sealer stored. A message the sealer changed
+never starts a run, whatever it changed: a link only this machine or BB opens,
+a credential, a home path, a configured secret. Whether it changed anything is
+recorded with the message when it is stored (`bot_messages.seal_changed`), and
+a message with no record of it, as one stored before the upgrade, starts
+nothing either. The reply is fixed words: "This message has a link or text the
+bot redacts, so it cannot start a run. Send it again without that part." So
+the brief of the owner's run holds the message as typed, because the stored
+text is the typed one, and the plugin keeps no second copy of it.
+A refusal names the key and never the value: `project: names no BB project`,
+`task: has a value that is not a task key like NM-123`. No reply, log line or
+ledger reason repeats a value or a word from the message. The reply
 goes only to the request's own thread, never to the channel itself. The run has the permission mode its
 ceilings allow; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own

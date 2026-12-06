@@ -23,12 +23,15 @@
  * `project:` are all the key. A key with a space after its colon is not a whole tag, so the run
  * ends there.
  *
- * A caller that holds both the sealed text and the one the sender typed reads each of these from
- * the typed one too (`readTwice` in `classify.ts`): the seal can take out the link a `#dry` or a
- * key stood in.
+ * There is one text: the sealed one. The seal can take out the link a `#dry` or a key stood in, so
+ * the bot starts no run from a message the seal changed (`BotStore.unchanged`); what is read here
+ * is then what the sender typed.
+ *
+ * What the grammar refuses is said by the key and in fixed words (`problems`, `misplaced`). No
+ * value and no token of the message is repeated: a reply, a log line and the ledger's outcome are
+ * made from these strings.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
-import { SEAL_LABELS } from '../discord/safety.ts';
 import { TASK_KEY } from './tasks.ts';
 
 export const SPEC_KEYS = ['seat', 'model', 'effort', 'project', 'task', 'work'] as const;
@@ -92,7 +95,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   const set = (key: SpecKey, value: string, from?: Specifier['workFrom']) => {
     const prior = spec[key];
     if (prior !== undefined && prior.toLowerCase() !== value.toLowerCase()) {
-      problems.push(`${key} is given twice (${prior} and ${value}); give it once`);
+      problems.push(`${key}: is given twice with two values; give it once`);
       return;
     }
     spec[key] = value;
@@ -135,8 +138,9 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   if (ended && (SPEC_KEYS as readonly string[]).includes(ended[1]!.toLowerCase())) {
     const key = ended[1]!.toLowerCase();
     const value = ended[2]!;
-    if (!VALUE.test(value)) problems.push(`${key}:${value} is not a value I can read`);
-    else if (key === 'task') problems.push(`task:${value} is not a task key like NM-123`);
+    // Named by its key only: the value is the message's, and it is not repeated.
+    if (!VALUE.test(value)) problems.push(`${key}: has a value I cannot read`);
+    else if (key === 'task') problems.push('task: has a value that is not a task key like NM-123');
   }
   const misplaced: string[] = [];
   const names = [...new Set([...context.workKeys, ...keywordByWord.keys()])].filter(Boolean);
@@ -162,21 +166,24 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
  * holds a digit, a dot, a slash, a colon, `@`, `#` or `_` inside it is not a word, however it is
  * spelled or wrapped.
  */
-/** What may stand against a word and is no part of it: brackets, quote marks, backticks and Markdown emphasis before it, and those and a sentence's punctuation after it. */
-const OPEN = /[(\[{<"'`\u201c\u2018\u00ab*_~|]*/.source;
-const CLOSE = /[)\]}>"'`\u201d\u2019\u00bb*_~|.,:;!?\u2026]*/.source;
+/**
+ * What may stand against a word or a number and is no part of it: a bracket, a quote mark, a
+ * backtick or Markdown emphasis before it, and those and a sentence's punctuation after it. One
+ * pair of classes for every matcher below, so whatever is read past around a word is read past
+ * around a reference too.
+ */
+const OPENER = /[(\[{<"'`\u201c\u2018\u00ab*_~|]/.source;
+const CLOSER = /[)\]}>"'`\u201d\u2019\u00bb*_~|.,:;!?\u2026]/.source;
+const OPEN = `${OPENER}*`;
+const CLOSE = `${CLOSER}*`;
 const WORD = new RegExp(`^${OPEN}(${/\p{L}[\p{L}\p{M}]*(?:['\u2019-][\p{L}\p{M}]+)*/u.source})${CLOSE}$`, 'u');
 /** A mention, a tag, an emoji, or punctuation alone. It is no word and no reference: it is read past. */
 const ASIDE = /^(?:<[@#][!&]?\d+>|<a?:\w+:\d+>|@[\w.-]+|#\p{L}[\w-]*|:[\w+-]+:|[^\p{L}\p{N}]+)$/u;
-/** A number standing alone, as it is written when it points at something: `47`, `#47`, `(#47)`, `2.3.1`, `#47-#49`. */
-const NUMBER = /^[#\u2116([{<"'`*_~|]*\p{N}+(?:[.,:/\p{Pd}\u2212]#?\p{N}+)*[)\]}>"'`*_~|.,;:!?\u2026]*$/u;
 /**
- * What the seal writes where a link or a secret stood (`[local link]`, `[redacted]`). It is read as
- * the reference it stands for and never as words: `STOOD` is put in its place, a token that is no
- * word, no number and no label.
+ * A number standing alone, as it is written when it points at something: `47`, `#47`, `(#47)`,
+ * `2.3.1`, `#47-#49`, and the same inside anything a word may be wrapped in (`«47»`, `“47”]`).
  */
-const SEALED = new RegExp(SEAL_LABELS.map(escapeRegExp).join('|'), 'g');
-const STOOD = ' \u00a70 ';
+const NUMBER = new RegExp(`^(?:${OPENER}|[#\\u2116])*${/\p{N}+(?:[.,:/\p{Pd}\u2212]#?\p{N}+)*/u.source}${CLOSE}$`, 'u');
 /** A commit id written out: 7 to 40 hex digits and nothing else. */
 const SHA = /^[0-9a-f]{7,40}$/i;
 const words = (list: string) => new Set(list.split(/\s+/).filter(Boolean));
@@ -209,9 +216,8 @@ const TAIL = new RegExp(`${/[^\p{L}\p{M}](\p{L}[\p{L}\p{M}]*)/u.source}${CLOSE}$
  * is a word, with the bracket, quote mark or backtick against it read past (`[fix]`,
  * `` `Fix login` ``). A reference is no word however it is wrapped (`[#47]`, `` `NM-9` ``).
  *
- * The caller gives it the text as typed, not the sealed copy. Where it is given a sealed one, a
- * label the seal wrote (`[local link]`, `[redacted]`) is a reference like the link it stands for,
- * and its words are nobody's request.
+ * A label the seal wrote (`[local link]`, `[redacted]`) is read like any other text. It needs no
+ * rule here: the bot starts no run from a message the seal changed.
  *
  * What is not a word of the sender's own:
  * - a tag or a mention, an emoji, punctuation;
@@ -233,7 +239,7 @@ export function hasRequest(text: string): boolean {
   // 'word', 'label' or 'reference' for each token that is read; mentions, tags and punctuation are read past.
   const kinds: ('word' | 'label' | 'reference')[] = [];
   let pairFirst: string | null = null;
-  for (const raw of text.replace(SEALED, STOOD).split(/\s+/u)) {
+  for (const raw of text.split(/\s+/u)) {
     if (!raw || ASIDE.test(raw)) continue;
     const last = kinds.length - 1;
     const word = WORD.exec(raw)?.[1]?.toLowerCase();

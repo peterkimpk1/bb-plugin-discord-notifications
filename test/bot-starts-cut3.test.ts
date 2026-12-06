@@ -255,12 +255,12 @@ test('a task: tag decides the project before anything is checked against one: a 
   try {
     task(u, 'OT-9', 'trk_ot');
     const r = await reply(u, 'Tidy the fixture records task:OT-9 #chore');
-    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- OT-9 is in project proj_other, which #factory does not use$/);
+    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use$/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });
 
-test('the skill and the README say what the code does: the owner\'s text reaches the run as typed with nothing redacted, the seal is on text bound for Discord, and nowhere is the floor said to look for an instruction (cut read 3, P1)', async () => {
+test('the skill and the README say what the code does: the owner\'s text reaches the run as typed because a message the sealer changed starts none, and nowhere is the floor said to look for an instruction (cut read 3, P1; NM-3610, A)', async () => {
   const skill = readFileSync(new URL('../skills/discord-notifications/SKILL.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
   const replies = readFileSync(new URL('../src/bot/replies.ts', import.meta.url), 'utf8');
@@ -270,14 +270,20 @@ test('the skill and the README say what the code does: the owner\'s text reaches
     assert.doesNotMatch(text, /keeps its path and loses the rest, on any host/i);
     assert.doesNotMatch(text, /before it is classified, stored or quoted\./i);
   }
-  assert.match(skill, /Nothing is redacted on the way to the run: a link keeps its query, signed or not, and a credential the owner typed reaches the run as typed\./);
-  assert.match(skill, /The one text that is not sealed is the owner's own message in the brief of the owner's own run/);
-  assert.match(readme, /the brief is not sealed/);
+  // Since NM-3610 (A) there is one text, the stored one, and a brief holds it only when the sealer changed nothing.
+  for (const text of [skill, readme]) {
+    assert.match(text, /This message has a link or text the bot redacts, so it cannot start a run\. Send it again without that part\./);
+    assert.match(text, /A refusal names the key and never the value/);
+    assert.doesNotMatch(text, /the brief is not sealed|Nothing is redacted on the way to the run|The one text that is not sealed|held in memory from arrival|read from the message as it was typed/);
+  }
+  assert.match(skill, /A message reaches a brief only when the sealer changed nothing in it, so the stored text is the typed one\./);
+  assert.match(skill, /The plugin holds no second copy of a message, in memory or on disk/);
+  assert.match(readme, /A message the sealer changed never starts a run, whatever it changed/);
   // The floor is one word of the owner's own. Nothing says it looks for an instruction.
   for (const text of [skill, readme, replies]) assert.doesNotMatch(text, /used as an instruction|instruction position|read as an instruction|verb from the plugin's list|says what to do/i);
   assert.match(skill, /at least one word of the owner's own\. That is the whole floor\./);
 
-  // And the code does what they say: a signed link reaches the run's brief as typed, and no part of it reaches Discord.
+  // And the code does what they say: a link the sealer leaves alone reaches the run's brief as typed, and no part of it reaches Discord.
   const t = await live();
   try {
     const link = 'https://media.example.test/fixtures/shot.png?hdnts=exp=1999999999~acl=/fixtures/*~hmac=0123456789abcdef0123456789abcdef';

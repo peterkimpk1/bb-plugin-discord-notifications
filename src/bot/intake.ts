@@ -25,9 +25,11 @@
  * An image's signed link is held only in this module's memory, from admission to its download. A
  * restart loses it: such an image is skipped as `lost` and named, never fetched from a stored link.
  *
- * The stored envelope's text went through the sealer, and everything bound for Discord, the
- * classifier or a log is made from that. The owner's own run gets the message as it was typed,
- * which is held in memory only (`typed`) from admission until the message is settled.
+ * The stored envelope's text went through the sealer, and it is the one text there is: everything
+ * bound for Discord, the classifier, a log or a run is made from it. Whether the seal changed
+ * anything is recorded with the message when it is stored (`BotStore.unchanged`), and a message it
+ * changed starts no run. So the text a start is decided on, and the text the owner's own run gets,
+ * is the text the owner typed, and nothing keeps the typed text apart from the stored one.
  *
  * A message in a configured channel gets its reply in a thread under it: the route, the two-option
  * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
@@ -42,7 +44,7 @@ import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type S
 import { JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
-import { parseMessage } from '../intake/parse.ts';
+import { hasRequest, parseMessage } from '../intake/parse.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
@@ -116,8 +118,6 @@ const TASKS_MS = 10_000;
  * forward.
  */
 export const FRESH_MS = 5_000;
-/** The most messages whose typed text is held at once. Past it the oldest goes, and that message starts nothing. */
-const TYPED_HELD = 500;
 
 /** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
 type SpawnOutcome = { kind: 'confirmed'; threadId: string } | { kind: 'unknown'; detail: string };
@@ -154,14 +154,6 @@ const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
 export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? (() => Date.now());
   const mono = d.mono ?? (() => performance.now());
-  /**
-   * Each admitted message as typed, by message id, from admission until it is settled. The stored
-   * copy is sealed, and the seal can take out what makes a start less likely (a `#dry` inside a link
-   * only this machine opens), so those checks read this one. Only the owner's goes anywhere: to the
-   * owner's own run. Never written anywhere: a restart loses it, and a message admitted before one
-   * starts nothing anyway.
-   */
-  const typed = new Map<string, string>();
   const view = (): GateView => {
     const s = d.current();
     return {
@@ -195,9 +187,6 @@ export function createBotIntake(d: BotIntakeDeps) {
         const pending = new Set(d.intake.images.pending(a.envelope.id));
         const waiting = new Map([...a.links].filter(([position]) => pending.has(position)));
         if (waiting.size) links.set(a.envelope.id, waiting);
-        // Held whoever sent it and whether starting is on: the refusals and the dry run a message asks for are read from it either way.
-        typed.set(a.envelope.id, a.envelope.text);
-        for (const id of typed.keys()) { if (typed.size <= TYPED_HELD) break; typed.delete(id); }
       }
       return { kind: first ? 'admitted' : 'duplicate' };
     }
@@ -205,7 +194,11 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id }, a.state, a.why, now())) return false;
       if (a.notice) {
         const under = a.notice.under && { channelId: a.notice.under.channelId, name: requestLabel({ channel: a.notice.under.channel, work: null, task: null, messageId: m.id }) };
-        enqueue(m.id, say.typedOnly(live()), { threadId: a.notice.threadId, under });
+        // The message is not read, and the sender is told to send it again. A tag before its end is
+        // named here too, so the message sent again is one whose tags are read: only the names of
+        // the grammar's own tags are taken from it (`Parsed.misplaced`), and none of its text.
+        const { channel } = placeOf(m.channel_id, view());
+        enqueue(m.id, channel ? early(say.typedOnly(live()), m.content, channel) : say.typedOnly(live()), { threadId: a.notice.threadId, under });
       }
       return true;
     });
@@ -244,7 +237,6 @@ export function createBotIntake(d: BotIntakeDeps) {
   /** After a commit: the images of a message nothing will read again go (`ImageStore.tidy`). */
   function settled(id: string, done: Handled): Handled {
     links.delete(id);
-    typed.delete(id);
     d.intake.images.tidy();
     return done;
   }
@@ -327,6 +319,17 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { ...plan, why: plan.why + tally, reply: plan.reply === null ? note : `${plan.reply}\n\n${note}` };
   }
 
+  /**
+   * A reply made before the message is classified says the same about a tag before the end as one
+   * made after (`replyFor`): the tags are found as classification finds them. With no registry to
+   * read, the channel's keywords and the keys of the grammar are still known. What it adds to the
+   * reply is names of the grammar's own tags, never a value or a word of the message.
+   */
+  function early(reply: string, text: string, channel: Channel): string {
+    const reg = d.intake.registry();
+    return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords }).misplaced);
+  }
+
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
@@ -336,7 +339,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (asked) {
       const n = Number(e.text.trim().replace(/[.)]$/, ''));
       pick = Number.isInteger(n) ? asked.options[n - 1] : undefined;
-      if (!pick) return { state: 'asked', why: 'the answer was not one of the numbers', reply: say.pickAgain(asked.options.length), label: none, row: null };
+      if (!pick) return { state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(asked.options.length), e.text, channel), label: none, row: null };
       // The request the question was asked about, now with the work the owner picked; routing checks it like any message.
       text = `${asked.request} #${pick}`;
     }
@@ -347,7 +350,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     catch (error) {
       if (signal.aborted) throw error;
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
-      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(on), label: none, row: null };
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on), text, channel), label: none, row: null };
     }
     const owner = d.current().owner || null;
     // A request that may start a run and tags a task is in its task's project unless it names one
@@ -363,11 +366,8 @@ export function createBotIntake(d: BotIntakeDeps) {
         catch (error) { if (signal.aborted) throw error; }
       }
     }
-    // The message as typed, for everything that makes a start less likely. A pick is a number: the
-    // request it answers is read from its stored, sealed copy alone, and a pick starts nothing.
-    const held = asked ? null : typed.get(e.id) ?? null;
     const c = await classifyInTime(context, {
-      text, typed: held, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
+      text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
     }, signal);
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
@@ -375,16 +375,24 @@ export function createBotIntake(d: BotIntakeDeps) {
     // start a run, and only one that holds a word of the owner's own before its tags (`hasRequest`),
     // names its work in a tag at its end, and has no tag anywhere else: a tag typed before the end was
     // not read, so the message named something it would not get. None of this is the classifier's to
-    // decide: what it reads the words as is not asked. All of it is read from the message as typed
-    // (`readTwice`), and the start gate reads it again.
+    // decide: what it reads the words as is not asked. The start gate reads all of it again.
+    //
+    // All of it is read from the stored text, which the seal may have changed: a link only this
+    // machine opens, a secret, an escape. What the seal took out could be a `#dry` or a tag, so a
+    // message it changed starts nothing, whatever is left of it reads as. That is said before
+    // anything the remaining text would be told, since the rest could be wrong about what was typed.
+    // The classification seals the stored text once more; under a setting changed since, that can
+    // change it now, and then it is no longer the text that was typed either.
+    const unchanged = d.store.unchanged(e.id) && c.text === text;
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? 'thread'
-              : !c.worded ? 'no-request'
-                : c.parsed.misplaced.length ? 'tag-place'
-                  : c.parsed.spec.work === undefined ? 'no-tag' : null;
+              : !unchanged ? 'redacted'
+                : !hasRequest(c.parsed.text) ? 'no-request'
+                  : c.parsed.misplaced.length ? 'tag-place'
+                    : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);
@@ -411,7 +419,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
       message: { id: e.id, channelId: e.channelId, authorId: e.authorId }, channel: channel.id, channelUpdatedAt: channel.updatedAt,
-      request: held, route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
+      route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject },
     };
     return startFor(claim, ask, plan, signal);
@@ -446,11 +454,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
     // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
-    const again = routing && channelNow && ask.request !== null
-      ? routeNow(routing, { ...ask.classified, typed: ask.request }, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow })
-      : null;
+    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow }) : null;
     const verdict = startGate(ask, facts, {
-      routeNow: again?.outcome ?? null, against: again?.against ?? null,
+      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
       running: d.current().running, kind: d.kinds.known(ask.message.channelId),
@@ -608,11 +614,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     const row = c.row;
     // A tag before the end was not read, and every reply to such a message says so: a refusal and a
     // question here, a route in its own lines (`dryRoute`, and the route's `why`).
-    const placed = (reply: string) => (c.parsed.misplaced.length ? `${reply}\n\n${say.notRead(c.parsed.misplaced)}` : reply);
+    //
+    // The name of the reply's thread is made of the route's work, a registry key, and of no task: a
+    // `task:` tag's value is the message's until BB Tasks has given the task, which only a start
+    // asks for (`startFor`), and nothing of a message is written into a name the bot posts.
+    const placed = (reply: string) => say.withNotRead(reply, c.parsed.misplaced);
     if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on)), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
-      const base = { why: options.join(' or '), label: { work: null, task: o.task }, row };
+      const base = { why: options.join(' or '), label: { work: null, task: null }, row };
       // Only the owner's replies are read in a thread, so only the owner is asked for one.
       const machine = await machineNote(author, o.options, signal);
       if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on)) };
@@ -621,7 +631,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
       state: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}`,
-      reply: say.dryRoute(o, await machineNote(author, [o], signal), live.why), label: { work: o.work, task: o.task }, row,
+      reply: say.dryRoute(o, await machineNote(author, [o], signal), live.why), label: { work: o.work, task: null }, row,
     };
   }
 

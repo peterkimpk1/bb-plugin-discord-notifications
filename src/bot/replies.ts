@@ -13,7 +13,7 @@
 import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
-import { shownId } from './starts.ts';
+import { REDACTED, shownId } from './starts.ts';
 
 const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
@@ -39,23 +39,26 @@ export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'no-request' | 'tag-place' | 'no-tag' | 'thread' | 'thread-run';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'redacted' | 'no-request' | 'tag-place' | 'no-tag' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
   'no-request': 'It has no word of your own. Tags, mentions, links and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
   'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`. The route below was picked without the tags that were not read; send the message again with every tag after the last word.',
   'no-tag': 'It carries no work tag, so nothing was started. A run starts only from a message that names its work itself, in a tag at its end such as #ui or work:ui: `Fix the login #ui`. The route below is the one I would pick; send the message again with the tag of the work you mean after the last word.',
   'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
+  redacted: REDACTED,
   thread: 'A reply in a thread starts nothing. Post a new message in the channel to start a run.',
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
 };
 
 /**
- * Said in every reply to a message that has a tag before its end, whatever else the reply is: which
- * tags and keys were not read, and where a tag goes. A route says it in its own lines.
+ * `reply`, with what is said in every reply to a message that has a tag before its end, whatever
+ * else the reply is: which tags and keys were not read, and where a tag goes. A route says it in
+ * its own lines. `misplaced` is the grammar's list: registry keys, channel keywords and keys of the
+ * grammar, never a value.
  */
-export const notRead = (misplaced: string[]) =>
-  `Not read: ${misplaced.join(', ')}. Tags are read only at the end of the message, each one whole with a space before it: \`Fix the login #chore\`, not \`Fix #chore the login\`.`;
+export const withNotRead = (reply: string, misplaced: string[]) => (misplaced.length === 0 ? reply
+  : `${reply}\n\nNot read: ${misplaced.join(', ')}. Tags are read only at the end of the message, each one whole with a space before it: \`Fix the login #chore\`, not \`Fix #chore the login\`.`);
 
 export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null): string {
   return [

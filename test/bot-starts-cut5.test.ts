@@ -188,17 +188,17 @@ test('a tag written against a link is not a tag, and a specifier before the end 
   // A key the channel ceiling owns is refused wherever it stands, and so is a key at the end with a value it cannot have.
   const refused: [string, RegExp][] = [
     // Read 5's first input: the link made `project:proj_npi` look whole. The whole token is the value, and it cannot be read.
-    ['Login #chore project:proj_npi[notes](https://example.test/fixture)', /project:proj_npi\[notes\]\(https:\/\/example\.test\/fixture\) is not a value I can read/],
-    ['Login fix work:chore[notes](https://example.test/fixture)', /work:chore\[notes\]\(https:\/\/example\.test\/fixture\) is not a value I can read/],
-    ['Login fix #chore project:#47', /project:#47 is not a value I can read/],
+    ['Login #chore project:proj_npi[notes](https://example.test/fixture)', /project: has a value I cannot read/],
+    ['Login fix work:chore[notes](https://example.test/fixture)', /work: has a value I cannot read/],
+    ['Login fix #chore project:#47', /project: has a value I cannot read/],
     // The same token straight before a good tag: it is where the run ended, and it is refused there too.
-    ['Login project:proj_other[notes](https://example.test/fixture) #chore', /project:proj_other\[notes\]\(https:\/\/example\.test\/fixture\) is not a value I can read/],
+    ['Login project:proj_other[notes](https://example.test/fixture) #chore', /project: has a value I cannot read/],
     ['Login fix [mode:plan](https://example.test/fixture) #chore', /a message cannot set mode; the channel ceiling decides it/],
     ['Login fix `pr:ready` #chore', /a message cannot set pr; the channel ceiling decides it/],
     ['Login fix (deploy:now) #chore', /a message cannot set deploy; the channel ceiling decides it/],
     ['Login fix #chore permission:full', /a message cannot set permission; the channel ceiling decides it/],
-    ['Login fix #chore task:hello', /task:hello is not a task key like NM-123/],
-    ['Login [see project:other](https://example.test/fixture) #chore task:hello', /task:hello is not a task key like NM-123/],
+    ['Login fix #chore task:hello', /task: has a value that is not a task key like NM-123/],
+    ['Login [see project:other](https://example.test/fixture) #chore task:hello', /task: has a value that is not a task key like NM-123/],
   ];
   for (const [text, problem] of refused) {
     const parsed = parseMessage(text, GRAMMAR);

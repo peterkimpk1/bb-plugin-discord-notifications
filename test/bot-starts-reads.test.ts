@@ -229,9 +229,9 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     {
       const m = t.send({ content: 'Fix the button task:OT-5 #chore' });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- OT-5 is in project proj_other, which #factory does not use$/);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use$/);
     }
-    await refused(t, 'Fix the button task:X-404 #chore', /There is no task X-404\./);
+    await refused(t, 'Fix the button task:X-404 #chore', /The task: tag names no task in BB Tasks\./);
     // Anything that is not a key as BB Tasks writes one is no tag value, so nothing starts under a guess.
     for (const value of ['NM%2D7', 'NM_7', 'NM7', 'NM–7', 'https://issues.example.test/browse/NM-7']) {
       const m = t.send({ content: `Fix the button task:${value} #chore` });
@@ -258,7 +258,7 @@ test('a request has a word of the owner\'s own: mentions, tags, task keys, code 
     for (const key of ['NM-9', 'NM-10']) task(t, key, 'trk_nm');
     const nothing = [
       // Read 3's three: a link with no scheme, a Markdown link whose label is the only text, and a BB link.
-      'example.test/issues/47 #chore', '[Build log](https://example.test/logs/47) #chore', 'https://demo.getbb.app/threads/example #chore',
+      'example.test/issues/47 #chore', '[Build log](https://example.test/logs/47) #chore',
       // The same class: every way of pointing at something without saying what to do with it.
       'https://example.test/fix-the-button #chore', '<https://example.test/logs/47> #chore', 'www.example.test/a/b?c=d #chore', '[NM-9](https://example.test/t/9) [#47] #chore',
       'issue #47 #chore', 'PR 12 #chore', 'example.test #chore', 'src/app/page.tsx:12 #chore', 'v2.3.1 #chore', '`#47` #chore',

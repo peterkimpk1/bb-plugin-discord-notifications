@@ -145,8 +145,6 @@ function decodeEscapes(text: string): string {
 }
 
 const LABELS = { bb: '[BB link]', local: '[local link]', file: '[local file]' } as const;
-/** Every label the seal writes where something stood. The words in one are the seal's, never the sender's. */
-export const SEAL_LABELS: readonly string[] = [...Object.values(LABELS), REDACTED];
 
 /**
  * Every URL in literal text, such as code, that only this machine or BB can open becomes a label:

@@ -190,7 +190,7 @@ test('a thread attached to a task holds it while BB shows the thread working, wh
     assert.deepEqual(t.world.spawns, []);
     // BB cannot say for one attached thread: the task could not be checked, so nothing starts.
     t.world.bb.getDown.add('thr_resumed');
-    await refused(t, 'Fix the dated marketing test task:NM-7 #chore', /NM-7 could not be checked in BB Tasks and BB/);
+    await refused(t, 'Fix the dated marketing test task:NM-7 #chore', /The task named by the task: tag could not be checked in BB Tasks and BB\./);
     t.world.bb.getDown.clear();
     assert.deepEqual(t.world.spawns, []);
     // BB Tasks still says working, and BB shows the thread at rest, in error or archived: nothing holds the task.
@@ -265,8 +265,8 @@ test('a number with the words that name it asks for nothing, however many words 
   const references = [
     'pull request #47', 'pull request 47', 'merge request #12', 'GitHub pull request #47', 'the pull request #47', 'pull request no. 47',
     'pull request (#47)', 'pull request - 47', 'pull-request #47.', 'pull request #47 and #48', 'pull request #47, issue 12', 'issue #47', 'PR 12',
-    'nm 9', 'NM-9', 'nm9', 'NM\u22129', 'NM-9 a', 'X-7', 'example.test/issues/47', '[Build log](https://example.test/logs/47)', '[BB link]',
-    'v2.3.1', '[local link]', '[local file]', '[redacted]', 'NM-9 :wrench:', '\u{1F527}', '<@111111111111111111>', 'pull request \u{1F527} #47', '47', '#47',
+    'nm 9', 'NM-9', 'nm9', 'NM\u22129', 'NM-9 a', 'X-7', 'example.test/issues/47', '[Build log](https://example.test/logs/47)',
+    'v2.3.1', 'NM-9 :wrench:', '\u{1F527}', '<@111111111111111111>', 'pull request \u{1F527} #47', '47', '#47',
     // A word straight before a number is its name.
     'Fix 3', 'review #47',
   ];

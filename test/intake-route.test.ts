@@ -75,7 +75,7 @@ test('grammar: at the end of the message hashtags pick work and key:value pins t
   assert.equal(ceiling.problems.length, 3);
   assert.match(ceiling.problems[0]!, /cannot set permission; the channel ceiling decides it/);
 
-  assert.deepEqual(parseMessage('effort:high effort:max', { workKeys: WORK, keywords: [] }).problems, ['effort is given twice (high and max); give it once']);
+  assert.deepEqual(parseMessage('effort:high effort:max', { workKeys: WORK, keywords: [] }).problems, ['effort: is given twice with two values; give it once']);
   assert.match(parseMessage('task:hello', { workKeys: WORK, keywords: [] }).problems[0]!, /not a task key/);
   // Times, URLs and unknown keys stay text.
   assert.equal(parseMessage('at 10:30 see https://x.test/a:b foo:bar', { workKeys: WORK, keywords: [] }).text, 'at 10:30 see https://x.test/a:b foo:bar');
@@ -97,7 +97,7 @@ test('a model outside the registry and an effort below the registry floor are re
   assert.deepEqual(resolveModel(REG, 'sol'), { model: 'gpt-6.2-sol' });
   const terra = route(input('Clean up the fixtures #chore model:gpt-6.1-terra'));
   assert.equal(terra.kind, 'refused');
-  assert.match(terra.why[0]!, /model gpt-6.1-terra is not in the registry/);
+  assert.match(terra.why[0]!, /^model: names no registry model \(/);
   const low = route(input('Clean up the fixtures #chore effort:medium'));
   assert.deepEqual(low, { kind: 'refused', why: ['effort medium is below high'] });
   const lowByMeaning = route(input('Clean up the fixtures effort:low', { jev: jev({ chore: 0.9, review: 0.1 }) }));

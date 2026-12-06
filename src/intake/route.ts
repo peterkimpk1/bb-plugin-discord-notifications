@@ -56,15 +56,10 @@ export interface RouteInput {
   replay?: boolean;
   /** Images the message carried that intake kept. With no words, they decide nothing: the person picks. */
   images?: number;
-  /**
-   * The request as it was typed, when the caller holds it apart from the sealed `parsed.text`. Read
-   * for one thing, the words a Discord run may never act on (`outOfBounds`), so one inside a link
-   * the seal replaced still refuses. Nothing of it goes into the outcome.
-   */
-  typed?: string | null;
 }
 
 const pct = (p: number) => `${Math.round(p * 100)}%`;
+const noEffort = (reg: Registry) => `effort: names no effort level; the levels are ${reg.effortOrder.join(', ')}`;
 
 /** The learned rule this text triggers, or none when rules disagree. */
 export function matchRule(rules: Rule[], text: string): Rule | null {
@@ -100,18 +95,23 @@ function ceilingRefusals(channel: Channel, person: Person | null, seats: SeatRou
   ];
 }
 
-/** Resolve a typed specifier against the registry. Every refusal is returned; nothing is guessed. */
+/**
+ * Resolve a typed specifier against the registry. Every refusal is returned; nothing is guessed.
+ * A refusal names the key whose value is wrong and never the value: what a message holds is not
+ * repeated into a reply, a log or the ledger's outcome. What it lists is the registry's own.
+ */
 function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; why: string[] } | { refused: string[] } {
   const { registry: reg, parsed: { spec }, jev } = input;
   const refused: string[] = [];
   let model: string | undefined;
   if (spec.model) {
     const r = resolveModel(reg, spec.model);
-    if ('error' in r) refused.push(r.error); else model = r.model;
+    if ('error' in r) refused.push(r.error === 'ambiguous' ? `model: fits more than one registry model (${r.models.join(', ')})` : `model: names no registry model (${r.models.join(', ')})`);
+    else model = r.model;
   }
-  if (spec.effort && !isEffort(reg, spec.effort)) refused.push(`effort ${spec.effort} is not one of ${reg.effortOrder.join(', ')}`);
-  if (spec.seat && !own(reg.seats, spec.seat)) refused.push(`seat ${spec.seat} is not in the registry (${Object.keys(reg.seats).join(', ')})`);
-  if (spec.work && !own(reg.work, spec.work)) refused.push(`work ${spec.work} is not in the registry (${Object.keys(reg.work).join(', ')})`);
+  if (spec.effort && !isEffort(reg, spec.effort)) refused.push(noEffort(reg));
+  if (spec.seat && !own(reg.seats, spec.seat)) refused.push(`seat: names no seat in the registry (${Object.keys(reg.seats).join(', ')})`);
+  if (spec.work && !own(reg.work, spec.work)) refused.push(`work: names no work type in the registry (${Object.keys(reg.work).join(', ')})`);
   if (refused.length) return { refused };
 
   const why: string[] = [];
@@ -164,12 +164,12 @@ export function route(input: RouteInput): Outcome {
   if (spec.project) {
     const want = spec.project.toLowerCase();
     const found = input.projects.find(p => p.id === want || p.name.toLowerCase() === want);
-    if (!found) gate.push(`project ${spec.project} is not a BB project`);
+    if (!found) gate.push('project: names no BB project');
     else if (!projectIds.includes(found.id)) gate.push(`#${channel.name} cannot start work in project ${found.id}`);
     else projectId = found.id;
   } else if (spec.task && input.taskProject) {
     // The task decides the project before anything is checked against one.
-    if (!projectIds.includes(input.taskProject)) gate.push(`${spec.task} is in project ${input.taskProject}, which #${channel.name} does not use`);
+    if (!projectIds.includes(input.taskProject)) gate.push(`task: names a task in project ${input.taskProject}, which #${channel.name} does not use`);
     else projectId = input.taskProject;
   }
   if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
@@ -180,7 +180,7 @@ export function route(input: RouteInput): Outcome {
     if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);
     if (input.usage.channelToday >= channel.channelDailyCap) gate.push(`#${channel.name} has used today's ${channel.channelDailyCap} runs`);
   }
-  const forbidden = input.replay ? null : outOfBoundsWhy(input.typed ? `${parsed.text}\n${input.typed}` : parsed.text);
+  const forbidden = input.replay ? null : outOfBoundsWhy(parsed.text);
   if (forbidden) gate.push(forbidden);
   const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
   if (production && !input.replay) gate.push(production);
@@ -211,7 +211,7 @@ export function route(input: RouteInput): Outcome {
   }
   // A lone effort still routes by meaning. The registry's floor for the chosen work decides whether it stands.
   if (spec.effort && !isEffort(reg, spec.effort)) {
-    return { kind: 'refused', why: [`effort ${spec.effort} is not one of ${reg.effortOrder.join(', ')}`] };
+    return { kind: 'refused', why: [noEffort(reg)] };
   }
   const withEffort = (c: Candidate): Candidate => {
     if (!spec.effort) return c;
@@ -239,7 +239,7 @@ export function route(input: RouteInput): Outcome {
   if (rule && own(reg.work, rule.work)) {
     const c = withEffort(candidateFor(reg, rule.work, rule.precision));
     if (c.refusals.length) return { kind: 'refused', why: c.refusals };
-    return finish('rule', rule.work, rule.precision, c.seats, [`learned rule "${rule.phrase}" → ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
+    return finish('rule', rule.work, rule.precision, c.seats, [`a learned rule picked ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
   }
 
   // 4. Jev.

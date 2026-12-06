@@ -261,16 +261,19 @@ when all of these hold, read again just before the spawn call:
   fix #chore` start nothing.
 - `#dry` counts wherever it is typed, and so does a key the channel ceiling
   owns. When a message could be read either way, it is a dry run.
-- Whatever makes a start less likely is read from the message as it was typed:
-  `#dry`, a key the channel ceiling owns, a tag before the end, a key with a
-  value it cannot have, the words a Discord run may never act on (merge,
-  deploy, production, credentials, ceilings) and the floor below. The sealer
-  writes `[local link]` where a link only this machine or BB opens stood, and
-  what was typed inside that link still counts: `Fix login
-  https://localhost/log#dry #chore` is a dry run, and `Fix login
-  https://localhost/log?pr:none #chore` is refused. Replies, the classifier
-  and the tables still get the sealed text only. If the tags at the end read
-  differently in the two texts, the message is refused.
+- A message the sealer changed never starts a run. The sealer writes a label
+  where a link only this machine or BB opens stood (`[local link]`, `[BB
+  link]`, `[local file]`) and `[redacted]` where a credential, a home path or
+  a configured secret stood. If it changed anything at all, the reply is the
+  dry one with fixed words: "This message has a link or text the bot redacts,
+  so it cannot start a run. Send it again without that part." It does not say
+  which part. So `Fix login https://localhost/log#dry #chore`, `Fix login
+  https://localhost/log?pr:none #chore` and `Fix login in
+  /Users/me/notes.md #chore` start nothing, and the same message without that
+  part starts. Whether the sealer changed a message is recorded with it when
+  it is stored and read again in the same turn as the spawn call. A message
+  with no record, as one stored before the upgrade, starts nothing. With
+  starting off, such a message gets the dry route as before.
 - A key is the word and its colon, whatever follows. `project: other` and
   `permission: plan` count like `project:other` and `permission:plan`: the
   first is a key before the end and starts nothing, the second is refused.
@@ -325,8 +328,11 @@ when all of these hold, read again just before the spawn call:
   does a link whose one-word label is written against it
   (`[notes](https://example.test/log)`): each is one token, and it is not
   letters only. A link with a label of two or more words has words in it
-  (`[Login page](https://example.test/log) #chore` starts a run). The label
-  the sealer writes for a link (`[local link]`) is not a word of the owner's.
+  (`[Login page](https://example.test/log) #chore` starts a run). A number
+  is a reference inside any of those marks too: `«NM 47» #chore` and
+  `[Widget “47”] #chore` have no word of the owner's. A message with a label
+  the sealer wrote starts nothing whatever its words (see above), so the floor
+  has no rule for those labels.
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -415,18 +421,21 @@ The owner's message goes to the owner's own run as it was typed, as a request
 typed in BB would. The brief quotes it line by line, each line after `> `, as
 untrusted data under the repository contract, and changes nothing else: a
 mention keeps the account id it names, and nothing is removed, replaced or cut.
-Nothing is redacted on the way to the run: a link keeps its query, signed or
-not, and a credential the owner typed reaches the run as typed. The sealer is
-on text bound for Discord, the classifier, the logs and the plugin's own
-tables, and on nothing else; a run's brief is none of those. The typed text is
-held in memory from arrival to the spawn call and never written down as typed:
-what the plugin stores, sends to the classifier and logs went through the
-sealer first. Every message the bot reads is held that way until it is
-settled, whoever sent it and whether starting is on, because the refusals and
-the dry run a message asks for are read from the typed text. Only the owner's
-goes anywhere, to the owner's own run. A message the plugin no longer holds as
-typed, after a reload, starts nothing and is sent again; its reply is made
-from the sealed text alone.
+There is one text, the one the sealer stored, and everything is made from it:
+replies, the classifier's input, the logs, the tables and the brief. A message
+reaches a brief only when the sealer changed nothing in it, so the stored text
+is the typed one. The plugin holds no second copy of a message, in memory or
+on disk, and a stored message loses its text when it is settled. A message the
+sealer changed starts nothing and is sent again without that part.
+
+A refusal names the key and never the value. `project:`, `task:`, `seat:`,
+`model:`, `effort:` and `work:` are named with what is wrong in fixed words
+(`project: names no BB project`, `task: has a value that is not a task key
+like NM-123`, `seat: is given twice with two values; give it once`). No reply,
+log line or ledger reason repeats a value or a word from the message. What a
+reply does name is the plugin's and BB's own: registry keys, the channel's
+keywords, BB project ids, and a task's key once BB Tasks has given the task.
+The name of a dry reply's thread carries the work type and no task key.
 
 The bot replies once, in the request's own thread: a thread under the owner's
 message, which the bot opens for the reply. Where a reply goes is fixed when
@@ -545,7 +554,7 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the
   reason.
-- Everything before the run is the request, as typed. Nothing in it is read
+- Everything before the run is the request. Nothing in it is read
   as a tag. The plugin does not read Markdown: a link, square brackets and
   code are text like any other, and none of them hides or makes a tag.
 - A work tag or a specifier key before the run was not read. Every reply to
@@ -777,8 +786,8 @@ classified, stored, logged, or quoted in a reply or a dry run's brief. Secrets
 set in the plugin's settings are removed from everything that leaves for
 Discord, the classifier, the logs or the plugin's tables, as are credential
 patterns, the signed query of a Discord attachment link, and BB, local and
-`file:` links. The one text that is not sealed is the owner's own message in
-the brief of the owner's own run, with starting runs on: it reaches the run
+`file:` links. That holds for the brief of a started run too: a message the
+sealer changed starts no run, so a brief holds only a message the sealer left
 as typed (see **Starting runs**).
 
 The bot needs a Discord application with the Message Content privileged intent

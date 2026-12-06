@@ -106,14 +106,14 @@ export const registryModels = (reg: Registry) => [...new Set(Object.values(reg.s
  * Resolve what a person typed (`opus`, `opus-5.5`, `gpt-6.2-sol`) to one registry model.
  * Only models a registry seat names can resolve; anything else is refused.
  */
-export function resolveModel(reg: Registry, typed: string): { model: string } | { error: string } {
+export function resolveModel(reg: Registry, typed: string): { model: string } | { error: 'ambiguous' | 'unknown'; models: string[] } {
   const models = registryModels(reg);
   const want = typed.toLowerCase().replace(/\./g, '-');
   if (models.includes(want)) return { model: want };
   const hits = models.filter(m => `-${m}-`.includes(`-${want}-`));
   if (hits.length === 1) return { model: hits[0]! };
-  if (hits.length > 1) return { error: `model ${typed} is ambiguous: ${hits.join(', ')}` };
-  return { error: `model ${typed} is not in the registry (${models.join(', ')})` };
+  if (hits.length > 1) return { error: 'ambiguous', models: hits };
+  return { error: 'unknown', models };
 }
 
 /** The seats whose own model is this model. */

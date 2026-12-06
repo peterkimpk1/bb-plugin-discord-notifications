@@ -264,7 +264,7 @@ test('a thread BB says it does not have holds no task: a deleted attachment lets
     t.world.bb.threads.push({ id: 'thr_silent', projectId: 'proj_npi', title: 'x', createdAt: 1, updatedAt: 1, environmentId: 'env_silent', originPluginId: null, visibility: 'visible', metadata: {}, status: 'idle' });
     t.world.bb.getDown.add('thr_silent');
     task(t, 'NM-43', [{ threadId: 'thr_deleted', liveStatus: 'completed' }, { threadId: 'thr_silent', liveStatus: 'completed' }]);
-    await refused(t, 'Tidy the fixture records task:NM-43 #chore', /NM-43/);
+    await refused(t, 'Tidy the fixture records task:NM-43 #chore', /The task named by the task: tag could not be checked in BB Tasks and BB\./);
     assert.equal(t.world.spawns.length, 1);
     // BB answers again and shows the thread at rest: the task starts.
     t.world.bb.getDown.clear();

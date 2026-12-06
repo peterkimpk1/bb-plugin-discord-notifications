@@ -104,8 +104,8 @@ test('a word every object inherits is a word like any other: constructor, toStri
     for (const word of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
       for (const [content, why] of [
         // The reply is Markdown, where `__proto__` shows as a bold `proto`.
-        [`Login fix work:${word}`, new RegExp(`work (${word}|\\*\\*${word.replaceAll('_', '')}\\*\\*) is not in the registry`, 'i')],
-        [`Login fix #chore seat:${word}`, new RegExp(`seat (${word}|\\*\\*${word.replaceAll('_', '')}\\*\\*) is not in the registry`, 'i')],
+        [`Login fix work:${word}`, /work: names no work type in the registry \(/],
+        [`Login fix #chore seat:${word}`, /seat: names no seat in the registry \(/],
       ] as const) {
         const r = await reply(t, content);
         assert.match(r.text, why, content);
