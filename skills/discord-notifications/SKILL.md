@@ -246,13 +246,21 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message names its work in a tag of its own: `#<work>` (a registry work
-  key, or one of the channel's keywords as a hashtag) or `work:<key>`. A
+- The message names its work in a tag of its own, at its end: `#<work>` (a
+  registry work key, or one of the channel's keywords as a hashtag) or
+  `work:<key>`. A
   keyword in the words, or the classifier's reading alone, starts nothing: the
-  reply shows the route and says to send it again with the tag. A tag or a
-  specifier inside code, square brackets or a link is never read, so
-  `Login [see #chore](https://example.test/log)` carries no work tag. The
-  plugin takes those spans out first, before it reads anything else.
+  reply shows the route and says to send it again with the tag.
+- Tags are read only at the end of the message: write `Fix the login #chore`,
+  not `Fix #chore the login`. The tags are the unbroken run of whole tokens
+  after the last word (see Message grammar). A work tag or a specifier key
+  typed anywhere before that run is not read, and a message that has one
+  starts nothing: the reply names what was not read and says to put every tag
+  after the last word. So `Login [see #chore](https://example.test/log)`,
+  `Login #chore[notes](https://example.test/log)` and `Login project:other
+  fix #chore` start nothing.
+- `#dry` counts wherever it is typed, and so does a key the channel ceiling
+  owns. When a message could be read either way, it is a dry run.
 - The message holds at least one word of the owner's own. That is the whole
   floor. Nothing asks whether the words are an instruction, a title or a
   complaint: `Login fix #chore` starts a run, as typing `Login fix` in BB
@@ -260,9 +268,6 @@ when all of these hold, read again just before the spawn call:
   changed #chore`. A word is a token of letters only. These are not words of
   the owner's own:
   - tags, mentions, emoji and punctuation;
-  - code, and anything in square brackets with the parenthesis that follows
-    it directly: a Markdown link whole (its label, its destination and its
-    title), or the place where the sealer removed a link;
   - a reference token: any token that is not letters only (`#47`, `47`,
     `NM-9`, `v2`, `example/widget#47`, `#47–#49`, a link with or without a
     scheme, a path), and 7 to 40 hex digits written alone (a commit id). A
@@ -293,6 +298,13 @@ when all of these hold, read again just before the spawn call:
   please`). What the last rule costs: `fix 47 #chore` and `review #47 #chore`
   get the dry reply, and one more word starts them (`fix issue 47`, `review
   #47 today`).
+
+  The floor reads the request, which is the message before its run of tags,
+  as it was typed. The plugin does not read Markdown, so a word in a link's
+  label or title, in square brackets or in code is a word of the owner's own
+  like any other: "`fix the red button` #chore" and `[Build log](https://example.test/logs/47)
+  is red #chore` start a run. A link alone does not, because none of its
+  tokens is letters only.
 - A task is named by the `task:` tag and nothing else: `task:NM-12`, in any
   case. The key must be one BB Tasks can write (a tracker prefix of one to ten
   letters and digits starting with a letter, a dash, a number). No task key is
@@ -491,24 +503,39 @@ run. Afterwards the owner turns the switch off again by hand.
 ### Message grammar
 
 ```text
-fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163 #dry
+fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
 ```
 
+- Tags are read only at the end of the message. The message is split on
+  spaces and line breaks, and the tags are the unbroken run of tokens at its
+  end that are each, whole, a tag from this list. Read backwards from the
+  last token, the run ends at the first token that is not one: a word, a tag
+  with anything written against it (`#chore.`, `#chore[notes](link)`), or a
+  key with a value it cannot have. Write `Fix the login #chore`, not `Fix
+  #chore the login`.
 - `#<work>` picks the work type: a registry work key (`#chore`, `#ui-small`)
   or one of the channel's keywords as a hashtag (`#css`).
-- A channel keyword in plain prose (`css`) is only a hint to Jev.
 - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the
   reason.
-- `#dry` is accepted and changes nothing: every Discord message is a dry run.
-- Text inside `code` or a ``` block, in square brackets, or in a link (its
-  label, destination and title) is never read as a tag or a specifier. A key
-  written straight against one, such as `project:[name](link)`, is refused:
-  its value cannot be read.
+- Everything before the run is the request, as typed. Nothing in it is read
+  as a tag. The plugin does not read Markdown: a link, square brackets and
+  code are text like any other, and none of them hides or makes a tag.
+- A work tag or a specifier key before the run was not read. The reply says
+  which (`not read, because tags count only at the end of the message: #chore,
+  project:`), and with starting on nothing is started from that message.
+- `#dry` counts wherever it is typed: in the run, before it, inside a link, a
+  title, brackets or code, and against punctuation or another token
+  (`(#dry)`, `Login#dry`). `#dry-run`, `#dry_run` and `#dryrun` are the same,
+  in any letter case. Only a letter or a digit straight after it makes it
+  another word (`#drywall`). With starting off it changes nothing: every
+  Discord message is a dry run.
+- A channel keyword in plain prose (`css`) is only a hint to Jev.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
-  refused). Only the Channels page sets a channel's ceiling.
+  refused, wherever they are typed in the message). Only the Channels page
+  sets a channel's ceiling.
 
 ### Commands
 

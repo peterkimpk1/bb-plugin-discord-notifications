@@ -103,8 +103,11 @@ route itself, made again under the registry file and the records as they are,
 and under BB's projects and the tagged task's project as read from BB just
 before), so a request that waited starts nothing once any of it has changed. A start needs an explicit
 work tag and one word of the owner's own; nothing judges what the words mean.
-Nothing inside code, square brackets or a link is read as a tag, a specifier or
-a word of the owner's own.
+Tags are read only at the end of the message, as the unbroken run of whole
+tokens after the last word: write `Fix the login #chore`, not `Fix #chore the login`.
+A tag typed anywhere else is not read, and a message that has one starts
+nothing. `#dry` counts wherever it is typed, even inside a link or code. The
+plugin does not read Markdown: a link, brackets and code are the owner's text.
 The owner's message reaches the owner's run as typed: the brief is not sealed,
 so a link or a credential in it is not redacted on the way to BB. The reply
 goes only to the request's own thread, never to the channel itself. The run has the permission mode its

@@ -75,7 +75,7 @@ test('a start needs the owner\'s own message, an explicit work tag and one word 
   // No word of the owner's own: tags, mentions, links, code, reference tokens, and the labels that stand beside a reference.
   const nothing = [
     '', '<@111111111111111111>', '@someone', '\u{1F527} :wrench:', 'https://example.test/logs/47', '<https://example.test/logs/47>', 'example.test/issues/47', '[Build log](https://example.test/logs/47)',
-    '`fix the button`', '```\nfix the button\n```', '#47', '47', 'NM-9', 'nm9', 'v2.3.1', 'src/app/page.tsx:12', 'example/widget#47', 'abc1234', 'deadbeefcafe', '#47–#49',
+    '`fix the button`', '#47', '47', 'NM-9', 'nm9', 'v2.3.1', 'src/app/page.tsx:12', 'example/widget#47', 'abc1234', 'deadbeefcafe', '#47–#49',
     'PR 47', 'PR #47', 'pull request #47', 'Pull Request #47.', 'pull-request #47', 'merge request 4 and 5', 'issue #47', 'commit abc1234', 'commit `abc1234`', 'the PR 47', 'PRs 47 to 49', 'PR #47 and PR #48',
     'pull request `#47`', 'GitHub PR example/widget#47', 'pull requests #47–#49', 'pull requests #47 – #49', '#47 on GitHub', 'issue: #47', 'task NM-9', '(PR 47)', '**PR 47**', 'a commit in the repo example/widget',
     // The one word straight before a number standing alone is the number's name, whatever the word.

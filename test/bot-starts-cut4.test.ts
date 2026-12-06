@@ -1,9 +1,14 @@
 /**
  * Review read 4 of the cut (NM-3472, at 5eadfcc), and Peter's decision on it (NM-3574, A): a test
  * for each finding, at the production thresholds and for the whole class the finding belongs to.
- * `proof/cut-read4.sh` runs this file against 5eadfcc with these fakes, where the first three tests
- * fail. The finding about an exit seen after the deadline is in `test/host-command.test.ts`, and
- * what the workspace does with such a result is in `test/workspace.test.ts`.
+ * `proof/cut-read4.sh` runs this file against 5eadfcc with these fakes, where every test fails. The
+ * finding about an exit seen after the deadline is in `test/host-command.test.ts`, and what the
+ * workspace does with such a result is in `test/workspace.test.ts`.
+ *
+ * Read 4's other finding, a tag read from inside a link, was first fixed by a scanner for Markdown
+ * spans. Read 5 found three faults in the scanner, and Peter's decision on it (NM-3578, A) deleted
+ * it: tags are read only at the end of the message. That rule and its tests are in
+ * `test/bot-starts-cut5.test.ts`.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,89 +42,13 @@ const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', wor
 const NO_TAG = /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./;
 const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
 
-test('a tag or a specifier inside a link, square brackets or code is never read: a link label that holds #chore starts nothing, and the same tag typed outside the link does (cut read 4, P1)', async () => {
-  // Nothing in these is a tag or a specifier of the message: each stands inside a link, brackets or code.
-  const inside = [
-    // Read 4's input.
-    'Login [reference #chore label](https://example.test/fixture)',
-    'Login [see work:chore](https://example.test/fixture)',
-    'Login fix [notes](https://example.test/fixture "#chore")',
-    'Login fix [notes](<https://example.test/fixture> \'work:chore\')',
-    'Login [a [nested #chore] label](https://example.test/fixture)',
-    'Login [reference label](https://example.test/fixture (see #chore))',
-    'Login [reference label](https://example.test/a(b(c)) "#chore")',
-    'Login [reference label](https://example.test/fixture "closes) early #chore")',
-    'Login [reference label](https://example.test/fixture \'it (was) here) work:chore\')',
-    '[wip #chore] Login fix',
-    'Login fix [#dry project:other task:NM-9 seat:codex model:opus effort:max work:chore]',
-    'Login fix `#chore`',
-    'Login fix `work:chore #dry project:other`',
-    'Login fix\n```\n#chore project:other\n```',
-    'Login fix https://example.test/fixture#chore <https://example.test/fixture#chore>',
-  ];
-  for (const text of inside) {
-    const parsed = parseMessage(text, GRAMMAR);
-    assert.deepEqual(parsed.spec, { dry: false }, `"${text}" names no work, project, task or seat, and is not dry`);
-    assert.deepEqual(parsed.problems, [], text);
-    assert.equal(parsed.text, text, `"${text}" is kept as typed`);
-  }
-  // The same tags in the message's own text are read, wherever a link, brackets or code stands beside them.
-  for (const [text, kept] of [
-    ['Login [reference label](https://example.test/fixture) #chore', 'Login [reference label](https://example.test/fixture)'],
-    ['#chore Login [reference #ui-small label](https://example.test/fixture)', 'Login [reference #ui-small label](https://example.test/fixture)'],
-    ['Login `fix()` #chore', 'Login `fix()`'],
-    ['Login [unclosed #chore', 'Login [unclosed'],
-    // A parenthesis that does not follow a closing bracket directly is the owner's own text.
-    ['Login [reference label] (see the log) #chore', 'Login [reference label] (see the log)'],
-    ['Login [reference label](https://example.test/fixture) (see #chore)', 'Login [reference label](https://example.test/fixture) (see'],
-  ] as const) {
-    const parsed = parseMessage(text, GRAMMAR);
-    assert.equal(parsed.spec.work, 'chore', text);
-    assert.equal(parsed.text, kept, text);
-  }
-  // A key written straight against a link, brackets or code has a value that is never read. It is refused, not passed over.
-  for (const [text, problem] of [
-    ['Login fix #chore project:[other](https://example.test/fixture)', /^project: is followed by code, brackets or a link/],
-    ['Login fix #chore seat:`codex`', /^seat: is followed by code, brackets or a link/],
-    ['Login fix #chore task:[NM-9]', /^task: is followed by code, brackets or a link/],
-    ['Login fix #chore mode:[plan]', /^a message cannot set mode; the channel ceiling decides it$/],
-  ] as const) {
-    const parsed = parseMessage(text, GRAMMAR);
-    assert.equal(parsed.problems.length, 1, text);
-    assert.match(parsed.problems[0]!, problem, text);
-  }
-
-  const t = await live();
-  try {
-    sure(t);
-    for (const content of [inside[0]!, inside[2]!, inside[4]!, inside[6]!, 'Login fix `#chore`', 'Login fix\n```\n#chore\n```']) {
-      const r = await reply(t, content);
-      assert.match(r.text, NO_TAG, content);
-      assert.equal(r.replies, 1, content);
-    }
-    assert.equal(t.world.spawns.length, 0, 'no tag inside a link, brackets or code started a run');
-    // A specifier inside a link does not send the run anywhere: the tag outside it starts the channel's own project.
-    const outside = await reply(t, 'Login [reference label project:proj_other #dry](https://example.test/fixture) #chore');
-    assert.match(outside.text, /^\*\*Started\.\*\* chore → /);
-    assert.equal(t.world.spawns.length, 1);
-    // And a key cut short by a link starts nothing.
-    const cut = await reply(t, 'Login fix #chore project:[other](https://example.test/fixture)');
-    assert.doesNotMatch(cut.text, /^\*\*Started\.\*\*/);
-    assert.match(cut.text, /project: is followed by code, brackets or a link/);
-    assert.equal(t.world.spawns.length, 1);
-  } finally { await t.stop(); }
-});
-
-test('a label written against its reference is part of the reference, whatever joins them: Pull request:#47 with a tag starts nothing, and neither does a link whose title holds words (cut read 4, P1, still open from read 3)', async () => {
+test('a label written against its reference is part of the reference, whatever joins them: Pull request:#47 with a tag starts nothing (cut read 4, P1, still open from read 3)', async () => {
   const nothing = [
     // Read 4's input, and the same two-word label joined to its number every other way.
     'Pull request:#47', 'pull request,#47', 'Pull request(#47)', 'Pull request#47', 'pull requests:#47-#49', 'Pull request/PR 47', 'Merge\nrequest:#4', 'merge request:!4',
     'the pull request:#47', 'GitHub pull request:#47', '#47:pull request', '#47/merge requests',
     // One-word labels, joined the same ways.
     'Issue:#47', 'issue:47', 'PR:#47', 'PR#47', 'PR(#47)', 'PR,#47', '(PR #47)', '(PR:#47)', 'the PR:#47', 'PR:#47 and issue:#48', 'commit:abc1234',
-    // A link is taken out whole, with its destination and its title; so is anything in square brackets, and code.
-    '[Fix the login](https://example.test/47)', '[Fix the login](https://example.test/47 "Fix the login")', '[Fix the login](<https://example.test/47> \'Fix the login\')',
-    '[a [nested] label](https://example.test/47)', '[Fix the login]', 'PR [Fix the login](https://example.test/47 "Fix the login")', '`Fix the login` [Fix the login]',
   ];
   for (const text of nothing) assert.equal(hasRequest(text), false, `"${text}" has no word of the owner's own`);
   const words = [
@@ -131,8 +60,7 @@ test('a label written against its reference is part of the reference, whatever j
   const t = await live();
   try {
     sure(t);
-    for (const content of ['Pull request:#47 #chore', 'pull request,#47 #chore', 'Pull request(#47) #chore', 'Pull request#47 #chore', 'Issue:#47 #chore', '(PR #47) #chore', 'PR#47 #chore', 'PR,#47 #chore', '#47:pull request #chore',
-      '[Fix the login](https://example.test/47 "Fix the login") #chore']) {
+    for (const content of ['Pull request:#47 #chore', 'pull request,#47 #chore', 'Pull request(#47) #chore', 'Pull request#47 #chore', 'Issue:#47 #chore', '(PR #47) #chore', 'PR#47 #chore', 'PR,#47 #chore', '#47:pull request #chore']) {
       const r = await reply(t, content);
       assert.match(r.text, NO_WORD, content);
       assert.equal(r.replies, 1, content);
@@ -231,11 +159,10 @@ test('no table keyed by a word from a message, a setting or another system is re
   }
 });
 
-test('the skill and the README say what the tokenizer and the command runner do (cut read 4)', () => {
+test('the skill and the README say what the command runner does with a late exit (cut read 4)', () => {
   const skill = readFileSync(new URL('../skills/discord-notifications/SKILL.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
-  assert.match(skill, /A tag or a specifier inside code, square brackets or a link is never read/);
   assert.match(skill, /an exit the plugin sees after the deadline is a timeout, whatever its exit code/i);
-  assert.match(readme, /inside code, square brackets or a link/);
+  assert.match(readme, /an exit seen after the deadline is a timeout whatever its code/);
   for (const text of [skill, readme]) assert.doesNotMatch(text, /used as an instruction|instruction position|read as an instruction|says what to do/i);
 });

@@ -1,13 +1,24 @@
 /**
  * The message grammar, typed from memory in Discord:
  *
- *   fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163 #dry
+ *   fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
  *
- * - `#<work>` picks a work type: a registry work key (`#chore`) or one of the channel's keywords (`#css`).
- * - `#dry` (or `#dry-run`) classifies and replies without starting work.
- * - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value each.
- * Anything inside `code` or a ``` block, in square brackets, or in a link is never read as a tag or
- * a specifier: see `opaqueSpans`.
+ * Tags stand at the end of the message and are read nowhere else. The message is split on
+ * whitespace, and the tags are the unbroken run of tokens at its end that are each, whole, one of:
+ * - `#<work>`: a registry work key (`#chore`) or one of the channel's keywords (`#css`);
+ * - `seat:`, `model:`, `effort:`, `project:`, `task:` or `work:` with one value in that key's form;
+ * - `#dry`, `#dry-run` or `#dryrun`.
+ * Read backwards from the last token, the run ends at the first token that is none of these: a
+ * word, a tag with anything written against it (`#chore.`, `#chore[notes](link)`), or a key with a
+ * value it cannot have. Everything before the run is the request as typed, and nothing in it is
+ * read as a tag. The parser does not read Markdown: a link, brackets and code are text like any
+ * other, and none of them hides or makes a tag.
+ *
+ * What makes a start less likely counts wherever it stands, whatever it is written against:
+ * - `#dry`, `#dry-run` or `#dryrun` anywhere makes the message a dry run (`asksDry`);
+ * - a key the channel ceiling owns (`mode:`, `pr:`, `deploy:` and the rest) anywhere is refused;
+ * - a work tag or a specifier key before the run is listed in `Parsed.misplaced`. It was not read,
+ *   so the message asked for something by name that it would not get, and nothing is started from it.
  * A message cannot set the permission mode, the pull request limit or anything else the channel ceiling owns.
  */
 import { TASK_KEY } from './tasks.ts';
@@ -24,97 +35,47 @@ export interface Specifier {
 }
 export interface KeywordHit { word: string; work: string }
 export interface Parsed {
-  /** The request with specifier tokens removed. This is what the classifier reads. */
+  /** The request: everything before the run of tags at the end, as typed. This is what the classifier reads. */
   text: string;
   spec: Specifier;
   /** Channel keywords found in the request text; hints only. */
   keywordHits: KeywordHit[];
-  /** Tokens the grammar refuses. Any problem refuses the message. */
+  /** What the grammar refuses. Any problem refuses the message. */
   problems: string[];
+  /**
+   * Work tags (`#chore`) and specifier keys (`project:`) that stand before the run of tags at the
+   * end, where nothing is read. In the plugin's own words: a registry key, a channel keyword or a
+   * key of the grammar, never the text typed after it.
+   */
+  misplaced: string[];
 }
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
-/**
- * Where the parenthesis that opens at `at` closes, on the same line, or -1 when it does not. After
- * a closing bracket this is a link's destination and title. Parentheses nest, and a title in quotes
- * can hold one: in `(https://… "a) b")` the first `)` closes nothing.
- */
-function closingParenthesis(text: string, at: number): number {
-  let depth = 0;
-  for (let i = at; i < text.length && text[i] !== '\n'; i++) {
-    const c = text[i]!;
-    if ((c === '"' || c === '\'') && /\s/.test(text[i - 1]!)) {
-      // A title: read past it, to the quote that closes it on this line, when there is one.
-      const close = text.slice(i + 1).search(c === '"' ? /["\n]/ : /['\n]/);
-      if (close !== -1 && text[i + 1 + close] === c) { i += 1 + close; continue; }
-    }
-    if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return i + 1;
-  }
-  return -1;
-}
-/** A link written out where a token starts: `<https://…>`, or a bare `https://…`. */
-const WRITTEN_LINK = /(?<![^\s(])(?:<(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:)[^<>\s]*>|[a-z][a-z0-9+.-]*:\/\/\S+)/gi;
-/** Stands where a span was taken out. It is no letter, digit, space or bracket. */
-const TAKEN_OUT = '\u241f';
-
-/**
- * The spans of a message that quote something or point somewhere else, in order and not
- * overlapping, as [start, end):
- * - code: a ``` block or a `span`;
- * - anything in square brackets, and the parenthesis that follows the closing bracket directly:
- *   a Markdown link whole (label, destination and title), or a placeholder the sealer left;
- * - a link written out where a token starts: `<https://…>` or a bare `https://…`.
- *
- * These are found first, before anything else in the message is read. Nothing inside one is a tag,
- * a specifier or a word of the sender's own: `[see #chore](https://…)` carries no work tag.
- */
-function opaqueSpans(raw: string): [number, number][] {
-  const spans: [number, number][] = [];
-  // What is left to read, with every span found so far blanked, so a bracket in code opens nothing.
-  const left = raw.split('');
-  const take = (from: number, to: number) => { spans.push([from, to]); left.fill(TAKEN_OUT, from, to); };
-  for (const m of raw.matchAll(CODE)) take(m.index, m.index + m[0].length);
-  const afterCode = left.join('');
-  const open: number[] = [];
-  for (let i = 0; i < afterCode.length; i++) {
-    if (afterCode[i] === '[') { open.push(i); continue; }
-    if (afterCode[i] !== ']' || open.length === 0) continue;
-    const destination = afterCode[i + 1] === '(' ? closingParenthesis(afterCode, i + 1) : -1;
-    take(open.pop()!, destination === -1 ? i + 1 : destination);
-  }
-  for (const m of left.join('').matchAll(WRITTEN_LINK)) take(m.index, m.index + m[0].length);
-  spans.sort((a, b) => a[0] - b[0]);
-  const merged: [number, number][] = [];
-  for (const [from, to] of spans) {
-    const last = merged[merged.length - 1];
-    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
-    else merged.push([from, to]);
-  }
-  return merged;
-}
-
-/** The message in pieces: its own text, and the opaque spans between. */
-function pieces(raw: string): { opaque: boolean; text: string }[] {
-  const out: { opaque: boolean; text: string }[] = [];
-  let last = 0;
-  for (const [from, to] of opaqueSpans(raw)) {
-    if (from > last) out.push({ opaque: false, text: raw.slice(last, from) });
-    out.push({ opaque: true, text: raw.slice(from, to) });
-    last = to;
-  }
-  if (last < raw.length) out.push({ opaque: false, text: raw.slice(last) });
-  return out;
-}
 const KEY_VALUE = /^([A-Za-z]+):(\S+)$/;
 const VALUE = /^[A-Za-z0-9._-]{1,64}$/;
+const DRY_TAGS = new Set(['#dry', '#dry-run', '#dry_run', '#dryrun']);
+/** `#dry` or `#dryrun` wherever it stands: after anything, and before anything but a letter or a digit. `#dry-run` and `#dry_run` are `#dry` with more after it. */
+const DRY = /#dry(?![\p{L}\p{N}])|#dryrun(?![\p{L}\p{N}])/iu;
+/** A key of `keys` with something written straight after its colon, wherever it stands but inside a longer word. */
+const keyed = (keys: readonly string[]) => new RegExp(`(?<![\\p{L}\\p{N}_])(${keys.join('|')}):(?=\\S)`, 'giu');
+const CEILING = keyed(CEILING_KEYS);
+const SPECIFIER = keyed(SPEC_KEYS);
 
 function escapeRegExp(s: string) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
+/**
+ * Whether the text asks for a dry run: `#dry`, `#dry-run`, `#dry_run` or `#dryrun`, in any case,
+ * anywhere. It counts inside a link, a title, brackets, code or another token, and whatever is
+ * written against it, as long as no letter or digit follows straight after (`#drywall` is another
+ * word). When a message could be read either way, it is a dry run.
+ */
+export function asksDry(text: string): boolean {
+  return DRY.test(text);
+}
+
 export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[] }): Parsed {
-  const spec: Specifier = { dry: false };
+  const spec: Specifier = { dry: asksDry(raw) };
   const problems: string[] = [];
-  const kept: string[] = [];
   const keywordByWord = new Map(context.keywords.map(k => [k.word.toLowerCase(), k]));
 
   const set = (key: SpecKey, value: string, from?: Specifier['workFrom']) => {
@@ -126,65 +87,62 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     spec[key] = value;
     if (key === 'work' && from) spec.workFrom = from;
   };
+  /** What a whole token is as a tag, or null when it is not one: nothing is trimmed from it and nothing in it is skipped. */
+  const tagOf = (token: string): { key: SpecKey; value: string; from?: Specifier['workFrom'] } | 'dry' | null => {
+    const lower = token.toLowerCase();
+    if (DRY_TAGS.has(lower)) return 'dry';
+    if (token.startsWith('#')) {
+      const tag = lower.slice(1);
+      if (context.workKeys.includes(tag)) return { key: 'work', value: tag, from: 'tag' };
+      const keyword = keywordByWord.get(tag);
+      return keyword ? { key: 'work', value: keyword.work, from: 'keyword' } : null;
+    }
+    const kv = KEY_VALUE.exec(token);
+    const key = kv?.[1]!.toLowerCase() as SpecKey | undefined;
+    if (!kv || !SPEC_KEYS.includes(key!) || !VALUE.test(kv[2]!)) return null;
+    if (key === 'task') {
+      const upper = kv[2]!.toUpperCase();
+      return TASK_KEY.test(upper) ? { key, value: upper } : null;
+    }
+    return key === 'work' ? { key, value: kv[2]!.toLowerCase(), from: 'tag' } : { key: key!, value: kv[2]!.toLowerCase() };
+  };
 
-  // Tags and specifiers are read from the message's own text only. What is opaque is kept as typed.
-  const all = pieces(raw);
-  for (const [n, piece] of all.entries()) {
-    if (piece.opaque) { kept.push(piece.text); continue; }
-    const tokens = piece.text.split(/(\s+)/);
-    const out = tokens.map((token, i) => {
-      if (!token.trim()) return token;
-      // A key written straight against what follows it, as in `project:[name](link)` or
-      // seat:`name`, has a value that is never read. That is refused, not passed over: the
-      // message named a project, a task or a seat and would otherwise run without it.
-      const cut = i === tokens.length - 1 && n + 1 < all.length ? /^([A-Za-z]+):$/.exec(token)?.[1]?.toLowerCase() : undefined;
-      if (cut !== undefined && CEILING_KEYS.includes(cut)) { problems.push(`a message cannot set ${cut}; the channel ceiling decides it`); return ''; }
-      if (cut !== undefined && (SPEC_KEYS as readonly string[]).includes(cut)) {
-        problems.push(`${cut}: is followed by code, brackets or a link, which is not a value I can read`);
-        return '';
-      }
-      const bare = token.replace(/[,.;!?)]+$/, '');
-      const lower = bare.toLowerCase();
-      if (lower === '#dry' || lower === '#dry-run' || lower === '#dryrun') { spec.dry = true; return ''; }
-      if (bare.startsWith('#') && bare.length > 1) {
-        const tag = lower.slice(1);
-        if (context.workKeys.includes(tag)) { set('work', tag, 'tag'); return ''; }
-        const keyword = keywordByWord.get(tag);
-        if (keyword) { set('work', keyword.work, 'keyword'); return ''; }
-        return token;
-      }
-      const kv = KEY_VALUE.exec(bare);
-      if (!kv) return token;
-      const key = kv[1]!.toLowerCase();
-      const value = kv[2]!;
-      if (CEILING_KEYS.includes(key)) {
-        problems.push(`a message cannot set ${key}; the channel ceiling decides it`);
-        return '';
-      }
-      if (!(SPEC_KEYS as readonly string[]).includes(key)) return token;
-      if (!VALUE.test(value)) { problems.push(`${key}:${value} is not a value I can read`); return ''; }
-      if (key === 'task') {
-        const upper = value.toUpperCase();
-        if (!TASK_KEY.test(upper)) { problems.push(`task:${value} is not a task key like NM-123`); return ''; }
-        set('task', upper);
-      } else if (key === 'work') {
-        set('work', value.toLowerCase(), 'tag');
-      } else {
-        set(key as SpecKey, value.toLowerCase());
-      }
-      return '';
-    }).join('');
-    kept.push(out);
+  // The run of tags at the end: read backwards from the last token, to the first that is not a whole tag.
+  const tokens = [...raw.matchAll(/\S+/g)];
+  let first = tokens.length;
+  while (first > 0 && tagOf(tokens[first - 1]![0]) !== null) first--;
+  for (const token of tokens.slice(first)) {
+    const tag = tagOf(token[0]);
+    if (tag && tag !== 'dry') set(tag.key, tag.value, tag.from);
   }
+  const head = raw.slice(0, first < tokens.length ? tokens[first]!.index : raw.length);
 
-  const text = kept.join('').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim();
+  // Before the run nothing is read as a tag. What would have been one is refused or reported.
+  for (const m of head.matchAll(CEILING)) problems.push(`a message cannot set ${m[1]!.toLowerCase()}; the channel ceiling decides it`);
+  // The token the run ended on, when it is a key of the grammar with a value the key cannot have.
+  const ended = first > 0 ? KEY_VALUE.exec(tokens[first - 1]![0]) : null;
+  if (ended && (SPEC_KEYS as readonly string[]).includes(ended[1]!.toLowerCase())) {
+    const key = ended[1]!.toLowerCase();
+    const value = ended[2]!;
+    if (!VALUE.test(value)) problems.push(`${key}:${value} is not a value I can read`);
+    else if (key === 'task') problems.push(`task:${value} is not a task key like NM-123`);
+  }
+  const misplaced: string[] = [];
+  const names = [...new Set([...context.workKeys, ...keywordByWord.keys()])].filter(Boolean);
+  if (names.length) {
+    const hashtag = new RegExp(`(?<![\\p{L}\\p{N}_])#(${names.map(escapeRegExp).join('|')})(?![\\p{L}\\p{N}_-])`, 'giu');
+    for (const m of head.matchAll(hashtag)) misplaced.push(`#${m[1]!.toLowerCase()}`);
+  }
+  for (const m of head.matchAll(SPECIFIER)) misplaced.push(`${m[1]!.toLowerCase()}:`);
+
+  const text = head.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim();
   const prose = text.replace(CODE, ' ');
   const keywordHits: KeywordHit[] = [];
   for (const k of context.keywords) {
     const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(k.word)}($|[^\\p{L}\\p{N}])`, 'iu');
     if (re.test(prose)) keywordHits.push({ word: k.word, work: k.work });
   }
-  return { text, spec, keywordHits, problems: [...new Set(problems)] };
+  return { text, spec, keywordHits, problems: [...new Set(problems)], misplaced: [...new Set(misplaced)] };
 }
 
 /**
@@ -194,7 +152,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
  */
 const WORD = /^[("'\u201c\u2018*_~|]*(\p{L}[\p{L}\p{M}]*(?:['\u2019-][\p{L}\p{M}]+)*)[)"'\u201d\u2019*_~|.,:;!?\u2026]*$/u;
 /** A mention, a tag, an emoji, or punctuation alone. It is no word and no reference: it is read past. */
-const ASIDE = /^(?:<[@#][!&]?\d+>|<a?:\w+:\d+>|@[\w.-]+|#\p{L}[\w-]*|:[\w+-]+:|[^\p{L}\p{N}\u241f]+)$/u;
+const ASIDE = /^(?:<[@#][!&]?\d+>|<a?:\w+:\d+>|@[\w.-]+|#\p{L}[\w-]*|:[\w+-]+:|[^\p{L}\p{N}]+)$/u;
 /** A number standing alone, as it is written when it points at something: `47`, `#47`, `(#47)`, `2.3.1`, `#47-#49`. */
 const NUMBER = /^[#\u2116([{"'*_~|]*\p{N}+(?:[.,:/\p{Pd}\u2212]#?\p{N}+)*[)\]}"'*_~|.,;:!?\u2026]*$/u;
 /** A commit id written out: 7 to 40 hex digits and nothing else. */
@@ -219,14 +177,14 @@ const HEAD = /^[("'\u201c\u2018*_~|]*(\p{L}[\p{L}\p{M}]*)/u;
 const TAIL = /[^\p{L}\p{M}]([\p{L}][\p{L}\p{M}]*)[)"'\u201d\u2019*_~|.,:;!?\u2026]*$/u;
 
 /**
- * Whether a parsed request (`Parsed.text`, specifiers already removed) holds at least one word of
+ * Whether a parsed request (`Parsed.text`: the message before its run of tags) holds at least one word of
  * the sender's own. That is the whole floor: it does not ask what kind of sentence the words make,
  * so `Login fix` passes as it would typed into BB. It is read apart from the classifier, so its
  * confidence alone never makes a start out of `@someone #chore` or a link.
  *
- * The opaque spans are taken out first (`opaqueSpans`: code, anything in square brackets, a link
- * whole with its destination and title). Each stands as one reference. Only then are the tokens
- * between spaces read.
+ * The text is read as it was typed, token by token between spaces. Nothing is taken out of it
+ * first: a link's label, brackets and code are the sender's text like the rest, and a word in one
+ * is a word.
  *
  * What is not a word of the sender's own:
  * - a tag or a mention, an emoji, punctuation;
@@ -245,11 +203,10 @@ const TAIL = /[^\p{L}\p{M}]([\p{L}][\p{L}\p{M}]*)[)"'\u201d\u2019*_~|.,:;!?\u202
  * other word that does not stand straight before a number (`widget PR 47`, `set the limit to 30`).
  */
 export function hasRequest(text: string): boolean {
-  const rest = pieces(text).map(p => p.opaque ? ` ${TAKEN_OUT} ` : p.text).join('');
   // 'word', 'label' or 'reference' for each token that is read; mentions, tags and punctuation are read past.
   const kinds: ('word' | 'label' | 'reference')[] = [];
   let pairFirst: string | null = null;
-  for (const raw of rest.split(/\s+/u)) {
+  for (const raw of text.split(/\s+/u)) {
     if (!raw || ASIDE.test(raw)) continue;
     const last = kinds.length - 1;
     const word = WORD.exec(raw)?.[1]?.toLowerCase();

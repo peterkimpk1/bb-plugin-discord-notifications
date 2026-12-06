@@ -55,14 +55,21 @@ function input(text: string, overrides: Partial<RouteInput> = {}): RouteInput {
   };
 }
 
-test('grammar: hashtags pick work, key:value pins the rest, code is never read, and the ceiling cannot be set', () => {
-  const p = parseMessage('Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please', { workKeys: WORK, keywords: [] });
+test('grammar: at the end of the message hashtags pick work and key:value pins the rest; nothing before the end is read, and the ceiling cannot be set', () => {
+  const p = parseMessage('Fix the runway scroll, please #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry', { workKeys: WORK, keywords: [] });
   assert.deepEqual(p.spec, { dry: true, work: 'ui-small', workFrom: 'tag', model: 'opus', effort: 'max', task: 'NM-3163', project: 'npi-manager' });
-  assert.equal(p.text, 'Fix the runway scroll please');
+  assert.equal(p.text, 'Fix the runway scroll, please');
   assert.deepEqual(p.problems, []);
+  assert.deepEqual(p.misplaced, []);
+  // The same tags with a word after them are not at the end: none is read, each is reported, and `#dry` still counts.
+  const early = parseMessage('Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please', { workKeys: WORK, keywords: [] });
+  assert.deepEqual(early.spec, { dry: true });
+  assert.equal(early.text, 'Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please');
+  assert.deepEqual(early.misplaced, ['#ui-small', 'model:', 'effort:', 'task:', 'project:']);
 
   const code = parseMessage('Why does `model:sonnet` appear here?\n```\neffort:low\n```', { workKeys: WORK, keywords: [] });
   assert.deepEqual(code.spec, { dry: false });
+  assert.deepEqual(code.misplaced, ['model:', 'effort:']);
 
   const ceiling = parseMessage('ship it permission:full pr:ready merge:yes', { workKeys: WORK, keywords: [] });
   assert.equal(ceiling.problems.length, 3);

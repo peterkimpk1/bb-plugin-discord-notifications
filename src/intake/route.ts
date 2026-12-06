@@ -186,10 +186,15 @@ export function route(input: RouteInput): Outcome {
   const needsDecision = (jev?.needsDecision ?? 0) >= 0.5;
   const decisionWhy = needsDecision ? [`it needs a decision before a build (Jev ${pct(jev!.needsDecision!)}), so the brief stops at a decision task`] : [];
 
+  // Tags are read only at the end of the message. One typed earlier was not read, and the route says so.
+  // A parse stored before this list existed has none.
+  const misplaced = parsed.misplaced ?? [];
+  const placeNote = misplaced.length ? [`not read, because tags count only at the end of the message: ${misplaced.join(', ')}`] : [];
+
   const finish = (source: RouteSource, work: string, confidence: number, seats: SeatRoute[], why: string[]): Outcome => {
     const over = ceilingRefusals(channel, person, seats);
     if (over.length) return { kind: 'refused', why: over };
-    return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, machine, why: [...why, ...decisionWhy, ...replayNote] };
+    return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, machine, why: [...why, ...decisionWhy, ...replayNote, ...placeNote] };
   };
 
   // 1. The person said what they want.

@@ -368,15 +368,18 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The run this thread's first message started, if it did: nothing said in the thread reaches it.
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
     // Why this message starts nothing, when starting is on. Only the owner's own channel message may
-    // start a run, and only one that holds a word of the owner's own (`hasRequest`) and names its work
-    // in a tag of its own. Neither is the classifier's to decide: what it reads the words as is not asked.
+    // start a run, and only one that holds a word of the owner's own before its tags (`hasRequest`),
+    // names its work in a tag at its end, and has no tag anywhere else: a tag typed before the end was
+    // not read, so the message named something it would not get. None of this is the classifier's to
+    // decide: what it reads the words as is not asked.
     const why: say.DryWhy | null = !on ? null
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? 'thread'
               : !hasRequest(c.parsed.text) ? 'no-request'
-                : c.parsed.spec.work === undefined ? 'no-tag' : null;
+                : c.parsed.misplaced.length ? 'tag-place'
+                  : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);

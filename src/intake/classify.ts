@@ -103,7 +103,13 @@ export async function classify(ctx: IntakeContext, input: {
   // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
   const text = ctx.seal.text(input.text);
   const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
-  const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
+  // What makes a start less likely counts wherever it was typed, so it is looked for in the text
+  // as typed too: the seal can put a placeholder where a link stood, and a `#dry` or a tag inside
+  // that link must not go with it. Only fixed words come from the text as typed: whether it asks
+  // for a dry run, and which keys and work tags stand where none is read.
+  const typed = parseMessage(input.text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const askedDry = read.spec.dry || typed.spec.dry;
+  const parsed = { ...read, misplaced: [...new Set([...read.misplaced, ...typed.misplaced])], spec: { ...read.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -138,7 +144,7 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry: read.spec.dry, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, plans, version: version.id, row: input.record === 'later' ? row : null };
 }
 
 /** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
@@ -207,6 +213,7 @@ export function formatClassification(c: Classification, registry: Registry): str
   row('Given', given.length ? given.join(' ') : 'nothing');
   row('Keywords', c.parsed.keywordHits.length ? c.parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ') : 'none hit');
   if (c.parsed.problems.length) row('Grammar', c.parsed.problems.join('; '));
+  if (c.parsed.misplaced.length) row('Not read', `${c.parsed.misplaced.join(', ')} (tags count only at the end of the message)`);
   if (c.jev) {
     row('Jev', `work ${ranked(c.jev.work).slice(0, 3).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
     row('', `intent ${ranked(c.jev.intent).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
