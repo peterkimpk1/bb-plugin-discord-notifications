@@ -41,7 +41,7 @@ const READS = ['channels.list', 'overview', 'people.list', 'starts.recent'] as c
 const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
 
-interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[]; trigger?: 'mention' | 'every' }
+interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; runsAtOnce?: number; trigger?: 'mention' | 'every' }
 type Delivery = 'failed' | 'unknown' | 'pending' | 'sending' | 'sent' | 'skipped' | null;
 interface Start {
   requestId: string; channel: string; state: string; title: string; seat: string; hostId: string; task: string | null; runThreadId: string | null; detail: string | null;
@@ -100,9 +100,11 @@ function readiness(task: string | undefined) {
   if (channel.projectId !== PROJECT) problems.push(`${channel.id} is not npi-manager's channel`);
   if (!task || !TASK_KEY.test(task)) problems.push('--task <KEY> is required: npi-manager names each worktree after its task');
 
-  const others = all.filter(c => c.discordChannelId !== DISCORD_CHANNEL && (c.startWork?.length ?? 0) > 0).map(c => c.id);
-  if (others.length) toSet.push(`Channels page: clear the work types to start on ${others.join(', ')}. Starting runs is one switch for every channel, so they would start work too.`);
-  if (!channel.startWork?.includes(WORK)) toSet.push(`Channels page, ${channel.id}: add "${WORK}" to the work types it may start, with 1 run at once.`);
+  // Every channel starts every work type, so a channel that reads a Discord channel and allows a run
+  // at once would start work too. Runs going at once is the one per-channel switch.
+  const others = all.filter(c => c.discordChannelId && c.discordChannelId !== DISCORD_CHANNEL && (c.runsAtOnce ?? 1) > 0).map(c => c.id);
+  if (others.length) toSet.push(`Channels page: set "Runs going at once" to 0 on ${others.join(', ')}. Starting runs is one switch for every channel, and every channel starts every work type, so they would start work too.`);
+  if ((channel.runsAtOnce ?? 1) < 1) toSet.push(`Channels page, ${channel.id}: set "Runs going at once" to 1.`);
   let environments: Record<string, unknown> = {};
   try { environments = JSON.parse(String(c.values.projectEnvironments ?? '') || '{}') as Record<string, unknown>; } catch { problems.push('projectEnvironments is not valid JSON; fix it on the settings page'); }
   if (!environments[PROJECT]) toSet.push(`Settings, projectEnvironments: add npi-manager's entry, ${JSON.stringify({ [PROJECT]: NPI_ENVIRONMENT })}`);
@@ -173,7 +175,7 @@ async function main() {
   console.log(`Then Peter types in #factory-test${mention ? ', starting with a mention of the bot\'s user (type @ and pick it from the list)' : ''}:\n\n  ${mention}#${WORK} task:${task} Reply with the single word pong. Change no files and open no pull request.\n`);
   console.log('Copy that message\'s link in Discord and run this again with --message <link>.');
   console.log('The run is an ordinary BB thread: Peter follows it, and stops it if need be, in BB.');
-  console.log('Afterwards Peter turns "Start runs from Discord" off again and clears factory-test\'s work types. This script changed nothing.');
+  console.log('Afterwards Peter turns "Start runs from Discord" off again, and puts back "Runs going at once" on any channel set to 0 for this check. This script changed nothing.');
 }
 
 main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });

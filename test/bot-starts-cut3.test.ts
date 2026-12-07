@@ -24,7 +24,7 @@ const setup = hostSetup(createFakePluginHost as never);
 const ROOMY = { startsAtOnce: 20, startsPerDay: 60 };
 const ROOMY_CHANNEL = { runsAtOnce: 20, perUserDailyCap: 60, channelDailyCap: 60 };
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...ROOMY, ...settings }, { startWork: ['chore', 'ui-small'], ...ROOMY_CHANNEL, ...channel }, { live: true });
+  setup({ discordStarts: true, ...ROOMY, ...settings }, { ...ROOMY_CHANNEL, ...channel }, { live: true });
 
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const settled = (t: Host, id: string) => until(() => !['queued', 'handling', undefined].includes(stateOf(t, id)?.state), 8000);

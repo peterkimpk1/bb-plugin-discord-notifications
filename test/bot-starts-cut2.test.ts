@@ -11,7 +11,7 @@ import { AK, CH, hostSetup, PETER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true });
 
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const startRows = (t: Host) => t.rows<{ request_id: string }>('SELECT request_id FROM bot_starts');
@@ -85,7 +85,6 @@ test('a request that waited at the last read of BB starts nothing once any fact 
     // Who may start, and where.
     ['the owner is someone else', set({ ownerDiscordUserId: AK })],
     ['the sender leaves the channel\'s list', t => t.setChannel({ allowedUserIds: [AK] })],
-    ['the work type leaves the channel\'s start list', t => t.setChannel({ startWork: ['ui-small'] })],
     // What routing took from the records.
     ['the channel\'s own project becomes another, with the old one still allowed', t => t.setChannel({ projectId: 'proj_other', otherProjectIds: ['proj_npi'] })],
     ['the channel record is saved again with another limit', t => t.setChannel({ runsAtOnce: 8 })],

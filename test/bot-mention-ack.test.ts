@@ -18,7 +18,7 @@ import { seal } from './fakes/seal.ts';
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true });
 
 const stateOf = (t: Host, id: string) => t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', id)[0]?.state;
 /** The reactions on one message, in the order the bot set (`+`) and took off (`-`) each. */
@@ -253,15 +253,16 @@ test('no reply, reaction or thread ever goes to a channel other than the request
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test('with no TypeSafe key a plain request gets the channel\'s kinds of work to pick from, hashtags still route, and no reply names a classifier key', async () => {
-  const t = await setup({}, { keywords: [], startWork: ['chore', 'ui-small'] });
+test('with no TypeSafe key a plain request gets the registry\'s kinds of work the ceiling allows to pick from, hashtags still route, and no reply names a classifier key', async () => {
+  const t = await setup({}, { keywords: [] });
   try {
     const m = t.send({ content: 'Can you tidy the factory dashboard?' });
     await until(() => t.repliesIn(m).length === 1);
     const question = t.repliesIn(m)[0]!;
     assert.match(question, /^\*\*Which kind of work is this\?\*\* Reply here with its number\./);
-    assert.match(question, /\n1\. .*\(chore\)\n2\. .*\(ui-small\)\n/);
-    assert.doesNotMatch(question, /\n3\. /, 'only the work types this channel lists');
+    // Every registry work type a channel may start, in the registry's order, as far as the ceiling allows.
+    const offered = [...question.matchAll(/^\d+\. .*\(([a-z-]+)\)$/gm)].map(x => x[1]);
+    assert.deepEqual(offered, ['ui', 'ui-small', 'review', 'chore', 'planning']);
     t.send({ content: '2', channel_id: m });
     await until(() => t.repliesIn(m).length === 2);
     assert.match(t.repliesIn(m)[1]!, /Route: ui-small → ui-author/);
@@ -270,17 +271,8 @@ test('with no TypeSafe key a plain request gets the channel\'s kinds of work to 
     await until(() => t.repliesIn(tag).length === 1);
     assert.match(t.repliesIn(tag)[0]!, /^\*\*Dry run\.\*\*[\s\S]*Route: chore → chores-reviews/);
 
-    // A channel that lists no work types offers the registry's, as far as its ceiling allows.
-    await t.setChannel({ startWork: [] });
-    const any = t.send({ content: 'Can you tidy the factory dashboard?' });
-    await until(() => t.repliesIn(any).length === 1);
-    const offered = [...t.repliesIn(any)[0]!.matchAll(/^\d+\. .*\(([a-z-]+)\)$/gm)].map(x => x[1]);
-    assert.ok(offered.length > 2, offered.join(','));
-    assert.ok(offered.includes('chore') && offered.includes('ui-small'));
-    assert.ok(!offered.includes('complex-backend'), 'not work the ceiling refuses');
-
     // A ceiling that fits none of them is refused, and still names no key.
-    await t.setChannel({ startWork: ['complex-backend'] });
+    await t.setChannel({ ceiling: { ...factory.ceiling, seats: [] } });
     const none = t.send({ content: 'Can you tidy the factory dashboard?' });
     await until(() => t.repliesIn(none).length === 1);
     assert.match(t.repliesIn(none)[0]!, /^\*\*No route\.\*\*/);
@@ -290,7 +282,7 @@ test('with no TypeSafe key a plain request gets the channel\'s kinds of work to 
 });
 
 test('a classifier that fails is the same as no key: the plain request gets its choice, and no reply names the classifier or a key', async () => {
-  const t = await setup({ typesafeApiKey: JEV_KEY }, { keywords: [], startWork: ['chore', 'ui-small'] });
+  const t = await setup({ typesafeApiKey: JEV_KEY }, { keywords: [] });
   try {
     // TypeSafe refusing the key: its own error names the key, and no reply may repeat it.
     t.http.control.respond = call => (call.path.endsWith('/systemone') ? new Response('{"error":"bad key"}', { status: 401, headers: { 'content-type': 'application/json' } }) : undefined);

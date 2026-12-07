@@ -20,7 +20,7 @@ import { hostSetup, JEV_KEY, until, type Host } from './fakes/host.ts';
 const setup = hostSetup(createFakePluginHost as never);
 const live = () => setup(
   { discordStarts: true, startsAtOnce: 20, startsPerDay: 60, typesafeApiKey: JEV_KEY },
-  { startWork: ['chore', 'ui-small'], runsAtOnce: 20, perUserDailyCap: 60, channelDailyCap: 60 },
+  { runsAtOnce: 20, perUserDailyCap: 60, channelDailyCap: 60 },
   { live: true },
 );
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];

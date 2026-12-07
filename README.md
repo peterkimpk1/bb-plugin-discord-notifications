@@ -95,12 +95,15 @@ Message Content intent, so it has to be turned on for the bot in the developer
 portal (Bot, Privileged Gateway Intents) in every setup. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
-Without a TypeSafe key, a plain request gets the channel's kinds of work to
-pick from. The Channels page lists the channels the bot can see and what it is
+Without a TypeSafe key, a plain request gets the registry's kinds of work that
+the channel's ceiling allows to pick from. The Channels page lists the channels the bot can see and what it is
 missing in each, from the bot's own gateway connection (`src/bot/directory.ts`). With `discordStarts` off (the default)
 **the bot starts nothing**. With it on, the owner's own typed message can start
-one ordinary BB thread on the owner's machine, within the channel's work types
-and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
+one ordinary BB thread on the owner's machine, within the channel's ceiling
+and the caps (`src/bot/starts.ts`). Every channel may start every work type in
+the routing registry, including ones added later: channels separate concerns
+(area, project, keywords), not work types. "Runs going at once" set to 0 is the
+one per-channel switch that starts nothing. The bot replies once with the route and the
 BB thread, in fixed words over ids and registry keys, never a name or title BB
 or anyone else wrote, and posts nothing of the run after that. No start is
 decided by the machine's wall clock: a message's time and its start window's

@@ -17,7 +17,7 @@ import { AK, ceiling, CH, hostSetup, registryPath, until, type Host } from './fa
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true });
 const reactions = (t: Host, id: string) => t.http.reactions(id).map(r => r.sign);
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const settled = (t: Host, id: string) => until(() => !['queued', 'handling', undefined].includes(stateOf(t, id)?.state), 8000);

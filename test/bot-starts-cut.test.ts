@@ -13,7 +13,7 @@ import { AK, hostSetup, PETER, registryPath, until, type Host } from './fakes/ho
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}, extra: { spawnMs?: number } = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true, ...extra });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true, ...extra });
 
 const spawned = (t: Host) => t.world.spawns as { projectId: string; title: string; input: { type: string; text?: string }[]; pluginMetadata: Record<string, string> }[];
 const startOf = (t: Host, id: string) => t.rows<{ state: string; run_thread_id: string | null; task: string | null }>('SELECT state, run_thread_id, task FROM bot_starts WHERE request_id=?', id)[0];

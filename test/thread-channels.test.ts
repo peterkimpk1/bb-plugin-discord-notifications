@@ -12,7 +12,7 @@ import { MIGRATIONS } from '../src/db.ts';
 import { RUN_CHANNEL_MIGRATIONS } from '../src/bot/starts.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
-const live = () => setup({ discordStarts: true }, { startWork: ['chore'] }, { live: true });
+const live = () => setup({ discordStarts: true }, {}, { live: true });
 const channels = async (t: Host, threadIds: string[]) => (await t.rpc<{ channels: Record<string, string> }>('threads.channels', { threadIds })).channels;
 const start = async (t: Host, content: string) => {
   const m = t.send({ content });

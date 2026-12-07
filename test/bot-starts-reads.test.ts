@@ -15,7 +15,7 @@ import { AK, CH, hostSetup, PETER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}, extra: { spawnMs?: number } = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true, ...extra });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true, ...extra });
 
 const spawned = (t: Host) => t.world.spawns as { title: string; input: { type: string; text?: string }[] }[];
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
@@ -59,11 +59,11 @@ test('a channel record moved to another Discord channel while a request waits ne
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => stateOf(t, m)?.state === 'handling');
     await pause(20);
-    // Record A moves to another Discord channel; record B takes the original, allows the owner and starts nothing.
+    // Record A moves to another Discord channel; record B takes the original and allows the owner.
     const a = (await t.rpc<{ channels: Record<string, unknown>[] }>('channels.list')).channels.find(c => c.id === 'factory')!;
     await t.setChannel({ discordChannelId: '1500000000000000099' });
     const { isDefault: _d, updatedAt: _u, webhookSet: _w, stats: _s, ...input } = a;
-    const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, id: 'second', name: 'second', startWork: [] }, expectedUpdatedAt: null });
+    const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('channels.save', { channel: { ...input, id: 'second', name: 'second' }, expectedUpdatedAt: null });
     assert.equal(saved.ok, true, saved.problems?.join('; '));
     gate.open();
     t.world.bb.hostsHold = null;

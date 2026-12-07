@@ -20,7 +20,7 @@ import { hostSetup, until, type Host } from './fakes/host.ts';
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true });
 const reactions = (t: Host, id: string) => t.http.reactions(id).map(r => r.sign);
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const settled = (t: Host, id: string) => until(() => !['queued', 'handling', undefined].includes(stateOf(t, id)?.state), 8000);
@@ -294,7 +294,7 @@ test('every reply sentence that asks for a message carries the mention line in a
   const route = { kind: 'route' as const, work: 'chore', seats: [{ seat: 'chores-reviews', model: 'gpt-6.2-sol', effort: 'high' }], task: null, why: ['#chore was given'] };
   const ASKS = /\b(again|new message)\b/i;
   // Every reason a route is shown and not started; the type makes a new one fail to compile until it is listed.
-  const REASONS: Record<DryWhy, true> = { redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true, 'starts-nothing': true };
+  const REASONS: Record<DryWhy, true> = { redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true };
   let asking = 0;
   for (const why of Object.keys(REASONS) as DryWhy[]) {
     const reply = dryRoute(route as never, { hostId: 'host_peter' }, why, r);
