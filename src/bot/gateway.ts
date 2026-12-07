@@ -43,6 +43,8 @@ export interface GatewayOptions {
   backoff?: { min: number; max: number };
   /** Maximum silence while waiting for Hello, READY, or resume replay progress. */
   helloMs?: number;
+  /** Absolute time allowed from sending Resume until RESUMED. */
+  resumeMs?: number;
   /**
    * Identify only while more session starts than this remain today. Discord resets the bot's token
    * when it identifies 1000 times in a day.
@@ -72,6 +74,7 @@ export const IDENTIFY_INTERVAL_MS = 5000;
 
 /** The longest the gateway lookup may take. */
 const LOOKUP_MS = 20_000;
+const RESUME_MS = 120_000;
 /** Discord sends Hello as soon as a connection opens. A socket silent this long is dropped and reopened. */
 export const HELLO_MS = 30_000;
 
@@ -157,6 +160,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       let settled = false;
       let greeted = false;
       let silent: ReturnType<typeof setTimeout>;
+      let resumeDeadline: ReturnType<typeof setTimeout> | undefined;
       const armHandshakeTimeout = () => {
         clearTimeout(silent);
         silent = setTimeout(() => drop({
@@ -168,6 +172,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       const finish = (out: Outcome) => {
         if (settled) return;
         settled = true;
+        clearTimeout(resumeDeadline);
         clearTimeout(silent);
         clearTimeout(first);
         clearInterval(beats);
@@ -214,8 +219,12 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               beat();
               if (!settled) beats = setInterval(beat, interval);
             }, Math.floor(interval * random()));
-            if (session) send({ op: OP.resume, d: { token: o.token, session_id: session.sessionId, seq } });
-            else {
+            if (session) {
+              resumeDeadline = setTimeout(() => drop({
+                kind: 'reconnect', resume: true, ready, reason: 'Discord gateway resume deadline expired',
+              }), o.resumeMs ?? RESUME_MS);
+              send({ op: OP.resume, d: { token: o.token, session_id: session.sessionId, seq } });
+            } else {
               identified.mark(now());
               send({ op: OP.identify, d: { token: o.token, intents: o.intents, properties: { os: process.platform, browser: 'bb-discord-notifications', device: 'bb-discord-notifications' } } });
             }
@@ -226,26 +235,30 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
           case OP.reconnect: drop({ kind: 'reconnect', resume: true, ready }); return;
           case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, ready }); return;
           case OP.dispatch: {
-            if (typeof p.s === 'number') seq = p.s;
-            if (p.t === 'READY') {
-              const r = readySchema.safeParse(p.d);
-              if (!r.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
-              user = r.data.user;
-              o.session.save({ sessionId: r.data.session_id, resumeUrl: r.data.resume_gateway_url, seq, user });
+            if (!p.t) return;
+            const opening = p.t === 'READY' ? readySchema.safeParse(p.d) : null;
+            if (opening && !opening.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
+            try {
+              o.onDispatch(p.t, p.d);
+              if (opening) {
+                user = opening.data.user;
+                seq = p.s ?? null;
+                o.session.save({ sessionId: opening.data.session_id, resumeUrl: opening.data.resume_gateway_url, seq, user });
+              } else if (typeof p.s === 'number' && (seq === null || p.s > seq)) {
+                o.session.saveSeq(p.s);
+                seq = p.s;
+                if (session && greeted && !ready) armHandshakeTimeout();
+              }
+            } catch {
+              drop({ kind: 'reconnect', resume: true, ready });
+              return;
+            }
+            if (user && (opening || p.t === 'RESUMED')) {
               clearTimeout(silent);
+              clearTimeout(resumeDeadline);
               ready = true;
               o.onState({ kind: 'ready', user });
-            } else if (p.t === 'RESUMED') {
-              clearTimeout(silent);
-              ready = true;
-              if (user) o.onState({ kind: 'ready', user });
             }
-            // The event is stored before the durable cursor moves past it. If storing fails, the cursor stays
-            // and a resume replays the event.
-            try { if (p.t) o.onDispatch(p.t, p.d); }
-            catch { drop({ kind: 'reconnect', resume: true, ready }); return; }
-            if (typeof p.s === 'number') o.session.saveSeq(p.s);
-            if (!ready && greeted && session && p.t && typeof p.s === 'number') armHandshakeTimeout(); // replay in progress
             return;
           }
         }

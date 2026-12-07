@@ -229,19 +229,31 @@ test('Identify is spaced 5 seconds apart across reconnects and restarts, and the
   assert.equal(marks.length, 4);
 });
 
-test('a current Discord Date with CDN Age anchors within one second of the local clock', async t => {
+test('a clock probe requires an origin response with no Age and uses a new URL each time', async t => {
   const now = 1_800_000_000_321;
   t.mock.method(Date, 'now', () => now);
   const date = new Date(now).toUTCString();
-  const at = await discordTime(async () => new Response(null, { headers: { date, age: '24300' } }), new AbortController().signal);
-  assert.equal(at, Date.parse(date) + 1000);
-  assert.ok(at <= now + 1000);
+  const urls: string[] = [];
+  const probe = (headers: Record<string, string>) => discordTime(async url => {
+    urls.push(String(url));
+    return new Response(null, { headers: { date, ...headers } });
+  }, new AbortController().signal);
+  for (const status of ['MISS', 'DYNAMIC', 'BYPASS', 'EXPIRED']) {
+    assert.equal(await probe({ 'cf-cache-status': status }), Date.parse(date) + 1000);
+  }
+  for (const status of ['', 'HIT', 'STALE', 'UPDATING', 'REVALIDATED']) {
+    assert.equal(await probe({ 'cf-cache-status': status }), null);
+  }
+  for (const age of ['24300', '0', 'invalid']) {
+    assert.equal(await probe({ 'cf-cache-status': 'MISS', age }), null);
+  }
+  assert.equal(new Set(urls).size, urls.length);
 });
 
 test('a skewed Discord Date leaves the start window unanchored', async () => {
   for (const offset of [86_400_000, -86_400_000]) {
     const date = new Date(Date.now() + offset).toUTCString();
-    assert.equal(await discordTime(async () => new Response(null, { headers: { date } }), new AbortController().signal), null);
+    assert.equal(await discordTime(async () => new Response(null, { headers: { date, 'cf-cache-status': 'MISS' } }), new AbortController().signal), null);
   }
 });
 
@@ -286,4 +298,57 @@ test('a reload that gets heartbeat ACKs but no RESUMED retries and receives the 
     assert.equal(gw.sent(6).length, 2);
     assert.equal(states.at(-1), 'ready');
   } finally { ac.abort(); await reload; }
+});
+
+for (const replay of ['duplicate', 'regressing', 'advancing'] as const) {
+  test(`a gateway with ${replay} replay without RESUMED times out and reconnects from the committed cursor`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    const gw = new FakeGateway();
+    gw.hello = false;
+    const received = gw.received.bind(gw);
+    gw.received = (socket, p) => { if (p.op !== 6) received(socket, p); };
+    const { o } = options(gw, { helloMs: 50, resumeMs: 125, wait: async () => {} });
+    o.session.save({ sessionId: 'saved', resumeUrl: 'wss://resume.test', seq: 19, user: { id: '999', username: 'bot' } });
+    const ac = new AbortController();
+    const run = runGateway(o, ac.signal);
+    try {
+      const socket = gw.current;
+      const hello = { op: 10, d: { heartbeat_interval: 10 } };
+      socket.push(hello);
+      const count = replay === 'advancing' ? 3 : 1;
+      for (let i = 1; i <= count; i++) {
+        t.mock.timers.tick(40);
+        assert.equal(socket.closedWith, null);
+        const s = replay === 'advancing' ? 19 + i : replay === 'regressing' ? 18 : 19;
+        socket.push({ op: 0, t: 'EVENT', s });
+      }
+      t.mock.timers.tick(replay === 'advancing' ? 5 : 10);
+      assert.equal(socket.closedWith, 4000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      gw.current.push(hello);
+      assert.equal(gw.sent(6).length, 2);
+      assert.deepEqual(gw.sent(6)[1]!.d, { token: o.token, session_id: 'saved', seq: replay === 'advancing' ? 22 : 19 });
+    } finally { ac.abort(); await run; }
+  });
+}
+
+test('a replay cursor write failure reconnects from the previous durable sequence', async () => {
+  const gw = new FakeGateway();
+  gw.hello = false;
+  const { o } = options(gw);
+  o.session.save({ sessionId: 'saved', resumeUrl: 'wss://resume.test', seq: 19, user: { id: '999', username: 'bot' } });
+  o.session.saveSeq = () => { throw new Error('cursor write failed'); };
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    const first = gw.current;
+    const received = gw.received.bind(gw);
+    gw.received = (socket, packet) => { if (packet.op !== 6) received(socket, packet); };
+    first.push({ op: 10, d: { heartbeat_interval: 60_000 } });
+    first.push({ op: 0, t: 'MESSAGE_CREATE', s: 20, d: {} });
+    assert.equal(first.closedWith, 4000);
+    await gw.until(() => gw.current !== first);
+    gw.current.push({ op: 10, d: { heartbeat_interval: 60_000 } });
+    assert.deepEqual(gw.sent(6)[1]!.d, { token: o.token, session_id: 'saved', seq: 19 });
+  } finally { ac.abort(); await run; }
 });
