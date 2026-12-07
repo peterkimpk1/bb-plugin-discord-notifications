@@ -148,6 +148,15 @@ export const rpcContract = defineRpcContract({
   'channels.try': { input: z.object({ id: z.string(), text: z.string().min(1).max(4000), user: z.string().regex(/^(?:\d{17,20})?$/) }).strict(), output: tryResultSchema },
   'discord.channels': { input: z.null(), output: directorySchema },
   'starts.recent': { input: z.object({ limit: z.number().int().min(1).max(50) }).strict(), output: z.object({ starts: z.array(startViewSchema) }) },
+  /**
+   * Which of these BB threads this plugin started, and from which channel record (NM-3625). A sidebar
+   * reads it to mark a thread with Discord and `#<record id>`. Threads it did not start are left out.
+   * Nothing else about the start, and nothing from Discord, is in the answer.
+   */
+  'threads.channels': {
+    input: z.object({ threadIds: z.array(z.string().regex(/^thr_[a-z0-9_-]{1,64}$/)).min(1).max(200) }).strict(),
+    output: z.object({ channels: z.record(z.string(), z.string()) }),
+  },
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },

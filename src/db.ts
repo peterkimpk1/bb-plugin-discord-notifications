@@ -6,7 +6,7 @@ import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
 import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
 import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
-import { START_MIGRATIONS } from './bot/starts.ts';
+import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 
@@ -39,6 +39,7 @@ export const MIGRATIONS: string[] = [
   ...SEAL_MIGRATIONS,
   ...DIRECTORY_MIGRATIONS,
   ...MENTION_MIGRATIONS,
+  ...RUN_CHANNEL_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

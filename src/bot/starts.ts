@@ -94,6 +94,17 @@ export const START_MIGRATIONS: string[] = [
   `ALTER TABLE bot_messages ADD COLUMN start_window INTEGER`,
 ];
 
+/**
+ * Appended after every other list in `db.ts`, since a statement's place is its migration id. Each run
+ * this plugin started, and the channel record it came from (NM-3625). Written when BB names the run's
+ * thread, in the same step as the start's confirmation, and kept after the start record is pruned:
+ * it is how a sidebar marks the run's row. The second statement copies in the runs already confirmed.
+ */
+export const RUN_CHANNEL_MIGRATIONS: string[] = [
+  `CREATE TABLE bot_run_channels (thread_id TEXT PRIMARY KEY, channel TEXT NOT NULL)`,
+  `INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE run_thread_id IS NOT NULL`,
+];
+
 export type StartState = 'sent' | 'confirmed' | 'unknown' | 'cleared';
 /**
  * How long after a start window opened a request must have been sent, both by Discord's time: the
@@ -517,10 +528,17 @@ export function createStartStore(db: Db, seal: Sealer) {
       db.prepare("DELETE FROM bot_starts WHERE request_id=? AND state='sent' AND run_thread_id IS NULL").run(requestId);
     },
     get(requestId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE request_id=?', requestId); },
-    /** BB named the thread. True when this changed the record: only a start BB had not shown is confirmed, once. */
+    /**
+     * BB named the thread. True when this changed the record: only a start BB had not shown is confirmed,
+     * once. The run's channel is kept with it, past the start record's pruning.
+     */
     confirm(requestId: string, threadId: string, now: number): boolean {
-      return db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, confirmed_at=?, detail=NULL WHERE request_id=? AND ${UNSHOWN}`)
-        .run(threadId, now, requestId).changes === 1;
+      return db.transaction(() => {
+        const confirmed = db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, confirmed_at=?, detail=NULL WHERE request_id=? AND ${UNSHOWN}`)
+          .run(threadId, now, requestId).changes === 1;
+        if (confirmed) db.prepare('INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE request_id=?').run(requestId);
+        return confirmed;
+      })();
     },
     /** No answer, and reading BB did not show the thread. It still counts, and it is never started again. */
     unknown(requestId: string, detail: string) {
@@ -601,9 +619,23 @@ export function createStartStore(db: Db, seal: Sealer) {
     prune(latest: number) {
       db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
     },
+    /**
+     * The channel record each of these BB threads was started from, for the runs this plugin started
+     * and BB named. Only the record's id goes out: a slug the owner chose in BB, never a name, title
+     * or text from Discord. Any other thread is left out, and so is a run whose start the owner
+     * cleared before BB showed its thread. This reads only the plugin's own database.
+     */
+    channelsOf(threadIds: readonly string[]): Map<string, string> {
+      if (threadIds.length === 0) return new Map();
+      const rows = db.prepare(`SELECT thread_id, channel FROM bot_run_channels WHERE thread_id IN (${threadIds.map(() => '?').join(',')})`)
+        .all(...threadIds) as { thread_id: string; channel: string }[];
+      return new Map(rows.filter(r => CHANNEL_ID.test(r.channel)).map(r => [r.thread_id, r.channel]));
+    },
   };
 }
 export type StartStore = ReturnType<typeof createStartStore>;
+/** A channel record's id as `channelInputSchema` allows it. A stored value of any other shape is never shown. */
+const CHANNEL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 export type Threads = Pick<BbPluginApi['sdk']['threads'], 'list' | 'get' | 'getPluginMetadata'>;
 /** A thread this plugin started that BB shows working, with what the plugin wrote on it at the start: its request, its channel record and its task's id. */
