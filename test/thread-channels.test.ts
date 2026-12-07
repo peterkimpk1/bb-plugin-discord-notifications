@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { hostSetup, PETER, until, type Host } from './fakes/host.ts';
+import { channelsWritten, type Threads } from '../src/bot/starts.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = () => setup({ discordStarts: true }, { startWork: ['chore'] }, { live: true });
@@ -61,4 +62,33 @@ test('a run whose start record is gone, or never named its thread, answers with 
       { thr_run1: 'factory', thr_late: 'factory' },
     );
   } finally { await t.stop(); }
+});
+
+/** A BB that answers for Discord runs `thr_0`..`thr_N`, each started from #factory. */
+const runs = (reads: string[]): Threads => ({
+  list: async () => [],
+  get: (async ({ threadId }: { threadId: string }) => { reads.push(threadId); return { id: threadId, status: 'idle', originPluginId: 'discord-notifications' }; }) as never,
+  getPluginMetadata: (async () => ({ channel: 'factory' })) as never,
+});
+
+test('a full memory of answers is cleared before deciding what to read, so an answer already known is never dropped', async () => {
+  const reads: string[] = [];
+  const known = new Map<string, string | null>([['thr_hit', 'factory'], ...Array.from({ length: 4_999 }, (_, i) => [`thr_old${i}`, null] as [string, null])]);
+  const answer = await channelsWritten(runs(reads), ['thr_hit', 'thr_new'], known);
+  assert.deepEqual(Object.fromEntries(answer), { thr_hit: 'factory', thr_new: 'factory' });
+  assert.deepEqual(reads.sort(), ['thr_hit', 'thr_new'], 'the cleared answer is read again');
+});
+
+test('a call stops reading when its reading time runs out and returns what it found; the rest are read next time', async () => {
+  const reads: string[] = [];
+  const ids = Array.from({ length: 20 }, (_, i) => `thr_${i}`);
+  const known = new Map<string, string | null>();
+  // The clock passes the reading time after the first group of reads.
+  const ticks = [0, 0, 25_000];
+  const first = await channelsWritten(runs(reads), ids, known, () => ticks.shift() ?? 25_000);
+  assert.equal(first.size, 8);
+  assert.equal(reads.length, 8);
+  const second = await channelsWritten(runs(reads), ids, known);
+  assert.equal(second.size, 20);
+  assert.equal(reads.length, 20, 'only the threads not read yet are read');
 });

@@ -708,9 +708,14 @@ export async function workingAmong(threads: Threads, ids: readonly string[], sig
   }
 }
 
-/** How many threads `channelsWritten` reads from BB at once, and how many answers it remembers. */
+/**
+ * How many threads `channelsWritten` reads from BB at once, how many answers it remembers, and how
+ * long one call may spend reading: well inside BB's deadline for a plugin RPC, so a call that meets
+ * slow reads still returns what it found.
+ */
 const READS_AT_ONCE = 8;
 const KNOWN_MOST = 5_000;
+const READ_BUDGET_MS = 20_000;
 
 /**
  * The channel record each of these threads was started from, as this plugin wrote it on the thread
@@ -718,12 +723,15 @@ const KNOWN_MOST = 5_000;
  * its thread (a start the owner cleared before BB showed it). Only a thread BB says this plugin
  * started is read, and only a channel record id is kept. `known` remembers each thread's answer for
  * this load, since the plugin writes it when it creates the thread and never changes it. A thread BB
- * cannot read now is left out, and asked about again next time.
+ * cannot read now, or not read before the call's reading time runs out, is left out, and asked about
+ * again next time.
  */
-export async function channelsWritten(threads: Threads, threadIds: readonly string[], known: Map<string, string | null>): Promise<Map<string, string>> {
-  const unread = [...new Set(threadIds)].filter(id => !known.has(id));
-  if (known.size + unread.length > KNOWN_MOST) known.clear();
-  for (let i = 0; i < unread.length; i += READS_AT_ONCE) {
+export async function channelsWritten(threads: Threads, threadIds: readonly string[], known: Map<string, string | null>, now: () => number = performance.now.bind(performance)): Promise<Map<string, string>> {
+  const ids = [...new Set(threadIds)];
+  if (known.size + ids.filter(id => !known.has(id)).length > KNOWN_MOST) known.clear();
+  const unread = ids.filter(id => !known.has(id));
+  const stop = now() + READ_BUDGET_MS;
+  for (let i = 0; i < unread.length && now() < stop; i += READS_AT_ONCE) {
     await Promise.all(unread.slice(i, i + READS_AT_ONCE).map(async threadId => {
       try {
         const thread = await unlessGone(async () => threadSchema.parse(await bounded(threads.get({ threadId }), undefined, HOST_MS)));
