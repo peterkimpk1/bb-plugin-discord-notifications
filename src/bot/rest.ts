@@ -2,6 +2,7 @@
  * What is left of the bot's own HTTP: the one lookup the gateway needs. Everything the bot says goes
  * through the outbox and `botTransport` (`src/discord/webhook.ts`), like every other Discord send.
  */
+import { randomUUID } from 'node:crypto';
 import type { Limiter } from '../discord/limiter.ts';
 import { botGateway } from '../discord/webhook.ts';
 import { Stopped } from '../lifecycle.ts';
@@ -36,23 +37,24 @@ export function safeReason(error: unknown): string {
   return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? `${error.name} (${code})` : error.name;
 }
 
+// These CF-Cache-Status values identify a response served from the origin for this request.
+const ORIGIN_RESPONSE = new Set(['MISS', 'BYPASS', 'DYNAMIC', 'EXPIRED']);
+
 /**
- * Discord's own time, read from the `Date` header of its answer to `GET /gateway`: a public read that
- * needs no token, and none is sent. The time returned is meant to be no earlier than the moment the
- * call was made: the header is whole seconds, so a second is added, and an answer a cache kept is
- * asked not to be given and has its stated age added. Null when Discord did not answer with a time.
- * Never this machine's clock.
+ * Request a new cache key for each window reading. Require a CDN-confirmed origin response
+ * with no Age header before using Date. Its whole second must overlap the local request.
  */
 export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): Promise<number | null> {
   try {
-    const response = await fetcher('https://discord.com/api/v10/gateway', {
+    const requested = Date.now();
+    const response = await fetcher(`https://discord.com/api/v10/gateway?clock_probe=${randomUUID()}`, {
       method: 'GET', redirect: 'error', cache: 'no-store', headers: { 'Cache-Control': 'no-cache' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
     await response.body?.cancel().catch(() => undefined);
-    const at = response.ok ? Date.parse(response.headers.get('date') ?? '') : NaN;
-    const age = Number(response.headers.get('age') ?? 0);
-    return Number.isFinite(at) ? at + 1000 + (Number.isFinite(age) && age > 0 ? age * 1000 : 0) : null;
+    if (!response.ok || response.headers.has('age') || !ORIGIN_RESPONSE.has(response.headers.get('cf-cache-status') ?? '')) return null;
+    const at = Date.parse(response.headers.get('date') ?? '');
+    return at + 1000 > requested && at <= Date.now() ? at + 1000 : null;
   } catch (error) {
     if (signal.aborted) throw error;
     return null;
