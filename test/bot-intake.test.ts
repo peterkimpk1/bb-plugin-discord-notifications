@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BOT_USER } from './fakes/discord.ts';
@@ -692,3 +693,49 @@ test('a mention sent during a gateway outage after reload is recorded and answer
     assert.equal(t.gw.sent(2).length, 1);
   } finally { await t.stop(); }
 });
+
+test('three progressing resume deadlines keep the session and admit the mention at sequence 14', async context => {
+  const t = await setup();
+  try {
+    const received = t.gw.received.bind(t.gw);
+    t.gw.received = (socket, packet) => {
+      if (packet.op === 6 && t.gw.sent(6).length <= 3) {
+        // Deliver replay messages but withhold RESUMED until the fourth connection.
+        socket.live = true;
+        return;
+      }
+      received(socket, packet);
+    };
+    t.gw.current.serverClose(1006);
+    context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    const mentions: string[] = [];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await waitForConnection(() => t.gw.sent(6).length === attempt);
+      const socket = t.gw.current;
+      for (let i = 0; i < 4; i++) {
+        context.mock.timers.tick(25_000);
+        mentions.push(t.send({ content: 'Check the build #chore' }));
+      }
+      context.mock.timers.tick(20_000);
+      assert.equal(socket.closedWith, 4000);
+    }
+    assert.equal(t.gw.seq, 13);
+    const finalMention = t.send({ content: 'Check the final build #chore' });
+    assert.equal(t.gw.seq, 14);
+    context.mock.timers.reset();
+    await until(() => t.gw.current.live && t.gw.current.closedWith === null, 8000);
+    for (const id of mentions) assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', id).length, 1, id);
+    assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', finalMention).length, 1, 'mention at sequence 14');
+    assert.deepEqual(t.gw.sent(6).map(p => (p.d as { seq: number }).seq), [1, 5, 9, 13]);
+    assert.equal(t.gw.sent(2).length, 1);
+  } finally { context.mock.timers.reset(); await t.stop(); }
+});
+
+// Gateway backoff uses node:timers/promises. Let it elapse while driving only the socket timers.
+async function waitForConnection(connected: () => boolean) {
+  const until = performance.now() + 3000;
+  while (!connected()) {
+    assert.ok(performance.now() < until, 'gateway did not reconnect');
+    await sleep(2);
+  }
+}

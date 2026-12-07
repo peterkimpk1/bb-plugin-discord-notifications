@@ -352,3 +352,30 @@ test('a replay cursor write failure reconnects from the previous durable sequenc
     assert.deepEqual(gw.sent(6)[1]!.d, { token: o.token, session_id: 'saved', seq: 19 });
   } finally { ac.abort(); await run; }
 });
+
+test('a committed advance resets the stall count, then three consecutive stalled resumes identify', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (socket, packet) => { if (packet.op !== 6) received(socket, packet); };
+  const { o } = options(gw, { wait: async () => {} });
+  o.session.save({ sessionId: 'saved', resumeUrl: 'wss://resume.test', seq: 1, user: { id: '999', username: 'bot' } });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(gw.sent(6).length, attempt);
+      if (attempt === 3) {
+        gw.current.push({ op: 0, t: 'EVENT', s: 2 });
+        // A malformed handshake packet cannot invalidate the session that just committed 2.
+        gw.current.push({ op: 0, t: 'READY', d: {} });
+      } else {
+        t.mock.timers.tick(30_000);
+      }
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(gw.sent(2).length, 1);
+    assert.deepEqual(gw.sent(6).map(p => (p.d as { seq: number }).seq), [1, 1, 1, 2, 2, 2]);
+  } finally { ac.abort(); await run; }
+});
