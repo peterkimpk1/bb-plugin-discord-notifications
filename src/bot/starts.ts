@@ -601,9 +601,22 @@ export function createStartStore(db: Db, seal: Sealer) {
     prune(latest: number) {
       db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
     },
+    /**
+     * The channel record each of these BB threads was started from, for the ones this plugin started
+     * and still keeps a start for. Only the record's id goes out: a slug the owner chose in BB, never
+     * a name, title or text from Discord. A thread with no start here is left out.
+     */
+    channelsOf(threadIds: readonly string[]): Map<string, string> {
+      if (threadIds.length === 0) return new Map();
+      const rows = db.prepare(`SELECT run_thread_id, channel FROM bot_starts WHERE run_thread_id IN (${threadIds.map(() => '?').join(',')})`)
+        .all(...threadIds) as { run_thread_id: string; channel: string }[];
+      return new Map(rows.filter(r => CHANNEL_ID.test(r.channel)).map(r => [r.run_thread_id, r.channel]));
+    },
   };
 }
 export type StartStore = ReturnType<typeof createStartStore>;
+/** A channel record's id as `channelInputSchema` allows it. A stored value of any other shape is never shown. */
+const CHANNEL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 export type Threads = Pick<BbPluginApi['sdk']['threads'], 'list' | 'get' | 'getPluginMetadata'>;
 /** A thread this plugin started that BB shows working, with what the plugin wrote on it at the start: its request, its channel record and its task's id. */

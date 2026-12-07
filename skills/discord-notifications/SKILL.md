@@ -682,6 +682,14 @@ passes only when BB named the run's thread and Discord took the one reply that
 says so. A reply that said "Not confirmed" never passes. It does not follow the
 run. Afterwards the owner turns the switch off again by hand.
 
+The `threads.channels` RPC takes 1 to 200 BB thread ids and answers, for each
+one this plugin started and still keeps a start for, the id of the channel
+record it was started from (`{ "channels": { "thr_…": "factory-test" } }`).
+Threads it did not start are left out. Nothing else about the start, and no
+text from Discord, is in the answer. Cursor Sidebar reads it to show the
+Discord mark and `#factory-test` on the run's row (NM-3625). A start record is
+pruned a month after its request, and its mark goes with it.
+
 ### Message grammar
 
 ```text

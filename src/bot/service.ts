@@ -397,6 +397,10 @@ export function createBot(
         message: store.stateOf(r.requestId), reply: starts.delivery([replyEventId(r.requestId)]),
       }));
     },
+    /** The channel record each listed BB thread was started from, for threads this plugin started. */
+    threadChannels(threadIds: readonly string[]): Record<string, string> {
+      return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
+    },
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a
      * thread the bot opened is known here, and any other id is asked of Discord. When Discord does
