@@ -743,11 +743,13 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   another word (`#drywall`). With starting off it changes nothing: every
   Discord message is a dry run.
 - A channel keyword in plain prose (`css`) is only a hint to Jev.
-- A mention of a work-type role (see **Work-type roles**) at the start of the
-  message, before or after the bot's own mention, or at its end, is that
-  work's tag: it is taken out there and `#<work>` is written at the end, so
+- A mention of a work-type role (see **Work-type roles**) is a whole token of
+  the run of tags at the end, like `#<work>`: there it is that work's tag, and
   every rule above applies to it as to a typed tag. Two different ones name two
-  work types. One mentioned anywhere else stays as typed and names nothing.
+  work types. Among the mentions the message opens with, before or after the
+  bot's own, it only addresses the bot and names nothing. Anywhere else it is
+  not read, like a tag before the end (`@chore` in the reply's not-read list),
+  and nothing is started. The text keeps it where it was typed.
 
 ### Work-type roles
 
@@ -759,19 +761,35 @@ it.
   registry work type, named exactly after it, mentionable, with no permissions
   and not shown apart, and gives each one to itself. A new role sits at the
   bottom of the role list, below the bot's own top role. A work type added to
-  the registry gets its role within seconds of the bot noticing; one removed
-  loses the role the plugin made for it. A role of the plugin's that someone
-  renamed or made unmentionable is set back; one someone deleted is made again.
-  The keeper looks when a server arrives or the bot's roles change, when the
-  registry's work types change, and every ten minutes otherwise.
-- It records each role it made by id (`bot_work_roles`), and it never edits,
-  gives or deletes any role it did not make. A role named like a work type that
-  someone else made is left alone and named in status. A create whose answer
-  was lost is matched on the next look to the role of that name Discord made
-  around then, and to no other.
-- A mention counts as the tag only while the bot holds the role in that server
-  and the role's name is a registry work type now. A role the bot does not
-  hold, or any other role, is never a tag and does not address the bot.
+  the registry gets its role within seconds of the bot noticing. The plugin
+  deletes no role: one whose work type left the registry stays where it is,
+  and `status` lists it under `orphaned` until someone deletes it in Discord;
+  if the work type comes back, it is that work type's role again. A role of the
+  plugin's that someone renamed or made unmentionable is set back; one someone
+  deleted is made again. The keeper looks when a server arrives or the bot's
+  roles change, when the registry's work types change, and every ten minutes
+  otherwise.
+- It records each role it made by id (`bot_work_roles`), and it never edits or
+  gives any role it did not make. It never takes a role as its own by its name
+  or the time it was made. A role named like a work type that someone else made
+  is left alone and named in status, and no role is made for that work type
+  while it is there. A create whose answer was lost is recorded as unknown and
+  named in status; it is made again only once the server has no role of that
+  name at all.
+- A role of the plugin's is given to the bot, and counted in `status`, only
+  while it has no permissions and sits below the bot's own top role; otherwise
+  it is left alone and named. Discord refusing one role is that role's
+  problem; the server's other roles are still kept.
+- One pass at a time keeps a server's roles: it claims the server in the
+  database first (`bot_role_claims`), so two processes never make the same
+  role. Every write checks that the claim and the token the pass began with
+  are still current; removing or replacing the token in settings stops the
+  pass before its next write.
+- A mention counts only while the bot holds the role in that server and the
+  role's name is a registry work type now. It is checked when the message
+  arrives and again when a run is started: a role taken from the bot in
+  between neither addresses the bot nor names the work. A role the bot does
+  not hold, or any other role, is never a tag and does not address the bot.
 - Without Manage Roles nothing is asked of Discord in that server. `status`
   (`intake.bot.roles`) names the server and the missing permission, and the
   Intake page says so. Typed `#tags` work either way. An unreadable registry

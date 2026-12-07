@@ -156,11 +156,17 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
   );
 }
 
-/** What keeping the work-type roles lacks: Manage Roles in a server, or anything it could not do. */
+/**
+ * What keeping the work-type roles lacks: Manage Roles in a server, or anything it could not do. And
+ * the roles it made for work types the registry no longer has: the plugin deletes no role, so they
+ * stay until someone deletes them in Discord.
+ */
 function RolesNote({ roles }: { roles: Overview['bot']['roles'] }) {
-  if (roles.state !== 'problem') return null;
+  const orphaned = roles.servers.flatMap(s => s.orphaned.map(o => `${s.name}: ${o.work} (role ${o.roleId})`));
+  if (roles.state !== 'problem' && !orphaned.length) return null;
   const lacking = roles.servers.filter(s => s.missing.length);
   const problems = roles.servers.flatMap(s => s.problems.map(p => `${s.name}: ${p}`));
+  if (orphaned.length) problems.push(`Roles for work types the registry no longer has, left in place for you to delete in Discord if unused: ${orphaned.join(', ')}.`);
   return (
     <>
       <Badge tone="warn">{lacking.length ? 'Work-type roles need Manage Roles' : 'Work-type roles'}</Badge>

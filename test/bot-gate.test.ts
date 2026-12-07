@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { messageSchema, type DiscordMessage } from '../src/bot/discord.ts';
-import { allowed, gate, sentAt, type GateView } from '../src/bot/gate.ts';
+import { allowed, gate, sentAt, type Admission, type GateView } from '../src/bot/gate.ts';
 import { createBotStore, MAX_HANDLING_ATTEMPTS, type BoundThread } from '../src/bot/store.ts';
 import { openDatabase } from '../src/db.ts';
 import type { Channel } from '../src/intake/channels.ts';
@@ -103,10 +103,13 @@ test('a channel that answers only when mentioned skips every other message befor
   assert.deepEqual(gate(message({}), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true }, files: [], links: new Map() });
 });
 
+/** A settled admission with what was recorded of the message reduced to whether it mentioned the bot. */
+const settleOf = (a: Admission) => (a.kind === 'settle' ? { kind: a.kind, state: a.state, why: a.why, mentioned: a.asked.mentioned, notice: a.notice } : a);
+
 test('pause wins over everything the bot would otherwise record, and is never a reply', () => {
   const paused = view({ paused: true });
   for (const over of [{}, { author: { id: STRANGER } }, { channel_id: THREAD }, { edited_timestamp: 'x' }, { type: 19, message_reference: { message_id: '1' } }, { content: '> q\n1' }]) {
-    assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', mentioned: true, notice: null });
+    assert.deepEqual(settleOf(gate(message(over), paused)), { kind: 'settle', state: 'paused', why: 'intake is paused', mentioned: true, notice: null });
   }
   assert.equal(kind({ channel_id: '555555555555555555' }, paused), 'skip', 'another channel is still none of the bot\'s business');
   assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, paused), { state: 'paused', why: 'intake is paused' });
@@ -120,8 +123,8 @@ test('pause wins over everything the bot would otherwise record, and is never a 
   assert.equal(sentAt('175928847299117063'), 1_462_015_105_796, 'the example in Discord\'s reference');
   const was = view({ pauses: [[at - 60_000, at + 60_000]] });
   const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', mentioned: true, notice: null };
-  assert.deepEqual(gate(message({ id: id(at) }), was), settled, 'sent during the pause, delivered after it');
-  assert.deepEqual(gate(message({ id: id(at - 120_000) }), was), settled, 'sent before it, still waiting when it came and went');
+  assert.deepEqual(settleOf(gate(message({ id: id(at) }), was)), settled, 'sent during the pause, delivered after it');
+  assert.deepEqual(settleOf(gate(message({ id: id(at - 120_000) }), was)), settled, 'sent before it, still waiting when it came and went');
   assert.equal(kind({ id: id(at + 60_000) }, was), 'admit', 'sent once the pause had ended');
   assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER, mentioned: true }, was), { state: 'paused', why: 'intake was paused after it was sent' });
 });

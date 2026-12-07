@@ -69,7 +69,7 @@ import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
 import { own } from '../own.ts';
-import { allowed, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
+import { allowed, heldRoles, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
@@ -389,7 +389,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (reg instanceof Error) return no('the routing registry could not be read');
   // The grammar, read again from the same text under the registry and the channel's keywords as they
   // are now: a hashtag that became a work tag while this waited is a tag before the end.
-  const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords });
+  // A work-type role counts as its tag only while the bot still holds it.
+  const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords, roles: heldRoles(ask.message.roles, v.gate) });
   if (read.spec.dry) return no('#dry was given');
   if (!hasRequest(read.text)) return no('it has no word of your own');
   if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');

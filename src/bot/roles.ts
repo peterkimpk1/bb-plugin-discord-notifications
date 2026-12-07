@@ -1,48 +1,63 @@
 /**
  * One mentionable Discord role per registry work type, held by the bot (NM-3645, Peter 2026-12-07).
  * Typing `@chore` in Discord autocompletes the role; a mention of a role the bot holds, named after a
- * registry work type, addresses the bot and names the work (`gate.ts`). Typed `#tags` keep working.
+ * registry work type, addresses the bot, and at the end of a message names the work (`gate.ts`,
+ * `parseMessage`). Typed `#tags` keep working.
  *
  * The keeper works in each server that holds a configured channel, with Manage Roles. It makes the
- * roles it lacks, gives each to the bot, keeps each one's name and mentionable flag, and deletes one
- * whose work type left the registry. It records every role it made by id, and it never edits, gives
- * or deletes a role it did not make: a role of someone else's with a work type's name is left alone
- * and named in status. A new role sits at the bottom of the list, below the bot's own top role, and
- * a role of the plugin's that someone moved to or above it is left alone too. Without Manage Roles
- * nothing is asked of Discord in that server, and status says so.
+ * roles it lacks, gives each to the bot, and keeps each one's name and mentionable flag. It records
+ * every role it made by id, and it never edits, gives or deletes a role it did not make. It deletes
+ * none at all: a role whose work type left the registry stays where it is, and status lists it as
+ * orphaned. It never takes a role as its own by its name or the time it was made:
+ * - a role of someone else's with a work type's name is left alone, named in status, and no role is
+ *   made for that work type while it is there;
+ * - a create whose answer was lost is recorded as unknown and named in status. It is made again only
+ *   while the server has no role of that name at all, so a role the lost create did make is never
+ *   made twice, and never claimed.
+ * A role of the plugin's is given to the bot and called healthy only while it has no permissions and
+ * sits below the bot's own highest role. Without Manage Roles nothing is asked of Discord in that
+ * server, and status says so. Discord refusing one role (the hierarchy, a permission on that role)
+ * is that role's problem: the server's other roles are still kept.
+ *
+ * One pass per server at a time across every process on the database: a pass claims the server in
+ * one statement (`bot_role_claims`) and checks the claim, and that the token it began with is still
+ * the bot's, before every write.
  *
  * An unreadable registry changes nothing: no work type is taken to have left it.
  */
+import { randomUUID } from 'node:crypto';
 import type { Db } from '../db.ts';
-import { botCreateRole, botDeleteRole, botEditRole, botGiveRole, botRoles, type BotHttp, type GuildRole, type RoleCall } from '../discord/webhook.ts';
+import { botCreateRole, botEditRole, botGiveRole, botRoles, type BotHttp, type GuildRole, type RoleCall } from '../discord/webhook.ts';
 import { MANAGE_ROLES } from './directory.ts';
 import { safeReason } from './rest.ts';
 
-/** Appended to the plugin's one migration list. `role_id` is null while a create's answer was lost. */
+/**
+ * Appended to the plugin's one migration list. `role_id` is null while a create's outcome is
+ * unknown. `bot_role_claims` holds the one pass working in each server, until `expires_at`.
+ */
 export const ROLE_MIGRATIONS = [
   `CREATE TABLE bot_work_roles (token_hash TEXT NOT NULL, guild_id TEXT NOT NULL, work TEXT NOT NULL, role_id TEXT, asked_at INTEGER NOT NULL, PRIMARY KEY(token_hash, guild_id, work))`,
+  `CREATE TABLE bot_role_claims (guild_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
 ];
 
-/** Discord: Missing Permissions, and a role that no longer exists. */
+/** Discord: Missing Permissions. */
 const MISSING_PERMISSIONS = 50013;
-const UNKNOWN_ROLE = 10011;
-/** Discord's epoch, for the time a role id was made. */
-const DISCORD_EPOCH = 1_420_070_400_000;
-const madeAt = (id: string) => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
-/** How far around a lost create a role of that name counts as the one it made. */
-const LOST_CREATE_MS = { before: 5_000, after: 60_000 };
+/** How long a claim on a server holds without being renewed. Every write renews it. */
+export const CLAIM_MS = 120_000;
 
 /** A server as the keeper reads it from the gateway (`directory.servers`). */
 export interface RoleServer { id: string; name: string; permissions: bigint | null; held: Map<string, string> }
 
 export interface RoleServerStatus {
   id: string; name: string;
-  /** Work types whose role the plugin made and the bot holds, or was just given. */
+  /** Work types whose role the plugin made, the bot holds, and that is healthy. */
   roles: string[];
   /** Permissions the bot lacks here, by name. */
   missing: string[];
   /** What the keeper could not do or left alone, in fixed words over ids and registry keys. */
   problems: string[];
+  /** Roles the plugin made for a work type the registry no longer has. They are left in place. */
+  orphaned: { work: string; roleId: string }[];
 }
 export interface RoleStatus {
   /** `off`: no usable token or no session. `ok`: every server in step. `problem`: see each server. */
@@ -51,7 +66,7 @@ export interface RoleStatus {
   servers: RoleServerStatus[];
 }
 
-interface Row { guild_id: string; work: string; role_id: string | null; asked_at: number }
+interface Row { work: string; role_id: string | null }
 
 export interface RoleKeeperDeps {
   db: Db;
@@ -65,131 +80,133 @@ export interface RoleSyncInput {
   servers: RoleServer[];
   /** The registry's work types now; null when it cannot be read. */
   work: string[] | null;
+  /** Whether the token the pass began with is still the bot's. Asked before every write. */
+  current: () => boolean;
 }
+
+/** The pass may not write any more: its token was replaced or removed, its claim lapsed, or it was stopped. */
+class Halt extends Error {}
 
 export function createRoleKeeper(d: RoleKeeperDeps) {
   const now = d.now ?? (() => Date.now());
   let last: RoleStatus = { state: 'off', checkedAt: null, servers: [] };
-  let busy: Promise<RoleStatus> | null = null;
 
-  const rows = (hash: string, guild: string) => d.db.prepare('SELECT guild_id, work, role_id, asked_at FROM bot_work_roles WHERE token_hash=? AND guild_id=?').all(hash, guild) as Row[];
+  const rows = (hash: string, guild: string) => d.db.prepare('SELECT work, role_id FROM bot_work_roles WHERE token_hash=? AND guild_id=?').all(hash, guild) as Row[];
   const record = (hash: string, guild: string, work: string, roleId: string | null) => d.db.prepare(
     'INSERT INTO bot_work_roles(token_hash,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?) ON CONFLICT(token_hash,guild_id,work) DO UPDATE SET role_id=excluded.role_id, asked_at=excluded.asked_at',
   ).run(hash, guild, work, roleId, now());
   const forget = (hash: string, guild: string, work: string) => d.db.prepare('DELETE FROM bot_work_roles WHERE token_hash=? AND guild_id=? AND work=?').run(hash, guild, work);
 
-  async function server(input: RoleSyncInput, s: RoleServer, signal: AbortSignal): Promise<RoleServerStatus> {
-    const out: RoleServerStatus = { id: s.id, name: s.name, roles: [], missing: [], problems: [] };
-    const lacks = () => { if (!out.missing.includes('Manage Roles')) out.missing.push('Manage Roles'); };
+  /** Claims the server for `owner` in one statement: a new claim, or one whose time ran out. */
+  const claim = (guild: string, owner: string) => d.db.prepare(
+    'INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
+  ).run(guild, owner, now() + CLAIM_MS, now()).changes === 1;
+  /** Renews `owner`'s claim; false when it is no longer `owner`'s. */
+  const renew = (guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE guild_id=? AND owner=?').run(now() + CLAIM_MS, guild, owner).changes === 1;
+  const release = (guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
+
+  async function server(input: RoleSyncInput, s: RoleServer, owner: string, signal: AbortSignal): Promise<RoleServerStatus> {
+    const out: RoleServerStatus = { id: s.id, name: s.name, roles: [], missing: [], problems: [], orphaned: [] };
     if (s.permissions === null) { out.problems.push('Discord has not sent the bot\'s own roles in this server yet'); return out; }
-    if ((s.permissions & MANAGE_ROLES) !== MANAGE_ROLES) { lacks(); return out; }
-    /** A failed call: a missing permission stops the server's work, anything else is named and the rest goes on. */
-    const failed = (call: RoleCall<unknown>, what: string): 'stop' | 'next' => {
-      if (!call.ok && (call.code === MISSING_PERMISSIONS || call.status === 403)) { lacks(); return 'stop'; }
-      if (!call.ok) out.problems.push(`${what}: ${call.error}`);
-      return 'next';
-    };
+    if ((s.permissions & MANAGE_ROLES) !== MANAGE_ROLES) { out.missing.push('Manage Roles'); return out; }
+    /** Before every write: the pass is not stopped, its token is still the bot's, and the server is still its own. */
+    const mayWrite = () => { if (signal.aborted || !input.current() || !renew(s.id, owner)) throw new Halt(); };
+    /** A refusal of the server's own: Discord says the bot cannot manage roles here at all. */
+    const refused = (call: RoleCall<unknown>) => !call.ok && (call.code === MISSING_PERMISSIONS || call.status === 403);
 
     const listed = await botRoles(input.http, s.id, signal);
-    if (!listed.ok) { failed(listed, 'Discord did not list the server\'s roles'); return out; }
+    if (!listed.ok) {
+      if (refused(listed)) out.missing.push('Manage Roles');
+      else out.problems.push(`Discord did not list the server's roles: ${listed.error}`);
+      return out;
+    }
     const byId = new Map(listed.value.map(r => [r.id, r]));
+    const named = (work: string) => listed.value.filter(r => r.name === work);
     // The bot can change only a role below its own highest one.
     const top = Math.max(0, ...[...s.held.keys()].map(id => byId.get(id)?.position ?? 0));
-    const below = (r: GuildRole) => r.position < top && !r.managed;
+    /** Why a role of the plugin's may not be given to the bot or called healthy, or null when it may. */
+    const unfit = (r: GuildRole) => r.permissions !== '0' ? 'has permissions' : r.managed ? 'is managed by an integration' : r.position >= top ? 'is not below the bot\'s highest role' : null;
 
-    const kept = new Map<string, Row>();
-    const ours = new Set<string>();
+    const kept = new Map<string, string | null>();
     for (const row of rows(input.tokenHash, s.id)) {
-      if (row.role_id === null) {
-        // A create whose answer was lost: the role of that name made around then, and no other, is the one it made.
-        const made = listed.value.filter(r => r.name === row.work && !r.managed && madeAt(r.id) >= row.asked_at - LOST_CREATE_MS.before && madeAt(r.id) <= row.asked_at + LOST_CREATE_MS.after);
-        if (made.length === 1) { record(input.tokenHash, s.id, row.work, made[0]!.id); kept.set(row.work, { ...row, role_id: made[0]!.id }); ours.add(made[0]!.id); }
-        else forget(input.tokenHash, s.id, row.work);
-        continue;
-      }
-      // Someone deleted it: it is made again below.
-      if (!byId.has(row.role_id)) { forget(input.tokenHash, s.id, row.work); continue; }
-      kept.set(row.work, row);
-      ours.add(row.role_id);
+      // Someone deleted it: it is made again below, if no role has its name.
+      if (row.role_id !== null && !byId.has(row.role_id)) { forget(input.tokenHash, s.id, row.work); continue; }
+      kept.set(row.work, row.role_id);
     }
 
     if (input.work === null) {
       out.problems.push('the routing registry could not be read, so no role was changed');
-      for (const [work, row] of kept) if (s.held.has(row.role_id!)) out.roles.push(work);
+      for (const [work, id] of kept) if (id !== null && s.held.has(id) && unfit(byId.get(id)!) === null) out.roles.push(work);
       return out;
     }
     const wanted = new Set(input.work);
-
-    // A work type the registry no longer has: its role goes, if the plugin made it.
-    for (const [work, row] of kept) {
-      if (wanted.has(work)) continue;
-      const role = byId.get(row.role_id!)!;
-      if (!below(role)) { out.problems.push(`role ${role.id} for ${work}, which left the registry, is not below the bot's highest role, so it was left`); continue; }
-      const gone = await botDeleteRole(input.http, s.id, role.id, signal);
-      if (gone.ok || gone.code === UNKNOWN_ROLE) { forget(input.tokenHash, s.id, work); kept.delete(work); continue; }
-      if (failed(gone, `role ${role.id} for ${work} was not deleted`) === 'stop') return out;
-    }
+    // A work type the registry no longer has: its role stays, and is listed.
+    for (const [work, id] of kept) if (!wanted.has(work) && id !== null) out.orphaned.push({ work, roleId: id });
 
     for (const work of input.work) {
-      const row = kept.get(work);
-      let roleId = row?.role_id ?? null;
-      if (roleId === null) {
-        // Someone else's role with this name is never taken over. The bot holding it makes it the tag all the same.
-        const other = listed.value.find(r => r.name === work && !ours.has(r.id));
-        if (other) {
-          out.problems.push(`a role named ${work} (${other.id}) exists that the plugin did not make; it was left alone${s.held.has(other.id) ? ', and works as the tag because the bot holds it' : ''}`);
-          if (s.held.has(other.id)) out.roles.push(work);
+      let id = kept.get(work) ?? null;
+      if (id === null) {
+        const same = named(work);
+        if (kept.has(work)) {
+          // A create whose outcome is unknown. A role of that name may be the one it made, or may not: it is never taken.
+          if (same.length) { out.problems.push(`the role for ${work} may have been made, and a role of that name exists (${same.map(r => r.id).join(', ')}); the plugin does not take it as its own, so it was left alone`); continue; }
+        } else if (same.length) {
+          out.problems.push(`a role named ${work} (${same.map(r => r.id).join(', ')}) exists that the plugin did not make; it was left alone`);
           continue;
         }
-        // Recorded before the call: an answer lost on the way back is matched to its role on the next pass.
+        mayWrite();
+        // Recorded before the call, as unknown: an answer lost on the way back leaves it so.
         record(input.tokenHash, s.id, work, null);
         const made = await botCreateRole(input.http, s.id, work, signal);
         if (!made.ok) {
+          if (refused(made)) { if (!made.ambiguous) forget(input.tokenHash, s.id, work); out.missing.push('Manage Roles'); return out; }
           if (!made.ambiguous) forget(input.tokenHash, s.id, work);
-          if (failed(made, `the role for ${work} was not made`) === 'stop') return out;
+          out.problems.push(made.ambiguous ? `the role for ${work} may or may not have been made: ${made.error}` : `the role for ${work} was not made: ${made.error}`);
           continue;
         }
         record(input.tokenHash, s.id, work, made.value.id);
-        roleId = made.value.id;
-        byId.set(roleId, made.value);
-      } else {
-        const role = byId.get(roleId)!;
-        if (role.name !== work || !role.mentionable) {
-          if (!below(role)) out.problems.push(`role ${role.id} for ${work} is not below the bot's highest role, so its name and mention setting were left`);
-          else {
-            const fixed = await botEditRole(input.http, s.id, role.id, { name: work, mentionable: true }, signal);
-            if (!fixed.ok && failed(fixed, `role ${role.id} for ${work} was not renamed`) === 'stop') return out;
-          }
-        }
+        id = made.value.id;
+        byId.set(id, made.value);
       }
-      if (!s.held.has(roleId)) {
-        const given = await botGiveRole(input.http, s.id, input.self, roleId, signal);
-        if (!given.ok) { if (failed(given, `role ${roleId} for ${work} was not given to the bot`) === 'stop') return out; continue; }
+      let role = byId.get(id)!;
+      const why = unfit(role);
+      if (why !== null) { out.problems.push(`role ${role.id} for ${work} ${why}, so it was left alone`); continue; }
+      if (role.name !== work || !role.mentionable) {
+        mayWrite();
+        const fixed = await botEditRole(input.http, s.id, role.id, { name: work, mentionable: true }, signal);
+        if (!fixed.ok) { out.problems.push(`role ${role.id} for ${work} was not renamed: ${fixed.error}`); continue; }
+        role = fixed.value;
+        const now = unfit(role);
+        if (now !== null) { out.problems.push(`role ${role.id} for ${work} ${now}, so it was left alone`); continue; }
+      }
+      if (!s.held.has(id)) {
+        mayWrite();
+        const given = await botGiveRole(input.http, s.id, input.self, id, signal);
+        if (!given.ok) { out.problems.push(`role ${id} for ${work} was not given to the bot: ${given.error}`); continue; }
       }
       out.roles.push(work);
     }
     return out;
   }
 
-  async function run(input: RoleSyncInput, signal: AbortSignal): Promise<RoleStatus> {
-    const servers: RoleServerStatus[] = [];
-    for (const s of input.servers) {
-      if (signal.aborted) break;
-      try { servers.push(await server(input, s, signal)); }
-      catch (error) {
-        if (signal.aborted) break;
-        servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: [`the roles were not kept: ${safeReason(error)}`] });
-      }
-    }
-    last = { state: servers.some(s => s.missing.length || s.problems.length) ? 'problem' : 'ok', checkedAt: now(), servers };
-    return last;
-  }
-
   return {
-    /** Brings every server in step once. A pass already running is joined, never run twice at once. */
-    sync(input: RoleSyncInput, signal: AbortSignal): Promise<RoleStatus> {
-      busy ??= run(input, signal).finally(() => { busy = null; });
-      return busy;
+    /** Brings every server in step once. A server another pass holds is left to it, and said so. */
+    async sync(input: RoleSyncInput, signal: AbortSignal): Promise<RoleStatus> {
+      const owner = randomUUID();
+      const servers: RoleServerStatus[] = [];
+      for (const s of input.servers) {
+        if (signal.aborted || !input.current()) break;
+        if (!claim(s.id, owner)) { servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: ['another pass is keeping this server\'s roles'], orphaned: [] }); continue; }
+        try { servers.push(await server(input, s, owner, signal)); }
+        catch (error) {
+          if (error instanceof Halt || signal.aborted || !input.current()) break;
+          servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: [`the roles were not kept: ${safeReason(error)}`], orphaned: [] });
+        } finally { release(s.id, owner); }
+      }
+      // A pass cut off leaves the status as the last whole one had it.
+      if (signal.aborted || !input.current()) return last;
+      last = { state: servers.some(s => s.missing.length || s.problems.length) ? 'problem' : 'ok', checkedAt: now(), servers };
+      return last;
     },
     /** The bot has no usable token or session: nothing is kept, and status says so. */
     off() { last = { state: 'off', checkedAt: last.checkedAt, servers: [] }; },

@@ -272,16 +272,20 @@ export function createBot(
     }
   }
 
-  /** What the role keeper works from now, or null while the bot has no session with a usable token. */
-  function rolesInput(): RoleSyncInput | null {
-    const s = settings.current();
-    if (state.kind !== 'ready' || !self || !s.token || !isBotToken(s.token)) return null;
-    const hash = tokenHash(s.token);
+  /**
+   * What the role keeper works from now, for the gateway run with `token`, or null while that run has
+   * no ready session or `token` is no longer the bot's.
+   */
+  function rolesInput(token: string, signal: AbortSignal): RoleSyncInput | null {
+    const current = () => !signal.aborted && settings.current().token === token;
+    if (state.kind !== 'ready' || !self || !current()) return null;
+    const hash = tokenHash(token);
     const reg = intake.registry();
     return {
-      http: { token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, tokenHash: hash, self: self.id,
+      http: { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, tokenHash: hash, self: self.id,
       servers: directory.servers(hash, self.id, intake.channels.list().map(c => c.discordChannelId)),
       work: reg instanceof RegistryError ? null : Object.keys(reg.work),
+      current,
     };
   }
   let wakeRoles: (() => void) | null = null;
@@ -290,11 +294,11 @@ export function createBot(
    * permissions or the registry's work types changed, and otherwise every ten minutes, or a minute
    * after a problem. Nothing waits on it, and a stop ends it in the same turn.
    */
-  async function keepRoles(signal: AbortSignal) {
+  async function keepRoles(token: string, signal: AbortSignal) {
     let seen = '';
     let at = 0;
     while (!signal.aborted) {
-      const input = rolesInput();
+      const input = rolesInput(token, signal);
       if (!input) { roles.off(); seen = ''; }
       else {
         const now = JSON.stringify([input.tokenHash, input.work, input.servers.map(x => [x.id, String(x.permissions), [...x.held.keys()].sort()])]);
@@ -356,7 +360,6 @@ export function createBot(
       }, { once: true });
       kick();
       fetchMore();
-      void keepRoles(signal).catch(() => undefined);
       while (!signal.aborted) {
         const token = settings.current().token;
         if (!token) {
@@ -375,6 +378,9 @@ export function createBot(
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
+        // The roles are kept for this run's token only, on the run's own controller: a token removed
+        // or replaced in settings aborts it (`settingsChanged`), and no write goes out after.
+        void keepRoles(token, run.signal).catch(() => undefined);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
@@ -386,6 +392,8 @@ export function createBot(
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         signal.removeEventListener('abort', stop);
+        run.abort();
+        roles.off();
         restart = null;
         if (signal.aborted) break;
         if (reason) {

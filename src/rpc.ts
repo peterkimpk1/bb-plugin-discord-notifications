@@ -20,11 +20,12 @@ export const botStatusSchema = z.object({
   starts: z.record(z.string(), z.number()),
   /**
    * The work-type roles (`roles.ts`): per server with a configured channel, the roles the bot holds,
-   * the permissions it lacks (Manage Roles) and what it could not do or left alone.
+   * the permissions it lacks (Manage Roles), what it could not do or left alone, and the roles it made
+   * for work types the registry no longer has, which it leaves in place.
    */
   roles: z.object({
     state: z.enum(['off', 'ok', 'problem']), checkedAt: z.number().nullable(),
-    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()) })),
+    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
   }),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;

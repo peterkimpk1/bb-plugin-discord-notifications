@@ -1,9 +1,9 @@
 /**
  * Work-type roles (NM-3645, Peter 2026-12-07: "can we have the roles added as the tag in discord
  * too?"). The plugin keeps one mentionable role per registry work type and gives each to the bot; a
- * mention of one addresses the bot and names the work, as a typed #tag does. It never touches a role
- * it did not make, and a missing Manage Roles shows in status. On the fake gateway and a fake server's
- * role endpoints; nothing here talks to Discord.
+ * mention of one addresses the bot, and at the end of a message names the work as a typed #tag does.
+ * It never touches a role it did not make, deletes none, and a missing Manage Roles shows in status.
+ * On the fake gateway and a fake server's role endpoints; nothing here talks to Discord.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { withWorkRoles } from '../src/bot/gate.ts';
+import { parseMessage } from '../src/intake/parse.ts';
 import { BOT_USER } from './fakes/discord.ts';
 import { AK, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
 
@@ -46,7 +46,7 @@ const WORK = Object.keys((JSON.parse(readFileSync(registryPath, 'utf8')) as { wo
  * each change. `manage`: whether the bot's role carries Manage Roles. `refuse`: Discord answers every
  * write with Missing Permissions all the same.
  */
-function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean } = {}) {
+function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean; holdList?: Promise<void> } = {}) {
   const roles: Role[] = [
     { id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: String(CHANNEL_PERMS) },
     { id: DESIGNERS, name: 'designers', position: 1, mentionable: true, managed: false, permissions: '0' },
@@ -57,6 +57,8 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
   const held = new Set([BOT_ROLE, DESIGNERS]);
   const writes: Write[] = [];
   const reads: string[] = [];
+  /** Discord refuses to give a role to the bot, as when the role was moved above the bot's own. */
+  const gives = { blocked: false };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const gatewayRole = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions });
   const memberUpdate = () => t.gw.dispatch('GUILD_MEMBER_UPDATE', { guild_id: GUILD, user: { id: BOT_USER.id }, roles: [...held] });
@@ -64,9 +66,9 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     const roleAt = call.path.match(/^\/guilds\/(\d+)\/roles(?:\/(\d+))?$/);
     const give = call.path.match(/^\/guilds\/(\d+)\/members\/(\d+)\/roles\/(\d+)$/);
     if (!roleAt && !give) return undefined;
-    if (call.method === 'GET') { reads.push(call.path); return json(roles); }
+    if (call.method === 'GET') { reads.push(call.path); return o.holdList ? o.holdList.then(() => json(roles)) : json(roles); }
     writes.push({ method: call.method, path: call.path, body: call.body });
-    if (o.refuse) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+    if (o.refuse || (give && gives.blocked)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
     if (give) {
       held.add(give[3]!);
       memberUpdate();
@@ -97,13 +99,16 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     channels: [{ id: CH, type: 0, name: 'factory', position: 0 }], members: [{ user: { id: BOT_USER.id }, roles: [...held] }],
   });
   const ours = () => roles.filter(r => r.id !== GUILD && r.id !== BOT_ROLE && r.id !== DESIGNERS && r.id !== THEIR_TRIAGE);
-  return { roles, held, writes, reads, ours, roleOf: (work: string) => ours().find(r => r.name === work)! };
+  /** Takes a role from the bot, as a server admin does. */
+  const revoke = (id: string) => { held.delete(id); memberUpdate(); };
+  return { roles, held, writes, reads, ours, gives, revoke, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
-const rolesStatus = async (t: Host) => (await t.status() as unknown as { intake: { bot: { roles: { state: string; servers: { id: string; roles: string[]; missing: string[]; problems: string[] }[] } } } }).intake.bot.roles;
+type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; orphaned: { work: string; roleId: string }[] };
+const rolesStatus = async (t: Host) => (await t.status() as unknown as { intake: { bot: { roles: { state: string; servers: ServerStatus[] } } } }).intake.bot.roles;
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 
-test('the plugin makes one mentionable role per registry work type, gives each to the bot and records each by id; a registry addition gets its role, and a removal deletes only the plugin\'s own', async () => {
+test('the plugin makes one mentionable role per registry work type, gives each to the bot and records each by id; a registry addition gets its role, and a removal deletes nothing: the role stays and status lists it as orphaned (read 1, finding 1)', async () => {
   const registry = registryCopy();
   const t = await setup({ registryPath: registry }, {}, { rolesTickMs: 20 });
   try {
@@ -118,57 +123,101 @@ test('the plugin makes one mentionable role per registry work type, gives each t
       assert.ok(r.position < 10, `${r.name} sits below the bot's own role`);
       assert.ok(g.held.has(r.id), `the bot holds ${r.name}`);
     }
-    // Recorded by id, so only these are ever edited or deleted.
+    // Recorded by id, so only these are ever edited.
     const recorded = t.rows<{ work: string; role_id: string }>('SELECT work, role_id FROM bot_work_roles ORDER BY work');
     assert.deepEqual(recorded.map(r => [r.work, r.role_id]), [...WORK].sort().map(w => [w, g.roleOf(w).id]));
 
     // A work type added to the registry gets its role at the next look.
     editWork(registry, w => { w.docs = ['light']; });
     await until(() => g.held.has(g.roleOf('docs')?.id ?? 'none'), 8000);
-    // And one removed loses the role the plugin made for it, and nothing else.
+    // One removed keeps its role, in Discord and on record, and status lists it as orphaned.
     const docs = g.roleOf('docs').id;
     editWork(registry, w => { delete w.docs; });
-    await until(() => !g.roles.some(r => r.id === docs), 8000);
-    assert.equal(t.rows('SELECT 1 FROM bot_work_roles WHERE work=?', 'docs').length, 0);
+    await until(async () => (await rolesStatus(t)).servers[0]?.orphaned.length === 1, 8000);
+    assert.deepEqual((await rolesStatus(t)).servers[0]!.orphaned, [{ work: 'docs', roleId: docs }]);
+    assert.ok(g.roles.some(r => r.id === docs), 'the role is still in the server');
+    assert.equal(t.rows('SELECT 1 FROM bot_work_roles WHERE work=? AND role_id=?', 'docs', docs).length, 1);
+    // Back in the registry, the same role is its role again: nothing new is made.
+    const posts = g.writes.filter(w => w.method === 'POST').length;
+    editWork(registry, w => { w.docs = ['light']; });
+    await until(async () => (await rolesStatus(t)).servers[0]?.orphaned.length === 0, 8000);
+    assert.equal(g.writes.filter(w => w.method === 'POST').length, posts);
 
     // Nothing was written to a role the plugin did not make: not the bot's own, not one it was given, not @everyone.
     for (const w of g.writes) {
       for (const id of [GUILD, BOT_ROLE, DESIGNERS]) assert.ok(!w.path.endsWith(`/roles/${id}`), `${w.method} ${w.path}`);
       if (w.method === 'PUT') assert.match(w.path, new RegExp(`/members/${BOT_USER.id}/roles/`), 'roles go to the bot only');
     }
-    assert.deepEqual(g.writes.filter(w => w.method === 'DELETE').map(w => w.path), [`/guilds/${GUILD}/roles/${docs}`]);
+    assert.deepEqual(g.writes.filter(w => w.method === 'DELETE'), [], 'no role is ever deleted');
     assert.equal(g.writes.filter(w => w.method === 'PATCH').length, 0);
   } finally { await t.stop(); }
 });
 
-test('a mention of a work-type role starts that work type with no @bot mention, at the start or the end of the message', async () => {
+test('a work-type role names the work only where a typed tag would, at the end; at the start it only addresses the bot, and in the middle it is not read (read 1, finding 5)', async () => {
   const t = await setup({ discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
   try {
     const g = server(t);
     await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
     const chore = g.roleOf('chore').id;
     const uiSmall = g.roleOf('ui-small').id;
-    // The channel answers only a mention; the role is the only one in either message.
-    const sent: [string, string, string][] = [
-      [`<@&${chore}> Fix the dated marketing test`, chore, 'chore'],
-      [`Tighten the spacing on the dashboard header <@&${uiSmall}>`, uiSmall, 'ui-small'],
-    ];
-    for (const [content, role, work] of sent) {
+    const started = async (content: string, roles: string[], work: string) => {
       const before = t.world.spawns.length;
-      const m = t.send({ content, mentions: [], mention_roles: [role], guild_id: GUILD });
+      const m = t.send({ content, mentions: [], mention_roles: roles, guild_id: GUILD });
       await until(() => t.repliesIn(m).length === 1, 8000);
       assert.match(t.repliesIn(m)[0]!, new RegExp(`^\\*\\*Started\\.\\*\\* ${work} → `), t.repliesIn(m)[0]);
       assert.equal(t.world.spawns.length, before + 1);
       assert.match((t.world.spawns.at(-1) as { title: string }).title, new RegExp(`^Discord ${work} #factory `));
-    }
-    // A typed #tag still works beside it.
+      return m;
+    };
+    const notStarted = async (content: string, roles: string[]) => {
+      const before = t.world.spawns.length;
+      const m = t.send({ content, mentions: [], mention_roles: roles, guild_id: GUILD });
+      await until(() => t.repliesIn(m).length === 1, 8000);
+      assert.equal(t.world.spawns.length, before, t.repliesIn(m)[0]);
+      return t.repliesIn(m)[0]!;
+    };
+    // At the end, with no @bot mention in a channel that answers only a mention: the role is the tag.
+    await started(`Tighten the spacing on the dashboard header <@&${uiSmall}>`, [uiSmall], 'ui-small');
+    // At the start, it addresses the bot and names nothing: no work tag, no start.
+    assert.match(await notStarted(`<@&${chore}> Fix the dated marketing test`, [chore]), /^\*\*Which kind of work is this\?\*\*/, 'asked, as a message with no tag is');
+    // At the start beside a typed tag at the end: addressed by the role, the work named by the tag.
+    await started(`<@&${uiSmall}> Fix the dated marketing test #chore`, [uiSmall], 'chore');
+    // In the middle it is not read, like a tag before the end, even with a tag after it.
+    assert.match(await notStarted(`Fix the <@&${chore}> dated marketing test #chore`, [chore]), /It has a tag before its end, so nothing was started[\s\S]*not read, because tags count only at the end of the message: @chore/);
+    // A typed #tag still works with the bot mentioned.
     const typed = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(typed).length === 1, 8000);
     assert.match(t.repliesIn(typed)[0]!, /^\*\*Started\.\*\*/);
     // Owner-only still holds for a role mention.
-    const theirs = t.send({ content: `<@&${chore}> Fix the dated marketing test`, mentions: [], mention_roles: [chore], guild_id: GUILD, author: { id: AK } });
+    const theirs = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD, author: { id: AK } });
     await until(() => t.repliesIn(theirs).length === 1, 8000);
     assert.match(t.repliesIn(theirs)[0]!, /^\*\*Dry run\.\*\* Only the owner's messages start runs/);
+  } finally { await t.stop(); }
+});
+
+test('a role taken from the bot after the message arrived and before the start neither addresses the bot nor names the work: nothing starts (read 1, finding 6)', async () => {
+  const t = await setup({ discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    const chore = g.roleOf('chore').id;
+    let release!: () => void;
+    const held = new Promise<void>(r => { release = r; });
+    let reached = false;
+    t.world.bb.hostsGate = () => { reached = true; return held; };
+    const m = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
+    await until(() => reached, 8000);
+    // An admin takes the role from the bot, and Discord will not let the keeper give it back.
+    g.gives.blocked = true;
+    const puts = () => g.writes.filter(w => w.method === 'PUT' && w.path.endsWith(`/${chore}`)).length;
+    const before = puts();
+    g.revoke(chore);
+    await until(() => puts() > before, 8000);
+    t.world.bb.hostsGate = null;
+    release();
+    await until(() => !['queued', 'handling', undefined].includes(stateOf(t, m)?.state), 8000);
+    assert.equal(t.world.spawns.length, 0, stateOf(t, m)?.detail);
+    assert.deepEqual(stateOf(t, m), { state: 'ignored', detail: 'the channel answers only when the bot is mentioned' });
   } finally { await t.stop(); }
 });
 
@@ -220,80 +269,172 @@ test('without Manage Roles nothing is asked of Discord and status names the perm
   } finally { await u.stop(); }
 });
 
-test('a work-type role at the start or end of the message is its tag at the end; anywhere else it stays as typed', () => {
-  const self = BOT_USER.id;
-  const roles = new Map([['1', 'chore'], ['2', 'ui']]);
-  assert.equal(withWorkRoles('<@&1> Fix the login', self, roles), 'Fix the login #chore');
-  assert.equal(withWorkRoles(`<@${self}> <@&1> Fix the login`, self, roles), 'Fix the login #chore');
-  assert.equal(withWorkRoles(`<@&1> <@${self}> Fix the login`, self, roles), 'Fix the login #chore');
-  assert.equal(withWorkRoles('Fix the login <@&2>', self, roles), 'Fix the login #ui');
-  assert.equal(withWorkRoles('Fix the login #dry <@&1>', self, roles), 'Fix the login #dry #chore');
-  assert.equal(withWorkRoles('<@&1> Fix the login <@&2>', self, roles), 'Fix the login #chore #ui', 'two work types: the grammar refuses them as it does two tags');
-  assert.equal(withWorkRoles('Fix <@&1> the login', self, roles), 'Fix <@&1> the login');
-  assert.equal(withWorkRoles('<@&9> Fix the login', self, roles), '<@&9> Fix the login', 'not a work-type role');
-  assert.equal(withWorkRoles(`<@${self}> Fix the login`, self, new Map()), 'Fix the login', 'no role: the bot mention alone comes off, as before');
+test('the grammar reads a work-type role as its tag only in the run of tags at the end; at the opening it names nothing, and anywhere else it is not read (read 1, finding 5)', () => {
+  const ctx = { workKeys: ['chore', 'ui'], keywords: [], roles: { '1': 'chore', '2': 'ui', '3': 'gone' } };
+  const read = (text: string) => { const r = parseMessage(text, ctx); return { text: r.text, work: r.spec.work, tagged: r.tagged, misplaced: r.misplaced, problems: r.problems }; };
+  assert.deepEqual(read('Fix the login <@&1>'), { text: 'Fix the login', work: 'chore', tagged: true, misplaced: [], problems: [] });
+  assert.deepEqual(read('Fix the login #dry <@&2>'), { text: 'Fix the login', work: 'ui', tagged: true, misplaced: [], problems: [] });
+  assert.deepEqual(read('<@&1> Fix the login'), { text: '<@&1> Fix the login', work: undefined, tagged: false, misplaced: [], problems: [] }, 'the opening mention addresses the bot only');
+  assert.deepEqual(read(`<@${BOT_USER.id}> <@&1> Fix the login #ui`), { text: `<@${BOT_USER.id}> <@&1> Fix the login`, work: 'ui', tagged: true, misplaced: [], problems: [] });
+  assert.deepEqual(read('Fix <@&1> the login'), { text: 'Fix <@&1> the login', work: undefined, tagged: false, misplaced: ['@chore'], problems: [] }, 'in the middle: not read, and said so');
+  assert.deepEqual(read('Fix <@&1> the login #ui').misplaced, ['@chore']);
+  assert.equal(read('<@&1> Fix the login <@&2>').work, 'ui', 'the opening one names nothing; the one at the end is the tag');
+  assert.match(read('Fix the login <@&1> <@&2>').problems.join(), /work: is given twice/, 'two work types at the end: refused as two tags are');
+  assert.deepEqual(read('Fix the login <@&9>'), { text: 'Fix the login <@&9>', work: undefined, tagged: false, misplaced: [], problems: [] }, 'not a role the bot holds');
+  assert.equal(read('Fix the login <@&3>').work, undefined, 'a role whose work left the registry');
+  assert.equal(parseMessage('Fix the login <@&1>', { workKeys: ['chore'], keywords: [] }).spec.work, undefined, 'no roles given: none is a tag');
 });
 
-test('the keeper takes back a role whose create answer was lost, makes again one someone deleted, and never adopts a role of that name made at another time', async () => {
+/**
+ * A keeper on its own database against a fake server's role endpoints. `list` holds each role list
+ * until it resolves; `lose` makes Discord carry out a create and lose the answer; `refuseGive` makes
+ * Discord refuse to give those role ids to the bot.
+ */
+async function keeperWorld() {
   const { default: Database } = await import('better-sqlite3');
   const { migrateLocal } = await import('../src/db.ts');
   const { createLimiter } = await import('../src/discord/limiter.ts');
   const { createRoleKeeper } = await import('../src/bot/roles.ts');
   const db = new Database(':memory:');
   migrateLocal(db as never);
-  let clock = Date.now();
-  const keeper = createRoleKeeper({ db: db as never, now: () => clock });
-  const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + 1n);
+  const clock = { now: Date.now() };
+  const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + BigInt(Math.floor(Math.random() * 4_000_000)));
   const roles: Role[] = [{ id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: '0' }, { id: BOT_ROLE, name: 'factory-bot', position: 10, mentionable: false, managed: true, permissions: String(MANAGE_ROLES) }];
-  let lose = false;
+  const o = { lose: false, list: null as Promise<void> | null, refuseGive: new Set<string>() };
   const writes: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch = (async (url: string | URL, init?: RequestInit) => {
     const path = new URL(String(url)).pathname.replace('/api/v10', '');
     const method = init?.method ?? 'GET';
-    if (method === 'GET') return json(roles);
+    if (method === 'GET') { const snapshot = JSON.parse(JSON.stringify(roles)) as Role[]; if (o.list) await o.list; return json(snapshot); }
     writes.push(`${method} ${path}`);
     if (method === 'POST') {
       const body = JSON.parse(String(init!.body)) as { name: string };
-      roles.push({ id: idAt(clock), name: body.name, position: 1, mentionable: true, managed: false, permissions: '0' });
+      roles.push({ id: idAt(clock.now), name: body.name, position: 1, mentionable: true, managed: false, permissions: '0' });
       // Discord made it, and the answer never came back.
-      if (lose) return new Response('bad gateway', { status: 502 });
+      if (o.lose) return new Response('bad gateway', { status: 502 });
       return json(roles.at(-1));
     }
+    if (method === 'PUT' && o.refuseGive.has(path.split('/').at(-1)!)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
     return new Response(null, { status: 204 });
   }) as typeof globalThis.fetch;
-  const input = (work: string[]) => ({
-    http: { token: 'x', limiter: createLimiter(db as never), fetch }, tokenHash: 'h', self: BOT_USER.id, work,
+  const limiter = createLimiter(db as never);
+  const input = (work: string[], current = () => true) => ({
+    http: { token: 'x', limiter, fetch }, tokenHash: 'h', self: BOT_USER.id, work, current,
     servers: [{ id: GUILD, name: 'Acme Studio', permissions: MANAGE_ROLES, held: new Map([[BOT_ROLE, 'factory-bot']]) }],
   });
   const row = (work: string) => db.prepare('SELECT role_id FROM bot_work_roles WHERE work=?').get(work) as { role_id: string | null } | undefined;
+  const keeper = () => createRoleKeeper({ db: db as never, now: () => clock.now });
+  return { db, clock, idAt, roles, o, writes, input, row, keeper };
+}
+const sync = (k: { sync: (i: never, s: AbortSignal) => Promise<{ state: string; servers: ServerStatus[] }> }, input: unknown) => k.sync(input as never, AbortSignal.timeout(5000));
 
-  lose = true;
-  const first = await keeper.sync(input(['chore']), AbortSignal.timeout(5000));
+test('a create whose answer was lost is recorded as unknown and never claimed by name or time; it is made again only once no role of that name is left (read 1, finding 2)', async () => {
+  const w = await keeperWorld();
+  const k = w.keeper();
+  w.o.lose = true;
+  const first = await sync(k, w.input(['chore']));
   assert.equal(first.state, 'problem');
-  assert.deepEqual(row('chore'), { role_id: null }, 'the lost create is remembered, not forgotten');
-  lose = false;
-  clock += 1000;
-  await keeper.sync(input(['chore']), AbortSignal.timeout(5000));
-  const made = roles.find(r => r.name === 'chore')!;
-  assert.equal(row('chore')?.role_id, made.id, 'the role it made is taken back');
-  assert.equal(roles.filter(r => r.name === 'chore').length, 1, 'and not made twice');
+  assert.match(first.servers[0]!.problems.join(' '), /the role for chore may or may not have been made/);
+  assert.deepEqual(w.row('chore'), { role_id: null }, 'recorded as unknown');
+  w.o.lose = false;
+  w.clock.now += 1000;
+  // The lost create did make it: a role named chore made a second ago. It is not taken, and nothing more is made.
+  const again = await sync(k, w.input(['chore']));
+  assert.deepEqual(w.row('chore'), { role_id: null });
+  assert.equal(w.roles.filter(r => r.name === 'chore').length, 1, 'not made twice');
+  assert.match(again.servers[0]!.problems.join(' '), /the role for chore may have been made, and a role of that name exists \(\d+\); the plugin does not take it as its own/);
+  assert.deepEqual(again.servers[0]!.roles, []);
+  const made = w.roles.find(r => r.name === 'chore')!;
+  assert.ok(!w.writes.some(x => x.includes(made.id)), 'never edited or given');
 
-  // Someone deletes the plugin's role: it is made again.
-  roles.splice(roles.indexOf(made), 1);
-  await keeper.sync(input(['chore']), AbortSignal.timeout(5000));
-  assert.notEqual(row('chore')?.role_id, made.id);
-  assert.equal(roles.filter(r => r.name === 'chore').length, 1);
+  // Someone made a role of that name in the very second the create was lost: still never taken.
+  w.roles.splice(w.roles.indexOf(made), 1);
+  w.roles.push({ id: w.idAt(w.clock.now - 1000), name: 'chore', position: 1, mentionable: false, managed: false, permissions: '0' });
+  await sync(k, w.input(['chore']));
+  assert.deepEqual(w.row('chore'), { role_id: null });
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 1, 'the one lost create, and no other');
 
-  // A lost create for `ui`, and a `ui` someone made an hour later: that one is someone else's and stays so.
-  lose = true;
-  await keeper.sync(input(['chore', 'ui']), AbortSignal.timeout(5000));
-  roles.splice(roles.findIndex(r => r.name === 'ui'), 1);
-  roles.push({ id: idAt(clock + 3_600_000), name: 'ui', position: 1, mentionable: false, managed: false, permissions: '0' });
-  lose = false;
-  const later = await keeper.sync(input(['chore', 'ui']), AbortSignal.timeout(5000));
-  assert.equal(row('ui'), undefined);
+  // With no role of that name left, it is made again, and this answer comes back.
+  w.roles.splice(w.roles.findIndex(r => r.name === 'chore'), 1);
+  const last = await sync(k, w.input(['chore']));
+  assert.equal(w.row('chore')?.role_id, w.roles.find(r => r.name === 'chore')!.id);
+  assert.deepEqual([last.state, last.servers[0]!.roles], ['ok', ['chore']]);
+});
+
+test('a role someone deleted is made again, and a role of a work type\'s name someone else made is never taken', async () => {
+  const w = await keeperWorld();
+  const k = w.keeper();
+  await sync(k, w.input(['chore']));
+  const made = w.roles.find(r => r.name === 'chore')!;
+  w.roles.splice(w.roles.indexOf(made), 1);
+  await sync(k, w.input(['chore']));
+  assert.notEqual(w.row('chore')?.role_id, made.id);
+  assert.equal(w.roles.filter(r => r.name === 'chore').length, 1);
+  w.roles.push({ id: w.idAt(w.clock.now), name: 'ui', position: 1, mentionable: false, managed: false, permissions: '0' });
+  const theirs = w.roles.at(-1)!.id;
+  const later = await sync(k, w.input(['chore', 'ui']));
+  assert.equal(w.row('ui'), undefined);
   assert.match(later.servers[0]!.problems.join(' '), /a role named ui \(\d+\) exists that the plugin did not make; it was left alone/);
-  const theirs = roles.find(r => r.name === 'ui')!.id;
-  assert.ok(!writes.some(w => w.includes(theirs)), writes.join('\n'));
+  assert.ok(!w.writes.some(x => x.includes(theirs)), w.writes.join('\n'));
+});
+
+test('two keepers on one database never both make a server\'s roles: a pass claims the server first (read 1, finding 3)', async () => {
+  const w = await keeperWorld();
+  let release!: () => void;
+  w.o.list = new Promise<void>(r => { release = r; });
+  const a = sync(w.keeper(), w.input(['chore', 'ui']));
+  const b = sync(w.keeper(), w.input(['chore', 'ui']));
+  await new Promise(r => setTimeout(r, 50));
+  w.o.list = null;
+  release();
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.deepEqual(w.writes.filter(x => x.startsWith('POST')).length, 2, w.writes.join('\n'));
+  assert.deepEqual(w.roles.filter(r => r.name === 'chore' || r.name === 'ui').map(r => r.name).sort(), ['chore', 'ui']);
+  assert.deepEqual([ra, rb].map(r => r.servers[0]!.problems.some(p => /another pass/.test(p))).sort(), [false, true]);
+  // The claim is let go after the pass: the next one works.
+  const next = await sync(w.keeper(), w.input(['chore', 'ui']));
+  assert.deepEqual([next.state, next.servers[0]!.roles], ['ok', ['chore', 'ui']]);
+  // And a claim left by a pass that died lapses.
+  w.db.prepare('INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?)').run(GUILD, 'dead', w.clock.now + 1000);
+  assert.match((await sync(w.keeper(), w.input(['chore']))).servers[0]!.problems.join(), /another pass/);
+  w.clock.now += 2000;
+  assert.equal((await sync(w.keeper(), w.input(['chore']))).state, 'ok');
+});
+
+test('a role of the plugin\'s that gained permissions or sits at or above the bot\'s own is neither given nor called healthy, and Discord refusing one role leaves the others kept (read 1, finding 4)', async () => {
+  const w = await keeperWorld();
+  const k = w.keeper();
+  const add = (work: string, position: number, permissions: string) => {
+    const id = w.idAt(w.clock.now);
+    w.roles.push({ id, name: work, position, mentionable: true, managed: false, permissions });
+    w.db.prepare('INSERT INTO bot_work_roles(token_hash,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?)').run('h', GUILD, work, id, w.clock.now);
+    return id;
+  };
+  const admin = add('chore', 2, '8');
+  const above = add('ui', 10, '0');
+  const refused = add('review', 3, '0');
+  const fine = add('planning', 4, '0');
+  w.o.refuseGive.add(refused);
+  const r = await sync(k, w.input(['chore', 'ui', 'review', 'planning']));
+  const s = r.servers[0]!;
+  assert.deepEqual(w.writes.filter(x => x.startsWith('PUT')).map(x => x.split('/').at(-1)), [refused, fine], w.writes.join('\n'));
+  assert.ok(!w.writes.some(x => x.includes(admin) || x.includes(above)));
+  assert.deepEqual([r.state, s.roles, s.missing], ['problem', ['planning'], []], 'one refused role is not a missing Manage Roles');
+  assert.match(s.problems.join(' '), new RegExp(`role ${admin} for chore has permissions`));
+  assert.match(s.problems.join(' '), new RegExp(`role ${above} for ui is not below the bot's highest role`));
+  assert.match(s.problems.join(' '), new RegExp(`role ${refused} for review was not given to the bot`));
+});
+
+test('a token cleared in settings while a pass waits on Discord stops the pass: no role write goes out with the old token (read 1, finding 7)', async () => {
+  let release!: () => void;
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t, { holdList: new Promise<void>(r => { release = r; }) });
+    await until(() => g.reads.length > 0, 8000);
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    release();
+    await new Promise(r => setTimeout(r, 300));
+    assert.deepEqual(g.writes, [], 'nothing written after the token was cleared');
+  } finally { release?.(); await t.stop(); }
 });

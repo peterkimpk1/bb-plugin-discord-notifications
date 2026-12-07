@@ -23,25 +23,39 @@ export interface Envelope {
   channelId: string;
   authorId: string;
   where: 'channel' | 'thread';
-  /**
-   * The text as typed, without the mention that addresses the bot (`withoutMention`), and with each
-   * work-type role mentioned at its start or end written as that work's tag at its end (`withWorkRoles`).
-   */
+  /** The text as typed, without the mention that addresses the bot (`withoutMention`). Nothing else is taken out or moved. */
   text: string;
-  /**
-   * It mentioned the bot's user, or a work-type role the bot holds. In a channel that reads every
-   * message, a mention addresses the bot.
-   */
+  /** It mentioned the bot's own user. In a channel that reads every message, a mention addresses the bot. */
   mentioned?: boolean;
+  /** The work-type roles it mentioned, as they were when it arrived (`workRolesOf`). */
+  roles?: RoleMentions;
 }
+
+/**
+ * The work-type roles a message mentioned when it arrived: its server, and the work each role was
+ * named after, by role id. Every later check asks again whether the bot still holds each one
+ * (`heldRoles`): a role taken from the bot since neither addresses it nor names the work.
+ */
+export interface RoleMentions { guildId: string; ids: Record<string, string> }
 
 /**
  * What every later check knows of a message: where it is, who sent it, and whether it mentioned the
  * bot. Recorded when it arrived (`store.admit`, `store.dispose`) and read back for each check, so the
  * answer never depends on which step is asking.
  */
-export interface Asked { id: string; channelId: string; authorId: string; mentioned: boolean }
-export const askedOf = (e: Envelope): Asked => ({ id: e.id, channelId: e.channelId, authorId: e.authorId, mentioned: e.mentioned === true });
+export interface Asked { id: string; channelId: string; authorId: string; mentioned: boolean; roles?: RoleMentions }
+export const askedOf = (e: Envelope): Asked => ({ id: e.id, channelId: e.channelId, authorId: e.authorId, mentioned: e.mentioned === true, ...(e.roles ? { roles: e.roles } : {}) });
+
+/** Of the work-type roles a message mentioned, the ones the bot holds now, still named after the same work: role id to work. */
+export function heldRoles(roles: RoleMentions | undefined, view: Pick<GateView, 'workRole'>): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!roles || !view.workRole) return out;
+  for (const [id, work] of Object.entries(roles.ids)) if (view.workRole(roles.guildId, id) === work) out[id] = work;
+  return out;
+}
+
+/** Whether the message addresses the bot now: it mentioned the bot's user, or a work-type role the bot still holds. */
+export const addressed = (at: Pick<Asked, 'mentioned' | 'roles'>, view: Pick<GateView, 'workRole'>) => at.mentioned || Object.keys(heldRoles(at.roles, view)).length > 0;
 
 export interface GateView {
   paused: boolean;
@@ -70,7 +84,7 @@ export type Admission =
    * Settled on arrival and never handled. `notice` is set when the sender is told, with fixed text,
    * in `thread`; `under` is set when that thread has to be started under their message first.
    */
-  | { kind: 'settle'; state: Refusal; why: string; mentioned: boolean; notice: { threadId: string; under: { channelId: string } | null } | null }
+  | { kind: 'settle'; state: Refusal; why: string; asked: Asked; notice: { threadId: string; under: { channelId: string } | null } | null }
   /**
    * `files` is what is recorded for each attachment. `links` are the signed links of those that wait
    * to be downloaded, by position: secrets the bot holds in memory until then, never stored.
@@ -127,7 +141,7 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
   const { channel, bound } = place;
   if (!channel.allowedUserIds.includes(at.authorId)) return { state: 'ignored', why: 'the author is not on this channel\'s list' };
   // A thread follows its channel's trigger, read now.
-  if (channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
+  if (channel.trigger === 'mention' && !addressed(at, view)) return { state: 'ignored', why: NOT_MENTIONED };
   if (bound) {
     if (at.authorId !== view.owner || bound.authorId !== view.owner) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads are read' };
     return null;
@@ -151,47 +165,15 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
-/** The work-type roles a message mentions, by role id: each one the bot holds that names a registry work type. */
-export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): Map<string, string> {
-  const out = new Map<string, string>();
-  if (!m.guild_id || !view.workRole) return out;
+/** The work-type roles a message mentions: each one the bot holds that names a registry work type, by role id. Undefined when none. */
+export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): RoleMentions | undefined {
+  if (!m.guild_id || !view.workRole) return undefined;
+  const ids: Record<string, string> = {};
   for (const id of m.mention_roles ?? []) {
     const work = view.workRole(m.guild_id, id);
-    if (work) out.set(id, work);
+    if (work) ids[id] = work;
   }
-  return out;
-}
-
-/**
- * The text the bot reads: as typed, without the mention that addresses it (`withoutMention`), and
- * with each work-type role mentioned at the start or the end of the message, as Discord's
- * autocomplete puts it (`@chore Fix the login`, `@bot @chore Fix the login`, `Fix the login @chore`),
- * written as that work's tag at the end, where tags are read: every rule a typed tag meets applies to
- * it. A work-type role mentioned anywhere else stays as typed and names nothing, like a tag before
- * the end. With no work-type role mentioned this is `withoutMention`, exactly.
- */
-export function withWorkRoles(content: string, self: string | null, roles: ReadonlyMap<string, string>): string {
-  if (roles.size === 0) return withoutMention(content, self);
-  const lead: string[] = [];
-  const tail: string[] = [];
-  let text = content;
-  let bot = false;
-  // The leading run: work-type roles and, once, the bot's own mention, in any order.
-  for (;;) {
-    const m = /^[ \t]*<@([!&]?)(\d{1,20})>[ \t]*/.exec(text);
-    if (m?.[1] === '&' && roles.has(m[2]!)) lead.push(roles.get(m[2]!)!);
-    else if (m && m[1] !== '&' && m[2] === self && !bot) bot = true;
-    else break;
-    text = text.slice(m[0].length);
-  }
-  for (let m = /[ \t]*<@&(\d{1,20})>\s*$/.exec(text); m && roles.has(m[1]!); m = /[ \t]*<@&(\d{1,20})>\s*$/.exec(text)) {
-    tail.unshift(roles.get(m[1]!)!);
-    text = text.slice(0, m.index);
-  }
-  const tags = [...new Set([...lead, ...tail])].map(w => `#${w}`);
-  if (tags.length === 0) return withoutMention(content, self);
-  const body = text.trimEnd();
-  return body ? `${body} ${tags.join(' ')}` : tags.join(' ');
+  return Object.keys(ids).length ? { guildId: m.guild_id, ids } : undefined;
 }
 
 export function gate(m: DiscordMessage, view: GateView): Admission {
@@ -204,14 +186,16 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
   // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
-  // A work-type role the bot holds addresses it as its own mention does (`roles.ts`).
+  // A work-type role the bot holds addresses it as its own mention does (`roles.ts`). Where it names the
+  // work is the grammar's to say (`parseMessage`): the text keeps it where it was typed.
   const roles = workRolesOf(m, view);
-  const mentioned = mentions(m, view.self) || roles.size > 0;
+  const asked: Asked = { id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned: mentions(m, view.self), ...(roles ? { roles } : {}) };
+  const mentioned = addressed(asked, view);
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
-  const content = withWorkRoles(m.content, view.self, roles);
+  const content = withoutMention(m.content, view.self);
 
-  const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });
-  const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned }, view);
+  const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, asked, notice });
+  const no = allowed(asked, view);
   if (no) return settle(no.state, no.why);
   if (m.edited_timestamp) return settle('ignored', 'it was edited');
 
@@ -231,7 +215,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
 
   return {
     kind: 'admit',
-    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}) },
+    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(asked.mentioned ? { mentioned: true } : {}), ...(roles ? { roles } : {}) },
     ...admitFiles(m.attachments),
   };
 }
