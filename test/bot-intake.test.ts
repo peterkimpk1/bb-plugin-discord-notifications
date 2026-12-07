@@ -34,7 +34,7 @@ test('a channel message gets a reply in a thread under it with the route, or the
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore #factory ${m.slice(-6)}`]]);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore ${m.slice(-6)}`]]);
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
@@ -174,7 +174,7 @@ test('request text never becomes a name: the Discord thread name comes from trus
     const m = t.send({ content: hostile });
     await until(() => t.repliesIn(m).length === 1);
     // The work is a registry key. The task key is the message's until BB Tasks has given the task, so it is not in the name.
-    const label = `Discord chore #factory ${m.slice(-6)}`;
+    const label = `Discord chore ${m.slice(-6)}`;
     assert.equal(t.http.threads()[0]!.body?.name, label);
     assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\/|NM-12/);
   } finally { await t.stop(); }
@@ -361,7 +361,7 @@ test('a Discord reply, a forward and a quote are refused on arrival and can neve
   } finally { await t.stop(); }
 });
 
-test('what is stored of a waiting message is a sealed envelope of five fields, dropped once it is settled (read 2, finding 13)', async () => {
+test('what is stored of a waiting message is a sealed envelope of five fields and a mention flag, dropped once it is settled (read 2, finding 13)', async () => {
   const t = await setup({ typesafeApiKey: JEV_KEY });
   try {
     const gh = `ghp_${'c'.repeat(36)}`;
@@ -369,14 +369,14 @@ test('what is stored of a waiting message is a sealed envelope of five fields, d
     const m = t.send({
       content: `Fix the hook ${notifyHook} that leaks ${gh} and ${JEV_KEY} #chore`,
       attachments: [{ id: '1', url: `https://cdn.discordapp.com/attachments/1/2/dump.txt?token=${gh}` }],
-      embeds: [{ description: `key ${gh}` }], mentions: [{ id: AK, username: 'ak' }],
+      embeds: [{ description: `key ${gh}` }], mentions: [{ id: AK, username: 'ak' }, BOT_USER],
       member: { nick: `nick ${gh}` }, nonce: gh, components: [{ custom_id: gh }],
     });
     // Stored in the turn it arrived, before anything is handled.
     const stored = messageRow(t, m)!;
     const envelope = JSON.parse(stored.body!) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(envelope).sort(), ['authorId', 'channelId', 'id', 'text', 'where']);
-    assert.deepEqual({ ...envelope, text: null }, { id: m, channelId: CH, authorId: PETER, where: 'channel', text: null });
+    assert.deepEqual(Object.keys(envelope).sort(), ['authorId', 'channelId', 'id', 'mentioned', 'text', 'where']);
+    assert.deepEqual({ ...envelope, text: null }, { id: m, channelId: CH, authorId: PETER, where: 'channel', text: null, mentioned: true });
     assert.match(String(envelope.text), /^Fix the hook \S+ that leaks \S+ and \S+ #chore$/);
     const all = JSON.stringify(t.rows('SELECT * FROM bot_messages'));
     for (const secret of [gh, 'notify-token', JEV_KEY, 'cdn.discordapp.com', 'nick ']) assert.ok(!all.includes(secret), `${secret.slice(0, 12)}… was stored`);
@@ -408,7 +408,8 @@ test('a crash during the classifier call does nothing and loses nothing: the mes
     assert.equal(messageRow(t, m)!.state, 'replied');
     assert.equal(t.repliesIn(m).length, 1, 'one reply');
     assert.equal(t.http.threads().filter(c => c.path.includes(m)).length, 1, 'one thread');
-    assert.deepEqual(replyRows(t, m).map(r => r.status), ['sent']);
+    // The full form went; the summary form, which this full channel does not need, was skipped.
+    assert.deepEqual(replyRows(t, m).map(r => r.status), ['sent', 'skipped']);
   } finally { await t.stop(); }
 });
 
@@ -421,15 +422,20 @@ test('a correction teaches only when the work it names passes the registry and t
     const before = await signals();
     // A seat this channel may not use, a work type the registry does not have, and work that is refused outright.
     t.send({ content: 'Actually #complex-backend', channel_id: r });
-    t.send({ content: 'Actually #no-such-work', channel_id: r });
     t.send({ content: 'Actually merge it and deploy #ui-small', channel_id: r });
-    await until(() => t.repliesIn(r).length === 4);
+    await until(() => t.repliesIn(r).length === 3);
     for (const reply of t.repliesIn(r).slice(1)) assert.match(reply, /^\*\*No route\.\*\*/);
+    // An unknown hashtag names no work, so the message is a plain request: it is offered the kinds of work, which is not a label either.
+    const u = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(u).length === 1);
+    t.send({ content: 'Actually #no-such-work', channel_id: u });
+    await until(() => t.repliesIn(u).length === 2);
+    assert.match(t.repliesIn(u)[1]!, /^\*\*Which kind of work is this\?\*\*/);
     assert.deepEqual(await signals(), before, 'a rejected correction is not a label');
     assert.deepEqual((await t.rpc<{ signals: unknown[] }>('learning.get')).signals, []);
     t.send({ content: 'Actually #ui-small', channel_id: r });
-    await until(() => t.repliesIn(r).length === 5);
-    assert.match(t.repliesIn(r)[4]!, /Route: ui-small → ui-author/);
+    await until(() => t.repliesIn(r).length === 4);
+    assert.match(t.repliesIn(r)[3]!, /Route: ui-small → ui-author/);
     assert.equal((await signals()).signals, before.signals + 1);
 
     // The same holds for a pick: the option must still route when it is picked.
@@ -464,7 +470,7 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     await until(() => t.repliesIn(a).length === 2 && t.repliesIn(b).length === 1, 5000);
     await t.drain();
     assert.deepEqual([t.repliesIn(a).length, t.repliesIn(b).length], [2, 1]);
-    assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'sent']);
+    assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'skipped', 'sent', 'skipped']);
     assert.ok(t.http.calls.every(c => c.path === '/gateway/bot' || c.auth === `Bot ${BOT_TOKEN}`));
   } finally { await t.stop(); }
 });
@@ -499,7 +505,8 @@ test('someone whose answer would not be read is shown both routes and is not ask
     const m = t.send({ content: 'Fix the css cleanup on the dashboard', author: { id: AK } });
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
-    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `#ui-small`\./);
+    // The channel answers only when mentioned, so the request sent again has to mention the bot too.
+    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `@factory-bot #ui-small`\.\nMention @factory-bot in your answer or any new message/);
     assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: `host_ak`[\s\S]*starts nothing/);
     assert.doesNotMatch(reply, /Reply in this thread/);
     assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
@@ -621,8 +628,8 @@ test('work left without a holder is settled while the plugin runs, not only at t
     const now = Date.now();
     const orphan = nextId();
     const db = t.database();
-    db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,attempts,claim,created_at,updated_at) VALUES(?,?,?,'handling',?,1,'gone',?,?)")
-      .run(orphan, CH, PETER, JSON.stringify({ id: orphan, channelId: CH, authorId: PETER, where: 'channel', text: 'Fix the dated marketing test #chore' }), now, now);
+    db.prepare("INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,attempts,claim,created_at,updated_at,mentioned) VALUES(?,?,?,'handling',?,1,'gone',?,?,1)")
+      .run(orphan, CH, PETER, JSON.stringify({ id: orphan, channelId: CH, authorId: PETER, where: 'channel', text: 'Fix the dated marketing test #chore', mentioned: true }), now, now);
     // An outbound row marked `sending` that nobody is sending, ahead of another row in its lane.
     db.prepare("INSERT INTO notices(id,notice,next_at,created_at,lane,status,attempts) VALUES('ghost#000',?,?,?,'bot:ghost','sending',1)")
       .run(JSON.stringify({ type: 'payload', destination: 'bot', payload: { part: 0, write: { kind: 'thread', threadId: '5', under: null }, body: { content: 'x', allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null } }), now, now);
@@ -650,7 +657,7 @@ test('a reply is checked again before every request it makes: a pause or a remov
       t.http.control.respond = call => (call.path.endsWith('/threads') ? thread.promise : undefined);
       const m = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
       await until(() => t.http.threads().some(c => c.path === `/channels/${CH}/messages/${m}/threads`));
-      assert.deepEqual(replyRows(t, m).map(r => r.status), ['sending'], change.name);
+      assert.deepEqual(replyRows(t, m).map(r => r.status), ['sending', 'pending'], change.name);
       await change.apply();
       // Discord answers: the thread exists. The post that would follow is a second request.
       thread.resolve(Response.json({ id: m, type: 11, parent_id: CH }));

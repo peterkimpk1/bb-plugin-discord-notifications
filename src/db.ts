@@ -1,5 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { BOT_MIGRATIONS, SEAL_MIGRATIONS } from './bot/store.ts';
+import { BOT_MIGRATIONS, MENTION_MIGRATIONS, SEAL_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { IMAGE_MIGRATIONS } from './intake/images.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
@@ -8,6 +8,7 @@ import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 import { START_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
+import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
 export type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -36,6 +37,8 @@ export const MIGRATIONS: string[] = [
   ...START_MIGRATIONS,
   ...WORKSPACE_MIGRATIONS,
   ...SEAL_MIGRATIONS,
+  ...DIRECTORY_MIGRATIONS,
+  ...MENTION_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

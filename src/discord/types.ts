@@ -144,7 +144,12 @@ export type PayloadWrite =
    * channel message with that same id, and it is started first when it does not exist yet. Starting
    * it is safe to repeat: a message has at most one thread, and its id is the message's id.
    */
-  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null };
+  | { kind: 'thread'; threadId: string; under: { channelId: string; name: string } | null }
+  /**
+   * The bot's own reaction on message `messageId` in channel `channelId` (bot only): `add` puts it
+   * on, otherwise it is taken off. Both are safe to repeat, so an unknown outcome is tried again.
+   */
+  | { kind: 'reaction'; channelId: string; messageId: string; emoji: string; add: boolean };
 
 export interface EmbedField {
   name: string;
@@ -211,6 +216,12 @@ export interface DiscordPayload {
    * thread link an alert shows on purpose, which is built from settings and typed ids.
    */
   keep?: string[];
+  /**
+   * The channel level this part is written for (bot only). A message queued for a channel holds its
+   * full parts, then its summary part; which of them go is decided by the destination when each is
+   * about to be sent, from the channel as it is then (`skip` in `Resolve`).
+   */
+  shows?: 'full' | 'summary';
 }
 
 export interface FormatOptions {
@@ -270,6 +281,7 @@ export interface EditRequest {
   body: WebhookBody;
 }
 export interface ThreadRequest { channelId: string; messageId: string; name: string }
+export interface ReactionRequest { channelId: string; messageId: string; emoji: string }
 
 /**
  * Every request is `Sealed`: a transport sends nothing the sealer did not clean, and it opens the
@@ -281,6 +293,16 @@ export interface DiscordTransport {
   blockedMs?(): number;
   create(request: Sealed<CreateRequest>, signal: AbortSignal): Promise<TransportResult>;
   edit(request: Sealed<EditRequest>, signal: AbortSignal): Promise<TransportResult>;
-  react?(request: Sealed<{ channelId: string; messageId: string; emoji: string }>, signal: AbortSignal): Promise<TransportResult>;
+  react?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
+  /** Takes the sender's own reaction off a message. */
+  unreact?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
   startThread?(request: Sealed<ThreadRequest>, signal: AbortSignal): Promise<TransportResult>;
+  /**
+   * Learns what a write to a message in `channelId` has to wait for: for the bot, Discord's word on
+   * what kind of channel that is. Null when the write can be asked for; a failure ends this try of
+   * the row. It is awaited before the write is authorized, so that `react`, `unreact` and
+   * `startThread` await nothing between being called and making their request: whoever allowed the
+   * write allowed it with nothing in between.
+   */
+  place?(write: 'reaction' | 'thread', channelId: string, signal: AbortSignal): Promise<TransportResult | null>;
 }

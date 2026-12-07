@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useRef, useState, type AnchorHTMLAttributes, type ComponentType, type ReactNode } from 'react';
 
 /** Small hand-written controls on host tokens. No native select: the menu is ours and opens on its control. */
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(' ');
@@ -83,7 +83,8 @@ export function usePopover() {
   return { open, setOpen, root, trigger, close };
 }
 
-export interface Option<T extends string> { value: T; label: string; detail?: string }
+/** `group`: options that share one are listed under it as a heading, in the order given. */
+export interface Option<T extends string> { value: T; label: string; detail?: string; group?: string }
 export function Listbox<T extends string>({ value, options, onChange, label, placeholder = 'Choose…', align = 'start', invalid }: {
   value: T | ''; options: Option<T>[]; onChange: (value: T) => void; label: string; placeholder?: string; align?: 'start' | 'end'; invalid?: boolean;
 }) {
@@ -132,25 +133,42 @@ export function Listbox<T extends string>({ value, options, onChange, label, pla
           )}
         >
           {options.map((o, i) => (
-            <li
-              key={o.value}
-              role="option"
-              aria-selected={o.value === value}
-              onPointerEnter={() => setActive(i)}
-              onClick={() => pick(o)}
-              className={cx('flex cursor-default items-start gap-2 rounded px-2 py-1.5 text-sm', i === active && 'bg-accent')}
-            >
-              <Icon name="check" className={cx('mt-0.5', o.value === value ? 'opacity-100' : 'opacity-0')} />
-              <span className="min-w-0">
-                <span className="block whitespace-nowrap">{o.label}</span>
-                {o.detail && <span className="block text-xs text-muted-foreground">{o.detail}</span>}
-              </span>
-            </li>
+            <Fragment key={o.value}>
+              {o.group && o.group !== options[i - 1]?.group && (
+                <li role="presentation" className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground first:pt-1">{o.group}</li>
+              )}
+              <li
+                role="option"
+                aria-selected={o.value === value}
+                onPointerEnter={() => setActive(i)}
+                // A Listbox sits in a Field's <label>: an uncancelled click would also press the trigger and reopen the menu.
+                onClick={e => { e.preventDefault(); pick(o); }}
+                className={cx('flex cursor-default items-start gap-2 rounded px-2 py-1.5 text-sm', i === active && 'bg-accent')}
+              >
+                <Icon name="check" className={cx('mt-0.5', o.value === value ? 'opacity-100' : 'opacity-0')} />
+                <span className="min-w-0">
+                  <span className="block whitespace-nowrap">{o.label}</span>
+                  {o.detail && <span className="block text-xs text-muted-foreground">{o.detail}</span>}
+                </span>
+              </li>
+            </Fragment>
           ))}
         </ul>
       )}
     </div>
   );
+}
+
+/**
+ * How a page opens a link outside BB. In BB this is the SDK's UrlLink, which hands the URL to the
+ * host; the demo has no host and keeps the plain anchor.
+ */
+export const LinkContext = createContext<ComponentType<AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }>>(
+  props => <a target="_blank" rel="noreferrer" {...props} />,
+);
+export function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  const A = useContext(LinkContext);
+  return <A href={href} className="font-medium text-primary underline-offset-2 hover:underline">{children}</A>;
 }
 
 export function Badge({ tone = 'neutral', children, className }: { tone?: 'neutral' | 'good' | 'warn' | 'bad' | 'info'; children: ReactNode; className?: string }) {

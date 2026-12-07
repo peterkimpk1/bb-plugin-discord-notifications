@@ -120,8 +120,9 @@ test('a message the sealer changed never starts a run, whatever it changed: the 
 });
 
 test('whether the sealer changed a message is stored with it, and a row with no record of it starts nothing: at the first reading and at the start gate (NM-3610, A)', async () => {
-  // The statement is appended: every earlier one is where it was, and it is the last.
-  assert.equal(MIGRATIONS.at(-1), 'ALTER TABLE bot_messages ADD COLUMN seal_changed INTEGER');
+  // The statement is appended: every earlier one is where it was, and it is the last of this pull
+  // request's 33. The mention pull request's own statements come after it.
+  assert.equal(MIGRATIONS[32], 'ALTER TABLE bot_messages ADD COLUMN seal_changed INTEGER');
   assert.equal(MIGRATIONS.filter(sql => /seal_changed/.test(sql)).length, 1);
   const t = await live();
   try {

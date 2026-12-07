@@ -1,14 +1,23 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ChannelInput } from '../intake/channels.ts';
-import type { ChannelView, Overview, TryResult } from '../rpc.ts';
-import { useApi } from './api.ts';
-import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
+import type { ChannelView, DirectoryView, Overview, TryResult } from '../rpc.ts';
+import { useApi, useLoad } from './api.ts';
+import { current, pickerNote, pickerOptions } from './picker.ts';
+import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
 export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
   'accept-edits': { value: 'accept-edits', label: 'Accept edits', detail: 'Edits files; asks before other commands' },
   auto: { value: 'auto', label: 'Auto', detail: 'Runs what the provider judges safe' },
   full: { value: 'full', label: 'Full', detail: 'Runs any command without asking' },
 };
+export const TRIGGER: Option<ChannelInput['trigger']>[] = [
+  { value: 'mention', label: 'Only when mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
+  { value: 'every', label: 'Every message', detail: 'A message from someone on the list, whether or not it mentions the bot' },
+];
+export const LEVEL: Option<ChannelInput['level']>[] = [
+  { value: 'full', label: 'Everything', detail: 'The route, its reasons, the machine and the BB thread a run started' },
+  { value: 'summary', label: 'A summary', detail: 'The state, the route and the task key' },
+];
 export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
   { value: 'none', label: 'No pull request', detail: 'The brief asks for commits on the branch only' },
   { value: 'draft', label: 'Draft pull request', detail: 'The brief asks for a draft at most' },
@@ -19,7 +28,7 @@ const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
   keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
   perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, unknownSenders: c.unknownSenders,
-  startWork: c.startWork, runsAtOnce: c.runsAtOnce,
+  startWork: c.startWork, runsAtOnce: c.runsAtOnce, trigger: c.trigger, level: c.level,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -85,7 +94,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full',
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -167,7 +176,7 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
           The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
         </p>
       )}
-      <RepliesCard channel={channel} startsOn={overview.bot.startsOn} onSaved={onSaved} />
+      <RepliesCard overview={overview} channel={channel} onSaved={onSaved} />
       <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
       <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
       <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
@@ -200,24 +209,52 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
   );
 }
 
-const REPLIES = ['unknownSenders'] as const;
-function RepliesCard({ channel, startsOn, onSaved }: { channel: ChannelView; startsOn: boolean; onSaved: (c: ChannelView) => void }) {
+const REPLIES = ['trigger', 'level', 'unknownSenders'] as const;
+function RepliesCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, REPLIES, onSaved);
+  const bot = overview.bot.user ? `@${overview.bot.user}` : 'the bot';
   return (
-    <Card title="Replies" description={startsOn
-      ? 'The bot replies in a thread under each message. The owner\'s own message can start a run (see Starting runs); everyone else gets the route it would take.'
-      : 'The bot replies in a thread under each message with the route it would take. It starts nothing.'}
+    <Card title="Replies" description={overview.bot.startsOn
+      ? 'The bot reacts to a message as soon as it reads it, then replies in a thread under it. The owner\'s own message can start a run (see Starting runs); everyone else gets the route it would take.'
+      : 'The bot reacts to a message as soon as it reads it, then replies in a thread under it with the route it would take. It starts nothing.'}
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
-      <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
-        <Listbox<ChannelView['unknownSenders']>
-          label="People without a record"
-          value={d.draft.unknownSenders}
-          options={[{ value: 'silent', label: 'Stay silent' }, { value: 'dry-run', label: 'Reply with a dry run' }]}
-          onChange={v => d.set('unknownSenders', v)}
-        />
-      </Field>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Answers" hint={d.draft.trigger === 'mention' ? `Mention ${bot}, the bot's user. Mentioning one of its roles does not count.` : 'Every message from someone on the list, mentioned or not'}>
+          <Listbox<ChannelView['trigger']> label="Answers" value={d.draft.trigger} options={TRIGGER} onChange={v => d.set('trigger', v)} />
+        </Field>
+        <Field label="Replies show" hint={d.draft.level === 'summary' ? 'No reasons, machine names, BB thread names, repository paths or file names' : 'Use a summary in a channel people outside the team can read'}>
+          <Listbox<ChannelView['level']> label="Replies show" value={d.draft.level} options={LEVEL} onChange={v => d.set('level', v)} />
+        </Field>
+        <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
+          <Listbox<ChannelView['unknownSenders']>
+            label="People without a record"
+            value={d.draft.unknownSenders}
+            options={[{ value: 'silent', label: 'Stay silent' }, { value: 'dry-run', label: 'Reply with a dry run' }]}
+            onChange={v => d.set('unknownSenders', v)}
+          />
+        </Field>
+      </div>
+      {!overview.jevConfigured && <NoKeyNote every={d.draft.trigger === 'every'} />}
     </Card>
+  );
+}
+
+/** What changes without the TypeSafe key, said once on the Channels page and once on the Intake page. */
+export function NoKeyNote({ every }: { every?: boolean }) {
+  return (
+    <Note tone="info">
+      <span className="font-medium text-foreground">No TypeSafe key.</span> Hashtags, keywords and learned rules route as before. Nothing reads what a plain message means, so it gets this channel's kinds of work to pick from. Without the key there is also no reading of whether a request touches production or needs a decision first. The text check for merge, deploy and production words still runs on every message.
+      {every && ' In a channel that answers every message, only a message with a hashtag, a keyword or a mention of the bot is answered.'}
+    </Note>
+  );
+}
+
+function Note({ tone, children }: { tone: 'warn' | 'info'; children: ReactNode }) {
+  return (
+    <p className={cx('mt-3 rounded-md border px-3 py-2 text-xs text-muted-foreground', tone === 'warn' ? 'border-amber-500/40 bg-amber-500/10' : 'border-border bg-muted/40')}>
+      {children}
+    </p>
   );
 }
 
@@ -235,9 +272,7 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
         <Field label="BB project" hint="A route names this project unless a message names another allowed one">
           <Listbox label="BB project" value={d.draft.projectId} options={projects} onChange={v => d.set('projectId', v)} />
         </Field>
-        <Field label="Discord channel ID" hint="The bot reads messages from this channel">
-          <TextInput className="font-mono" inputMode="numeric" value={d.draft.discordChannelId} onChange={e => d.set('discordChannelId', e.target.value.trim())} placeholder="Not linked" />
-        </Field>
+        <ChannelPicker value={d.draft.discordChannelId} onChange={id => d.set('discordChannelId', id)} />
         <Field label="Other projects a message may name" wide hint="With project:<name> in the message">
           <div className="flex flex-wrap items-center gap-1.5">
             {d.draft.otherProjectIds.map(id => (
@@ -252,6 +287,105 @@ function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel
     </Card>
   );
 }
+
+/**
+ * The Discord channel this one reads, picked from the channels the bot can see, with what the bot
+ * lacks in each. The plugin reads the list from its own Discord connection; the page gets names and
+ * missing permissions, never the token. Picking only changes the draft: the Where card's Save saves it.
+ */
+function ChannelPicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
+  const dir = useLoad(api => api.call('discord.channels', null));
+  const d = dir.data;
+  // Only a running session's channels are read: what a stopped or connecting bot kept is not current.
+  const all = (current(d) ? d.guilds : []).flatMap(g => g.channels.map(c => ({ ...c, guild: g.name })));
+  const options: Option<string>[] = pickerOptions(d);
+  const note = pickerNote(d, dir.error);
+  const picked = all.find(c => c.id === value) ?? null;
+  const typed = (
+    <Field label={options.length ? 'Or type the channel ID' : 'Discord channel ID'} hint="In Discord, turn on Developer Mode, right-click the channel and choose Copy Channel ID">
+      <TextInput className="font-mono" inputMode="numeric" value={value} onChange={e => onChange(e.target.value.trim())} placeholder="Not linked" />
+    </Field>
+  );
+  return (
+    <div className="flex min-w-0 flex-col gap-3 sm:col-span-2">
+      {options.length > 0 && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Discord channel" hint="The bot reads messages from this channel">
+            <Listbox label="Discord channel" value={picked ? value : ''} placeholder={value ? 'Not one the bot can see' : 'Pick a channel'} options={options} onChange={onChange} />
+          </Field>
+          {typed}
+        </div>
+      )}
+      {d && options.length > 0 && value && <Visibility channel={picked} id={value} bot={d.user} needed={d.needed} />}
+      {d && options.length > 0 && d.waiting > 0 && <Waiting count={d.waiting} />}
+      {note && (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2">{typed}</div>
+          {note === 'error' ? <Note tone="warn">The list of channels the bot can see did not load: {dir.error}</Note>
+            : note === 'reading' || !d ? <p className="text-xs text-muted-foreground">Reading the channels the bot can see…</p>
+              : note === 'off' ? <Note tone="info">The bot is off, so there is no list of the channels it can see. Set the bot token in plugin settings, or type the channel ID.</Note>
+                : note === 'stopped' ? <Note tone="warn">The bot has stopped, so the channels it can see are not known. The Intake page says why. Type the channel ID, or reload once the bot is online.</Note>
+                  : note === 'not-online' ? <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>
+                  : note === 'waiting' ? <Waiting count={d.waiting} />
+                    : note === 'no-text-channels' ? <Note tone="info">The bot is in {list(d.guilds.map(g => g.name))}, and none of {d.guilds.length === 1 ? 'it has' : 'them has'} a text channel it can use. Add a text channel there, or invite the bot to another server.</Note>
+                      : <NoServer directory={d} />}
+        </>
+      )}
+      {d && d.state !== 'off' && (
+        <div><Button size="sm" variant="ghost" onClick={() => void dir.reload()}><Icon name="undo" className="size-3.5" />Reload the list</Button></div>
+      )}
+    </div>
+  );
+}
+
+/** Discord listed servers in READY and has not sent them yet: their channels are not known. */
+function Waiting({ count }: { count: number }) {
+  return <Note tone="info">Discord has not sent {count === 1 ? 'one of the bot\'s servers' : `${count} of the bot's servers`} yet, so {count === 1 ? 'its' : 'their'} channels are not listed. Reload the list in a moment, or type the channel ID.</Note>;
+}
+
+/** Whether the bot can work in the picked channel, and how to fix it in Discord when it cannot. */
+function Visibility({ channel, id, bot, needed }: { channel: { label: string; guild: string; missing: string[] } | null; id: string; bot: string | null; needed: string[] }) {
+  const who = bot ? `@${bot}` : 'the bot';
+  const fix = (allow: string[]) => (
+    <>In Discord, open the channel's settings: Edit Channel, then Permissions, then Add members or roles. Add {who} or one of its roles, allow {list(allow)}, and save.</>
+  );
+  if (!channel) {
+    return (
+      <Note tone="warn">
+        <span className="font-medium text-foreground">{who} cannot see channel {id}.</span> If it is a private channel, {fix(needed)} If it is in another server, invite the bot there first.
+      </Note>
+    );
+  }
+  if (channel.missing.length === 0) {
+    return <p className="flex items-center gap-2 text-xs text-muted-foreground"><Badge tone="good"><Icon name="check" className="size-3" />Ready</Badge>{who} can read {channel.label} in {channel.guild}, react, and reply in threads.</p>;
+  }
+  const hidden = channel.missing.includes('View Channel');
+  return (
+    <Note tone="warn">
+      <span className="font-medium text-foreground">{hidden ? `${who} cannot see ${channel.label}.` : `${who} cannot work in ${channel.label} yet.`}</span>{' '}
+      Missing: {list(channel.missing)}. {fix(channel.missing)}
+    </Note>
+  );
+}
+
+/** The bot is online and in no server: the invite steps. The link asks for the bot scope and the permissions it needs. */
+function NoServer({ directory }: { directory: DirectoryView }) {
+  return (
+    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground">
+      <p className="font-medium text-foreground">The bot is in no server yet.</p>
+      <ol className="mt-1 list-decimal space-y-0.5 pl-4">
+        {directory.inviteUrl
+          ? <li><ExternalLink href={directory.inviteUrl}>Open the invite link</ExternalLink>. It asks for the bot scope and the permissions the bot needs.</li>
+          : <li>In the Discord developer portal, open the bot's application, then OAuth2. In the URL Generator tick the <span className="font-medium text-foreground">bot</span> scope and these permissions: {list(directory.needed)}. Open the URL it makes.</li>}
+        <li>Pick your server and choose Authorize. You need the Manage Server permission there.</li>
+        <li>In the developer portal, open the application's Bot page and turn on Message Content Intent under Privileged Gateway Intents. The bot needs it in every setup. Without it the bot stops and says so.</li>
+        <li>Come back and reload the list. The server's channels show up once the bot has joined.</li>
+      </ol>
+    </div>
+  );
+}
+
+const list = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
 export function SeatPicker({ seats, selected, onToggle }: { seats: Overview['registry']['seats']; selected: string[]; onToggle: (seat: string) => void }) {
   return (

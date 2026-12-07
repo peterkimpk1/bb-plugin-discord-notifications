@@ -21,11 +21,12 @@ const STRANGER = '333333333333333333';
 const NO_RECORD = '444444444444444444';
 const CH = '123456789012345678';
 const THREAD = '900000000000000050';
+const BOT = '999999999999999999';
 
 const channel: Channel = {
   id: 'factory', name: 'factory', area: '', projectId: 'proj', otherProjectIds: [], discordChannelId: CH, keywords: [],
   allowedUserIds: [OWNER, AK, NO_RECORD], ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, isDefault: false, updatedAt: 0,
+  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full', isDefault: false, updatedAt: 0,
 };
 const bound: BoundThread = { discordThreadId: THREAD, originMessageId: THREAD, channel: 'factory', parentChannelId: CH, authorId: OWNER, request: 'x', choice: { options: ['a', 'b'], request: 'x', messageId: THREAD } };
 const person = (id: string) => ({ discordUserId: id, name: 'p' }) as unknown as Person;
@@ -34,7 +35,7 @@ function view(over: Partial<{ paused: boolean; channel: Channel | null; thread: 
   const c = over.channel === undefined ? channel : over.channel;
   const t = over.thread === undefined ? bound : over.thread;
   return {
-    paused: over.paused ?? false, pausedSince: ms => (over.pauses ?? []).some(([, to]) => to > ms), owner: over.owner === undefined ? OWNER : over.owner,
+    self: BOT, paused: over.paused ?? false, pausedSince: ms => (over.pauses ?? []).some(([, to]) => to > ms), owner: over.owner === undefined ? OWNER : over.owner,
     channelByDiscordId: id => (c && c.discordChannelId === id ? c : null),
     channel: id => (c && c.id === id ? c : null),
     thread: id => (t && t.discordThreadId === id ? t : null),
@@ -42,20 +43,20 @@ function view(over: Partial<{ paused: boolean; channel: Channel | null; thread: 
   };
 }
 const message = (over: Record<string, unknown> = {}): DiscordMessage =>
-  messageSchema.parse({ id: '900000000000000001', channel_id: CH, author: { id: OWNER }, type: 0, content: 'Fix it #chore', edited_timestamp: null, ...over });
+  messageSchema.parse({ id: '900000000000000001', channel_id: CH, author: { id: OWNER }, type: 0, content: `<@${BOT}> Fix it #chore`, mentions: [{ id: BOT }], edited_timestamp: null, ...over });
 const kind = (over: Record<string, unknown> = {}, v: GateView = view()) => {
   const a = gate(message(over), v);
   return a.kind === 'settle' ? `${a.state}${a.notice ? '+notice' : ''}` : a.kind;
 };
 
 test('the gate admits only a plain message a listed person typed, and keeps five fields of it', () => {
-  const a = gate(message({ attachments: [{ url: 'https://x' }], embeds: [{}], mentions: [{ id: AK }], member: { nick: 'n' } }), view());
+  const a = gate(message({ attachments: [{ url: 'https://x' }], embeds: [{}], mentions: [{ id: AK }, { id: BOT }], member: { nick: 'n' } }), view());
   // An attachment with no file name or size is still named, as unreadable, and never fetched.
   assert.deepEqual(a, {
-    kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' },
+    kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true },
     files: [{ position: 0, name: '', state: 'skipped', reason: 'failed' }], links: new Map(),
   });
-  assert.deepEqual(gate(message({ channel_id: THREAD, content: '2' }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2' }, files: [], links: new Map() });
+  assert.deepEqual(gate(message({ channel_id: THREAD, content: `<@${BOT}> 2` }), view()), { kind: 'admit', envelope: { id: '900000000000000001', channelId: THREAD, authorId: OWNER, where: 'thread', text: '2', mentioned: true }, files: [], links: new Map() });
 
   // Not the bot's to record at all.
   assert.equal(kind({ channel_id: '555555555555555555' }), 'skip');
@@ -76,14 +77,40 @@ test('the gate admits only a plain message a listed person typed, and keeps five
   assert.equal(kind({ channel_id: THREAD }, view({ owner: null })), 'ignored');
 });
 
+test('a channel that answers only when mentioned skips every other message before recording anything, and drops the mention from the text', () => {
+  const plain = { mentions: [], content: 'Fix it #chore' };
+  assert.equal(kind(plain), 'skip');
+  assert.equal(kind({ ...plain, mentions: [{ id: AK }], content: `<@${AK}> Fix it #chore` }), 'skip', 'a mention of someone else');
+  assert.equal(kind({ ...plain, mention_roles: ['555555555555555555'], content: '<@&555555555555555555> Fix it #chore' }), 'skip', 'a role mention is not the bot\'s user');
+  assert.equal(kind({ ...plain, channel_id: THREAD }), 'skip', 'in the bot\'s own threads too');
+  assert.equal(kind({}, { ...view(), self: null }), 'skip', 'before the bot knows its own user id');
+  // Skipped, not settled: nothing is recorded, so no refusal notice, no ignored row and no pause row either.
+  assert.equal(kind({ ...plain, author: { id: STRANGER } }), 'skip');
+  assert.equal(kind({ ...plain, message_snapshots: [{}] }), 'skip');
+  assert.equal(kind(plain, view({ paused: true })), 'skip');
+
+  const text = (over: Record<string, unknown>) => { const a = gate(message(over), view()); return a.kind === 'admit' ? a.envelope.text : a.kind; };
+  assert.equal(text({ content: `<@!${BOT}>   Fix it #chore` }), 'Fix it #chore', 'the nickname form too');
+  // Only the mention that addresses the bot is taken out: one at the very start. Any other is what the sender wrote.
+  assert.equal(text({ content: `Fix it <@${BOT}> #chore` }), `Fix it <@${BOT}> #chore`);
+  assert.equal(text({ content: `<@${BOT}> Replace the literal \`<@${BOT}>\` in the fixture #chore` }), `Replace the literal \`<@${BOT}>\` in the fixture #chore`);
+  assert.equal(text({ content: `<@${BOT}> <@${BOT}> twice` }), `<@${BOT}> twice`, 'one mention addresses the bot');
+  assert.equal(kind({ content: `<@${BOT}>` }), 'ignored', 'a bare mention has no text');
+
+  // A channel that reads every message admits an unmentioned one, and says whether it was mentioned.
+  const every = view({ channel: { ...channel, trigger: 'every' } });
+  assert.deepEqual(gate(message(plain), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore' }, files: [], links: new Map() });
+  assert.deepEqual(gate(message({}), every), { kind: 'admit', envelope: { id: '900000000000000001', channelId: CH, authorId: OWNER, where: 'channel', text: 'Fix it #chore', mentioned: true }, files: [], links: new Map() });
+});
+
 test('pause wins over everything the bot would otherwise record, and is never a reply', () => {
   const paused = view({ paused: true });
   for (const over of [{}, { author: { id: STRANGER } }, { channel_id: THREAD }, { edited_timestamp: 'x' }, { type: 19, message_reference: { message_id: '1' } }, { content: '> q\n1' }]) {
-    assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', notice: null });
+    assert.deepEqual(gate(message(over), paused), { kind: 'settle', state: 'paused', why: 'intake is paused', mentioned: true, notice: null });
   }
   assert.equal(kind({ channel_id: '555555555555555555' }, paused), 'skip', 'another channel is still none of the bot\'s business');
-  assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER }, paused), { state: 'paused', why: 'intake is paused' });
-  assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER }, view()), null);
+  assert.deepEqual(allowed({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, paused), { state: 'paused', why: 'intake is paused' });
+  assert.equal(allowed({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, view()), null);
 
   // A pause is not undone by ending it: a message is judged by when Discord says it was sent, which is
   // in its id and nowhere in its text.
@@ -92,11 +119,11 @@ test('pause wins over everything the bot would otherwise record, and is never a 
   assert.equal(sentAt(id(at)), at);
   assert.equal(sentAt('175928847299117063'), 1_462_015_105_796, 'the example in Discord\'s reference');
   const was = view({ pauses: [[at - 60_000, at + 60_000]] });
-  const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', notice: null };
+  const settled = { kind: 'settle', state: 'paused', why: 'intake was paused after it was sent', mentioned: true, notice: null };
   assert.deepEqual(gate(message({ id: id(at) }), was), settled, 'sent during the pause, delivered after it');
   assert.deepEqual(gate(message({ id: id(at - 120_000) }), was), settled, 'sent before it, still waiting when it came and went');
   assert.equal(kind({ id: id(at + 60_000) }, was), 'admit', 'sent once the pause had ended');
-  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER }, was), { state: 'paused', why: 'intake was paused after it was sent' });
+  assert.deepEqual(allowed({ id: id(at), channelId: CH, authorId: OWNER, mentioned: true }, was), { state: 'paused', why: 'intake was paused after it was sent' });
 });
 
 test('a reply, a forward and a quote are refused whoever they point at; a refusal never precedes the allow-list', () => {
@@ -117,7 +144,7 @@ test('a reply, a forward and a quote are refused whoever they point at; a refusa
   }
   // A notice names where it goes: the thread under a channel message, or the bot's thread itself.
   const inChannel = gate(message({ message_snapshots: [{}] }), view());
-  assert.deepEqual(inChannel.kind === 'settle' && inChannel.notice, { threadId: '900000000000000001', under: { channelId: CH, channel: 'factory' } });
+  assert.deepEqual(inChannel.kind === 'settle' && inChannel.notice, { threadId: '900000000000000001', under: { channelId: CH } });
   const inThread = gate(message({ channel_id: THREAD, message_snapshots: [{}] }), view());
   assert.deepEqual(inThread.kind === 'settle' && inThread.notice, { threadId: THREAD, under: null });
   // Someone not allowed gets no notice for anything.
@@ -136,8 +163,8 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     const envelope = { id: '1', channelId: CH, authorId: OWNER, where: 'channel' as const, text: `Fix it with ${secret} and ghp_${'d'.repeat(36)}` };
     assert.equal(store.admit(envelope), true);
     assert.equal(store.admit(envelope), false, 'a duplicate adds nothing');
-    assert.equal(store.dispose({ id: '1', channelId: CH, authorId: OWNER }, 'paused', 'x'), false, 'and cannot change what is recorded');
-    assert.equal(store.dispose({ id: '2', channelId: CH, authorId: OWNER }, 'paused', `paused ${secret}`), true);
+    assert.equal(store.dispose({ id: '1', channelId: CH, authorId: OWNER, mentioned: true }, 'paused', 'x'), false, 'and cannot change what is recorded');
+    assert.equal(store.dispose({ id: '2', channelId: CH, authorId: OWNER, mentioned: true }, 'paused', `paused ${secret}`), true);
     assert.equal(store.admit({ ...envelope, id: '2' }), false, 'a settled message is never admitted later');
     const raw = JSON.stringify(db.prepare('SELECT * FROM bot_messages').all());
     assert.ok(!raw.includes(secret) && !raw.includes('ghp_'), 'stored sealed');
@@ -174,7 +201,7 @@ test('the inbound state machine: one record per id, one holder at a time, and a 
     assert.equal(store.settle('3', pass.claim, 'replied', `ok ${secret}`), true);
     assert.equal(store.settle('3', pass.claim, 'failed', 'again'), false);
     assert.deepEqual(db.prepare('SELECT state, detail, body FROM bot_messages WHERE id=?').get('3'), { state: 'replied', detail: 'ok [redacted]', body: null });
-    assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER });
+    assert.deepEqual(store.origin('3'), { id: '3', channelId: CH, authorId: OWNER, mentioned: false });
 
     // The pause record follows the setting. "Since" asks whether any pause was in effect from then until now.
     assert.equal(store.pauses.since(0), false);
@@ -210,7 +237,7 @@ test('everything a message does is one transaction: when the last step fails, no
       id: 'factory', name: 'factory', area: 'Factory', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
       keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [OWNER],
       ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run', startWork: [], runsAtOnce: 1,
+      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full',
     }, null);
     assert.equal(saved.ok, true, JSON.stringify(saved));
     const db = intake.db;
@@ -219,7 +246,7 @@ test('everything a message does is one transaction: when the last step fails, no
     let broken = false;
     const queued: string[] = [];
     const handler = createBotIntake({
-      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, running: true }),
+      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, running: true, bot: { id: BOT, username: 'factory-bot' } }),
       kinds: { known: () => 'channel', of: async () => 'channel' },
       download: () => { throw new Error('these messages carry no image'); },
       delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
@@ -235,28 +262,32 @@ test('everything a message does is one transaction: when the last step fails, no
       assert.ok(taken && taken !== 'gave-up');
       return { claim: taken.claim, done: handler.handle(envelope, taken.claim, signal) };
     };
-    const handle = (id: string, over: Record<string, unknown> = {}) => {
-      assert.equal(handler.admit(message({ id, ...over })).kind, 'admitted');
-      return take(id);
-    };
+    const admit = (id: string, over: Record<string, unknown> = {}) => assert.equal(handler.admit(message({ id, ...over })).kind, 'admitted');
+    const handle = (id: string, over: Record<string, unknown> = {}) => { admit(id, over); return take(id); };
+    /** The replies queued so far, without the reactions that acknowledge and answer each message. */
+    const replies = () => queued.filter(id => !id.includes('~'));
 
     // A good pass, to have a thread and a question to work with.
     const asked = handle('900000000000000101', { content: 'Fix the css cleanup on the dashboard' });
     assert.equal((await asked.done).action, 'asked');
     assert.deepEqual(everything(), [1, 1, 1, 0]);
-    assert.deepEqual(queued, ['bot:900000000000000101']);
+    assert.deepEqual(queued, ['bot:900000000000000101~seen', 'bot:900000000000000101', 'bot:900000000000000101~answered']);
+
+    // Admitted, and acknowledged, while the outbox still works.
+    const before = everything();
+    admit('900000000000000102');
+    admit('900000000000000103', { content: '2', channel_id: '900000000000000101' });
+    broken = true;
 
     // 1. A new channel message: the ledger row, the binding and the settled state all roll back.
-    broken = true;
-    const before = everything();
-    const failing = handle('900000000000000102');
+    const failing = take('900000000000000102');
     await assert.rejects(failing.done, /disk full/);
-    assert.deepEqual(everything(), [before[0]! + 1, before[1], before[2], before[3]], 'only the admitted row exists');
+    assert.deepEqual(everything(), [before[0]! + 2, before[1], before[2], before[3]], 'only the admitted rows exist');
     assert.equal(store.stateOf('900000000000000102'), 'handling', 'still held, exactly as before the commit');
     assert.equal(store.thread('900000000000000102'), null);
 
     // 2. A pick: the learning signal, the closed question and the ledger row roll back too.
-    const pick = handle('900000000000000103', { content: '2', channel_id: '900000000000000101' });
+    const pick = take('900000000000000103');
     await assert.rejects(pick.done, /disk full/);
     assert.equal(count('intake_signals'), 0, 'no label was recorded for a reply that was never queued');
     assert.deepEqual(store.thread('900000000000000101')!.choice?.options, ['ui-small', 'chore'], 'the question is still open');
@@ -266,6 +297,9 @@ test('everything a message does is one transaction: when the last step fails, no
     //    keeps its cursor and Discord delivers the message again.
     assert.throws(() => handler.admit(message({ id: '900000000000000104', message_snapshots: [{}] })), /disk full/);
     assert.equal(store.stateOf('900000000000000104'), null);
+    //    Nor is an admission whose acknowledging reaction cannot be queued.
+    assert.throws(() => handler.admit(message({ id: '900000000000000105' })), /disk full/);
+    assert.equal(store.stateOf('900000000000000105'), null);
 
     // The same messages go through once the outbox works: nothing was half-done.
     broken = false;
@@ -273,7 +307,7 @@ test('everything a message does is one transaction: when the last step fails, no
     store.release('900000000000000103', pick.claim);
     for (const id of ['900000000000000102', '900000000000000103']) await take(id).done;
     assert.equal(handler.admit(message({ id: '900000000000000104', message_snapshots: [{}] })).kind, 'settled');
-    assert.deepEqual(queued, ['bot:900000000000000101', 'bot:900000000000000102', 'bot:900000000000000103', 'bot:900000000000000104']);
+    assert.deepEqual(replies(), ['bot:900000000000000101', 'bot:900000000000000102', 'bot:900000000000000103', 'bot:900000000000000104']);
     assert.equal(count('intake_signals'), 1);
     assert.equal(store.thread('900000000000000101')!.choice, null);
   } finally { await harness.lifecycle.dispose(); }

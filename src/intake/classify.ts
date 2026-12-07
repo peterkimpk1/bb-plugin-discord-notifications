@@ -61,7 +61,8 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, trigger: 'every', level: 'full',
+    isDefault: false, updatedAt: 0,
   };
 }
 
@@ -91,6 +92,8 @@ export async function classify(ctx: IntakeContext, input: {
   dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
+  /** The message is meant for the bot (`RouteInput.addressed`). */
+  addressed?: boolean;
   /**
    * The BB project of the task the request tags, as the caller read it from BB Tasks, or null when
    * it cannot be told. It counts only for a request with a `task:` tag and no `project:` tag: its
@@ -126,7 +129,7 @@ export async function classify(ctx: IntakeContext, input: {
 
   const person = input.author === null ? null : ctx.personOf(input.author);
   const taskProject = parsed.spec.task && !parsed.spec.project ? input.taskProject ?? null : null;
-  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject });
+  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject, addressed: input.addressed });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
@@ -148,11 +151,12 @@ export async function classify(ctx: IntakeContext, input: {
 export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
 
 /** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
-function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null }): Outcome {
+function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; addressed?: boolean | undefined }): Outcome {
   return route({
     registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
     usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
     threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject,
+    ...(m.addressed === undefined ? {} : { addressed: m.addressed }),
   });
 }
 
@@ -164,11 +168,11 @@ function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; aut
  * of it. The classifier is not asked again: its answer is the one already given.
  * Nothing is awaited and nothing is written, so a caller can decide on it in the same turn.
  */
-export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'>, now: { channel: Channel; author: string; images: number; taskProject: string | null }): Outcome {
+export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'> & { addressed?: boolean | undefined }, now: { channel: Channel; author: string; images: number; taskProject: string | null }): Outcome {
   const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords });
   // As the bot classifies: a dry run whatever the message says.
   const parsed = { ...read, spec: { ...read.spec, dry: true } };
-  return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject });
+  return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject, addressed: was.addressed });
 }
 
 /**

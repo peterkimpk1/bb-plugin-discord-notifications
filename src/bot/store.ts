@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
-import type { Envelope } from './gate.ts';
+import { INTENTS } from './discord.ts';
+import type { Asked, Envelope } from './gate.ts';
 import type { Session } from './gateway.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
@@ -30,6 +31,16 @@ export const SEAL_MIGRATIONS: string[] = [
   // Whether the seal changed the message's text when it was stored: 0 for no, 1 for yes. It is all
   // that is kept of the text as typed. A row from before this column has none, and reads as changed.
   `ALTER TABLE bot_messages ADD COLUMN seal_changed INTEGER`,
+];
+
+/**
+ * Appended after every other statement (`src/db.ts`). Whether a message mentioned the bot, kept on
+ * its row for as long as the row is: every check made after it arrived reads it there (`gate.ts`,
+ * `allowed`), a settled message's reply and reactions included. A row from before this column did
+ * not record it and reads as not mentioning the bot.
+ */
+export const MENTION_MIGRATIONS: string[] = [
+  `ALTER TABLE bot_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0`,
 ];
 
 /**
@@ -80,7 +91,7 @@ const toChoice = (stored: string | null): OpenChoice | null => {
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };
 
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string() });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),
@@ -88,6 +99,8 @@ const threadRow = z.object({
 const sessionSchema = z.object({
   sessionId: z.string(), resumeUrl: z.string(), seq: z.number().nullable(),
   user: z.object({ id: z.string(), username: z.string() }),
+  /** What the session identified with. A session saved before this was recorded had `INTENTS`. */
+  intents: z.number().int().optional(),
 });
 
 const toThread = (row: unknown): BoundThread => {
@@ -119,9 +132,9 @@ export function createBotStore(db: Db, seal: Sealer) {
       const changed = e.text === given.text ? 0 : 1;
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed)
-        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?)
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?,?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed, e.mentioned === true ? 1 : 0).changes === 1;
     },
     /**
      * Whether the message's stored text is the text its sender typed: the seal changed nothing in
@@ -136,9 +149,9 @@ export function createBotStore(db: Db, seal: Sealer) {
      * Records a message the gate settled on arrival. Nothing of its content is stored. True only the
      * first time, so a duplicate delivery cannot tell its sender twice.
      */
-    dispose(m: { id: string; channelId: string; authorId: string }, state: Settled, why: string, now = Date.now()): boolean {
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now).changes === 1;
+    dispose(m: Asked, state: Settled, why: string, now = Date.now()): boolean {
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at,mentioned) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now, m.mentioned ? 1 : 0).changes === 1;
     },
     /**
      * Up to `limit` admitted messages not yet handled, oldest first: `ready` ones have no image still
@@ -197,10 +210,23 @@ export function createBotStore(db: Db, seal: Sealer) {
     waits(id: string): boolean {
       return !!db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='queued'").get(id);
     },
-    /** Where a recorded message came from, for the check made again when its reply is sent. */
-    origin(id: string): { id: string; channelId: string; authorId: string } | null {
-      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string } | undefined;
-      return row ?? null;
+    /** A recorded message as every later check reads it: where it came from, and whether it mentioned the bot. */
+    origin(id: string): Asked | null {
+      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId, mentioned FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string; mentioned: number } | undefined;
+      return row ? { id: row.id, channelId: row.channelId, authorId: row.authorId, mentioned: row.mentioned === 1 } : null;
+    },
+    /**
+     * Messages settled since `since` whose 👀 was queued and whose ending was not: each still shows
+     * as being read. The commit queues a message's ending with its settled state; this finds the ones
+     * settled any other way (handling failed, or was cut off too often, or its stored form could not
+     * be read), and any a crash left between the two.
+     */
+    unended(since: number, limit = 50): { id: string; channelId: string; state: Settled }[] {
+      return db.prepare(`SELECT m.id, m.discord_channel_id AS channelId, m.state FROM bot_messages m
+        WHERE m.state NOT IN ('queued','handling') AND m.updated_at>=?
+          AND EXISTS (SELECT 1 FROM notices n WHERE n.id = 'bot:' || m.id || '~seen#000')
+          AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.id = 'bot:' || m.id || '~answered#000')
+        ORDER BY m.updated_at LIMIT ?`).all(since, limit) as { id: string; channelId: string; state: Settled }[];
     },
     stateOf(id: string): MessageState | null {
       const row = db.prepare('SELECT state FROM bot_messages WHERE id=?').get(id) as { state: MessageState } | undefined;
@@ -282,7 +308,11 @@ export function createBotStore(db: Db, seal: Sealer) {
       },
     },
 
-    /** The gateway session, kept only for the token that opened it. */
+    /**
+     * The gateway session, kept only for the token that opened it. A resume keeps the intents a
+     * session identified with, so one saved with other intents is not resumed: the next connection
+     * identifies with the ones the bot asks for (`INTENTS`).
+     */
     session(token: string) {
       const hash = tokenHash(token);
       return {
@@ -290,17 +320,25 @@ export function createBotStore(db: Db, seal: Sealer) {
           const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
           if (!row || row.token_hash !== hash) return null;
           const parsed = sessionSchema.safeParse(JSON.parse(row.body));
-          return parsed.success ? parsed.data : null;
+          if (!parsed.success || (parsed.data.intents ?? INTENTS) !== INTENTS) return null;
+          const { intents: _intents, ...session } = parsed.data;
+          return session;
         },
         save(session: Session | null) {
           if (!session) { db.prepare('DELETE FROM bot_session WHERE id=1').run(); return; }
           db.prepare('INSERT INTO bot_session(id,token_hash,body) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, body=excluded.body')
-            .run(hash, JSON.stringify(session));
+            .run(hash, JSON.stringify({ ...session, intents: INTENTS }));
         },
         saveSeq(seq: number) {
           db.prepare(`UPDATE bot_session SET body=json_set(body,'$.seq',?) WHERE id=1 AND token_hash=?`).run(seq, hash);
         },
       };
+    },
+    /** The bot's user from the stored session for this token. */
+    sessionUser(token: string): { id: string; username: string } | null {
+      const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;
+      if (!row || row.token_hash !== tokenHash(token)) return null;
+      try { const parsed = sessionSchema.safeParse(JSON.parse(row.body)); return parsed.success ? parsed.data.user : null; } catch { return null; }
     },
     identified: {
       last(): number | null {

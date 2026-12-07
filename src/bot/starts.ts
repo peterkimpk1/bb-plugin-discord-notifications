@@ -69,7 +69,7 @@ import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
 import { own } from '../own.ts';
-import { allowed, placeOf, sentAt, type GateView, type Refusal } from './gate.ts';
+import { allowed, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
@@ -101,8 +101,11 @@ export type StartState = 'sent' | 'confirmed' | 'unknown' | 'cleared';
  * what Discord's own machines may differ by. This machine's clock is not in it.
  */
 export const CLOCK_SLACK_MS = 60_000;
-/** What was queued for Discord, worst first: one failed row fails it, and it is sent only when every row is. */
-const DELIVERY = ['failed', 'unknown', 'pending', 'sending', 'sent'] as const;
+/**
+ * What was queued for Discord, worst first: one failed row fails it, and it is sent only when every
+ * row is sent or skipped. A skipped row is the form its channel did not show (`sendable`).
+ */
+const DELIVERY = ['failed', 'unknown', 'pending', 'sending', 'sent', 'skipped'] as const;
 export type Delivery = typeof DELIVERY[number];
 export const WORKSPACES = ['bb-worktree', 'project-command'] as const;
 export type Workspace = typeof WORKSPACES[number];
@@ -172,7 +175,7 @@ function sameLaunch(now: Outcome | null, was: Extract<Outcome, { kind: 'route' }
 /** What the owner's message asks to start. */
 export interface StartAsk {
   /** The owner's own channel message: the request, and the message that asks for the start. */
-  message: { id: string; channelId: string; authorId: string };
+  message: Asked;
   /** The channel record the request was classified under, and when that record was last saved. */
   channel: string;
   channelUpdatedAt: number;
@@ -181,7 +184,7 @@ export interface StartAsk {
    * `text` is the message's stored text, and the one text there is: the grammar is read from it, and
    * it goes to the owner's own run as it is, quoted in the brief as data.
    */
-  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null };
+  classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null; addressed?: boolean };
   route: Extract<Outcome, { kind: 'route' }>;
   /** The request carried a `project:` tag: the project is the owner's choice, and nothing changes it. */
   projectTagged: boolean;
@@ -426,7 +429,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
       brief: buildBrief({
         channel: seen, seat: route, work: o.work, why: o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
-        collaborator: false, request: ask.classified.text, whole: true,
+        collaborator: false, request: ask.classified.text, startedFromDiscord: true, whole: true,
       }),
     },
   };

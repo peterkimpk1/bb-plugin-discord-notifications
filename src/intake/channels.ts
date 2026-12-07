@@ -37,6 +37,21 @@ export function narrowCeiling(a: Ceiling, b: Ceiling): Ceiling {
 export const UNKNOWN_SENDERS = ['silent', 'dry-run'] as const;
 export type UnknownSenders = typeof UNKNOWN_SENDERS[number];
 
+/**
+ * Which messages the bot reads here. `mention`: only a message that mentions the bot's user, in the
+ * channel and in the bot's threads; Discord delivers that text without the privileged Message
+ * Content intent. `every`: every message, which needs that intent.
+ */
+export const TRIGGERS = ['mention', 'every'] as const;
+export type Trigger = typeof TRIGGERS[number];
+
+/**
+ * What a reply here may show. `summary`: the state, the route and the task key, and nothing anyone
+ * wrote: no reasons, no machine or BB thread names, no paths, no file names.
+ */
+export const LEVELS = ['full', 'summary'] as const;
+export type Level = typeof LEVELS[number];
+
 export const channelInputSchema = z.object({
   id: slug,
   name: z.string().trim().min(1).max(60),
@@ -57,6 +72,8 @@ export const channelInputSchema = z.object({
   startWork: z.array(z.string().min(1).max(40)).max(30).default([]),
   /** Runs this channel's messages may have going at once. */
   runsAtOnce: z.number().int().min(0).max(20).default(1),
+  trigger: z.enum(TRIGGERS).default('mention'),
+  level: z.enum(LEVELS).default('full'),
 }).strict();
 export type ChannelInput = z.infer<typeof channelInputSchema>;
 export type Channel = ChannelInput & { isDefault: boolean; updatedAt: number };
@@ -67,6 +84,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
     perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
+    trigger: 'mention', level: 'full',
   };
 }
 

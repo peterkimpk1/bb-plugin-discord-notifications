@@ -97,6 +97,12 @@ retried. A run's root is never posted twice; when its create is `unknown`, the
 run's later messages fail with an error that says so, rather than posting a
 second root.
 
+A bot row can also end `skipped`: when its turn came it was not needed, and no
+request was made. That is the form of a reply its channel does not show, a ✅
+whose reply was not confirmed, a ⚠️ whose reply was, or the removal of a 👀
+that was never put on. A skipped row does not
+hold up its lane.
+
 ### Commands
 
 ```sh
@@ -153,6 +159,13 @@ never fewer than Discord's count.
 | Multipart: `payload_json` plus `files[n]` | — | `developers/reference.mdx`: Uploading Files |
 | API version | v10 (unversioned URLs use deprecated v6) | `developers/reference.mdx`: API Versioning |
 | 429 `retry_after`, `X-RateLimit-*` headers | — | `developers/topics/rate-limits.mdx` |
+| Intents: `GUILDS` 1, `GUILD_MESSAGES` 512, `MESSAGE_CONTENT` 32768 (privileged) | — | `developers/events/gateway.mdx`: Gateway Intents, Privileged Intents |
+| Without Message Content, `content` is empty except in messages that mention the bot; `mentions` is always sent | — | `developers/events/gateway.mdx`: Message Content Intent |
+| Close code 4014: a disallowed (privileged) intent was asked for | — | `developers/topics/opcodes-and-status-codes.mdx`: Gateway Close Event Codes |
+| Add and remove the bot's own reaction: `PUT`/`DELETE …/reactions/{emoji}/@me`, 204; needs Read Message History, and Add Reactions for a new emoji | — | `developers/resources/message.mdx`: Create Reaction, Delete Own Reaction |
+| Channel permissions: base from @everyone and roles, then @everyone, role and member overwrites, deny before allow; Administrator and the owner have all | — | `developers/topics/permissions.mdx`: Permission Overwrites, Bitwise Permission Flags |
+| Servers and channels arrive in `GUILD_CREATE`, then `CHANNEL_*`, `GUILD_ROLE_*` and the bot's own `GUILD_MEMBER_UPDATE`, all with `GUILDS` | — | `developers/events/gateway-events.mdx`: Guild Create, Channel Update, Guild Role Update, Guild Member Update |
+| Invite link: `oauth2/authorize?client_id=…&scope=bot&permissions=…` | — | `developers/topics/oauth2.mdx`: Bot Authorization Flow |
 | Markdown: headings `#`–`###`, `-#` subtext, masked links, lists, quotes, code | — | help centre [Markdown Text 101](https://support.discord.com/hc/en-us/articles/210298617-Markdown-Text-101-Chat-Formatting-Bold-Italic-Underline); `developers/reference.mdx`: Message Formatting |
 
 Policy, not Discord's limits: at most three text parts before `reply.md`, an
@@ -171,10 +184,11 @@ sends into a BB thread, and nothing a run writes is posted to Discord.
 With no `discordBotToken` the bot is off: it reads no Discord message and posts
 nothing, and `classify` only prints the `bb thread spawn` command and the brief.
 
-With a token, the bot reads only the Discord channels set on the Channels page.
-For each new message from an allowed user it opens a thread under the message
-and replies there: the route it would take, the two-option question when Jev
-is unsure, or a refusal. In a thread the bot opened for the owner's message,
+With a token, the bot reads only the Discord channels set on the Channels page,
+and in each only what its **Answers** setting allows (see **Mentions, reactions
+and summary channels**). For each new message from an allowed user it reacts
+with 👀, opens a thread under the message and replies there: the route it would
+take, the two-option question when Jev is unsure, or a refusal. In a thread the bot opened for the owner's message,
 the owner's typed replies continue there: a number answers the question, and
 `#work` corrects the route. Each shows the route and starts nothing: a reply in
 a thread never starts a run. To start a request the bot asked about, the owner
@@ -193,6 +207,136 @@ because in a shared channel their own BB's bot answers them. The channel's
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
 table into a message, a channel or code.
+
+### Mentions, reactions and summary channels
+
+Each channel's **Replies** card sets what the bot answers and what a reply shows.
+
+- **Answers**: *Only when mentioned* (the default) or *Every message*. In a
+  mention channel the bot reads only a message that mentions the bot's own user,
+  in the channel and in its threads. Mentioning one of the bot's roles does not
+  count. Any other message is not recorded at all: no reaction, no reply, no
+  ledger row. So in a mention channel every reply that asks for a message (an
+  answer, a new request, the same one again) says that message has to mention
+  the bot.
+- The rule is the channel's as it is now, not as it was when the message
+  arrived. Each message is stored with whether it mentioned the bot, and the
+  rule is asked again when the message is handled, when a start is decided and
+  before each thing sent for it. An unmentioned request that waited while its
+  channel was set to *Only when mentioned* starts nothing and gets no reply.
+- Only the mention that addresses the bot is taken off the request: one direct
+  mention at its start. A mention anywhere else, in a code span or mid-sentence,
+  stays in the text as typed.
+- The bot always asks Discord for the privileged Message Content intent,
+  whatever its channels answer, as every build before this one did. *Only when
+  mentioned* is a rule the bot applies to each message (Discord's `mentions`
+  list names the bot or it does not), never a different connection. So saving a
+  channel's **Answers** setting, in either direction, is an ordinary save: no
+  new session, no wait, and no message lost in between. The Message Content
+  toggle in the developer portal is therefore required in every setup. Without
+  it Discord closes the connection with 4014; the bot stops, its status says
+  why, and it connects again when the plugin reloads or the token changes.
+- **Reactions**: 👀 as soon as a message is admitted, before it is classified.
+  Once it is settled the bot adds ✅ (a route or a start), ❓ (a question),
+  🚫 (a refusal) or ⚠️ (a start BB did not confirm, or a message that failed),
+  then takes 👀 off. Every way a message settles ends its 👀, including one
+  settled outside a reply: the worker queues the ending for any settled message
+  that still has only 👀. A message refused on arrival (a forward or a quote
+  that mentions the bot) gets only 🚫. One read as chatter, paused or no longer
+  allowed just loses its 👀. Reactions are outbox rows like replies, in the same
+  lane as the message's replies and on the same rate limit, honoring
+  `retry_after`. The new mark goes out after the reply it marks, and only when
+  Discord confirmed every part of that reply. When the reply failed, or may not
+  have been posted, the bot adds ⚠️ instead; 👀 comes off either way. Taking 👀
+  off is the one write a pause or a changed channel does not stop, and it is
+  not asked for when 👀 was never put on.
+- A reaction is a write to the message, so it waits for the same answer a
+  thread does: Discord's word that the channel is a text or announcement
+  channel, or that the message is in a thread the bot opened. In a channel
+  Discord has not described yet, nothing is written; in someone else's thread,
+  never.
+- Only a message meant for the bot is answered. In a channel that reads every
+  message, an unmentioned forward or quote, an unmentioned message whose only
+  content is a file the bot skips, and unmentioned chatter under an open
+  question get no reply. The owner's number under an open question is an
+  answer, mentioned or not; so is any mentioned message there.
+- An edit or a delete after a message was routed changes nothing: the bot
+  ignores `MESSAGE_UPDATE` and `MESSAGE_DELETE`.
+- **Replies show**: *Everything* or *A summary*. The level covers the bot's
+  replies, which are all it posts. A summary reply is built only from fixed
+  sentences and typed fields: the state, the route and the task key, each
+  checked for its shape. The task key is the one BB Tasks gave, so only a
+  reply about a start that went ahead has one: a dry route and a "Not started"
+  reply name no task, in either form. A "Not confirmed" summary also gives the request's
+  Discord message ID, for the `clear-start` command, and a summary of files the
+  bot did not keep gives the reasons without the file names. Nothing else can
+  reach it: no reasons in words, machine names, BB thread names or ids, links,
+  repository paths or file names. A summary of choices says to send the request
+  again with the hashtag of the one meant and shows one; every option is sent,
+  in as many messages as it takes.
+- A reply goes in one form. Every reply is queued in both, and the form is
+  fixed once: when the reply's first part is about to be posted, by what the
+  channel shows then. Every part after it uses that form, whatever the channel
+  shows by its turn, and the other form is settled as `skipped`. So a form that
+  was posted, or may have been, is never followed by the other. Until the
+  first part is posted nothing is fixed: switching a channel to summaries stops
+  a full reply that is still waiting, even one whose thread was being started
+  at that moment.
+- Every row is checked again when it is about to be sent, after anything it had
+  to wait for. A reaction or a thread waits for Discord's word on the channel
+  first, and only then is the row asked whether it may still go; from that
+  answer to the request nothing is awaited. It must write where its request
+  lives: the thread on the request's message, the bot's thread it was posted
+  in, or a reaction on the request itself. Any other place is refused.
+- Every reply that asks for a message (the same one again, a new one, or an
+  answer) says, in a channel that answers only a mention, that the message has
+  to mention the bot. That includes a route shown because the request carried
+  no work tag, and a note that a file has to be sent again.
+
+The **Where** card lists the text channels the bot can see, by server. The list
+comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
+events) and is kept in the plugin database, because a resumed session does not
+send `GUILD_CREATE` again. A server's channels are shown only while the bot has a
+running session that has sent them. After a new session starts, or Discord marks
+a server unavailable, that server is shown as not sent yet until its next
+`GUILD_CREATE`, never with what an earlier session knew. A bot that is off,
+connecting or stopped (a rejected token, a refused intent, any fatal close)
+shows no channel as current: the card says the bot is not online or has
+stopped. Next to each channel it shows what the bot is missing
+there, and how to fix it in Discord: Edit Channel, Permissions, Add members or
+roles. A bot in no server gets the invite steps; the invite link asks for the
+`bot` scope and the permissions below. A server Discord listed in READY and has
+not sent yet is shown as not sent yet, not as no server, and a server with no
+text channel is named as such. A channel whose name Discord hides from the bot
+is listed as *Hidden channel* with its ID. Typing a channel ID still works.
+Picking a channel saves nothing until the card's Save, and the token never
+reaches the page.
+
+### Without a TypeSafe key
+
+With no `typesafeApiKey`, or when Jev does not answer, nothing reads what a
+plain message means.
+
+- Hashtags, specifiers and learned rules route as before, and a keyword still
+  suggests its work type.
+- A plain request never dead-ends. It gets a numbered choice of the work types
+  the channel lists under **Starting runs**, or of the registry's when it lists
+  none, within the ceiling. Only a ceiling that fits none of them refuses it.
+- Without the key there is no reading of whether a request touches production
+  or needs a decision first. The text check for merge, deploy and production
+  words still runs on every message.
+- In a channel that answers every message, only a message with a hashtag, a
+  keyword or a mention of the bot is answered. That is decided before anything
+  else: `work:`, `project:` or a refusal never answers a message nobody
+  addressed to the bot, and in the bot's thread a reply needs a mention too,
+  unless it answers the question open there.
+- No answer to a question starts a run. When starting is on, the owner's
+  question says the request sent again with its tag starts it only when the
+  channel starts every kind it lists; when it starts none, or not all of them,
+  the question says so. In a mention channel the example tag carries the
+  mention.
+- No reply names the classifier's key or the setting. The Intake and Channels
+  pages say what is off.
 
 ### Starting runs
 
@@ -469,7 +613,10 @@ follows the run in BB.
 
 A run started this way is an ordinary BB thread with the permission mode its
 ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
-it to stop at the channel's pull-request limit; **nothing enforces that**.
+it to stop at the channel's pull-request limit; **nothing enforces that**. The
+brief also tells it to keep out of customer data, consultation records and
+Cultivera data, to use no production access, and to work on seeded preview data
+only. That too is an instruction to the run; nothing enforces it.
 
 Each start happens at most once. Its record is written under the message's
 claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
@@ -561,8 +708,10 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   such a message says which: a route in its own line (`not read, because tags
   count only at the end of the message: #chore, project:`), and a question,
   the two routes or a refusal in a last line (`Not read: #css. Tags are read
-  only at the end of the message, …`). With starting on nothing is started
-  from that message.
+  only at the end of the message, …`). A summary says the same in fixed words
+  and names no tag (`Not read: a tag before the end of the message. …`), since
+  a channel's keyword is something someone wrote. With starting on nothing is
+  started from that message.
 - A key is the word and its colon, whatever follows: `project:other`,
   `project: other` and a bare `project:` are all the key. With a space after
   the colon it is not a whole tag, so in the run at the end the run stops
@@ -618,7 +767,9 @@ gateway event's fields and current settings, never the message text, and it
 runs when the message arrives, before the gateway's resume cursor moves past
 it. The answer is recorded in that same step and never changes:
 
-- Not recorded at all: another channel, a bot, a webhook, a system message.
+- Not recorded at all: another channel, a bot, a webhook, a system message,
+  and in a channel that answers only when mentioned, a message that does not
+  mention the bot's user.
 - `paused`: intake is paused, or was paused at any time after Discord says the
   message was sent (the time is in the message id). So a message sent during a
   pause and delivered after it ended is not answered, and neither is one that
@@ -631,9 +782,10 @@ it. The answer is recorded in that same step and never changes:
   code), whoever it points at. These can carry someone else's words, so none is
   read. A Discord reply in a channel gets no answer; a forward or a quote, and
   any of the three in a bot thread, gets a fixed "not read" notice.
-- Otherwise it is queued. Only its id, channel, author, place and text are
-  kept, the text through the sealer, and the text is dropped once it is settled.
-  Its attachments are recorded in the same step (see **Images**).
+- Otherwise it is queued and gets its 👀 in the same step. Only its id,
+  channel, author, place, text and whether it mentioned the bot are kept, the
+  text through the sealer, and the text is dropped once it is settled. Its
+  attachments are recorded in the same step (see **Images**).
 
 Handling a queued message:
 
@@ -653,7 +805,7 @@ Handling a queued message:
   also when the pause has ended by the time the reply would go out.
 - Jev gets 60 seconds for one message. After that the call is cut off and the
   message is routed as when Jev is unavailable: an explicit `#work`, the
-  keyword question, or a refusal.
+  keyword question, the channel's kinds of work to pick from, or a refusal.
 - The bot's only requests of its own are image downloads from Discord's
   attachment hosts. A reply is sent by the delivery service, at most once, on
   the bot's shared rate limit (see **Delivery**).
@@ -662,8 +814,10 @@ Handling a queued message:
 - A correction (`#work` in the thread) or a pick from the question teaches
   learning only when the reply shows a route for exactly that work. A refused
   or unknown work type teaches nothing.
-- The message never becomes a name: the Discord thread name is built from the
-  channel, the work type, a checked task key and the message id. No reply
+- The message never becomes a name, and neither does the channel's: the Discord
+  thread name is a summary line, built from the work type, the task key BB
+  Tasks gave for a started run (a dry reply's thread has none) and the message
+  id, the same in a full and a summary channel. No reply
   carries a BB link or pings anyone.
 
 ### Images
@@ -790,6 +944,9 @@ patterns, the signed query of a Discord attachment link, and BB, local and
 sealer changed starts no run, so a brief holds only a message the sealer left
 as typed (see **Starting runs**).
 
-The bot needs a Discord application with the Message Content privileged intent
-enabled, invited with the `bot` scope and View Channels, Send Messages, Read
-Message History, Create Public Threads and Send Messages in Threads.
+The bot needs a Discord application invited with the `bot` scope and View
+Channel, Read Message History, Create Public Threads, Send Messages in Threads
+and Add Reactions in each channel it reads. The Message Content privileged intent
+is required in every setup: turn on Message Content Intent on the application's
+Bot page in the developer portal, under Privileged Gateway Intents. Without it
+Discord closes the connection with 4014 and the bot stops and says why.

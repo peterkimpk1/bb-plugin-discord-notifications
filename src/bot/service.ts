@@ -1,12 +1,15 @@
 /**
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
- * token it keeps one gateway connection and reads only MESSAGE_CREATE. Each message goes through the
+ * token it keeps one gateway connection. It reads MESSAGE_CREATE, and the server, channel and role
+ * events that keep the Channels page's directory (`directory.ts`). It always asks Discord for message
+ * text (the privileged Message Content intent), whatever its channels answer: a channel's setting is
+ * a rule the gate applies to each message, never a reason to connect again. Each message goes through the
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
  * through the outbox. With starting runs off (the default) every answer is the route a message would
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
  * (`starts.ts`), and the bot says once which thread that is. It follows the run no further and never
  * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
- * changes.
+ * changes. Discord refusing the Message Content intent (close 4014) is one of those.
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
@@ -18,7 +21,9 @@ import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
 import { botChannel, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
-import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
+import { INTENTS, isBotToken, messageSchema, readySchema, type BotUser } from './discord.ts';
+import type { Answer, OutgoingRow } from '../discord/queue.ts';
+import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
@@ -27,7 +32,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
-import { createBotStore } from './store.ts';
+import { createBotStore, tokenHash } from './store.ts';
 import { createKinds } from './kinds.ts';
 
 export interface BotSettings {
@@ -82,13 +87,16 @@ const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); retur
 export function createBot(
   bb: Pick<BbPluginApi, 'background' | 'log'>,
   intake: Intake,
-  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
+  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts'>>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
   live: LiveDeps | null = null,
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
+  const directory = createDirectory(intake.db, intake.seal);
+  /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
+  let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
   /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
   const usable = (s: BotSettings) => !!s.token && isBotToken(s.token);
   /** What kind of channel a Discord id is, asked of Discord with the bot's token (`kinds.ts`). */
@@ -109,7 +117,7 @@ export function createBot(
     kinds,
     current: () => {
       const s = settings.current();
-      return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
+      return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
     },
     ...(live ? { starts: {
       store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
@@ -180,10 +188,13 @@ export function createBot(
         for (;;) {
           if (signal.aborted) return;
           const next = store.queued(Date.now(), 1, 'ready')[0];
+          // Reading the queue settles a row whose stored form cannot be read; that one, and any an
+          // earlier load settled without its ending, gets its ending now.
+          handler.endUnended();
           if (!next) return;
           const taken = store.begin(next.id);
           if (taken === null) continue;
-          if (taken === 'gave-up') { bb.log.warn(`discord message ${next.id}: failed (handling was cut off too many times)`); continue; }
+          if (taken === 'gave-up') { handler.endUnended(); bb.log.warn(`discord message ${next.id}: failed (handling was cut off too many times)`); continue; }
           // Given back in the same turn the stop arrives, while the database is certainly still open.
           const giveBack = () => { try { store.release(next.id, taken.claim); } catch { /* the next load requeues it */ } };
           signal.addEventListener('abort', giveBack, { once: true });
@@ -193,7 +204,9 @@ export function createBot(
           } catch (error) {
             if (signal.aborted) return;
             // Nothing was done. It is not tried again: a failure here is a defect, not a busy service.
+            // Its 👀 does not stay: it ends with ⚠️ like every other message that settles.
             store.settle(next.id, taken.claim, 'failed', safeReason(error));
+            handler.endUnended();
             bb.log.warn(line(`discord message ${next.id} failed: ${safeReason(error)}`));
           } finally {
             signal.removeEventListener('abort', giveBack);
@@ -246,7 +259,18 @@ export function createBot(
    * good. A duplicate delivery or a resume replay finds its record and adds nothing.
    */
   function dispatch(type: string, data: unknown) {
-    // Only new messages. MESSAGE_UPDATE is an edit, and an edited message is not read.
+    const token = settings.current().token;
+    if (type === 'READY') {
+      const ready = readySchema.safeParse(data);
+      if (ready.success) self = ready.data.user;
+    }
+    // The directory is for the Channels page only: a failure to keep it never holds the gateway's cursor.
+    if (token) {
+      try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
+      catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
+    }
+    // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
+    // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
@@ -280,16 +304,20 @@ export function createBot(
           await tokenChanged(signal);
           continue;
         }
+        const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+        directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
-        const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
           onDispatch: dispatch,
-          onState: s => { state = s; },
+          onState: s => {
+            state = s;
+            if (s.kind === 'ready') self = s.user;
+          },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         signal.removeEventListener('abort', stop);
@@ -312,23 +340,26 @@ export function createBot(
     /**
      * The outbox's sender for the bot's replies, asked each time a row is about to go out. A reply
      * queued before intake was paused, the token was removed, or its sender lost access is refused:
-     * the row fails and is never sent later. `rowId` is the row about to be sent.
+     * the row fails and is never sent later. `row` is the row about to be sent, and where it writes.
      */
-    outbound(rowId?: string): DiscordTransport | { refuse: string } {
+    outbound(row?: OutgoingRow): Answer {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return { refuse: 'Not sent: the bot has no usable token' };
-      if (s.paused) return { refuse: 'Not sent: intake is paused' };
-      const no = rowId === undefined ? null : handler.refusal(rowId);
-      if (no) return { refuse: no };
-      // The transport asks what kind of channel a message is in before it starts a thread under it,
-      // and posts nothing into an id that is a channel: one Discord has typed as other than a thread,
-      // or, while Discord has not said, one a channel record points at that is not a thread the bot opened.
+      // A pause refuses every row but one: taking the bot's own 👀 off a message it will not answer
+      // (`sendable`). With no row to ask about, the answer is the pause's.
+      if (s.paused && row === undefined) return { refuse: 'Not sent: intake is paused' };
+      const no = row === undefined ? null : handler.sendable(row);
+      if (no) return no;
+      // The transport asks what kind of channel a message is in before it starts a thread under it or
+      // reacts to it, and posts nothing into an id that is a channel: one Discord has typed as other
+      // than a thread, or, while Discord has not said, one a channel record points at that is not a
+      // thread the bot opened.
       const isChannel = (id: string) => {
         const kind = kinds.known(id);
         if (kind) return kind !== 'thread';
         return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
       };
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kind: (id, signal) => kinds.of(id, signal), isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, opened: id => store.thread(id) !== null, isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */
@@ -340,8 +371,22 @@ export function createBot(
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
+      self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();
+    },
+    /**
+     * The servers and text channels the bot is in, with what it lacks in each, for the Channels
+     * page. Built in this process from the gateway; the token never leaves it.
+     */
+    directory() {
+      const s = settings.current();
+      const shown: BotState = s.token ? state : { kind: 'off' };
+      // What the bot can see is known only while it has a running session: stopped (a rejected token, a
+      // refused intent, any fatal close), connecting or waiting to reconnect, what was kept is what an
+      // earlier session saw, and no server or channel of it is given out as current.
+      const view = shown.kind === 'ready' && s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [], waiting: 0 };
+      return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name) };
     },
     /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
     recentStarts(limit: number) {

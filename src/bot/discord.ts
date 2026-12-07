@@ -1,7 +1,8 @@
 /**
  * Discord API v10 constants and the gateway shapes the bot reads, from Discord's developer
- * documentation (Gateway, Gateway Events, Opcodes and Status Codes, Message, Channel, Rate Limits),
- * read on 2026-12-01. Every gateway payload is parsed here, at the boundary.
+ * documentation (Gateway, Gateway Events, Opcodes and Status Codes, Message, Channel, Guild,
+ * Permissions, Rate Limits), read on 2026-12-01 and 2026-12-04. Every gateway payload is parsed
+ * here, at the boundary.
  */
 import { z } from 'zod';
 
@@ -13,7 +14,18 @@ export const OP = {
   dispatch: 0, heartbeat: 1, identify: 2, resume: 6, reconnect: 7, invalidSession: 9, hello: 10, heartbeatAck: 11,
 } as const;
 
-/** GUILDS (1 << 0) | GUILD_MESSAGES (1 << 9) | MESSAGE_CONTENT (1 << 15). Message Content is privileged. */
+/**
+ * What the bot identifies with, always, as every build before this one did:
+ * - GUILDS (1 << 0): servers, their roles and channels, and the bot's own member record.
+ * - GUILD_MESSAGES (1 << 9): MESSAGE_CREATE in servers.
+ * - MESSAGE_CONTENT (1 << 15), privileged: without it Discord sends empty `content` except in a
+ *   message that mentions the bot (Gateway > Privileged Intents > Message Content Intent). It has to
+ *   be turned on for the bot in the developer portal, or Discord closes the connection with 4014.
+ *
+ * A session's intents are set when it starts, and a new session gets nothing sent before it was
+ * READY. So the intents never follow a channel's setting: whether a channel answers every message or
+ * only a mention is a rule the gate applies to each message (`gate.ts`), on the one connection.
+ */
 export const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
 
 /** Close codes after which reconnecting cannot help; the bot stops until its token changes. */
@@ -64,6 +76,10 @@ export const readySchema = z.object({
   session_id: z.string().min(1),
   resume_gateway_url: z.string().url(),
   user: z.object({ id: snowflake, username: z.string() }),
+  /** The application's id is the invite link's client id. */
+  application: z.object({ id: snowflake }).optional(),
+  /** Every server the bot is in, as unavailable stubs; GUILD_CREATE follows for each. */
+  guilds: z.array(z.object({ id: snowflake })).optional(),
 });
 export type BotUser = z.infer<typeof readySchema>['user'];
 
@@ -86,6 +102,12 @@ export const messageSchema = z.object({
   /** Present on a Discord reply. Only its presence is read; nothing inside it is. */
   referenced_message: z.unknown().optional(),
   message_snapshots: z.array(z.unknown()).optional(),
+  /**
+   * The users the message mentions. Not message content: Discord sends it without the Message
+   * Content intent (Message > Message Structure marks only content, embeds, attachments, components
+   * and poll). A role mention is not in it, and Discord does not say a role mention delivers content.
+   */
+  mentions: z.array(z.object({ id: snowflake })).optional(),
   /**
    * The files on the message. Each is read on its own in `attachments.ts`, so one this schema did
    * not expect is skipped and named, never a reason to drop the message.

@@ -136,9 +136,12 @@ test('the Started reply goes to the request\'s own thread and nowhere else: a ch
     // The reply as it was queued: bound for the thread under the request, with the thread still to be opened under it.
     const queued = t.rows<{ notice: string }>("SELECT notice FROM notices WHERE status='pending'").map(r => JSON.parse(r.notice) as { payload?: { write?: { kind: string; threadId: string; under: { channelId: string } | null } } });
     const writes = queued.map(n => n.payload?.write).filter(w => w?.kind === 'thread');
-    assert.equal(writes.length, 1, 'one reply is queued');
-    assert.equal(writes[0]!.threadId, m, 'bound for the request\'s own thread');
-    assert.equal(writes[0]!.under?.channelId, CH, 'which is opened under the request, in its channel');
+    // One reply, queued in both forms (full and summary): the form the channel shows is the one sent.
+    assert.equal(writes.length, 2, 'one reply is queued, in its two forms');
+    for (const w of writes) {
+      assert.equal(w!.threadId, m, 'bound for the request\'s own thread');
+      assert.equal(w!.under?.channelId, CH, 'which is opened under the request, in its channel');
+    }
     pointChannelAt(t, CH);
     await t.restart();
     await until(() => t.http.replies().some(r => /^\*\*Started\.\*\*/.test(r.content)), 8000);
@@ -239,7 +242,7 @@ test('a task: tag decides the project before anything is checked against one: a 
     assert.deepEqual(spawned(t).map(s => s.projectId), ['proj_other']);
     // The same check, against the task's project, refuses a task in the project the owner may not work in.
     const own = await reply(t, 'Tidy the fixture records task:NM-7 #chore');
-    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi$/);
+    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
     // With no task the request is in the channel's own project, as before.
     const untagged = await reply(t, 'Tidy the fixture records #chore');
     assert.match(untagged.text, /may not start work in project proj_npi/);
@@ -255,7 +258,7 @@ test('a task: tag decides the project before anything is checked against one: a 
   try {
     task(u, 'OT-9', 'trk_ot');
     const r = await reply(u, 'Tidy the fixture records task:OT-9 #chore');
-    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use$/);
+    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });

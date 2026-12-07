@@ -41,8 +41,8 @@ const READS = ['channels.list', 'overview', 'people.list', 'starts.recent'] as c
 const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
 
-interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[] }
-type Delivery = 'failed' | 'unknown' | 'pending' | 'sending' | 'sent' | null;
+interface Channel { id: string; discordChannelId: string; projectId?: string; allowedUserIds: string[]; startWork?: string[]; trigger?: 'mention' | 'every' }
+type Delivery = 'failed' | 'unknown' | 'pending' | 'sending' | 'sent' | 'skipped' | null;
 interface Start {
   requestId: string; channel: string; state: string; title: string; seat: string; hostId: string; task: string | null; runThreadId: string | null; detail: string | null;
   sentAt: number; confirmedAt: number | null;
@@ -88,7 +88,7 @@ function readiness(task: string | undefined) {
   if (c.values.intakePaused === true) problems.push('Discord intake is paused');
   const owner = String(c.values.ownerDiscordUserId ?? '');
   if (!owner) problems.push('no owner Discord id is set');
-  const overview = rpc<{ registry: { ok: boolean; work: { key: string }[] }; bot: { state: string } }>('overview');
+  const overview = rpc<{ registry: { ok: boolean; work: { key: string }[] }; bot: { state: string; user: string | null } }>('overview');
   if (overview.bot.state !== 'ready') problems.push(`the bot is ${overview.bot.state}, not ready`);
   if (!overview.registry.ok || !overview.registry.work.some(w => w.key === WORK)) problems.push(`the routing registry has no "${WORK}" work type`);
   const person = rpc<{ people: { discordUserId: string; hostId: string | null; projectIds: string[] }[] }>('people.list').people.find(p => p.discordUserId === owner);
@@ -107,7 +107,7 @@ function readiness(task: string | undefined) {
   try { environments = JSON.parse(String(c.values.projectEnvironments ?? '') || '{}') as Record<string, unknown>; } catch { problems.push('projectEnvironments is not valid JSON; fix it on the settings page'); }
   if (!environments[PROJECT]) toSet.push(`Settings, projectEnvironments: add npi-manager's entry, ${JSON.stringify({ [PROJECT]: NPI_ENVIRONMENT })}`);
   if (c.values.discordStarts !== true) toSet.push('Settings, last of all: turn on "Start runs from Discord". A message sent in its first minute is not started, so wait a minute before typing.');
-  return { problems, toSet, channel };
+  return { problems, toSet, channel, bot: overview.bot.user };
 }
 
 /** The message a Discord message link names, when it is one in factory-test. */
@@ -168,7 +168,9 @@ async function main() {
   if (ready.problems.length) throw new Error(`not ready:\n- ${ready.problems.join('\n- ')}`);
   if (ready.toSet.length) console.log(`Peter sets by hand, in this order:\n- ${ready.toSet.join('\n- ')}\n`);
   else console.log(`Ready: starts are on and only ${ready.channel.id} may start work.\n`);
-  console.log(`Then Peter types in #factory-test:\n\n  #${WORK} task:${task} Reply with the single word pong. Change no files and open no pull request.\n`);
+  // A channel that answers only when mentioned reads only a message that mentions the bot's user, not one of its roles.
+  const mention = ready.channel.trigger === 'every' ? '' : `@${ready.bot ?? 'the bot'} `;
+  console.log(`Then Peter types in #factory-test${mention ? ', starting with a mention of the bot\'s user (type @ and pick it from the list)' : ''}:\n\n  ${mention}#${WORK} task:${task} Reply with the single word pong. Change no files and open no pull request.\n`);
   console.log('Copy that message\'s link in Discord and run this again with --message <link>.');
   console.log('The run is an ordinary BB thread: Peter follows it, and stops it if need be, in BB.');
   console.log('Afterwards Peter turns "Start runs from Discord" off again and clears factory-test\'s work types. This script changed nothing.');

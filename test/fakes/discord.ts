@@ -13,6 +13,10 @@ export class FakeSocket implements SocketLike {
   onerror: SocketLike['onerror'] = null;
   readonly sent: Payload[] = [];
   closedWith: number | null = null;
+  /** The intents of its session; null until it identified or resumed. */
+  intents: number | null = null;
+  /** Its session is READY or RESUMED: Discord sends it events from then until it closes. */
+  live = false;
   readonly url: string;
   private readonly gw: FakeGateway;
   constructor(url: string, gw: FakeGateway) {
@@ -24,15 +28,21 @@ export class FakeSocket implements SocketLike {
   close(code?: number) {
     if (this.closedWith !== null) return;
     this.closedWith = code ?? 1000;
+    this.live = false;
     this.onclose?.({ code: this.closedWith, reason: '' });
   }
   push(p: Payload) { this.onmessage?.({ data: JSON.stringify(p) }); }
-  serverClose(code: number) { this.closedWith = code; this.onclose?.({ code, reason: '' }); }
+  serverClose(code: number) { this.closedWith = code; this.live = false; this.onclose?.({ code, reason: '' }); }
 }
+
+/** The Message Content intent: without it Discord blanks the text of a message that does not mention the bot. */
+const MESSAGE_CONTENT = 1 << 15;
 
 export class FakeGateway {
   readonly sockets: FakeSocket[] = [];
   seq = 0;
+  /** Each session's intents, by id: a resume keeps the ones its session identified with. */
+  readonly sessions = new Map<string, number>();
   ack = true;
   heartbeatMs = 60_000;
   /** False: a new connection opens and says nothing. */
@@ -41,28 +51,56 @@ export class FakeGateway {
   readonly log: { s: number; t: string; d: unknown }[] = [];
   /** A resume replays events from here on, to model a restart that missed them. */
   replayFrom: number | null = null;
+  /** The bot has no Message Content intent in the developer portal: an Identify asking for it is closed with 4014. */
+  refuseContent = false;
   readonly factory: SocketFactory = url => { const s = new FakeSocket(url, this); this.sockets.push(s); return s; };
   get current() { return this.sockets.at(-1)!; }
   sent(op: number) { return this.sockets.flatMap(s => s.sent.filter(p => p.op === op)); }
 
   received(socket: FakeSocket, p: Payload) {
-    if (p.op === 2) this.dispatch('READY', { session_id: 'sess-1', resume_gateway_url: 'wss://resume.test', user: BOT_USER }, socket);
+    if (p.op === 2) {
+      if (this.refuseContent && ((p.d as { intents: number }).intents & MESSAGE_CONTENT) !== 0) { socket.serverClose(4014); return; }
+      const id = `sess-${this.sessions.size + 1}`;
+      socket.intents = (p.d as { intents: number }).intents;
+      this.sessions.set(id, socket.intents);
+      socket.live = true;
+      this.dispatch('READY', { session_id: id, resume_gateway_url: 'wss://resume.test', user: BOT_USER }, socket);
+    }
     if (p.op === 6) {
+      socket.intents = this.sessions.get((p.d as { session_id: string }).session_id) ?? null;
       const from = this.replayFrom ?? ((p.d as { seq: number | null }).seq ?? 0);
-      for (const e of this.log.filter(e => e.s > from && e.t !== 'READY' && e.t !== 'RESUMED')) socket.push({ op: 0, s: e.s, t: e.t, d: e.d });
+      for (const e of this.log.filter(e => e.s > from && e.t !== 'READY' && e.t !== 'RESUMED')) socket.push({ op: 0, s: e.s, t: e.t, d: this.as(socket, e.t, e.d) });
+      socket.live = true;
       this.dispatch('RESUMED', {}, socket);
     }
     if (p.op === 1 && this.ack) socket.push({ op: 11 });
   }
 
-  dispatch(t: string, d: unknown, socket = this.current) {
+  /**
+   * Sends an event to `socket`, or to every open socket whose session is live, as Discord sends an
+   * event to every session. With none live it is only logged: a resume replays it, and a new session
+   * never sees it.
+   */
+  dispatch(t: string, d: unknown, socket?: FakeSocket) {
     const s = ++this.seq;
     this.log.push({ s, t, d });
-    socket.push({ op: 0, s, t, d });
+    for (const to of socket ? [socket] : this.sockets.filter(x => x.live && x.closedWith === null)) to.push({ op: 0, s, t, d: this.as(to, t, d) });
   }
 
+  /** The event as this socket's session gets it: without Message Content, an unmentioned message has no text. */
+  private as(socket: FakeSocket, t: string, d: unknown): unknown {
+    if ((t !== 'MESSAGE_CREATE' && t !== 'MESSAGE_UPDATE') || socket.intents === null || (socket.intents & MESSAGE_CONTENT) !== 0) return d;
+    const m = d as { mentions?: { id: string }[] };
+    return (m.mentions ?? []).some(u => u.id === BOT_USER.id) ? d : { ...(d as object), content: '' };
+  }
+
+  /**
+   * A message that mentions the bot unless it says who it mentions: channels answer only a mention by
+   * default. Pass `mentions: []` for a message that does not mention the bot.
+   */
   message(m: Record<string, unknown>) {
-    this.dispatch('MESSAGE_CREATE', { channel_id: '123456789012345678', author: { id: '111111111111111111' }, type: 0, edited_timestamp: null, ...m });
+    const mention = m.mentions === undefined ? { mentions: [{ id: BOT_USER.id }], content: `<@${BOT_USER.id}> ${String(m.content ?? '')}` } : {};
+    this.dispatch('MESSAGE_CREATE', { channel_id: '123456789012345678', author: { id: '111111111111111111' }, type: 0, edited_timestamp: null, ...m, ...mention });
   }
 
   async until(cond: () => boolean, ms = 2000) {
@@ -74,10 +112,13 @@ export class FakeGateway {
   }
 }
 
+const REACTION_PATH = /^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/;
 export interface DiscordCall {
   method: string; host: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[];
   /** The whole URL and the redirect mode, for requests to the attachment hosts. */
   url: string; redirect: RequestRedirect | null;
+  /** When the request was made, on `performance.now()`'s clock. */
+  at: number;
 }
 
 /** Discord's attachment hosts. The fake serves what a test put in `cdn`, by path, and 404 for the rest. */
@@ -115,7 +156,7 @@ export function fakeDiscordHttp() {
       body = JSON.parse(typeof json === 'string' ? json : await (json as Blob).text()) as Record<string, unknown>;
       for (const [key, value] of init.body.entries()) if (key.startsWith('files[')) files.push((value as File).name);
     }
-    calls.push({ method, host, path, body, auth: headers.Authorization ?? null, files, url: parsed.href, redirect: init?.redirect ?? null });
+    calls.push({ method, host, path, body, auth: headers.Authorization ?? null, files, url: parsed.href, redirect: init?.redirect ?? null, at: performance.now() });
     if (control.dead?.test(path)) return new Promise<Response>(() => undefined);
     if (control.hang?.test(path)) {
       return new Promise<Response>((_resolve, reject) => {
@@ -148,6 +189,7 @@ export function fakeDiscordHttp() {
     if (post) return json({ id: String(800000000000000000n + BigInt(calls.length)), channel_id: post[1] });
     const edit = method === 'PATCH' && path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
     if (edit) return json({ id: edit[2], channel_id: edit[1] });
+    if ((method === 'PUT' || method === 'DELETE') && REACTION_PATH.test(path)) return new Response(null, { status: 204 });
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
@@ -159,5 +201,11 @@ export function fakeDiscordHttp() {
       .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
+    /** Reactions the bot set (`+`) and took off (`-`), in order, with the emoji decoded. */
+    reactions: (message?: string) => calls.flatMap(c => {
+      const m = c.path.match(REACTION_PATH);
+      if (!m || (c.method !== 'PUT' && c.method !== 'DELETE') || (message && m[2] !== message)) return [];
+      return [{ channel: m[1]!, message: m[2]!, emoji: decodeURIComponent(m[3]!), add: c.method === 'PUT', sign: `${c.method === 'PUT' ? '+' : '-'}${decodeURIComponent(m[3]!)}` }];
+    }),
   };
 }

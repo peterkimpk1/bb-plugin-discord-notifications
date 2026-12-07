@@ -4,7 +4,7 @@ import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { API, gatewayBotSchema, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
-import type { DeliveryCapabilities, DiscordTransport, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
+import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
 const USER_AGENT = 'DiscordBot (https://getbb.app, 0.1.0)';
@@ -82,7 +82,7 @@ interface Sender {
  * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
  * those takes a `Sealed` request.
  */
-async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
+async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
   if (hold > 0) return { ok: false, retryMs: hold, error: 'Waiting for Discord\'s rate limit', code: null, pauseMs: hold, held: true };
@@ -178,19 +178,26 @@ export const botScope = (token: string) => `bot:${createHash('sha256').update(to
 const SNOWFLAKE = /^\d{1,20}$/;
 
 /**
- * The bot as a destination. It posts into a thread and starts the thread on a channel message; it
- * edits nothing, sets no reaction and never pings. Every request shares the bot's limiter scope
- * with the gateway lookup, so a limit Discord puts on the bot holds all of them.
+ * The bot as a destination. It posts into a thread, starts the thread on a channel message, and puts
+ * its own reaction on a message or takes it off; it edits nothing and never pings. Every request
+ * shares the bot's limiter scope with the gateway lookup, so a limit Discord puts on the bot holds all
+ * of them, and a 429's `retry_after` holds the route it names.
  */
 export function botTransport(options: {
   token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch;
   /**
-   * What kind of Discord channel an id is (`botChannel`): `unseen` when Discord answers that the bot
-   * may not see such a channel, null when Discord has not said. With it, a thread is started only
-   * under a message in a channel that can hold one: never under a message in a thread, and never
-   * before the kind is known.
+   * What kind of Discord channel an id is. `of` asks Discord unless it has already said (`botChannel`):
+   * `unseen` when Discord answers that the bot may not see such a channel, null when Discord has not
+   * said. `known` is what Discord has already said, read without asking. With it, a thread is started
+   * and a reaction made only on a message in a channel that can hold a thread: never on a message in
+   * a thread the bot did not open, and never before the kind is known.
    */
-  kind?: (channelId: string, signal: AbortSignal) => Promise<ChannelKind | 'unseen' | null>;
+  kinds?: { known(channelId: string): ChannelKind | null; of(channelId: string, signal: AbortSignal): Promise<ChannelKind | 'unseen' | null> };
+  /**
+   * Whether an id is a thread the bot itself opened under a message. A reaction goes on a message in
+   * such a thread, or on one in a channel `kind` says can hold a thread, and nowhere else.
+   */
+  opened?: (channelId: string) => boolean;
   /**
    * Whether an id is known to be a channel and not a thread: a channel record points at it, or
    * Discord has said so. The bot posts in threads only, so a message bound for such an id is not
@@ -220,22 +227,59 @@ export function botTransport(options: {
     async startThread(request, signal) {
       const { channelId, messageId, name } = open(request);
       if (!SNOWFLAKE.test(channelId) || !SNOWFLAKE.test(messageId)) return { ok: false, retryMs: null, error: 'Stored message id is invalid', code: null };
-      if (options.kind) {
-        const kind = await options.kind(channelId, signal);
-        // Not known yet: the request is not made, and the row is tried again like any failed send.
-        // Known not to be a channel, or not shown to the bot: it is not tried again.
-        if (kind === null) return { ok: false, retryMs: KIND_RETRY_MS, error: 'Discord has not said what kind of channel this is, so no thread is started under its message yet', code: null };
-        if (kind === 'unseen') return { ok: false, retryMs: null, error: 'Not sent: Discord does not show the bot this channel', code: null };
-        if (kind !== 'channel') return { ok: false, retryMs: null, error: 'Not sent: the Discord channel is a thread or holds no threads, and no thread is started under a message there', code: null };
-      }
+      // Nothing is awaited from here to the request: the kind was learned in `place`, before this was allowed.
+      const no = notAChannel(options.kinds ? options.kinds.known(channelId) : 'channel');
+      if (no) return no;
       const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages/${messageId}/threads`), 'POST',
         { name, auto_archive_duration: THREAD_ARCHIVE_MINUTES }, [], signal, sender(`threads:${channelId}`));
       // A message has at most one thread and its id is the message's id, so "already exists" is success.
       if (outcome.ok || outcome.code === THREAD_ALREADY_EXISTS) return { ok: true, message: { id: messageId, channelId: messageId }, pauseMs: outcome.pauseMs };
       return failed(outcome);
     },
+    react: (request, signal) => reaction('PUT', request, signal),
+    unreact: (request, signal) => reaction('DELETE', request, signal),
+    async place(write, channelId, signal) {
+      if (!options.kinds || (write === 'reaction' && options.opened?.(channelId))) return null;
+      return notAChannel(await options.kinds.of(channelId, signal));
+    },
   };
+
+  /**
+   * The one check every write to a message in a channel needs: Discord's word that the id is a text
+   * or announcement channel. Null when it is. Not known yet: no request is made, and the row is tried
+   * again like any failed send. Known not to be such a channel, or not shown to the bot: it is not
+   * tried again.
+   */
+  function notAChannel(kind: ChannelKind | 'unseen' | null): TransportResult | null {
+    if (kind === null) return { ok: false, retryMs: KIND_RETRY_MS, error: 'Discord has not said what kind of channel this is, so nothing is written to its message yet', code: null };
+    if (kind === 'unseen') return { ok: false, retryMs: null, error: 'Not sent: Discord does not show the bot this channel', code: null };
+    if (kind !== 'channel') return { ok: false, retryMs: null, error: 'Not sent: the Discord channel is a thread or holds no threads, and the bot writes nothing to a message there', code: null };
+    return null;
+  }
+
+  /**
+   * Create Reaction and Delete Own Reaction (Message resource): `PUT` or `DELETE`
+   * `/channels/{channel}/messages/{message}/reactions/{emoji}/@me`, the emoji URL-encoded, answered
+   * with 204. Adding needs Read Message History, and Add Reactions when nobody else has reacted with
+   * that emoji. Reactions on a channel share one route, so its limit holds them all.
+   */
+  async function reaction(method: 'PUT' | 'DELETE', request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult> {
+    const { channelId, messageId, emoji } = open(request);
+    if (!SNOWFLAKE.test(channelId) || !SNOWFLAKE.test(messageId) || !REACTION_EMOJI.test(emoji)) return { ok: false, retryMs: null, error: 'Stored reaction is invalid', code: null };
+    // The same word from Discord a thread under the message waits for: a reaction is a write to the
+    // message too. Learned in `place`, before this was allowed; nothing is awaited from here to the request.
+    if (options.kinds && !options.opened?.(channelId)) {
+      const no = notAChannel(options.kinds.known(channelId));
+      if (no) return no;
+    }
+    const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`), method, null, [], signal, sender(`reactions:${channelId}`));
+    if (outcome.ok) return { ok: true, message: { id: messageId, channelId }, pauseMs: outcome.pauseMs };
+    return failed(outcome);
+  }
 }
+
+/** A Unicode emoji: a few code points, no ASCII. A custom emoji (`name:id`) is never sent. */
+const REACTION_EMOJI = /^[^\x00-\x7f]{1,8}$/u;
 
 /** Where the bot connects, and how many session starts Discord still allows it today. */
 /** Where a thread can be started under a message: in a text or announcement channel. Not in a thread, and not in any other kind. */

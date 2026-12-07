@@ -51,6 +51,11 @@ export interface Parsed {
   spec: Specifier;
   /** Channel keywords found in the request text; hints only. */
   keywordHits: KeywordHit[];
+  /**
+   * A `#<work>` or `#<keyword>` hashtag was given, in the run of tags at the end or before it
+   * (`misplaced`). `work:` is not a hashtag.
+   */
+  tagged: boolean;
   /** What the grammar refuses. Any problem refuses the message. */
   problems: string[];
   /**
@@ -89,6 +94,7 @@ export function asksDry(text: string): boolean {
 
 export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[] }): Parsed {
   const spec: Specifier = { dry: asksDry(raw) };
+  let tagged = false;
   const problems: string[] = [];
   const keywordByWord = new Map(context.keywords.map(k => [k.word.toLowerCase(), k]));
 
@@ -127,7 +133,11 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   while (first > 0 && tagOf(tokens[first - 1]![0]) !== null) first--;
   for (const token of tokens.slice(first)) {
     const tag = tagOf(token[0]);
-    if (tag && tag !== 'dry') set(tag.key, tag.value, tag.from);
+    if (tag && tag !== 'dry') {
+      // A hashtag that names work, as against `work:`, is how a message says it is meant for the bot (`tagged`).
+      if (token[0].startsWith('#')) tagged = true;
+      set(tag.key, tag.value, tag.from);
+    }
   }
   const head = raw.slice(0, first < tokens.length ? tokens[first]!.index : raw.length);
 
@@ -157,7 +167,8 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(k.word)}($|[^\\p{L}\\p{N}])`, 'iu');
     if (re.test(prose)) keywordHits.push({ word: k.word, work: k.work });
   }
-  return { text, spec, keywordHits, problems: [...new Set(problems)], misplaced: [...new Set(misplaced)] };
+  const placed = [...new Set(misplaced)];
+  return { text, spec, keywordHits, tagged: tagged || placed.some(m => m.startsWith('#')), problems: [...new Set(problems)], misplaced: placed };
 }
 
 /**

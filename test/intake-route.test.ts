@@ -218,7 +218,7 @@ test('the confidence gate routes above the threshold and offers the top two belo
 
   const noJev = route(input('Add a migration for lots', { jevError: 'Jev did not answer' }));
   assert.equal(noJev.kind, 'choose');
-  assert.match(noJev.why[0]!, /Jev is unavailable/);
+  assert.match(noJev.why[0]!, /the classifier did not answer/);
 });
 
 test('a learned rule decides before Jev, but never when two rules disagree', () => {

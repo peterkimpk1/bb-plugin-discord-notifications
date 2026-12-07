@@ -128,7 +128,12 @@ function StatusLine({ o }: { o: Overview }) {
       {o.registry.ok
         ? <span className="tabular-nums">Routing registry v{o.registry.version} · {o.registry.seats.length} seats</span>
         : <Badge tone="bad"><Icon name="alert" className="size-3" />Routing registry: {o.registry.error ?? 'not set'}</Badge>}
-      {!o.jevConfigured && <Badge tone="warn">No TypeSafe key: keywords and specifiers only</Badge>}
+      {!o.jevConfigured && (
+        <>
+          <Badge tone="warn">No TypeSafe key</Badge>
+          <span>Hashtags, keywords and learned rules still route; a plain request gets its channel's kinds of work to pick from. The production and needs-a-decision readings are off. The text check for merge, deploy and production words still runs.</span>
+        </>
+      )}
       {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
     </div>
   );

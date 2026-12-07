@@ -127,7 +127,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
-    resolve: (name, rowId) => name === BOT ? bot.outbound(rowId)
+    resolve: (name, row) => name === BOT ? bot.outbound(row)
       : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
         ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
   });
@@ -295,11 +295,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
     'channels.list': () => intake.listChannels(),
     // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
+    // Saving a channel connects nothing again: what a channel answers is a rule the gate applies.
     'channels.save': async ({ channel, expectedUpdatedAt }) => {
       const problem = await bot.channelProblem(channel.discordChannelId ?? '');
       return problem ? { ok: false as const, problems: [problem] } : intake.saveChannel(channel, expectedUpdatedAt);
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),
+    'discord.channels': () => bot.directory(),
     'channels.setWebhook': ({ id, url }) => intake.setWebhook(id, url),
     'channels.try': ({ id, text, user }) => intake.tryMessage(id, text, user),
     'starts.recent': ({ limit }) => ({ starts: bot.recentStarts(limit) }),

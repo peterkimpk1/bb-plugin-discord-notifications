@@ -18,7 +18,8 @@ export interface Candidate { work: string; p: number; seats: SeatRoute[]; refusa
 export type RouteSource = 'specifier' | 'rule' | 'jev';
 export type Outcome =
   | { kind: 'route'; source: RouteSource; work: string; confidence: number; seats: SeatRoute[]; projectId: string; task: string | null; dry: boolean; needsDecision: boolean; machine: string | null; why: string[] }
-  | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; machine: string | null; why: string[] }
+  /** `kinds`: nothing read what the request means, so the options are the kinds of work the channel takes. */
+  | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; machine: string | null; why: string[]; kinds?: true }
   | { kind: 'ignore'; why: string[] }
   | { kind: 'refused'; why: string[] };
 
@@ -54,6 +55,12 @@ export interface RouteInput {
    * daily caps and the production refusal do not apply. A production reading becomes a note instead.
    */
   replay?: boolean;
+  /**
+   * The message is meant for the bot: it mentions the bot, it is in the bot's own thread, or it comes
+   * from BB. Unset counts as meant. In a channel that reads every message, a plain message nobody
+   * classified is answered only when it is meant for the bot.
+   */
+  addressed?: boolean;
   /** Images the message carried that intake kept. With no words, they decide nothing: the person picks. */
   images?: number;
 }
@@ -145,6 +152,21 @@ export function route(input: RouteInput): Outcome {
   const { registry: reg, channel, parsed, jev } = input;
   const { spec } = parsed;
 
+  // Whether the message is answered at all comes first, read from the channel as it is now, so no
+  // refusal, `work:` or `project:` answers a message nobody addressed to the bot.
+  if (input.addressed === false) {
+    // A channel that answers only a mention: a message that does not mention the bot is not read,
+    // whatever the channel was set to when it arrived.
+    if (channel.trigger === 'mention') return { kind: 'ignore', why: ['the channel answers only when the bot is mentioned'] };
+    // Without a classifier (no key, or no answer) nothing tells chatter from a request. In a channel
+    // that reads every message the bot then answers only a message meant for it: one that mentions
+    // it, or names its work with a hashtag or a channel keyword.
+    if (!jev?.work && !parsed.tagged && parsed.keywordHits.length === 0) {
+      const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
+      return { kind: 'ignore', why: [reason, 'in a channel that reads every message, only a hashtag, a keyword or a mention is answered'] };
+    }
+  }
+
   // Refusals that do not depend on what the message means.
   const gate: string[] = [...parsed.problems];
   const collaborator = input.author !== null && input.author !== input.owner;
@@ -184,7 +206,13 @@ export function route(input: RouteInput): Outcome {
   if (forbidden) gate.push(forbidden);
   const production = jev?.production !== undefined && jev.production >= 0.5 ? `Discord requests cannot merge, deploy or change production (Jev ${pct(jev.production)}); ask in BB` : null;
   if (production && !input.replay) gate.push(production);
-  if (gate.length) return { kind: 'refused', why: gate };
+  if (gate.length) {
+    // What the classifier reads as chatter, from someone who did not address the bot, is left alone:
+    // a refusal is an answer too, and chatter gets none.
+    const first = ranked(jev?.intent)[0];
+    if (input.addressed === false && first?.option === 'chatter' && first.p >= input.threshold) return { kind: 'ignore', why: [`Jev reads chatter (${pct(first.p)})`] };
+    return { kind: 'refused', why: gate };
+  }
   const replayNote = production ? [`from Discord this would be refused: ${production}`] : [];
 
   const task = spec.task ?? null;
@@ -242,13 +270,20 @@ export function route(input: RouteInput): Outcome {
     return finish('rule', rule.work, rule.precision, c.seats, [`a learned rule picked ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
   }
 
-  // 4. Jev.
+  // 4. Jev. Without it (no key, or no answer) nothing reads what a plain message means, and nothing
+  // reads chatter, a question, production or a decision. A plain request still never dead-ends: it gets
+  // the kinds of work this channel takes to pick from. These reasons can reach a reply, so they name
+  // no classifier and no setting.
   if (!jev?.work) {
+    const fits = (c: Candidate) => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0;
     const hinted = [...new Set(parsed.keywordHits.map(h => h.work))].filter(w => own(reg.work, w));
-    const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0);
-    const reason = input.jevError ? `Jev is unavailable: ${input.jevError}` : 'Jev is not configured';
+    const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
+    const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
     if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [reason, 'channel keywords suggest these; pick one'] };
-    return { kind: 'refused', why: [reason, 'add #<work> to the message to route it without Jev'] };
+    const listed = (channel.startWork.length ? channel.startWork : Object.keys(reg.work)).filter(w => own(reg.work, w));
+    const offered = listed.map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
+    if (offered.length) return { kind: 'choose', options: offered, projectId, task, dry: spec.dry, machine, why: [reason, `#${channel.name}'s kinds of work to pick from`], kinds: true };
+    return { kind: 'refused', why: [reason, `none of #${channel.name}'s kinds of work fits its ceiling`] };
   }
 
   const intents = ranked(jev.intent);

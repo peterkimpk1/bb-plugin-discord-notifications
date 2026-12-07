@@ -26,7 +26,7 @@ const factory: ChannelInput = {
   id: 'factory', name: 'factory', area: 'Factory views and dashboards', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: '123456789012345678',
   keywords: [{ word: 'migration', work: 'complex-backend' }], allowedUserIds: [PETER, FRIEND],
   ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
+  perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, trigger: 'mention', level: 'full',
 };
 
 test('the default channel is the existing webhook, and channel webhooks are write-only', async () => {
@@ -86,8 +86,9 @@ test('a dry run from the page and the classify command print the route and start
     const friend = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: FRIEND });
     assert.match(friend.why.join(' '), /Only the owner's messages start runs/);
 
+    // Nothing reads what a plain request means without the classifier, so it is offered the kinds of work instead of a guess or a dead end.
     const noJev = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Can you tidy the factory dashboard?', user: '' });
-    assert.equal(noJev.kind, 'refused', 'without Jev and without a hint, it refuses instead of guessing');
+    assert.equal(noJev.kind, 'choose', 'without the classifier and without a hint, it offers a choice instead of guessing');
 
     const out = await harness.behavior.runCli(['classify', 'Delete the dead code #chore effort:max', '--channel', 'factory']);
     assert.equal(out.exitCode, 0, out.stderr);

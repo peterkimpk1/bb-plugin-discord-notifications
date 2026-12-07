@@ -239,7 +239,7 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
       assert.match(reply, why, text);
     }
     // A task's project is the request's, so one the channel does not use is refused where the request is routed.
-    assert.match((await said(t, 'Fix the test task:OT-5 #chore')).reply, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use$/);
+    assert.match((await said(t, 'Fix the test task:OT-5 #chore')).reply, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
     assert.deepEqual(t.world.spawns, []);
     const ok = await said(t, 'Fix the test task:NM-8 #chore');
     assert.match(ok.reply, /^\*\*Started\.\*\*[^\n]*\nTask: NM-8\nBB thread: Discord NM-8 chore #factory \d{6} /);
