@@ -6,8 +6,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import Database from 'better-sqlite3';
 import { hostSetup, PETER, until, type Host } from './fakes/host.ts';
-import { channelsWritten, type Threads } from '../src/bot/starts.ts';
+import { MIGRATIONS } from '../src/db.ts';
+import { RUN_CHANNEL_MIGRATIONS } from '../src/bot/starts.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = () => setup({ discordStarts: true }, { startWork: ['chore'] }, { live: true });
@@ -35,60 +37,36 @@ test('a stored channel of any shape other than a record id is never shown', asyn
   const t = await live();
   try {
     await start(t, 'Fix the dated marketing test #chore');
-    t.database().prepare('UPDATE bot_starts SET channel=? WHERE run_thread_id=?').run('Factory <@everyone>', 'thr_run1');
-    t.world.bb.threads.find(x => x.id === 'thr_run1')!.metadata.channel = 'Factory <@everyone>';
+    t.database().prepare('UPDATE bot_run_channels SET channel=? WHERE thread_id=?').run('Factory <@everyone>', 'thr_run1');
     assert.deepEqual(await channels(t, ['thr_run1']), {});
   } finally { await t.stop(); }
 });
 
-test('a run whose start record is gone, or never named its thread, answers with the channel the plugin wrote on it; only threads this plugin started are read', async () => {
+test('a run keeps its channel after its start record is pruned, and the answer comes only from the plugin\'s own records', async () => {
   const t = await live();
   try {
     await start(t, 'Fix the dated marketing test #chore');
-    // The start is pruned a month after its request: the thread still carries the channel it was started from.
+    // The start is pruned a month after its request.
     t.database().prepare('DELETE FROM bot_starts WHERE run_thread_id=?').run('thr_run1');
-    const thread = (id: string, originPluginId: string | null, metadata: Record<string, unknown>) => ({
-      id, projectId: 'proj_npi', title: id, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_${id}`,
-      originPluginId, visibility: 'visible' as const, metadata, status: 'idle',
+    // A thread that carries this plugin's metadata, but whose start never named it, is not marked:
+    // nothing is read from BB to answer.
+    t.world.bb.threads.push({
+      id: 'thr_late', projectId: 'proj_npi', title: 'late', createdAt: Date.now(), updatedAt: Date.now(), environmentId: 'env_late',
+      originPluginId: 'discord-notifications', visibility: 'visible', metadata: { discordRequest: '123', channel: 'factory' }, status: 'idle',
     });
-    t.world.bb.threads.push(
-      // BB created it after the spawn call timed out and the owner cleared the start: no start names it.
-      thread('thr_late', 'discord-notifications', { discordRequest: '123', channel: 'factory' }),
-      thread('thr_foreign', 'factory-views', { channel: 'factory' }),
-      thread('thr_odd', 'discord-notifications', { channel: 'Factory <@everyone>' }),
-    );
-    assert.deepEqual(
-      await channels(t, ['thr_run1', 'thr_late', 'thr_foreign', 'thr_odd', 'thr_missing']),
-      { thr_run1: 'factory', thr_late: 'factory' },
-    );
+    assert.deepEqual(await channels(t, ['thr_run1', 'thr_late']), { thr_run1: 'factory' });
   } finally { await t.stop(); }
 });
 
-/** A BB that answers for Discord runs `thr_0`..`thr_N`, each started from #factory. */
-const runs = (reads: string[]): Threads => ({
-  list: async () => [],
-  get: (async ({ threadId }: { threadId: string }) => { reads.push(threadId); return { id: threadId, status: 'idle', originPluginId: 'discord-notifications' }; }) as never,
-  getPluginMetadata: (async () => ({ channel: 'factory' })) as never,
-});
-
-test('a full memory of answers is cleared before deciding what to read, so an answer already known is never dropped', async () => {
-  const reads: string[] = [];
-  const known = new Map<string, string | null>([['thr_hit', 'factory'], ...Array.from({ length: 4_999 }, (_, i) => [`thr_old${i}`, null] as [string, null])]);
-  const answer = await channelsWritten(runs(reads), ['thr_hit', 'thr_new'], known);
-  assert.deepEqual(Object.fromEntries(answer), { thr_hit: 'factory', thr_new: 'factory' });
-  assert.deepEqual(reads.sort(), ['thr_hit', 'thr_new'], 'the cleared answer is read again');
-});
-
-test('a call stops reading when its reading time runs out and returns what it found; the rest are read next time', async () => {
-  const reads: string[] = [];
-  const ids = Array.from({ length: 20 }, (_, i) => `thr_${i}`);
-  const known = new Map<string, string | null>();
-  // The clock passes the reading time after the first group of reads.
-  const ticks = [0, 0, 25_000];
-  const first = await channelsWritten(runs(reads), ids, known, () => ticks.shift() ?? 25_000);
-  assert.equal(first.size, 8);
-  assert.equal(reads.length, 8);
-  const second = await channelsWritten(runs(reads), ids, known);
-  assert.equal(second.size, 20);
-  assert.equal(reads.length, 20, 'only the threads not read yet are read');
+test('installing this version copies in the channel of every run already confirmed', () => {
+  const db = new Database(':memory:');
+  const first = MIGRATIONS.indexOf(RUN_CHANNEL_MIGRATIONS[0]!);
+  assert.ok(first > 0);
+  for (const sql of MIGRATIONS.slice(0, first)) db.exec(sql);
+  const row = db.prepare(`INSERT INTO bot_starts (request_id, channel, author_id, state, project_id, host_id, seat, work, provider, model, effort,
+    permission_mode, pull_request, workspace, title, run_thread_id, sent_at) VALUES (?, ?, 'u', ?, 'p', 'h', 's', 'chore', 'codex', 'm', 'high', 'auto', 'none', 'worktree', 't', ?, 1)`);
+  row.run('1', 'factory', 'confirmed', 'thr_old');
+  row.run('2', 'factory', 'unknown', null);
+  for (const sql of MIGRATIONS.slice(first)) db.exec(sql);
+  assert.deepEqual(db.prepare('SELECT thread_id, channel FROM bot_run_channels').all(), [{ thread_id: 'thr_old', channel: 'factory' }]);
 });

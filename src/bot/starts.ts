@@ -94,6 +94,17 @@ export const START_MIGRATIONS: string[] = [
   `ALTER TABLE bot_messages ADD COLUMN start_window INTEGER`,
 ];
 
+/**
+ * Appended after every other list in `db.ts`, since a statement's place is its migration id. Each run
+ * this plugin started, and the channel record it came from (NM-3625). Written when BB names the run's
+ * thread, in the same step as the start's confirmation, and kept after the start record is pruned:
+ * it is how a sidebar marks the run's row. The second statement copies in the runs already confirmed.
+ */
+export const RUN_CHANNEL_MIGRATIONS: string[] = [
+  `CREATE TABLE bot_run_channels (thread_id TEXT PRIMARY KEY, channel TEXT NOT NULL)`,
+  `INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE run_thread_id IS NOT NULL`,
+];
+
 export type StartState = 'sent' | 'confirmed' | 'unknown' | 'cleared';
 /**
  * How long after a start window opened a request must have been sent, both by Discord's time: the
@@ -517,10 +528,17 @@ export function createStartStore(db: Db, seal: Sealer) {
       db.prepare("DELETE FROM bot_starts WHERE request_id=? AND state='sent' AND run_thread_id IS NULL").run(requestId);
     },
     get(requestId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE request_id=?', requestId); },
-    /** BB named the thread. True when this changed the record: only a start BB had not shown is confirmed, once. */
+    /**
+     * BB named the thread. True when this changed the record: only a start BB had not shown is confirmed,
+     * once. The run's channel is kept with it, past the start record's pruning.
+     */
     confirm(requestId: string, threadId: string, now: number): boolean {
-      return db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, confirmed_at=?, detail=NULL WHERE request_id=? AND ${UNSHOWN}`)
-        .run(threadId, now, requestId).changes === 1;
+      return db.transaction(() => {
+        const confirmed = db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, confirmed_at=?, detail=NULL WHERE request_id=? AND ${UNSHOWN}`)
+          .run(threadId, now, requestId).changes === 1;
+        if (confirmed) db.prepare('INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE request_id=?').run(requestId);
+        return confirmed;
+      })();
     },
     /** No answer, and reading BB did not show the thread. It still counts, and it is never started again. */
     unknown(requestId: string, detail: string) {
@@ -602,16 +620,16 @@ export function createStartStore(db: Db, seal: Sealer) {
       db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
     },
     /**
-     * The channel record each of these BB threads was started from, for the ones this plugin still
-     * keeps a start for. Only the record's id goes out: a slug the owner chose in BB, never a name,
-     * title or text from Discord. A thread with no start here is left out; `channelsWritten` reads
-     * the rest from the threads themselves.
+     * The channel record each of these BB threads was started from, for the runs this plugin started
+     * and BB named. Only the record's id goes out: a slug the owner chose in BB, never a name, title
+     * or text from Discord. Any other thread is left out, and so is a run whose start the owner
+     * cleared before BB showed its thread. This reads only the plugin's own database.
      */
     channelsOf(threadIds: readonly string[]): Map<string, string> {
       if (threadIds.length === 0) return new Map();
-      const rows = db.prepare(`SELECT run_thread_id, channel FROM bot_starts WHERE run_thread_id IN (${threadIds.map(() => '?').join(',')})`)
-        .all(...threadIds) as { run_thread_id: string; channel: string }[];
-      return new Map(rows.filter(r => CHANNEL_ID.test(r.channel)).map(r => [r.run_thread_id, r.channel]));
+      const rows = db.prepare(`SELECT thread_id, channel FROM bot_run_channels WHERE thread_id IN (${threadIds.map(() => '?').join(',')})`)
+        .all(...threadIds) as { thread_id: string; channel: string }[];
+      return new Map(rows.filter(r => CHANNEL_ID.test(r.channel)).map(r => [r.thread_id, r.channel]));
     },
   };
 }
@@ -622,7 +640,7 @@ const CHANNEL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export type Threads = Pick<BbPluginApi['sdk']['threads'], 'list' | 'get' | 'getPluginMetadata'>;
 /** A thread this plugin started that BB shows working, with what the plugin wrote on it at the start: its request, its channel record and its task's id. */
 export interface Working { threadId: string; request: string | null; channel: string | null; taskId: string | null }
-const threadSchema = z.object({ id: z.string(), status: z.string(), archivedAt: z.number().nullish(), deletedAt: z.number().nullish(), originPluginId: z.string().nullish() }).passthrough();
+const threadSchema = z.object({ id: z.string(), status: z.string(), archivedAt: z.number().nullish(), deletedAt: z.number().nullish() }).passthrough();
 const listedSchema = z.array(threadSchema);
 /** The longest one read of BB may take. The host's calls take no signal. */
 const HOST_MS = 10_000;
@@ -706,45 +724,6 @@ export async function workingAmong(threads: Threads, ids: readonly string[], sig
   } catch {
     return null;
   }
-}
-
-/**
- * How many threads `channelsWritten` reads from BB at once, how many answers it remembers, and how
- * long one call may spend reading: well inside BB's deadline for a plugin RPC, so a call that meets
- * slow reads still returns what it found.
- */
-const READS_AT_ONCE = 8;
-const KNOWN_MOST = 5_000;
-const READ_BUDGET_MS = 20_000;
-
-/**
- * The channel record each of these threads was started from, as this plugin wrote it on the thread
- * when it started it: for a run whose start is gone (pruned a month after its request) or never named
- * its thread (a start the owner cleared before BB showed it). Only a thread BB says this plugin
- * started is read, and only a channel record id is kept. `known` remembers each thread's answer for
- * this load, since the plugin writes it when it creates the thread and never changes it. A thread BB
- * cannot read now, or not read before the call's reading time runs out, is left out, and asked about
- * again next time.
- */
-export async function channelsWritten(threads: Threads, threadIds: readonly string[], known: Map<string, string | null>, now: () => number = performance.now.bind(performance)): Promise<Map<string, string>> {
-  const ids = [...new Set(threadIds)];
-  if (known.size + ids.filter(id => !known.has(id)).length > KNOWN_MOST) known.clear();
-  const unread = ids.filter(id => !known.has(id));
-  const stop = now() + READ_BUDGET_MS;
-  for (let i = 0; i < unread.length && now() < stop; i += READS_AT_ONCE) {
-    await Promise.all(unread.slice(i, i + READS_AT_ONCE).map(async threadId => {
-      try {
-        const thread = await unlessGone(async () => threadSchema.parse(await bounded(threads.get({ threadId }), undefined, HOST_MS)));
-        if (thread === GONE || thread.originPluginId !== PLUGIN_ID) { known.set(threadId, null); return; }
-        const meta = await unlessGone(() => bounded(threads.getPluginMetadata({ threadId }), undefined, HOST_MS));
-        const channel = meta === GONE ? null : meta?.channel;
-        known.set(threadId, typeof channel === 'string' && CHANNEL_ID.test(channel) ? channel : null);
-      } catch {
-        // Not an answer: the thread is asked about again next time.
-      }
-    }));
-  }
-  return new Map(threadIds.flatMap(id => { const channel = known.get(id); return channel ? [[id, channel] as const] : []; }));
 }
 
 export type Found = { kind: 'found'; threadId: string } | { kind: 'absent' } | { kind: 'unreadable' };

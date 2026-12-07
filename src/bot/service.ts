@@ -29,7 +29,7 @@ import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
-import { channelsWritten, createStartStore, dayOf, type StartSettings } from './starts.ts';
+import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
@@ -94,8 +94,6 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
-  /** Each thread's channel as the plugin wrote it when it started the thread, read once per load. */
-  const writtenChannels = new Map<string, string | null>();
   const directory = createDirectory(intake.db, intake.seal);
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
@@ -399,16 +397,9 @@ export function createBot(
         message: store.stateOf(r.requestId), reply: starts.delivery([replyEventId(r.requestId)]),
       }));
     },
-    /**
-     * The channel record each listed BB thread was started from, for threads this plugin started: from
-     * the start record, or, once that is gone, from what the plugin wrote on the thread.
-     */
-    async threadChannels(threadIds: readonly string[]): Promise<Record<string, string>> {
-      const ids = [...new Set(threadIds)];
-      const recorded = starts.channelsOf(ids);
-      const rest = ids.filter(id => !recorded.has(id));
-      const written = live && rest.length > 0 ? await channelsWritten(live.threads, rest, writtenChannels) : new Map<string, string>();
-      return Object.fromEntries([...recorded, ...written]);
+    /** The channel record each listed BB thread was started from, for threads this plugin started. */
+    threadChannels(threadIds: readonly string[]): Record<string, string> {
+      return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
     },
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a
