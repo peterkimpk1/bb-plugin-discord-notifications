@@ -25,7 +25,7 @@ const THREAD = '900000000000000050';
 const channel: Channel = {
   id: 'factory', name: 'factory', area: '', projectId: 'proj', otherProjectIds: [], discordChannelId: CH, keywords: [],
   allowedUserIds: [OWNER, AK, NO_RECORD], ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
+  perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1, isDefault: false, updatedAt: 0,
 };
 const bound: BoundThread = { discordThreadId: THREAD, originMessageId: THREAD, channel: 'factory', parentChannelId: CH, authorId: OWNER, request: 'x', choice: { options: ['a', 'b'], request: 'x', messageId: THREAD } };
 const person = (id: string) => ({ discordUserId: id, name: 'p' }) as unknown as Person;
@@ -210,7 +210,7 @@ test('everything a message does is one transaction: when the last step fails, no
       id: 'factory', name: 'factory', area: 'Factory', projectId: 'proj_npi', otherProjectIds: [], discordChannelId: CH,
       keywords: [{ word: 'css', work: 'ui-small' }, { word: 'cleanup', work: 'chore' }], allowedUserIds: [OWNER],
       ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'ready' },
-      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run',
+      perUserDailyCap: 5, channelDailyCap: 10, unknownSenders: 'dry-run', startWork: [], runsAtOnce: 1,
     }, null);
     assert.equal(saved.ok, true, JSON.stringify(saved));
     const db = intake.db;
@@ -219,7 +219,8 @@ test('everything a message does is one transaction: when the last step fails, no
     let broken = false;
     const queued: string[] = [];
     const handler = createBotIntake({
-      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024 }),
+      intake, store, current: () => ({ owner: OWNER, paused: false, imageMaxBytes: 1024, running: true }),
+      kinds: { known: () => 'channel', of: async () => 'channel' },
       download: () => { throw new Error('these messages carry no image'); },
       delivery: { postPayloads: (eventId: string) => { if (broken) throw new Error('disk full'); queued.push(eventId); return true; } },
     });

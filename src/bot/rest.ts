@@ -36,6 +36,29 @@ export function safeReason(error: unknown): string {
   return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? `${error.name} (${code})` : error.name;
 }
 
+/**
+ * Discord's own time, read from the `Date` header of its answer to `GET /gateway`: a public read that
+ * needs no token, and none is sent. The time returned is meant to be no earlier than the moment the
+ * call was made: the header is whole seconds, so a second is added, and an answer a cache kept is
+ * asked not to be given and has its stated age added. Null when Discord did not answer with a time.
+ * Never this machine's clock.
+ */
+export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): Promise<number | null> {
+  try {
+    const response = await fetcher('https://discord.com/api/v10/gateway', {
+      method: 'GET', redirect: 'error', cache: 'no-store', headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    const at = response.ok ? Date.parse(response.headers.get('date') ?? '') : NaN;
+    const age = Number(response.headers.get('age') ?? 0);
+    return Number.isFinite(at) ? at + 1000 + (Number.isFinite(age) && age > 0 ? age * 1000 : 0) : null;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return null;
+  }
+}
+
 export interface DiscordRest {
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }

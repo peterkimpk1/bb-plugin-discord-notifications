@@ -2,8 +2,11 @@
  * The Discord bot's lifecycle. With no token it stays off and the plugin behaves as before. With a
  * token it keeps one gateway connection and reads only MESSAGE_CREATE. Each message goes through the
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
- * with the route they would take, through the outbox. The bot starts no BB thread and sends into
- * none. A token change restarts the gateway; a fatal close stops it until the token changes.
+ * through the outbox. With starting runs off (the default) every answer is the route a message would
+ * take, and the bot starts no BB thread. With it on, the owner's own message can start one
+ * (`starts.ts`), and the bot says once which thread that is. It follows the run no further and never
+ * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
+ * changes.
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
@@ -13,20 +16,37 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botTransport } from '../discord/webhook.ts';
+import { botChannel, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { INTENTS, isBotToken, messageSchema, type BotUser } from './discord.ts';
 import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
 import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
-import { createBotIntake } from './intake.ts';
-import { createRest, safeReason } from './rest.ts';
-import { BOT_CAPABILITIES } from './seam.ts';
+import { createBotIntake, type StartDeps } from './intake.ts';
+import type { LoginSource } from './logins.ts';
+import type { TaskSource } from '../intake/tasks.ts';
+import { createStartStore, dayOf, type StartSettings } from './starts.ts';
+import { createRest, discordTime, safeReason } from './rest.ts';
+import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore } from './store.ts';
+import { createKinds } from './kinds.ts';
 
 export interface BotSettings {
   token: string | undefined; paused: boolean; owner: string; appUrl: string;
   /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
   imageMaxMiB: number;
+  starts: StartSettings;
+}
+
+/**
+ * What starting runs needs from BB. Every member reads BB only when called: the host's SDK is not
+ * ready while the plugin loads.
+ */
+export interface LiveDeps {
+  threads: StartDeps['threads'];
+  hosts: StartDeps['hosts'];
+  /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
+  logins: LoginSource;
+  tasks: TaskSource;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -37,6 +57,10 @@ export interface BotDeps {
   backoff?: { min: number; max: number };
   /** How long the classifier gets for one message. */
   classifyMs?: number;
+  /** How long BB gets to answer a spawn call. */
+  spawnMs?: number;
+  /** A clock that only goes forward, for how long a start's read of BB took. Production uses the runtime's. */
+  mono?: () => number;
   /** How long one message's image downloads get together. */
   imagesMs?: number;
 }
@@ -61,15 +85,36 @@ export function createBot(
   outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
+  live: LiveDeps | null = null,
 ) {
   const store = createBotStore(intake.db, intake.seal);
+  const starts = createStartStore(intake.db, intake.seal);
+  /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
+  const usable = (s: BotSettings) => !!s.token && isBotToken(s.token);
+  /** What kind of channel a Discord id is, asked of Discord with the bot's token (`kinds.ts`). */
+  const kinds = createKinds(async (id, signal) => {
+    const s = settings.current();
+    if (!s.token || !isBotToken(s.token)) return null;
+    const r = await botChannel({ token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, id, signal).catch(() => null);
+    if (!r) return null;
+    if (r.ok) return r.kind;
+    // Discord's own refusal (no such channel, or no access) is an answer; a limit or a failure is none.
+    return r.status !== null && r.status >= 400 && r.status < 500 && r.status !== 429 ? 'unseen' : null;
+  });
   const handler = createBotIntake({
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
+    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
+    ...(live ? { logins: live.logins } : {}),
+    kinds,
     current: () => {
       const s = settings.current();
-      return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024 };
+      return { owner: s.owner || null, paused: s.paused, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
     },
+    ...(live ? { starts: {
+      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
+      discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
+    } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
     download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
   });
@@ -80,6 +125,23 @@ export function createBot(
   const waiters = new Set<() => void>();
 
   store.pauses.sync(settings.current().paused);
+  // A start window opens only while starting is on, intake is not paused and the bot has a usable
+  // token. It never spans a load, a run of the bot's service or a change of token (`openWindow`).
+  const startsOpen = (s: BotSettings) => s.starts.on && !s.paused && usable(s);
+  store.windows.load(startsOpen(settings.current()));
+  /**
+   * A start window has just opened, or may have: Discord is asked the time for it now, so a message
+   * sent a minute later can start. Nothing waits on it; a call that gets no answer is made again when
+   * a start is next decided.
+   */
+  const anchorWindow = () => { void handler.anchor(AbortSignal.timeout(15_000)).catch(() => undefined); };
+  anchorWindow();
+  /**
+   * The bot was off, or is another bot now: whatever start window was open ends, and a new one opens
+   * if starts are still allowed. A request that waited across the break is in no open window, so it
+   * starts nothing.
+   */
+  const openWindow = (s: BotSettings) => { store.windows.sync(false); store.windows.sync(startsOpen(s)); anchorWindow(); };
   // A message whose handling an earlier load left unfinished did nothing yet: it is handled again.
   const requeued = store.recover();
   if (requeued) bb.log.info(`discord: ${requeued} message(s) were cut off before they were handled and are handled again`);
@@ -96,6 +158,11 @@ export function createBot(
   /** The running service's stop signal; null while the service is not running. */
   let running: AbortSignal | null = null;
   let working = false;
+  /**
+   * Whether the bot is running: its service is, it has a usable token, and Discord has not turned it
+   * away. Read when a start is decided: a request that waited while the bot was shut off starts nothing.
+   */
+  const botRunning = () => !!running && !running.aborted && usable(settings.current()) && state.kind !== 'stopped';
 
   /**
    * Starts the one worker when none is running. It handles queued messages oldest first until none
@@ -191,7 +258,14 @@ export function createBot(
   bb.background.service('discord-bot', {
     async start(signal) {
       running = signal;
-      signal.addEventListener('abort', () => { if (running === signal) running = null; }, { once: true });
+      // Stopping the service ends the start window in the same turn; a run of the service after that opens its own.
+      store.windows.sync(startsOpen(settings.current()));
+      anchorWindow();
+      signal.addEventListener('abort', () => {
+        if (running !== signal) return;
+        running = null;
+        try { store.windows.sync(false); } catch { /* the database is closing: the next load ends every window */ }
+      }, { once: true });
       kick();
       fetchMore();
       while (!signal.aborted) {
@@ -246,17 +320,56 @@ export function createBot(
       if (s.paused) return { refuse: 'Not sent: intake is paused' };
       const no = rowId === undefined ? null : handler.refusal(rowId);
       if (no) return { refuse: no };
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      // The transport asks what kind of channel a message is in before it starts a thread under it,
+      // and posts nothing into an id that is a channel: one Discord has typed as other than a thread,
+      // or, while Discord has not said, one a channel record points at that is not a thread the bot opened.
+      const isChannel = (id: string) => {
+        const kind = kinds.known(id);
+        if (kind) return kind !== 'thread';
+        return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
+      };
+      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kind: (id, signal) => kinds.of(id, signal), isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
+      // A token removed ends the start window; a token replaced ends it and opens another.
+      if (next.token !== prev.token) openWindow(next);
+      else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
       restart?.abort();
       for (const wake of [...waiters]) wake();
+    },
+    /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
+    recentStarts(limit: number) {
+      return starts.recent(limit).map(r => ({
+        requestId: r.requestId, channel: r.channel, state: r.state, title: r.title, work: r.work, seat: r.seat, hostId: r.hostId,
+        task: r.task, workspace: r.workspace, runThreadId: r.runThreadId, detail: r.detail, sentAt: r.sentAt, confirmedAt: r.confirmedAt,
+        // What the reply said: `started` only when BB had named the thread by then. A start BB showed later stays `unconfirmed` here.
+        message: store.stateOf(r.requestId), reply: starts.delivery([replyEventId(r.requestId)]),
+      }));
+    },
+    /**
+     * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a
+     * thread the bot opened is known here, and any other id is asked of Discord. When Discord does
+     * not say, the record is saved, and nothing posted there starts a run or gets a thread until it does.
+     */
+    async channelProblem(discordChannelId: string): Promise<string | null> {
+      if (!discordChannelId) return null;
+      const use = 'Use the id of the text or announcement channel itself.';
+      if (store.thread(discordChannelId)) return `Discord id ${discordChannelId} is a thread the bot opened under a message, not a channel. ${use}`;
+      const kind = await kinds.of(discordChannelId, AbortSignal.timeout(15_000)).catch(() => null);
+      if (kind === 'thread') return `Discord says ${discordChannelId} is a thread, not a channel. ${use}`;
+      if (kind === 'other') return `Discord says ${discordChannelId} is not a text or announcement channel, so no thread can be started under a message there. ${use}`;
+      return null;
+    },
+    /** The owner says a start BB never showed no longer counts (`starts.ts`). */
+    clearStart(requestId: string): { cleared: boolean; state: string | null } {
+      const cleared = starts.clear(requestId);
+      return { cleared, state: starts.get(requestId)?.state ?? null };
     },
     status() {
       const s = settings.current();
@@ -266,8 +379,10 @@ export function createBot(
         reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
+        startsOn: s.starts.on,
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
+        starts: starts.counts(dayOf(Date.now())),
       };
     },
   };

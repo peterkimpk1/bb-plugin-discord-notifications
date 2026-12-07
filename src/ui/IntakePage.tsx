@@ -143,7 +143,9 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
   return (
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
-      <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. Every reply is a dry run: the bot starts nothing.</span>
+      <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
+        ? `The owner's own messages can start runs; everyone else gets a dry run. Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
+        : 'Every reply is a dry run: the bot starts nothing.'}</span>
     </>
   );
 }

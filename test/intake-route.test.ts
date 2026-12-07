@@ -55,20 +55,27 @@ function input(text: string, overrides: Partial<RouteInput> = {}): RouteInput {
   };
 }
 
-test('grammar: hashtags pick work, key:value pins the rest, code is never read, and the ceiling cannot be set', () => {
-  const p = parseMessage('Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please', { workKeys: WORK, keywords: [] });
+test('grammar: at the end of the message hashtags pick work and key:value pins the rest; nothing before the end is read, and the ceiling cannot be set', () => {
+  const p = parseMessage('Fix the runway scroll, please #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry', { workKeys: WORK, keywords: [] });
   assert.deepEqual(p.spec, { dry: true, work: 'ui-small', workFrom: 'tag', model: 'opus', effort: 'max', task: 'NM-3163', project: 'npi-manager' });
-  assert.equal(p.text, 'Fix the runway scroll please');
+  assert.equal(p.text, 'Fix the runway scroll, please');
   assert.deepEqual(p.problems, []);
+  assert.deepEqual(p.misplaced, []);
+  // The same tags with a word after them are not at the end: none is read, each is reported, and `#dry` still counts.
+  const early = parseMessage('Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please', { workKeys: WORK, keywords: [] });
+  assert.deepEqual(early.spec, { dry: true });
+  assert.equal(early.text, 'Fix the runway scroll #ui-small model:Opus effort:max task:nm-3163 project:npi-manager #dry, please');
+  assert.deepEqual(early.misplaced, ['#ui-small', 'model:', 'effort:', 'task:', 'project:']);
 
   const code = parseMessage('Why does `model:sonnet` appear here?\n```\neffort:low\n```', { workKeys: WORK, keywords: [] });
   assert.deepEqual(code.spec, { dry: false });
+  assert.deepEqual(code.misplaced, ['model:', 'effort:']);
 
   const ceiling = parseMessage('ship it permission:full pr:ready merge:yes', { workKeys: WORK, keywords: [] });
   assert.equal(ceiling.problems.length, 3);
   assert.match(ceiling.problems[0]!, /cannot set permission; the channel ceiling decides it/);
 
-  assert.deepEqual(parseMessage('effort:high effort:max', { workKeys: WORK, keywords: [] }).problems, ['effort is given twice (high and max); give it once']);
+  assert.deepEqual(parseMessage('effort:high effort:max', { workKeys: WORK, keywords: [] }).problems, ['effort: is given twice with two values; give it once']);
   assert.match(parseMessage('task:hello', { workKeys: WORK, keywords: [] }).problems[0]!, /not a task key/);
   // Times, URLs and unknown keys stay text.
   assert.equal(parseMessage('at 10:30 see https://x.test/a:b foo:bar', { workKeys: WORK, keywords: [] }).text, 'at 10:30 see https://x.test/a:b foo:bar');
@@ -90,7 +97,7 @@ test('a model outside the registry and an effort below the registry floor are re
   assert.deepEqual(resolveModel(REG, 'sol'), { model: 'gpt-6.2-sol' });
   const terra = route(input('Clean up the fixtures #chore model:gpt-6.1-terra'));
   assert.equal(terra.kind, 'refused');
-  assert.match(terra.why[0]!, /model gpt-6.1-terra is not in the registry/);
+  assert.match(terra.why[0]!, /^model: names no registry model \(/);
   const low = route(input('Clean up the fixtures #chore effort:medium'));
   assert.deepEqual(low, { kind: 'refused', why: ['effort medium is below high'] });
   const lowByMeaning = route(input('Clean up the fixtures effort:low', { jev: jev({ chore: 0.9, review: 0.1 }) }));
@@ -146,7 +153,7 @@ test('an unlisted Discord user and an over-ceiling request are refused', () => {
   assert.equal(classified.kind, 'refused');
 
   const otherProject = route(input('Fix it #chore project:GTM'));
-  assert.deepEqual(otherProject, { kind: 'refused', why: ['#factory cannot start work in GTM'] });
+  assert.deepEqual(otherProject, { kind: 'refused', why: ['#factory cannot start work in project proj_gtm'] });
   const allowedProject = route(input('Fix it #chore project:plugins'));
   assert.equal(allowedProject.kind === 'route' && allowedProject.projectId, 'proj_plugins');
 
@@ -183,7 +190,7 @@ test('a run uses the sender\'s own machine from their People record, and never a
 
 test('a person\'s projects and ceiling narrow the channel\'s', () => {
   const narrow = person(PETER, 'Peter', { projectIds: ['proj_plugins'], ceiling: { seats: ['chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' } });
-  assert.match(route(input('Repair the date test #chore', { person: narrow })).why.join(' '), /Peter may not start work in npi-manager/);
+  assert.match(route(input('Repair the date test #chore', { person: narrow })).why.join(' '), /Peter may not start work in project proj_npi/);
   const elsewhere = route(input('Repair the date test #chore project:plugins', { person: narrow }));
   assert.equal(elsewhere.kind, 'route');
   assert.match(route(input('Polish the toast #ui-small project:plugins', { person: narrow })).why.join(' '), /Peter cannot start ui-author work; their ceiling allows chores-reviews/);

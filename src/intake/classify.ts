@@ -9,6 +9,7 @@ import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
 import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
+import { own } from '../own.ts';
 import type { Registry } from './registry.ts';
 
 export interface IntakeContext {
@@ -34,10 +35,16 @@ export interface Plan { seat: SeatRoute; command: string[]; brief: string }
 export interface Classification {
   messageId: string | null;
   channel: { id: string; name: string };
+  /** The request as it was read: sealed, before the grammar took its specifiers out. */
+  text: string;
   parsed: Parsed;
   jev: JevAnswers | null;
   jevError: string | null;
+  /** The tagged task's BB project, when the caller's `taskProject` gave one and the request was routed under it. */
+  taskProject: string | null;
   outcome: Outcome;
+  /** The sender wrote `#dry` themselves, as opposed to the caller classifying as a dry run. */
+  askedDry: boolean;
   /** The command each seat's run would use, as a dry run prints it. Nothing in this plugin executes one. */
   plans: Plan[];
   version: number;
@@ -54,7 +61,7 @@ export function historyChannel(registry: Registry): Channel {
     id: 'history', name: 'history', area: 'BB work across projects', projectId: 'proj_history', otherProjectIds: [],
     discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: Object.keys(registry.seats), permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', isDefault: false, updatedAt: 0,
+    perUserDailyCap: 0, channelDailyCap: 0, unknownSenders: 'silent', startWork: [], runsAtOnce: 0, isDefault: false, updatedAt: 0,
   };
 }
 
@@ -84,13 +91,22 @@ export async function classify(ctx: IntakeContext, input: {
   dry?: boolean;
   createdAt?: number; label?: { work: string; source: 'test-set' | 'hand' } | null;
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
+  /**
+   * The BB project of the task the request tags, as the caller read it from BB Tasks, or null when
+   * it cannot be told. It counts only for a request with a `task:` tag and no `project:` tag: its
+   * project is its task's (`RouteInput.taskProject`).
+   */
+  taskProject?: string | null;
 }): Promise<Classification> {
   const { registry, ledger } = ctx;
   const channel = input.channel;
   // Before anything reads it: Jev, the ledger, the brief and every reply see the sealed text only.
   const text = ctx.seal.text(input.text);
+  // The one text there is. A message the seal changed is read as sealed, and the bot starts no run
+  // from it (`BotStore.unchanged`), so nothing the seal took out can be what a start was decided on.
   const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
-  const parsed = input.dry ? { ...read, spec: { ...read.spec, dry: true } } : read;
+  const askedDry = read.spec.dry;
+  const parsed = { ...read, spec: { ...read.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
 
   let jev: JevAnswers | null = null;
@@ -109,11 +125,8 @@ export async function classify(ctx: IntakeContext, input: {
   }
 
   const person = input.author === null ? null : ctx.personOf(input.author);
-  const outcome = route({
-    registry, channel, parsed, author: input.author, owner: ctx.owner, person, usage: ledger.usageToday(channel.id, input.author),
-    jev, jevError, rules: version.content.rules, threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects,
-    replay: input.source === 'seed', images,
-  });
+  const taskProject = parsed.spec.task && !parsed.spec.project ? input.taskProject ?? null : null;
+  const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject });
   const collaborator = input.author !== null && input.author !== ctx.owner;
   const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
@@ -128,7 +141,34 @@ export async function classify(ctx: IntakeContext, input: {
     };
     if (input.record === true) ledger.record(row);
   }
-  return { messageId, channel: { id: channel.id, name: channel.name }, parsed, jev, jevError, outcome, plans, version: version.id, row: input.record === 'later' ? row : null };
+  return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, plans, version: version.id, row: input.record === 'later' ? row : null };
+}
+
+/** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
+export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
+
+/** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
+function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null }): Outcome {
+  return route({
+    registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
+    usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
+    threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject,
+  });
+}
+
+/**
+ * The route a request the bot already classified gets under the records as `ctx` has them now: the
+ * registry, the channel record, the sender's People record, the owner, the learned rules and the
+ * threshold, with BB's project list and the tagged task's project as the caller just read them. The
+ * grammar is read again too, since the channel's keywords and the registry's work types are part
+ * of it. The classifier is not asked again: its answer is the one already given.
+ * Nothing is awaited and nothing is written, so a caller can decide on it in the same turn.
+ */
+export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'>, now: { channel: Channel; author: string; images: number; taskProject: string | null }): Outcome {
+  const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords });
+  // As the bot classifies: a dry run whatever the message says.
+  const parsed = { ...read, spec: { ...read.spec, dry: true } };
+  return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject });
 }
 
 /**
@@ -148,7 +188,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
       const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
-      const top = ranked(answers.work).find(r => ctx.registry.work[r.option]);
+      const top = ranked(answers.work).find(r => own(ctx.registry.work, r.option));
       return top ? { work: top.option, p: top.p } : null;
     } catch (error) {
       if (error instanceof JevError) return null;
@@ -170,6 +210,7 @@ export function formatClassification(c: Classification, registry: Registry): str
   row('Given', given.length ? given.join(' ') : 'nothing');
   row('Keywords', c.parsed.keywordHits.length ? c.parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ') : 'none hit');
   if (c.parsed.problems.length) row('Grammar', c.parsed.problems.join('; '));
+  if (c.parsed.misplaced.length) row('Not read', `${c.parsed.misplaced.join(', ')} (tags count only at the end of the message)`);
   if (c.jev) {
     row('Jev', `work ${ranked(c.jev.work).slice(0, 3).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);
     row('', `intent ${ranked(c.jev.intent).map(r => `${r.option} ${pct(r.p)}`).join(' · ')}`);

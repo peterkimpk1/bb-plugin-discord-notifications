@@ -1,6 +1,7 @@
 import { ranked, type JevAnswers } from './jev.ts';
 import type { Ledger } from './ledger.ts';
 import type { Outcome } from './route.ts';
+import { own } from '../own.ts';
 import { seatsForModel, type Registry } from './registry.ts';
 
 /** TypeSafe bills input tokens only: $0.042 per million for Jev 1.13 and 1.14 (docs.typesafe.ai/models). */
@@ -30,7 +31,7 @@ export interface Report {
 }
 
 export async function accuracyReport(ledger: Ledger, registry: Registry, options: { threshold: number; testSet: string[] }): Promise<Report> {
-  const seatOf = (work: string | null) => work ? registry.work[work]?.[0] ?? null : null;
+  const seatOf = (work: string | null) => work ? own(registry.work, work)?.[0] ?? null : null;
   const rows: Row[] = ledger.all(100_000).filter(m => m.source === 'seed').map(m => {
     const jev = m.jev ? JSON.parse(m.jev) as JevAnswers : null;
     const outcome = JSON.parse(m.outcome) as Outcome;

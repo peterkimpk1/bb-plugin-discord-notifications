@@ -25,6 +25,7 @@
   },
   "include": [
     "app.tsx",
+    "host.ts",
     "scripts/**/*.ts",
     "server.ts",
     "src/**/*.ts",

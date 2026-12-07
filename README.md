@@ -89,10 +89,49 @@ accuracy by work type, and recent corrections.
 With no `discordBotToken` the bot is off and the plugin behaves as before. With
 one, the bot keeps a gateway connection on the runtime's own `WebSocket`,
 reads only configured channels and replies in a thread under each message
-with the route the message would take. **The bot starts nothing.** This
-plugin has no code that starts a BB thread or sends into one from Discord, and
-no setting that turns that on. The message grammar, commands, settings and
-safety rules are in `skills/discord-notifications/SKILL.md`.
+with the route the message would take. With `discordStarts` off (the default)
+**the bot starts nothing**. With it on, the owner's own typed message can start
+one ordinary BB thread on the owner's machine, within the channel's work types
+and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
+BB thread, in fixed words over ids and registry keys, never a name or title BB
+or anyone else wrote, and posts nothing of the run after that. No start is
+decided by the machine's wall clock: a message's time and its start window's
+are both Discord's. Everything that allowed a start is read again in the same
+turn as the spawn call (the bot running with a usable token, the switch, a
+pause, the start window, the channel record as last saved, the owner, and the
+route itself, made again under the registry file and the records as they are,
+and under BB's projects and the tagged task's project as read from BB just
+before), so a request that waited starts nothing once any of it has changed. A start needs an explicit
+work tag and one word of the owner's own; nothing judges what the words mean.
+Tags are read only at the end of the message, as the unbroken run of whole
+tokens after the last word: write `Fix the login #chore`, not `Fix #chore the login`.
+A tag typed anywhere else is not read, and a message that has one starts
+nothing. `#dry` counts wherever it is typed, even inside a link or code. The
+plugin does not read Markdown: a link, brackets and code are the owner's text.
+A key is the word and its colon, so `project: other` counts like
+`project:other`. A number is a reference however it is wrapped (`«NM 47»`,
+`[Widget “47”]`), and no word of the owner's.
+There is one text: the one the sealer stored. A message the sealer changed
+never starts a run, whatever it changed: a link only this machine or BB opens,
+a credential, a home path, a configured secret. Whether it changed anything is
+recorded with the message when it is stored (`bot_messages.seal_changed`), and
+a message with no record of it, as one stored before the upgrade, starts
+nothing either. The reply is fixed words: "This message has a link or text the
+bot redacts, so it cannot start a run. Send it again without that part." So
+the brief of the owner's run holds the message as typed, because the stored
+text is the typed one, and the plugin keeps no second copy of it.
+A refusal names the key and never the value: `project: names no BB project`,
+`task: has a value that is not a task key like NM-123`. No reply, log line or
+ledger reason repeats a value or a word from the message. The reply
+goes only to the request's own thread, never to the channel itself. The run has the permission mode its
+ceilings allow; its pull-request limit is a line in its brief, and nothing
+enforces it. The bot never sends into a BB thread. A project can name its own
+environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
+in a process group of its own, which is killed whole when the call answers;
+the result is the shell's own exit, and an exit seen after the deadline is a
+timeout whatever its code: `src/host/run.ts`).
+The message grammar, commands, settings and safety rules are in
+`skills/discord-notifications/SKILL.md`.
 
 Three rules hold the bot together, each in one place:
 
@@ -103,11 +142,15 @@ Three rules hold the bot together, each in one place:
   message and an outbound send each move through one durable state machine.
   Everything a handled message does is one database transaction.
 - One way out (`src/egress.ts`). Every string that leaves for Discord, the
-  classifier or the plugin's own tables passes through one sealer.
+  classifier or the plugin's own tables passes through one sealer. A run's
+  brief is not one of those exits.
 
 The bot's replies are rows in the same outbox as every other message,
 formatted by the shared formatter (FV-12) through `src/bot/seam.ts`. Its only
-requests of its own download a request's image attachments from Discord's
+requests of its own ask Discord the time when a start window opens (`GET
+/gateway`, with no token), ask Discord what kind of channel a configured id is
+(`GET /channels/{id}`, once per id and load: a thread is not a channel, and no
+thread is started under a message in one) and download a request's image attachments from Discord's
 attachment hosts into the plugin database (`src/bot/attachments.ts`,
 `src/intake/images.ts`): up to 10 a message, at most `intakeImageMaxMiB` each,
 apart from handling so a slow download holds up only its own message, and

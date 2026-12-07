@@ -19,6 +19,7 @@ const toInput = (c: ChannelView): ChannelInput => ({
   id: c.id, name: c.name, area: c.area, projectId: c.projectId, otherProjectIds: c.otherProjectIds, discordChannelId: c.discordChannelId,
   keywords: c.keywords, allowedUserIds: c.allowedUserIds, ceiling: c.ceiling,
   perUserDailyCap: c.perUserDailyCap, channelDailyCap: c.channelDailyCap, unknownSenders: c.unknownSenders,
+  startWork: c.startWork, runsAtOnce: c.runsAtOnce,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -84,7 +85,7 @@ function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Ove
     setSaving(true);
     const blank: ChannelInput = {
       id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent',
+      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
     };
     const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
     setSaving(false);
@@ -166,10 +167,11 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
           The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
         </p>
       )}
-      <RepliesCard channel={channel} onSaved={onSaved} />
+      <RepliesCard channel={channel} startsOn={overview.bot.startsOn} onSaved={onSaved} />
       <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
       <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
       <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
+      <StartsCard overview={overview} channel={channel} onSaved={onSaved} />
       <KeywordsCard overview={overview} channel={channel} onSaved={onSaved} />
       <WebhookCard channel={channel} onSaved={onSaved} />
       <TryCard channel={channel} />
@@ -199,10 +201,12 @@ function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Ov
 }
 
 const REPLIES = ['unknownSenders'] as const;
-function RepliesCard({ channel, onSaved }: { channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+function RepliesCard({ channel, startsOn, onSaved }: { channel: ChannelView; startsOn: boolean; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, REPLIES, onSaved);
   return (
-    <Card title="Replies" description="The bot replies in a thread under each message with the route it would take. It starts nothing."
+    <Card title="Replies" description={startsOn
+      ? 'The bot replies in a thread under each message. The owner\'s own message can start a run (see Starting runs); everyone else gets the route it would take.'
+      : 'The bot replies in a thread under each message with the route it would take. It starts nothing.'}
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
       <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
@@ -323,11 +327,47 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
         <Field label="Permission mode">
           <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => d.set('ceiling', { ...c, permissionMode: v })} />
         </Field>
-        <Field label="Pull request limit" hint="Written into the run's brief. A run has the same permissions as a BB thread.">
+        <Field label="Pull request limit" hint="Asked in the run's brief; nothing enforces it. A run has the same permissions as a BB thread.">
           <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
         </Field>
         <Field label="Runs a day per person"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.perUserDailyCap} onChange={e => d.set('perUserDailyCap', num(e.target.value))} /></Field>
         <Field label="Runs a day for the channel"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.channelDailyCap} onChange={e => d.set('channelDailyCap', num(e.target.value))} /></Field>
+      </div>
+    </Card>
+  );
+}
+
+const STARTS = ['startWork', 'runsAtOnce'] as const;
+/**
+ * What the owner's message here may start when starting runs from Discord is on. A channel lists no
+ * work types until someone picks them, so a channel saved before this card existed starts nothing.
+ */
+function StartsCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+  const d = useDraft(channel, STARTS, onSaved);
+  const picked = d.draft.startWork;
+  const toggle = (work: string) => d.set('startWork', picked.includes(work) ? picked.filter(w => w !== work) : [...picked, work]);
+  const clamp = (v: string, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.floor(Number(v) || lo)));
+  const state = overview.bot.startsOn ? 'Starting runs from Discord is on.' : 'Starting runs from Discord is off in the plugin settings, so nothing here starts yet.';
+  return (
+    <Card title="Starting runs" description={`${state} Only the owner's own typed message starts a run, as an ordinary BB thread on the owner's machine.`} dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+      <Problems problems={d.problems} />
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Work types a message here can start" wide hint={picked.length ? 'A message that reads as any other work type gets the route and starts nothing' : 'None: this channel starts nothing'}>
+          <div role="group" aria-label="Work types to start" className="flex flex-wrap gap-1.5">
+            {overview.registry.work.map(w => {
+              const on = picked.includes(w.key);
+              return (
+                <button key={w.key} type="button" aria-pressed={on} onClick={() => toggle(w.key)}
+                  className={cx('inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-sm', on ? 'border-primary/60 bg-primary/5' : 'border-border hover:bg-accent/60')}>
+                  {on && <Icon name="check" className="size-3.5" />}{w.key}
+                </button>
+              );
+            })}
+          </div>
+        </Field>
+        <Field label="Runs going at once" hint="A run counts while BB shows its thread working">
+          <TextInput type="number" min={0} max={20} className="tabular-nums" value={d.draft.runsAtOnce} onChange={e => d.set('runsAtOnce', clamp(e.target.value, 0, 20))} />
+        </Field>
       </div>
     </Card>
   );
@@ -340,7 +380,7 @@ function KeywordsCard({ overview, channel, onSaved }: { overview: Overview; chan
   const rows = d.draft.keywords;
   const update = (i: number, patch: Partial<{ word: string; work: string }>) => d.set('keywords', rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   return (
-    <Card title="Keywords" description="A word in a message hints the work type to Jev. As a hashtag (#css) it picks the work outright." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}
+    <Card title="Keywords" description="A word in a message hints the work type to Jev. As a hashtag at the end of the message (#css) it picks the work outright." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}
       action={<Button size="sm" onClick={() => d.set('keywords', [...rows, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button>}>
       <Problems problems={d.problems} />
       {rows.length === 0 ? (

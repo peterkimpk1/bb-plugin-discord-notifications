@@ -8,7 +8,7 @@ import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
   type Channel, type ChannelInput,
 } from './channels.ts';
-import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext } from './classify.ts';
+import { classify, createPredictor, formatClassification, historyChannel, type Classification, type IntakeContext, type RouteContext } from './classify.ts';
 import { shellQuote } from './brief.ts';
 import { createImageStore, type MessageImage } from './images.ts';
 import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
@@ -17,6 +17,7 @@ import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, RegistryError, type Registry } from './registry.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
+import { own } from '../own.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 
 export interface IntakeSettings {
@@ -51,6 +52,14 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     cached = { path, mtime, value };
     return value;
   }
+  /**
+   * The registry read from its file now, whatever was read before: a start decides on it, and a file
+   * replaced without a new modification time is still another file.
+   */
+  function registryNow(): Registry | RegistryError {
+    cached = null;
+    return registry();
+  }
   function requireRegistry(): Registry {
     const r = registry();
     if (r instanceof RegistryError) throw r;
@@ -76,6 +85,22 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return projectCache.list;
   }
 
+  /**
+   * BB's projects read now, never from the list kept above: a start resolves a `project:` name
+   * against it, and a name given to another project a moment ago names that one. Null when BB did not
+   * answer. A list read here is also the one kept, so the next message is classified under it.
+   */
+  async function projectsNow(signal: AbortSignal): Promise<{ id: string; name: string }[] | null> {
+    try {
+      const result = await bounded(bb.sdk.projects.list(), signal, HOST_MS);
+      projectCache = { at: Date.now(), list: result.map(p => ({ id: p.id, name: p.name })) };
+      return projectCache.list;
+    } catch (e) {
+      if (stopping(e) || signal.aborted) throw e;
+      return null;
+    }
+  }
+
   let hostCache: { at: number; list: { id: string; name: string; status: 'connected' | 'disconnected' }[] } | null = null;
   async function hosts(signal?: AbortSignal) {
     if (hostCache && Date.now() - hostCache.at < 30_000) return hostCache.list;
@@ -99,6 +124,22 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     };
   }
 
+  /**
+   * What routing reads, as it is now: the registry from its file, the records and the settings.
+   * `projects` is BB's project list as the caller just read it (`projectsNow`); nothing here comes
+   * from a list kept earlier. It awaits nothing, so a caller can route and act in one turn
+   * (`routeNow`). Null when the registry cannot be read.
+   */
+  function routeContext(projects: { id: string; name: string }[]): RouteContext | null {
+    const reg = registryNow();
+    if (reg instanceof RegistryError) return null;
+    const s = settings.current();
+    return {
+      registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects,
+      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+    };
+  }
+
   /** What the Learning page shows of a past message's images: never the link, which is gone. */
   const imageView = (i: MessageImage): ImageView[] => i.state === 'pending' ? []
     : [{ position: i.position, name: i.name, state: i.state, file: i.state === 'stored' ? i.file : null, type: i.type, bytes: i.bytes, width: i.width, height: i.height }];
@@ -113,7 +154,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   const webhookSet = (id: string) => {
     const s = settings.current();
     if (id === DEFAULT_CHANNEL_ID) return !!s.webhookUrl && validateWebhook(s.webhookUrl);
-    return !!parseWebhookMap(s.channelWebhooks)[id];
+    return !!own(parseWebhookMap(s.channelWebhooks), id);
   };
 
   function view(c: Channel): ChannelView {
@@ -146,7 +187,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   };
 
   return {
-    db, ledger, channels, people, images, registry, requireRegistry, context, hosts, seal,
+    db, ledger, channels, people, images, registry, registryNow, requireRegistry, context, routeContext, projectsNow, hosts, seal,
 
     /** One stored copy for the Learning page, from the plugin's database. Never a request to Discord. */
     image(file: string): ImageResult {
@@ -175,6 +216,13 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
 
     listChannels() { return { channels: channels.list().map(view) }; },
 
+    /** How often a channel's Discord messages got the question instead of a route. */
+    askedRate(channelId: string) {
+      const rows = db.prepare("SELECT outcome FROM intake_messages WHERE channel=? AND source='discord'").all(channelId) as { outcome: string }[];
+      const asked = rows.filter(r => (JSON.parse(r.outcome) as { kind: string }).kind === 'choose').length;
+      return { messages: rows.length, asked, rate: rows.length ? Math.round((asked / rows.length) * 100) / 100 : null };
+    },
+
     listPeople() {
       const owner = settings.current().ownerDiscordUserId;
       return { people: people.list().map(p => ({ ...p, isOwner: !!owner && p.discordUserId === owner })) };
@@ -186,7 +234,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       const problems: string[] = [];
       const r = registry();
       if (!(r instanceof RegistryError)) {
-        for (const seat of parsed.data.ceiling.seats) if (!r.seats[seat]) problems.push(`Seat ${seat} is not in the registry`);
+        for (const seat of parsed.data.ceiling.seats) if (!own(r.seats, seat)) problems.push(`Seat ${seat} is not in the registry`);
       }
       const known = new Set((await projects()).map(p => p.id));
       for (const id of parsed.data.projectIds) if (known.size && !known.has(id)) problems.push(`Project ${id} is not a BB project`);
@@ -227,7 +275,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       try {
         const removed = channels.remove(id);
         const map = parseWebhookMap(settings.current().channelWebhooks);
-        if (map[id]) { delete map[id]; await settings.set({ channelWebhooks: JSON.stringify(map) }); }
+        if (own(map, id)) { delete map[id]; await settings.set({ channelWebhooks: JSON.stringify(map) }); }
         return { ok: removed, problems: removed ? [] : [`No channel ${id}`] };
       } catch (e) { return { ok: false, problems: [e instanceof Error ? e.message : String(e)] }; }
     },

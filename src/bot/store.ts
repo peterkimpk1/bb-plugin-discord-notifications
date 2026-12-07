@@ -25,6 +25,13 @@ export const BOT_MIGRATIONS: string[] = [
   `CREATE TABLE bot_pauses (started_at INTEGER PRIMARY KEY, ended_at INTEGER)`,
 ];
 
+/** Appended after every other statement of the plugin's one list (`db.ts`). Never edit a shipped statement. */
+export const SEAL_MIGRATIONS: string[] = [
+  // Whether the seal changed the message's text when it was stored: 0 for no, 1 for yes. It is all
+  // that is kept of the text as typed. A row from before this column has none, and reads as changed.
+  `ALTER TABLE bot_messages ADD COLUMN seal_changed INTEGER`,
+];
+
 /**
  * Every inbound message moves through one state machine and is answered at most once:
  *
@@ -34,13 +41,16 @@ export const BOT_MIGRATIONS: string[] = [
  *                    └───────────┘   a stop or a crash before the commit: nothing was done yet
  *
  * Everything a handled message does (its reply rows in the outbox, its thread binding, its learning
- * signal and its own settled state) is written in one transaction. So `handling` always means "no
- * effect anyone can see yet", and such a message can safely be handled again after a stop or a crash.
+ * signal and its own settled state) is written in one transaction. So `handling` means "no effect
+ * yet", and such a message can safely be handled again after a stop or a crash, with one exception:
+ * a start. Its record (`starts.ts`) is written under the message's claim in the same turn as the
+ * spawn call, before the commit, so a message handled again finds it and reads BB instead of
+ * starting a second run.
  * Its images are downloaded while it is still `queued`, before it is handled, each settling on its
  * own (`src/intake/images.ts`). Whatever is still pending when the message settles, however it
  * settles, is settled with it.
  */
-export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'failed';
+export type MessageState = 'queued' | 'handling' | 'paused' | 'ignored' | 'replied' | 'asked' | 'refused' | 'started' | 'unconfirmed' | 'failed';
 export type Settled = Exclude<MessageState, 'queued' | 'handling'>;
 
 /** A message whose handling was cut off this many times is not tried again. */
@@ -103,8 +113,24 @@ export function createBotStore(db: Db, seal: Sealer) {
      */
     admit(given: Envelope, now = Date.now()): boolean {
       const e = open(seal.data(given));
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now).changes === 1;
+      // The one moment both texts are in hand. Whether they differ is kept, and the typed one is not:
+      // a message the seal changed starts no run (`unchanged`), so the stored text is the typed text
+      // wherever a start is decided.
+      const changed = e.text === given.text ? 0 : 1;
+      // The start window open at this moment goes on the row, in the same statement: whether starting
+      // runs was on when the message arrived is read from the message, never worked out from clocks.
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed).changes === 1;
+    },
+    /**
+     * Whether the message's stored text is the text its sender typed: the seal changed nothing in
+     * it. False for a message the seal changed, for one stored before this was recorded, and for
+     * one that is not there. Only a true lets a run start.
+     */
+    unchanged(id: string): boolean {
+      const row = db.prepare('SELECT seal_changed AS changed FROM bot_messages WHERE id=?').get(id) as { changed: number | null } | undefined;
+      return row?.changed === 0;
     },
     /**
      * Records a message the gate settled on arrival. Nothing of its content is stored. True only the
@@ -212,6 +238,47 @@ export function createBotStore(db: Db, seal: Sealer) {
       /** Whether intake has been paused at any time from `at` until now. */
       since(at: number): boolean {
         return !!db.prepare('SELECT 1 FROM bot_pauses WHERE ended_at IS NULL OR ended_at>? LIMIT 1').get(at);
+      },
+    },
+
+    /**
+     * Start windows: each stretch during which this load of the plugin has seen starting runs on,
+     * intake not paused and the bot with a usable token, without a break (`startsOpen` in
+     * `service.ts`). They are numbered in order and never reused. A message
+     * carries the number of the window it arrived in (`admit`), and it may start a run only in that
+     * same window, so the order of events decides. What order cannot tell, a message sent before a
+     * window opened and delivered in it, is told by Discord's own time for both (`anchor`), never by
+     * this machine's clock: `opened_at` and `closed_at` are kept for reading and decide nothing.
+     */
+    windows: {
+      /** When the plugin loads: whatever was open ends, since no load was watching in between. */
+      load(open: boolean, now = Date.now()) {
+        db.prepare('UPDATE bot_start_windows SET closed_at=? WHERE closed_at IS NULL').run(now);
+        if (open) db.prepare('INSERT INTO bot_start_windows(opened_at) VALUES(?)').run(now);
+        db.prepare('DELETE FROM bot_start_windows WHERE closed_at<?').run(now - 30 * 24 * 60 * 60 * 1000);
+      },
+      /** When a setting changes: a window opens when both allow starts and none is open, and ends when either stops allowing them. */
+      sync(open: boolean, now = Date.now()) {
+        const current = db.prepare('SELECT seq FROM bot_start_windows WHERE closed_at IS NULL').get();
+        if (open && !current) db.prepare('INSERT INTO bot_start_windows(opened_at) VALUES(?)').run(now);
+        if (!open && current) db.prepare('UPDATE bot_start_windows SET closed_at=? WHERE closed_at IS NULL').run(now);
+      },
+      /** The window open now, with Discord's time for it once that is known, or null. */
+      current(): { seq: number; discordAt: number | null } | null {
+        const row = db.prepare('SELECT seq, discord_at AS discordAt FROM bot_start_windows WHERE closed_at IS NULL').get() as { seq: number; discordAt: number | null } | undefined;
+        return row ?? null;
+      },
+      /**
+       * Records Discord's time for window `seq`, once, while it is still the open one. The caller asked
+       * Discord after the window opened, so this time is not before the opening, by Discord's clock.
+       */
+      anchor(seq: number, discordAt: number) {
+        db.prepare('UPDATE bot_start_windows SET discord_at=? WHERE seq=? AND closed_at IS NULL AND discord_at IS NULL').run(discordAt, seq);
+      },
+      /** The window message `id` arrived in; null when none was open then, or the message is not recorded. */
+      of(id: string): number | null {
+        const row = db.prepare('SELECT start_window AS seq FROM bot_messages WHERE id=?').get(id) as { seq: number | null } | undefined;
+        return row?.seq ?? null;
       },
     },
 

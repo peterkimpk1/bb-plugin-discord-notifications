@@ -12,7 +12,8 @@ const hostName = (o: Overview, id: string | null) => (id ? o.hosts.find(h => h.i
 
 /**
  * One record per Discord sender: their own BB machine, the projects they may use and their ceiling.
- * A dry run names that machine and never anyone else's. No record starts a run: the bot starts nothing.
+ * A dry run names that machine and never anyone else's. With starting runs on, the owner's own run goes to
+ * the owner's machine and nowhere else; nobody else's message starts one.
  */
 export function PeoplePage({ overview, people, selected, creating, onSelect, onSaved, onRemoved, onCreated, onCancelCreate }: {
   overview: Overview; people: PersonView[]; selected: string | null; creating: boolean;
@@ -122,9 +123,11 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
         <p className="mt-0.5 font-mono text-xs text-muted-foreground">{person.discordUserId}</p>
       </div>
       <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-        {person.name}'s messages get a dry run that names this machine. The bot starts nothing.
+        {overview.bot.startsOn && person.isOwner
+          ? `${person.name}'s own messages can start a run on this machine, within each channel's work types and caps.`
+          : `${person.name}'s messages get a dry run that names this machine. They start nothing.`}
       </p>
-      <Card title="Their machine" description="A dry run names this machine. The bot starts nothing on it or anywhere else."
+      <Card title="Their machine" description={overview.bot.startsOn && person.isOwner ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}
         dirty={dirty} saving={saving} onSave={() => void save()} onDiscard={() => { setDraft(saved); setProblems([]); }}>
         <Problems problems={problems} />
         <div className="grid gap-3 sm:grid-cols-2">
