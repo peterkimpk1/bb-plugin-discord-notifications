@@ -31,7 +31,7 @@ test('in a channel that answers only when mentioned, a message without a mention
   const t = await setup();
   try {
     const plain = t.send({ content: 'Fix the dated marketing test #chore', mentions: [] });
-    // A role mention is not a mention of the bot's user.
+    // A role mention is not a mention of the bot's user: this role is not a work-type role the bot holds.
     const role = t.send({ content: '<@&555555555555555555> Fix the dated marketing test #chore', mentions: [], mention_roles: ['555555555555555555'] });
     const other = t.send({ content: `<@${AK}> Fix the dated marketing test #chore`, mentions: [{ id: AK }] });
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
@@ -391,7 +391,8 @@ test('a bot in no server is shown the invite steps; a bot with no token shows no
     assert.equal(invite.origin + invite.pathname, 'https://discord.com/oauth2/authorize');
     assert.equal(invite.searchParams.get('client_id'), '700000000000000099');
     assert.equal(invite.searchParams.get('scope'), 'bot');
-    assert.equal(BigInt(invite.searchParams.get('permissions')!), EVERYONE, 'it asks for exactly the permissions the bot needs');
+    // The channel permissions, and Manage Roles for the work-type roles (NM-3645).
+    assert.equal(BigInt(invite.searchParams.get('permissions')!), EVERYONE | (1n << 28n), 'it asks for exactly the permissions the bot needs');
 
     // A READY that no longer lists a server means the bot was removed from it while away.
     t.gw.dispatch('GUILD_CREATE', guildCreate());

@@ -34,6 +34,9 @@ import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createKinds } from './kinds.ts';
+import { createRoleKeeper, type RoleSyncInput } from './roles.ts';
+import { RegistryError } from '../intake/registry.ts';
+import { own } from '../own.ts';
 
 export interface BotSettings {
   token: string | undefined; paused: boolean; owner: string; appUrl: string;
@@ -68,7 +71,13 @@ export interface BotDeps {
   mono?: () => number;
   /** How long one message's image downloads get together. */
   imagesMs?: number;
+  /** How often the role keeper looks whether anything changed (`roles.ts`). */
+  rolesTickMs?: number;
 }
+
+/** The role keeper brings every server in step this often when nothing changed, and sooner after a problem. */
+const ROLES_EVERY_MS = 10 * 60_000;
+const ROLES_RETRY_MS = 60_000;
 
 export type BotState =
   | { kind: 'off' }
@@ -95,6 +104,8 @@ export function createBot(
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
   const directory = createDirectory(intake.db, intake.seal);
+  /** One mentionable role per registry work type, held by the bot (`roles.ts`). */
+  const roles = createRoleKeeper({ db: intake.db });
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
   /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
@@ -115,6 +126,14 @@ export function createBot(
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
     ...(live ? { logins: live.logins } : {}),
     kinds,
+    // A role counts only while the bot holds it in that server and its name is a registry work type now.
+    workRole: (guildId, roleId) => {
+      const s = settings.current();
+      if (!s.token || !isBotToken(s.token)) return null;
+      const name = directory.heldRole(tokenHash(s.token), guildId, roleId);
+      const reg = name === null ? null : intake.registry();
+      return name !== null && reg && !(reg instanceof RegistryError) && own(reg.work, name) ? name : null;
+    },
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
@@ -253,6 +272,49 @@ export function createBot(
     }
   }
 
+  /** What the role keeper works from now, or null while the bot has no session with a usable token. */
+  function rolesInput(): RoleSyncInput | null {
+    const s = settings.current();
+    if (state.kind !== 'ready' || !self || !s.token || !isBotToken(s.token)) return null;
+    const hash = tokenHash(s.token);
+    const reg = intake.registry();
+    return {
+      http: { token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, tokenHash: hash, self: self.id,
+      servers: directory.servers(hash, self.id, intake.channels.list().map(c => c.discordChannelId)),
+      work: reg instanceof RegistryError ? null : Object.keys(reg.work),
+    };
+  }
+  let wakeRoles: (() => void) | null = null;
+  /**
+   * Keeps the work-type roles while the service runs: at once when the servers, the bot's roles, its
+   * permissions or the registry's work types changed, and otherwise every ten minutes, or a minute
+   * after a problem. Nothing waits on it, and a stop ends it in the same turn.
+   */
+  async function keepRoles(signal: AbortSignal) {
+    let seen = '';
+    let at = 0;
+    while (!signal.aborted) {
+      const input = rolesInput();
+      if (!input) { roles.off(); seen = ''; }
+      else {
+        const now = JSON.stringify([input.tokenHash, input.work, input.servers.map(x => [x.id, String(x.permissions), [...x.held.keys()].sort()])]);
+        const every = roles.status().state === 'problem' ? ROLES_RETRY_MS : ROLES_EVERY_MS;
+        if (now !== seen || Date.now() - at >= every) {
+          seen = now;
+          at = Date.now();
+          const r = await roles.sync(input, signal).catch(error => { bb.log.warn(line(`discord roles: ${safeReason(error)}`)); return null; });
+          if (r?.state === 'problem' && !signal.aborted) bb.log.warn(line(`discord roles: ${r.servers.flatMap(x => [...x.missing.map(p => `${x.id} lacks ${p}`), ...x.problems.map(p => `${x.id}: ${p}`)]).join('; ')}`));
+        }
+      }
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); if (wakeRoles === done) wakeRoles = null; resolve(); };
+        const timer = setTimeout(done, deps.rolesTickMs ?? 15_000);
+        signal.addEventListener('abort', done, { once: true });
+        wakeRoles = done;
+      });
+    }
+  }
+
   /**
    * Called for each gateway event before the gateway saves its sequence number. The gate's answer is
    * stored here, synchronously, so a message the cursor has passed is either queued or settled for
@@ -269,6 +331,8 @@ export function createBot(
       try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
       catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
     }
+    // A server sent, or the bot's own roles changed: the role keeper looks now, not at its next tick.
+    if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_DELETE') wakeRoles?.();
     // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
@@ -292,6 +356,7 @@ export function createBot(
       }, { once: true });
       kick();
       fetchMore();
+      void keepRoles(signal).catch(() => undefined);
       while (!signal.aborted) {
         const token = settings.current().token;
         if (!token) {
@@ -432,6 +497,7 @@ export function createBot(
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
         starts: starts.counts(dayOf(Date.now())),
+        roles: shown.kind === 'ready' ? roles.status() : { state: 'off' as const, checkedAt: null, servers: [] },
       };
     },
   };

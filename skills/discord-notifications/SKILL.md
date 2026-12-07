@@ -214,8 +214,8 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 
 - **Answers**: *Only when mentioned* (the default) or *Every message*. In a
   mention channel the bot reads only a message that mentions the bot's own user,
-  in the channel and in its threads. Mentioning one of the bot's roles does not
-  count. Any other message is not recorded at all: no reaction, no reply, no
+  in the channel and in its threads, or a work-type role the bot holds (see
+  **Work-type roles**). Mentioning any other role does not count. Any other message is not recorded at all: no reaction, no reply, no
   ledger row. So in a mention channel every reply that asks for a message (an
   answer, a new request, the same one again) says that message has to mention
   the bot.
@@ -743,6 +743,39 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   another word (`#drywall`). With starting off it changes nothing: every
   Discord message is a dry run.
 - A channel keyword in plain prose (`css`) is only a hint to Jev.
+- A mention of a work-type role (see **Work-type roles**) at the start of the
+  message, before or after the bot's own mention, or at its end, is that
+  work's tag: it is taken out there and `#<work>` is written at the end, so
+  every rule above applies to it as to a typed tag. Two different ones name two
+  work types. One mentioned anywhere else stays as typed and names nothing.
+
+### Work-type roles
+
+The work types are roles in Discord too (NM-3645), so `@chore`
+autocompletes. The bot needs Manage Roles for this; the invite link asks for
+it.
+
+- In each server that holds a configured channel, the bot keeps one role per
+  registry work type, named exactly after it, mentionable, with no permissions
+  and not shown apart, and gives each one to itself. A new role sits at the
+  bottom of the role list, below the bot's own top role. A work type added to
+  the registry gets its role within seconds of the bot noticing; one removed
+  loses the role the plugin made for it. A role of the plugin's that someone
+  renamed or made unmentionable is set back; one someone deleted is made again.
+  The keeper looks when a server arrives or the bot's roles change, when the
+  registry's work types change, and every ten minutes otherwise.
+- It records each role it made by id (`bot_work_roles`), and it never edits,
+  gives or deletes any role it did not make. A role named like a work type that
+  someone else made is left alone and named in status. A create whose answer
+  was lost is matched on the next look to the role of that name Discord made
+  around then, and to no other.
+- A mention counts as the tag only while the bot holds the role in that server
+  and the role's name is a registry work type now. A role the bot does not
+  hold, or any other role, is never a tag and does not address the bot.
+- Without Manage Roles nothing is asked of Discord in that server. `status`
+  (`intake.bot.roles`) names the server and the missing permission, and the
+  Intake page says so. Typed `#tags` work either way. An unreadable registry
+  changes no role.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
   refused, wherever they are typed in the message, with or without a space

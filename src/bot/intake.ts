@@ -101,6 +101,8 @@ export interface BotIntakeDeps {
   current(): { owner: string | null; paused: boolean; imageMaxBytes: number; running: boolean; bot?: BotUser | null };
   /** What kind of Discord channel an id is (`kinds.ts`). */
   kinds: Kinds;
+  /** The registry work type a role the bot holds is named after (`roles.ts`), or null. Without it no role is a tag. */
+  workRole?(guildId: string, roleId: string): string | null;
   starts?: StartDeps;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
@@ -194,6 +196,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       paused: s.paused, owner: s.owner || null, self: s.bot?.id ?? null, pausedSince: ms => d.store.pauses.since(ms),
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
+      ...(d.workRole ? { workRole: d.workRole } : {}),
     };
   };
   /** Whether starting runs is on right now. Off without the start dependencies. */

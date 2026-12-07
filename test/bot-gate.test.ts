@@ -81,7 +81,7 @@ test('a channel that answers only when mentioned skips every other message befor
   const plain = { mentions: [], content: 'Fix it #chore' };
   assert.equal(kind(plain), 'skip');
   assert.equal(kind({ ...plain, mentions: [{ id: AK }], content: `<@${AK}> Fix it #chore` }), 'skip', 'a mention of someone else');
-  assert.equal(kind({ ...plain, mention_roles: ['555555555555555555'], content: '<@&555555555555555555> Fix it #chore' }), 'skip', 'a role mention is not the bot\'s user');
+  assert.equal(kind({ ...plain, mention_roles: ['555555555555555555'], content: '<@&555555555555555555> Fix it #chore' }), 'skip', 'a role mention is not the bot\'s user, unless it is a work-type role the bot holds');
   assert.equal(kind({ ...plain, channel_id: THREAD }), 'skip', 'in the bot\'s own threads too');
   assert.equal(kind({}, { ...view(), self: null }), 'skip', 'before the bot knows its own user id');
   // Skipped, not settled: nothing is recorded, so no refusal notice, no ignored row and no pause row either.

@@ -92,7 +92,17 @@ reads only configured channels, by default only messages that mention the bot's
 user, reacts with 👀 as soon as it reads one, and replies in a thread under it
 with the route the message would take. The bot always asks Discord for the
 Message Content intent, so it has to be turned on for the bot in the developer
-portal (Bot, Privileged Gateway Intents) in every setup. A channel can instead
+portal (Bot, Privileged Gateway Intents) in every setup.
+With Manage Roles, the bot keeps one mentionable role per registry work type
+in each server that holds a configured channel, and holds each one itself
+(`src/bot/roles.ts`): typing `@chore` autocompletes, and a mention of such a
+role at the start or the end of a message addresses the bot and names the work
+as `#chore` would. Typed `#tags` keep working. It records each role it made by
+id and never edits, gives or deletes any other role; a role of someone else's
+with a work type's name is left alone and named in status. A role counts as a
+tag only while the bot holds it and its name is a registry work type. Without
+Manage Roles nothing is asked of Discord, and status and the Intake page say
+the permission is missing. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
 Without a TypeSafe key, a plain request gets the registry's kinds of work that

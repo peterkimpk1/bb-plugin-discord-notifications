@@ -326,6 +326,73 @@ export async function botGateway(options: { token: string; limiter: Limiter; fet
   return { ok: true, url: parsed.data.url, remaining: parsed.data.session_start_limit.remaining, resetAfterMs: parsed.data.session_start_limit.reset_after };
 }
 
+/** The bot's token, its limiter and, in tests, the fake HTTP side: what every bot request is made with. */
+export interface BotHttp { token: string; limiter: Limiter; fetch?: typeof fetch }
+/** A role as Discord lists it (Permissions > Role Object). Only what the role keeper reads. */
+export interface GuildRole { id: string; name: string; position: number; mentionable: boolean; managed: boolean }
+const guildRoleSchema = z.object({
+  id: z.string().regex(SNOWFLAKE), name: z.string(), position: z.number().int(), mentionable: z.boolean().optional(), managed: z.boolean().optional(),
+}).passthrough().transform((r): GuildRole => ({ id: r.id, name: r.name, position: r.position, mentionable: r.mentionable ?? false, managed: r.managed ?? false }));
+/**
+ * The answer to one role request. A failure keeps Discord's numeric code (50013 Missing Permissions,
+ * 10011 Unknown Role) and whether the request may have been carried out all the same.
+ */
+export type RoleCall<T> = { ok: true; value: T } | { ok: false; status: number | null; code: number | null; retryMs: number | null; error: string; ambiguous: boolean };
+/** What Discord's audit log says made a change: the plugin, never a person or a message. */
+const ROLE_REASON = 'BB Discord plugin: work-type roles';
+
+async function roleRequest<T>(o: BotHttp, path: string, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, route: string, signal: AbortSignal, read: (json: unknown) => { value: T } | null): Promise<RoleCall<T>> {
+  const outcome = await discordRequest(new URL(`${API}${path}`), method, body, [], signal, {
+    limiter: o.limiter, scope: botScope(o.token), route,
+    headers: { Authorization: `Bot ${o.token}`, ...(method === 'GET' ? {} : { 'X-Audit-Log-Reason': ROLE_REASON }) }, ...(o.fetch ? { fetch: o.fetch } : {}),
+  });
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, code: outcome.code, retryMs: outcome.retryMs, error: outcome.error, ambiguous: outcome.ambiguous === true };
+  const got = read(outcome.json);
+  return got === null ? { ok: false, status: null, code: null, retryMs: null, error: 'Discord returned no role', ambiguous: method !== 'GET' } : { ok: true, value: got.value };
+}
+const bad = <T>(error: string): RoleCall<T> => ({ ok: false, status: null, code: null, retryMs: null, error, ambiguous: false });
+const ids = (...values: string[]) => values.every(v => SNOWFLAKE.test(v));
+const oneRole = (json: unknown) => { const r = guildRoleSchema.safeParse(json); return r.success ? { value: r.data } : null; };
+/** A request Discord answers with no body (204). */
+const noBody = () => ({ value: null });
+
+/** `GET /guilds/{id}/roles`: every role in a server, with its name and position. A read; it never retries. */
+export function botRoles(o: BotHttp, guildId: string, signal: AbortSignal): Promise<RoleCall<GuildRole[]>> {
+  if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles`, 'GET', null, `guild-roles:${guildId}`, signal, json => {
+    const r = z.array(guildRoleSchema).safeParse(json);
+    return r.success ? { value: r.data } : null;
+  });
+}
+
+/**
+ * `POST /guilds/{id}/roles`: a new role named after a work type, mentionable, with no permissions and
+ * not shown apart. Discord puts a new role at the bottom, below the bot's own. Never repeated by the
+ * caller on an ambiguous failure: it may have been made.
+ */
+export function botCreateRole(o: BotHttp, guildId: string, name: string, signal: AbortSignal): Promise<RoleCall<GuildRole>> {
+  if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles`, 'POST', { name, permissions: '0', mentionable: true, hoist: false }, `guild-roles:${guildId}`, signal, oneRole);
+}
+
+/** `PATCH /guilds/{id}/roles/{role}`: the name and mentionable flag of a role the plugin made. Nothing else of it. */
+export function botEditRole(o: BotHttp, guildId: string, roleId: string, patch: { name: string; mentionable: true }, signal: AbortSignal): Promise<RoleCall<GuildRole>> {
+  if (!ids(guildId, roleId)) return Promise.resolve(bad('The id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles/${roleId}`, 'PATCH', patch, `guild-roles:${guildId}`, signal, oneRole);
+}
+
+/** `DELETE /guilds/{id}/roles/{role}`: a role the plugin made, for a work type the registry no longer has. */
+export function botDeleteRole(o: BotHttp, guildId: string, roleId: string, signal: AbortSignal): Promise<RoleCall<null>> {
+  if (!ids(guildId, roleId)) return Promise.resolve(bad('The id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles/${roleId}`, 'DELETE', null, `guild-roles:${guildId}`, signal, noBody);
+}
+
+/** `PUT /guilds/{id}/members/{user}/roles/{role}`: gives the bot's own user a role the plugin made. Idempotent. */
+export function botGiveRole(o: BotHttp, guildId: string, userId: string, roleId: string, signal: AbortSignal): Promise<RoleCall<null>> {
+  if (!ids(guildId, userId, roleId)) return Promise.resolve(bad('The id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/members/${userId}/roles/${roleId}`, 'PUT', null, `guild-member-roles:${guildId}`, signal, noBody);
+}
+
 export function validateWebhook(value: string): boolean {
   try {
     const url = new URL(value);

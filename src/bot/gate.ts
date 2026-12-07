@@ -23,9 +23,15 @@ export interface Envelope {
   channelId: string;
   authorId: string;
   where: 'channel' | 'thread';
-  /** The text as typed, without the mention that addresses the bot (`withoutMention`). */
+  /**
+   * The text as typed, without the mention that addresses the bot (`withoutMention`), and with each
+   * work-type role mentioned at its start or end written as that work's tag at its end (`withWorkRoles`).
+   */
   text: string;
-  /** It mentioned the bot's user. In a channel that reads every message, a mention addresses the bot. */
+  /**
+   * It mentioned the bot's user, or a work-type role the bot holds. In a channel that reads every
+   * message, a mention addresses the bot.
+   */
   mentioned?: boolean;
 }
 
@@ -48,6 +54,11 @@ export interface GateView {
   channel(id: string): Channel | null;
   thread(discordThreadId: string): BoundThread | null;
   person(discordUserId: string): Person | null;
+  /**
+   * The registry work type a role names, when the bot holds that role in this server and its name is
+   * a registry work key; otherwise null. Any other role mention is never a tag.
+   */
+  workRole?(guildId: string, roleId: string): string | null;
 }
 
 export type Refusal = 'paused' | 'ignored' | 'refused';
@@ -140,6 +151,49 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
+/** The work-type roles a message mentions, by role id: each one the bot holds that names a registry work type. */
+export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!m.guild_id || !view.workRole) return out;
+  for (const id of m.mention_roles ?? []) {
+    const work = view.workRole(m.guild_id, id);
+    if (work) out.set(id, work);
+  }
+  return out;
+}
+
+/**
+ * The text the bot reads: as typed, without the mention that addresses it (`withoutMention`), and
+ * with each work-type role mentioned at the start or the end of the message, as Discord's
+ * autocomplete puts it (`@chore Fix the login`, `@bot @chore Fix the login`, `Fix the login @chore`),
+ * written as that work's tag at the end, where tags are read: every rule a typed tag meets applies to
+ * it. A work-type role mentioned anywhere else stays as typed and names nothing, like a tag before
+ * the end. With no work-type role mentioned this is `withoutMention`, exactly.
+ */
+export function withWorkRoles(content: string, self: string | null, roles: ReadonlyMap<string, string>): string {
+  if (roles.size === 0) return withoutMention(content, self);
+  const lead: string[] = [];
+  const tail: string[] = [];
+  let text = content;
+  let bot = false;
+  // The leading run: work-type roles and, once, the bot's own mention, in any order.
+  for (;;) {
+    const m = /^[ \t]*<@([!&]?)(\d{1,20})>[ \t]*/.exec(text);
+    if (m?.[1] === '&' && roles.has(m[2]!)) lead.push(roles.get(m[2]!)!);
+    else if (m && m[1] !== '&' && m[2] === self && !bot) bot = true;
+    else break;
+    text = text.slice(m[0].length);
+  }
+  for (let m = /[ \t]*<@&(\d{1,20})>\s*$/.exec(text); m && roles.has(m[1]!); m = /[ \t]*<@&(\d{1,20})>\s*$/.exec(text)) {
+    tail.unshift(roles.get(m[1]!)!);
+    text = text.slice(0, m.index);
+  }
+  const tags = [...new Set([...lead, ...tail])].map(w => `#${w}`);
+  if (tags.length === 0) return withoutMention(content, self);
+  const body = text.trimEnd();
+  return body ? `${body} ${tags.join(' ')}` : tags.join(' ');
+}
+
 export function gate(m: DiscordMessage, view: GateView): Admission {
   // The same order as `placeOf`: a thread the bot opened first, so its id is never read as a channel's.
   const bound = view.thread(m.channel_id);
@@ -150,9 +204,11 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
   // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
-  const mentioned = mentions(m, view.self);
+  // A work-type role the bot holds addresses it as its own mention does (`roles.ts`).
+  const roles = workRolesOf(m, view);
+  const mentioned = mentions(m, view.self) || roles.size > 0;
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
-  const content = withoutMention(m.content, view.self);
+  const content = withWorkRoles(m.content, view.self, roles);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });
   const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned }, view);

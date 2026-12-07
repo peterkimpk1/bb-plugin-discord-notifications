@@ -131,7 +131,7 @@ function StatusLine({ o }: { o: Overview }) {
       {!o.jevConfigured && (
         <>
           <Badge tone="warn">No TypeSafe key</Badge>
-          <span>Hashtags, keywords and learned rules still route; a plain request gets its channel's kinds of work to pick from. The production and needs-a-decision readings are off. The text check for merge, deploy and production words still runs.</span>
+          <span>Hashtags, keywords and learned rules still route; a plain request gets the registry's kinds of work to pick from. The production and needs-a-decision readings are off. The text check for merge, deploy and production words still runs.</span>
         </>
       )}
       {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
@@ -151,6 +151,23 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
       <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
         ? `The owner's own messages can start runs; everyone else gets a dry run. Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
         : 'Every reply is a dry run: the bot starts nothing.'}</span>
+      <RolesNote roles={bot.roles} />
+    </>
+  );
+}
+
+/** What keeping the work-type roles lacks: Manage Roles in a server, or anything it could not do. */
+function RolesNote({ roles }: { roles: Overview['bot']['roles'] }) {
+  if (roles.state !== 'problem') return null;
+  const lacking = roles.servers.filter(s => s.missing.length);
+  const problems = roles.servers.flatMap(s => s.problems.map(p => `${s.name}: ${p}`));
+  return (
+    <>
+      <Badge tone="warn">{lacking.length ? 'Work-type roles need Manage Roles' : 'Work-type roles'}</Badge>
+      <span className="break-words">
+        {lacking.length ? `Give the bot Manage Roles in ${lacking.map(s => s.name).join(', ')} so @work mentions name the work. Typed #tags still work. ` : ''}
+        {problems.join(' ')}
+      </span>
     </>
   );
 }
