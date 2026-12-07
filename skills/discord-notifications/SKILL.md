@@ -771,7 +771,10 @@ it.
   deleted is made again. The keeper looks when a server arrives or the bot's
   roles change, when the registry's work types change, and every ten minutes
   otherwise.
-- It records each role it made by id (`bot_work_roles`), and it never edits or
+- It records each role it made by id (`bot_work_roles`), under the bot's
+  Discord user and the server, never its token: a new token for the same bot
+  keeps its roles and any create still settling, and another bot starts clean.
+  It never edits or
   gives any role it did not make. It never takes a role as its own by its name
   or the time it was made. A role named like a work type that someone else made
   is left alone and named in status, and no role is made for that work type
@@ -786,7 +789,11 @@ it.
   bot, the final read of its tags and the start gate all use it: the plugin
   recorded the role by id for that work type, the bot holds it now, it is named
   after the work type, has no permissions, is not managed by an integration and
-  sits below the bot's own top role. A role of the plugin's that fails it is
+  sits below the bot's own top role. The bot's lookup reads positions from the
+  gateway; while any role the bot holds has no known position the role does not
+  count, and nothing is guessed. A directory an older version kept is not
+  current: the stored gateway session is not resumed, and the bot identifies
+  again for a full snapshot of its servers. A role of the plugin's that fails it is
   not given to the bot and is named in status. Discord refusing one role is
   that role's problem; the server's other roles are still kept.
 - One pass at a time keeps a server's roles: it claims the server in the
@@ -797,7 +804,8 @@ it.
 - A mention counts only while the role counts by that rule and its work type
   is in the registry now. It is checked when the message arrives and again when
   a run is started: a role that stopped counting in between neither addresses
-  the bot nor names the work. A message stores only the role ids, never a
+  the bot nor names the work. Role mentions stored in another shape are read as
+  none; the message itself is kept and handled. A message stores only the role ids, never a
   name, so a work key of any length Discord allows (100) is stored as safely as
   a short one. Any other role is never a tag and does not address the bot.
 - Without Manage Roles nothing is asked of Discord in that server. `status`

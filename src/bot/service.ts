@@ -131,9 +131,9 @@ export function createBot(
     workRole: (guildId, roleId) => {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return null;
-      const hash = tokenHash(s.token);
-      const facts = directory.roleFacts(hash, guildId, roleId);
-      const work = facts && countedWork(facts, roles.recorded(hash, guildId, roleId));
+      if (!self) return null;
+      const facts = directory.roleFacts(tokenHash(s.token), guildId, roleId);
+      const work = facts && countedWork(facts, roles.recorded(self.id, guildId, roleId));
       const reg = work ? intake.registry() : null;
       return work && reg && !(reg instanceof RegistryError) && own(reg.work, work) ? work : null;
     },
@@ -285,7 +285,7 @@ export function createBot(
     const hash = tokenHash(token);
     const reg = intake.registry();
     return {
-      http: { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, tokenHash: hash, self: self.id,
+      http: { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, self: self.id,
       servers: directory.servers(hash, self.id, intake.channels.list().map(c => c.discordChannelId)),
       work: reg instanceof RegistryError ? null : Object.keys(reg.work),
       current,
@@ -304,7 +304,7 @@ export function createBot(
       const input = rolesInput(token, signal);
       if (!input) { roles.off(); seen = ''; }
       else {
-        const now = JSON.stringify([input.tokenHash, input.work, input.servers.map(x => [x.id, String(x.permissions), [...x.held.keys()].sort()])]);
+        const now = JSON.stringify([tokenHash(token), input.self, input.work, input.servers.map(x => [x.id, String(x.permissions), [...x.held.keys()].sort()])]);
         const every = roles.status().state === 'problem' ? ROLES_RETRY_MS : ROLES_EVERY_MS;
         if (now !== seen || Date.now() - at >= every) {
           seen = now;
@@ -377,6 +377,8 @@ export function createBot(
         }
         const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         directory.forgetOthers(tokenHash(token));
+        // A directory another version kept is filled in only by a new session's servers: no resume.
+        if (!directory.current(tokenHash(token))) store.session(token).save(null);
         const run = new AbortController();
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });

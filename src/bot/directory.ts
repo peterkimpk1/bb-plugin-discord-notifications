@@ -48,6 +48,11 @@ const TEXT_TYPES = new Set([0, 5]);
 const CATEGORY = 4;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
+/**
+ * The shape of what the directory keeps. A session kept by an older one (2: role names, positions
+ * and managed flags were added) is not current, and the gateway identifies again for a full snapshot.
+ */
+export const DIRECTORY_VERSION = 2;
 const overwriteSchema = z.object({ id: snowflake, type: z.number().int(), allow: z.string().regex(/^\d+$/), deny: z.string().regex(/^\d+$/) });
 const channelSchema = z.object({
   id: snowflake, type: z.number().int(), name: z.string().nullish(), position: z.number().nullish(), parent_id: snowflake.nullish(),
@@ -163,10 +168,13 @@ export function createDirectory(db: Db, seal: Sealer) {
     const parsed = z.object({ guildIds: z.array(snowflake) }).safeParse(read(hash, 'member'));
     return parsed.success ? parsed.data.guildIds : null;
   };
-  /** The session the last READY started, or null before one was kept. */
+  /**
+   * The session the last READY started, or null before one was kept. A session kept by another
+   * version of the directory (`DIRECTORY_VERSION`) is none: nothing kept under it is current.
+   */
   const sessionOf = (hash: string): string | null => {
-    const parsed = z.object({ id: z.string().min(1) }).safeParse(read(hash, 'session'));
-    return parsed.success ? parsed.data.id : null;
+    const parsed = z.object({ id: z.string().min(1), version: z.number().optional() }).safeParse(read(hash, 'session'));
+    return parsed.success && parsed.data.version === DIRECTORY_VERSION ? parsed.data.id : null;
   };
   const change = (hash: string, id: string | null | undefined, now: number, edit: (g: Guild) => void) => {
     const g = id ? guild(hash, id) : null;
@@ -187,7 +195,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           const ready = z.object({ session_id: z.string().min(1), application: z.object({ id: snowflake }).optional(), guilds: z.array(z.object({ id: snowflake })).optional() }).safeParse(data);
           if (!ready.success) return;
           // A new session: nothing kept for a server is current until this session sends it.
-          write(hash, 'session', { id: ready.data.session_id }, now);
+          write(hash, 'session', { id: ready.data.session_id, version: DIRECTORY_VERSION }, now);
           if (ready.data.application) write(hash, 'app', { applicationId: ready.data.application.id }, now);
           // A new session lists every server the bot is in. One no longer listed removed the bot while it was away.
           if (ready.data.guilds) {
@@ -342,9 +350,18 @@ export function createDirectory(db: Db, seal: Sealer) {
       const permissions = g.roles[roleId];
       if (!f || permissions === undefined) return null;
       const mine = g.myRoles ?? [];
-      const top = Math.max(0, ...mine.map(id => g.roleFacts?.[id]?.position ?? 0));
+      // A role whose position is not known makes the bot's highest role unknown: nothing is guessed.
+      if (mine.some(id => g.roleFacts?.[id] === undefined)) return null;
+      const top = Math.max(0, ...mine.map(id => g.roleFacts![id]!.position));
       return { role: { id: roleId, name: f.name, position: f.position, managed: f.managed, permissions: BigInt(permissions).toString() }, held: mine.includes(roleId), top };
     },
+
+    /**
+     * Whether a session this version of the directory kept is on record for `hash`. When it is not,
+     * the gateway's stored session is not resumed (`service.ts`): a resume sends no server again, and
+     * only a new session's GUILD_CREATE fills in what this version keeps.
+     */
+    current(hash: string): boolean { return sessionOf(hash) !== null; },
 
     /** Drops everything kept for any other bot token. */
     forgetOthers(hash: string) {

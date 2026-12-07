@@ -9,7 +9,7 @@ import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
-import { ROLE_MIGRATIONS } from './bot/roles.ts';
+import { ROLE_KEY_MIGRATIONS, ROLE_MIGRATIONS } from './bot/roles.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
 export type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -43,6 +43,7 @@ export const MIGRATIONS: string[] = [
   ...RUN_CHANNEL_MIGRATIONS,
   ...ROLE_MIGRATIONS,
   ...ROLE_MENTION_MIGRATIONS,
+  ...ROLE_KEY_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

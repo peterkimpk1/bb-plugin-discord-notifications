@@ -14,7 +14,8 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { parseMessage } from '../src/intake/parse.ts';
 import { SETTLE_MS } from '../src/bot/roles.ts';
 import { BOT_USER } from './fakes/discord.ts';
-import { AK, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
+import { sealer } from './fakes/seal.ts';
+import { AK, BOT_TOKEN, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const GUILD = '710000000000000001';
@@ -95,10 +96,11 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     return new Response(null, { status: 204 });
   };
   // Discord sends the server once the session is up: its channels, its roles and the bot's own member record.
-  t.gw.dispatch('GUILD_CREATE', {
+  const snapshot = () => t.gw.dispatch('GUILD_CREATE', {
     id: GUILD, name: 'Acme Studio', owner_id: '710000000000000009', roles: roles.map(gatewayRole),
     channels: [{ id: CH, type: 0, name: 'factory', position: 0 }], members: [{ user: { id: BOT_USER.id }, roles: [...held] }],
   });
+  snapshot();
   const ours = () => roles.filter(r => r.id !== GUILD && r.id !== BOT_ROLE && r.id !== DESIGNERS && r.id !== THEIR_TRIAGE);
   /** Takes a role from the bot, as a server admin does. */
   const revoke = (id: string) => { held.delete(id); memberUpdate(); };
@@ -108,7 +110,7 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     Object.assign(role, patch);
     t.gw.dispatch('GUILD_ROLE_UPDATE', { guild_id: GUILD, role: gatewayRole(role) });
   };
-  return { roles, held, writes, reads, ours, gives, revoke, adminEdit, roleOf: (work: string) => ours().find(r => r.name === work)! };
+  return { roles, held, writes, reads, ours, gives, revoke, adminEdit, snapshot, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
 type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; orphaned: { work: string; roleId: string }[] };
@@ -331,8 +333,9 @@ async function keeperWorld() {
     return new Response(null, { status: 204 });
   }) as typeof globalThis.fetch;
   const limiter = createLimiter(db as never);
-  const input = (work: string[], current = () => true) => ({
-    http: { token: 'x', limiter, fetch }, tokenHash: 'h', self: BOT_USER.id, work, current,
+  // `token` stands for a bot token and its hash; `self` for the bot's Discord user.
+  const input = (work: string[], current = () => true, token = 'x', self = BOT_USER.id) => ({
+    http: { token, limiter, fetch }, tokenHash: `hash-of-${token}`, self, work, current,
     servers: [{ id: GUILD, name: 'Acme Studio', permissions: MANAGE_ROLES, held: new Map([[BOT_ROLE, 'factory-bot']]) }],
   });
   const row = (work: string) => db.prepare('SELECT role_id FROM bot_work_roles WHERE work=?').get(work) as { role_id: string | null } | undefined;
@@ -409,7 +412,7 @@ test('two keepers on one database never both make a server\'s roles: a pass clai
   const next = await sync(w.keeper(), w.input(['chore', 'ui']));
   assert.deepEqual([next.state, next.servers[0]!.roles], ['ok', ['chore', 'ui']]);
   // And a claim left by a pass that died lapses.
-  w.db.prepare('INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?)').run(GUILD, 'dead', w.clock.now + 1000);
+  w.db.prepare('INSERT INTO bot_role_claims(bot_id,guild_id,owner,expires_at) VALUES(?,?,?,?)').run(BOT_USER.id, GUILD, 'dead', w.clock.now + 1000);
   assert.match((await sync(w.keeper(), w.input(['chore']))).servers[0]!.problems.join(), /another pass/);
   w.clock.now += 2000;
   assert.equal((await sync(w.keeper(), w.input(['chore']))).state, 'ok');
@@ -421,7 +424,7 @@ test('a role of the plugin\'s that gained permissions or sits at or above the bo
   const add = (work: string, position: number, permissions: string) => {
     const id = w.idAt(w.clock.now);
     w.roles.push({ id, name: work, position, mentionable: true, managed: false, permissions });
-    w.db.prepare('INSERT INTO bot_work_roles(token_hash,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?)').run('h', GUILD, work, id, w.clock.now);
+    w.db.prepare('INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?)').run(BOT_USER.id, GUILD, work, id, w.clock.now);
     return id;
   };
   const admin = add('chore', 2, '8');
@@ -583,4 +586,114 @@ test('only role ids are stored with a message: work keys of 41 and 100 character
     }
     assert.equal(t.world.spawns.length, 2);
   } finally { await t.stop(); }
+});
+
+test('a directory an older version kept is never resumed: the gateway identifies again, and a role counts once the new session has sent its server (read 3, finding 1)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    const chore = g.roleOf('chore').id;
+    // As the version before kept it: a session with no version, and servers with no role positions.
+    t.database().prepare("UPDATE bot_directory SET body=json_remove(body,'$.version') WHERE key='session'").run();
+    t.database().prepare("UPDATE bot_directory SET body=json_remove(body,'$.roleFacts') WHERE key LIKE 'guild:%'").run();
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.restart();
+    await until(() => t.gw.sent(2).length > identified, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'the stored session was not resumed');
+    // Until the new session sends the server, nothing is known of the role and it does not count.
+    const early = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
+    await t.drain();
+    assert.deepEqual(t.repliesIn(early), []);
+    g.snapshot();
+    const m = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
+    await until(() => t.repliesIn(m).length === 1, 8000);
+    assert.match(t.repliesIn(m)[0]!, /Route: chore → chores-reviews/);
+  } finally { await t.stop(); }
+});
+
+test('a role whose position, or the position of any role the bot holds, is not known does not count: the bot\'s highest role is never guessed (read 3, finding 1)', async () => {
+  const { default: Database } = await import('better-sqlite3');
+  const { migrateLocal } = await import('../src/db.ts');
+  const { createDirectory } = await import('../src/bot/directory.ts');
+  const db = new Database(':memory:') as never as import('../src/db.ts').Db;
+  migrateLocal(db as never);
+  const dir = createDirectory(db, sealer([], []));
+  const WORK_ROLE = '710000000000000005';
+  dir.apply('h', 'READY', { session_id: 's1', guilds: [{ id: GUILD }] }, BOT_USER.id);
+  const create = (botRole: Record<string, unknown>) => dir.apply('h', 'GUILD_CREATE', {
+    id: GUILD, name: 'Acme Studio', owner_id: '710000000000000009',
+    roles: [{ id: GUILD, name: '@everyone', permissions: '0', position: 0 }, botRole, { id: WORK_ROLE, name: 'chore', permissions: '0', position: 1, managed: false }],
+    channels: [{ id: CH, type: 0, name: 'factory', position: 0 }], members: [{ user: { id: BOT_USER.id }, roles: [BOT_ROLE, WORK_ROLE] }],
+  }, BOT_USER.id);
+  create({ id: BOT_ROLE, name: 'factory-bot', permissions: String(MANAGE_ROLES), managed: true });
+  assert.equal(dir.roleFacts('h', GUILD, WORK_ROLE), null, 'the bot\'s own role came with no position');
+  create({ id: BOT_ROLE, name: 'factory-bot', permissions: String(MANAGE_ROLES), managed: true, position: 10 });
+  assert.deepEqual(dir.roleFacts('h', GUILD, WORK_ROLE), { role: { id: WORK_ROLE, name: 'chore', position: 1, managed: false, permissions: '0' }, held: true, top: 10 });
+});
+
+test('a role\'s record and a create still settling belong to the bot user, not its token: a new token keeps both, and another bot starts clean (read 3, finding 2)', async () => {
+  const w = await keeperWorld();
+  w.o.later = true;
+  await sync(w.keeper(), w.input(['chore'], () => true, 'token-1'));
+  w.o.later = false;
+  const posts = () => w.writes.filter(x => x.startsWith('POST')).length;
+  // The token is reset in the developer portal: the same bot, a new token, inside the settle period.
+  w.clock.now += 60_000;
+  const rotated = await sync(w.keeper(), w.input(['chore'], () => true, 'token-2'));
+  assert.equal(posts(), 1, 'the hold holds across a new token');
+  assert.match(rotated.servers[0]!.problems.join(' '), /no create is sent for it until/);
+  // It settles without landing, and the role is made under the new token, still the same bot's.
+  w.clock.now += SETTLE_MS;
+  await sync(w.keeper(), w.input(['chore'], () => true, 'token-2'));
+  const made = w.roles.find(r => r.name === 'chore')!;
+  // A third token: the role is still the bot's own, healthy, and nothing more is made.
+  const third = await sync(w.keeper(), w.input(['chore'], () => true, 'token-3'));
+  assert.deepEqual([third.state, third.servers[0]!.roles, posts()], ['ok', ['chore'], 2]);
+  assert.equal(w.keeper().recorded(BOT_USER.id, GUILD, made.id), 'chore');
+  // Another bot in the same server starts clean: the role is someone else's to it, and left alone.
+  const other = await sync(w.keeper(), w.input(['chore'], () => true, 'token-4', '888888888888888888'));
+  assert.match(other.servers[0]!.problems.join(' '), new RegExp(`a role named chore \\(${made.id}\\) exists that the plugin did not make`));
+  assert.equal(w.keeper().recorded('888888888888888888', GUILD, made.id), null);
+  assert.equal(posts(), 2);
+});
+
+test('a new token for the same bot keeps its roles: mentions still count, and nothing is made again (read 3, finding 2)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    const posts = g.writes.filter(w => w.method === 'POST').length;
+    const identified = t.gw.sent(2).length;
+    await t.harness.behavior.setSettings({ discordBotToken: BOT_TOKEN.replace(/0123$/, '4567') });
+    await until(() => t.gw.sent(2).length > identified, 8000);
+    g.snapshot();
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    assert.equal((await rolesStatus(t)).state, 'ok', JSON.stringify(await rolesStatus(t)));
+    assert.equal(g.writes.filter(w => w.method === 'POST').length, posts, 'no role made again');
+    const chore = g.roleOf('chore').id;
+    const m = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
+    await until(() => t.repliesIn(m).length === 1, 8000);
+    assert.match(t.repliesIn(m)[0]!, /Route: chore → chores-reviews/);
+  } finally { await t.stop(); }
+});
+
+test('role mentions stored in an older shape are read as none: the message is neither failed nor emptied (read 3, finding 3)', async () => {
+  const { default: Database } = await import('better-sqlite3');
+  const { migrateLocal } = await import('../src/db.ts');
+  const { createBotStore } = await import('../src/bot/store.ts');
+  const db = new Database(':memory:') as never as import('../src/db.ts').Db;
+  migrateLocal(db as never);
+  const store = createBotStore(db, sealer([], []));
+  const env = (id: string) => ({ id, channelId: CH, authorId: BOT_USER.id, where: 'channel' as const, text: 'Fix the login', roles: { guildId: GUILD, ids: ['710000000000000005'] } });
+  assert.ok(store.admit(env('1')));
+  assert.ok(store.admit(env('2')));
+  // As b647a0a and c16fe0f wrote them: ids as a map of role id to work type.
+  const old = JSON.stringify({ guildId: GUILD, ids: { '710000000000000005': 'chore' } });
+  db.prepare("UPDATE bot_messages SET body=json_set(body,'$.roles',json(?)), role_mentions=? WHERE id='1'").run(old, old);
+  const queued = store.queued();
+  assert.deepEqual(queued.map(e => [e.id, e.text, e.roles]), [['1', 'Fix the login', undefined], ['2', 'Fix the login', { guildId: GUILD, ids: ['710000000000000005'] }]]);
+  assert.deepEqual(db.prepare('SELECT id, state FROM bot_messages ORDER BY id').all(), [{ id: '1', state: 'queued' }, { id: '2', state: 'queued' }]);
+  assert.deepEqual(store.origin('1'), { id: '1', channelId: CH, authorId: BOT_USER.id, mentioned: false });
+  assert.deepEqual(store.origin('2')?.roles, { guildId: GUILD, ids: ['710000000000000005'] });
 });

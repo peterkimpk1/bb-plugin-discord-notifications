@@ -43,6 +43,18 @@ export const ROLE_MIGRATIONS = [
   `CREATE TABLE bot_role_claims (guild_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
 ];
 
+/**
+ * Appended after `ROLE_MENTION_MIGRATIONS` (`src/db.ts`). The plugin's roles, and the one pass
+ * working in each server, belong to the bot's Discord user, not to its token: a new token for the
+ * same bot keeps its roles and any create still settling, and another bot starts clean. A row kept
+ * under a token hash matches no user id and is never read.
+ */
+export const ROLE_KEY_MIGRATIONS = [
+  `ALTER TABLE bot_work_roles RENAME COLUMN token_hash TO bot_id`,
+  `DROP TABLE bot_role_claims`,
+  `CREATE TABLE bot_role_claims (bot_id TEXT NOT NULL, guild_id TEXT NOT NULL, owner TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(bot_id, guild_id))`,
+];
+
 /** Discord: Missing Permissions. */
 const MISSING_PERMISSIONS = 50013;
 /**
@@ -111,7 +123,7 @@ export interface RoleKeeperDeps {
 
 export interface RoleSyncInput {
   http: BotHttp;
-  tokenHash: string;
+  /** The bot's Discord user id: what its roles are kept under, whatever its token. */
   self: string;
   servers: RoleServer[];
   /** The registry's work types now; null when it cannot be read. */
@@ -127,26 +139,27 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
   const now = d.now ?? (() => Date.now());
   let last: RoleStatus = { state: 'off', checkedAt: null, servers: [] };
 
-  const rows = (hash: string, guild: string) => d.db.prepare('SELECT work, role_id, asked_at FROM bot_work_roles WHERE token_hash=? AND guild_id=?').all(hash, guild) as Row[];
-  const record = (hash: string, guild: string, work: string, roleId: string | null) => d.db.prepare(
-    'INSERT INTO bot_work_roles(token_hash,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?) ON CONFLICT(token_hash,guild_id,work) DO UPDATE SET role_id=excluded.role_id, asked_at=excluded.asked_at',
-  ).run(hash, guild, work, roleId, now());
-  const forget = (hash: string, guild: string, work: string) => d.db.prepare('DELETE FROM bot_work_roles WHERE token_hash=? AND guild_id=? AND work=?').run(hash, guild, work);
+  // Every record and claim is the bot user's (`bot`), in one server (`guild`).
+  const rows = (bot: string, guild: string) => d.db.prepare('SELECT work, role_id, asked_at FROM bot_work_roles WHERE bot_id=? AND guild_id=?').all(bot, guild) as Row[];
+  const record = (bot: string, guild: string, work: string, roleId: string | null) => d.db.prepare(
+    'INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?) ON CONFLICT(bot_id,guild_id,work) DO UPDATE SET role_id=excluded.role_id, asked_at=excluded.asked_at',
+  ).run(bot, guild, work, roleId, now());
+  const forget = (bot: string, guild: string, work: string) => d.db.prepare('DELETE FROM bot_work_roles WHERE bot_id=? AND guild_id=? AND work=?').run(bot, guild, work);
 
   /** Claims the server for `owner` in one statement: a new claim, or one whose time ran out. */
-  const claim = (guild: string, owner: string) => d.db.prepare(
-    'INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
-  ).run(guild, owner, now() + CLAIM_MS, now()).changes === 1;
+  const claim = (bot: string, guild: string, owner: string) => d.db.prepare(
+    'INSERT INTO bot_role_claims(bot_id,guild_id,owner,expires_at) VALUES(?,?,?,?) ON CONFLICT(bot_id,guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
+  ).run(bot, guild, owner, now() + CLAIM_MS, now()).changes === 1;
   /** Renews `owner`'s claim; false when it is no longer `owner`'s. */
-  const renew = (guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE guild_id=? AND owner=?').run(now() + CLAIM_MS, guild, owner).changes === 1;
-  const release = (guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
+  const renew = (bot: string, guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE bot_id=? AND guild_id=? AND owner=?').run(now() + CLAIM_MS, bot, guild, owner).changes === 1;
+  const release = (bot: string, guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE bot_id=? AND guild_id=? AND owner=?').run(bot, guild, owner);
 
   async function server(input: RoleSyncInput, s: RoleServer, owner: string, signal: AbortSignal): Promise<RoleServerStatus> {
     const out: RoleServerStatus = { id: s.id, name: s.name, roles: [], missing: [], problems: [], orphaned: [] };
     if (s.permissions === null) { out.problems.push('Discord has not sent the bot\'s own roles in this server yet'); return out; }
     if ((s.permissions & MANAGE_ROLES) !== MANAGE_ROLES) { out.missing.push('Manage Roles'); return out; }
     /** Before every write: the pass is not stopped, its token is still the bot's, and the server is still its own. */
-    const mayWrite = () => { if (signal.aborted || !input.current() || !renew(s.id, owner)) throw new Halt(); };
+    const mayWrite = () => { if (signal.aborted || !input.current() || !renew(input.self, s.id, owner)) throw new Halt(); };
     /** A refusal of the server's own: Discord says the bot cannot manage roles here at all. */
     const refused = (call: RoleCall<unknown>) => !call.ok && (call.code === MISSING_PERMISSIONS || call.status === 403);
 
@@ -164,9 +177,9 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
 
     const kept = new Map<string, string | null>();
     const askedAt = new Map<string, number>();
-    for (const row of rows(input.tokenHash, s.id)) {
+    for (const row of rows(input.self, s.id)) {
       // Someone deleted it: it is made again below, if no role has its name.
-      if (row.role_id !== null && !byId.has(row.role_id)) { forget(input.tokenHash, s.id, row.work); continue; }
+      if (row.role_id !== null && !byId.has(row.role_id)) { forget(input.self, s.id, row.work); continue; }
       kept.set(row.work, row.role_id);
       askedAt.set(row.work, row.asked_at);
     }
@@ -196,17 +209,17 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
         }
         mayWrite();
         // Recorded before the call, as unknown: an answer lost on the way back leaves it so.
-        record(input.tokenHash, s.id, work, null);
+        record(input.self, s.id, work, null);
         const made = await botCreateRole(input.http, s.id, work, signal);
         if (!made.ok) {
-          if (refused(made)) { if (!made.ambiguous) forget(input.tokenHash, s.id, work); out.missing.push('Manage Roles'); return out; }
+          if (refused(made)) { if (!made.ambiguous) forget(input.self, s.id, work); out.missing.push('Manage Roles'); return out; }
           // Unknown from the moment the call ended: the settle period counts from there.
-          if (made.ambiguous) record(input.tokenHash, s.id, work, null);
-          else forget(input.tokenHash, s.id, work);
+          if (made.ambiguous) record(input.self, s.id, work, null);
+          else forget(input.self, s.id, work);
           out.problems.push(made.ambiguous ? `the role for ${work} may or may not have been made: ${made.error}` : `the role for ${work} was not made: ${made.error}`);
           continue;
         }
-        record(input.tokenHash, s.id, work, made.value.id);
+        record(input.self, s.id, work, made.value.id);
         id = made.value.id;
         byId.set(id, made.value);
       }
@@ -239,21 +252,21 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
       const servers: RoleServerStatus[] = [];
       for (const s of input.servers) {
         if (signal.aborted || !input.current()) break;
-        if (!claim(s.id, owner)) { servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: ['another pass is keeping this server\'s roles'], orphaned: [] }); continue; }
+        if (!claim(input.self, s.id, owner)) { servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: ['another pass is keeping this server\'s roles'], orphaned: [] }); continue; }
         try { servers.push(await server(input, s, owner, signal)); }
         catch (error) {
           if (error instanceof Halt || signal.aborted || !input.current()) break;
           servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: [`the roles were not kept: ${safeReason(error)}`], orphaned: [] });
-        } finally { release(s.id, owner); }
+        } finally { release(input.self, s.id, owner); }
       }
       // A pass cut off leaves the status as the last whole one had it.
       if (signal.aborted || !input.current()) return last;
       last = { state: servers.some(s => s.missing.length || s.problems.length) ? 'problem' : 'ok', checkedAt: now(), servers };
       return last;
     },
-    /** The work type the plugin recorded role `roleId` for in that server, or null: one input of `countedWork`. */
-    recorded(tokenHash: string, guildId: string, roleId: string): string | null {
-      const row = d.db.prepare('SELECT work FROM bot_work_roles WHERE token_hash=? AND guild_id=? AND role_id=?').get(tokenHash, guildId, roleId) as { work: string } | undefined;
+    /** The work type the plugin recorded role `roleId` for, for bot user `botId` in that server, or null: one input of `countedWork`. */
+    recorded(botId: string, guildId: string, roleId: string): string | null {
+      const row = d.db.prepare('SELECT work FROM bot_work_roles WHERE bot_id=? AND guild_id=? AND role_id=?').get(botId, guildId, roleId) as { work: string } | undefined;
       return row?.work ?? null;
     },
     /** The bot has no usable token or session: nothing is kept, and status says so. */
