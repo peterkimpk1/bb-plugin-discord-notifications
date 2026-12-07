@@ -16,6 +16,7 @@
  * owner and an administrator have every permission; otherwise @everyone's and the bot's roles at the
  * server, then the channel's @everyone, role and member overwrites, each denied before allowed.
  */
+import type { RoleFacts } from './roles.ts';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
@@ -52,7 +53,7 @@ const channelSchema = z.object({
   id: snowflake, type: z.number().int(), name: z.string().nullish(), position: z.number().nullish(), parent_id: snowflake.nullish(),
   permission_overwrites: z.array(overwriteSchema).nullish(), flags: z.number().int().nullish(), guild_id: snowflake.nullish(),
 });
-const roleSchema = z.object({ id: snowflake, permissions: z.string().regex(/^\d+$/), name: z.string().optional() });
+const roleSchema = z.object({ id: snowflake, permissions: z.string().regex(/^\d+$/), name: z.string().optional(), position: z.number().int().optional(), managed: z.boolean().optional() });
 const memberSchema = z.object({ user: z.object({ id: snowflake }).optional(), roles: z.array(snowflake) });
 const guildSchema = z.object({
   id: snowflake, name: z.string(), owner_id: snowflake, roles: z.array(roleSchema),
@@ -62,8 +63,11 @@ const guildSchema = z.object({
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
   id: z.string(), name: z.string(), ownerId: z.string(), roles: z.record(z.string(), z.string()), myRoles: z.array(z.string()).nullable(),
-  /** Each role's name, by id: a work-type role is told by its name (`roles.ts`). Absent in a row kept before names were. */
-  roleNames: z.record(z.string(), z.string()).optional(),
+  /**
+   * Each role's name, position and whether an integration manages it, by id: what the one rule for a
+   * work-type role reads (`roles.ts`, `countedWork`). Absent in a row kept before these were.
+   */
+  roleFacts: z.record(z.string(), z.object({ name: z.string(), position: z.number(), managed: z.boolean() })).optional(),
   /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
   session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
@@ -123,8 +127,10 @@ export interface DirectoryView {
   waiting: number;
 }
 
-/** Role names by id, for the roles Discord sent with a name. */
-const namesOf = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => (r.name === undefined ? [] : [[r.id, r.name] as const])));
+/** A role's name, position and managed flag, when Discord sent its name and position. */
+const factsOf = (r: z.infer<typeof roleSchema>) => (r.name === undefined || r.position === undefined ? null : { name: r.name, position: r.position, managed: r.managed ?? false });
+/** Every role's facts by id, for the roles Discord sent them for. */
+const allFacts = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => { const f = factsOf(r); return f ? [[r.id, f] as const] : []; }));
 
 /** The bot's permissions across a server, before any channel's overwrites, or null while its own member record is not known. */
 export function serverPermissions(g: Guild, self: string): bigint | null {
@@ -201,7 +207,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           write(hash, `guild:${g.data.id}`, {
             id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
-            roleNames: namesOf(g.data.roles),
+            roleFacts: allFacts(g.data.roles),
             myRoles: me ? me.roles : before?.myRoles ?? null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
             session: sessionOf(hash),
@@ -214,7 +220,7 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_UPDATE': {
           const g = guildSchema.safeParse(data);
           if (!g.success) return;
-          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleNames = namesOf(g.data.roles); });
+          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleFacts = allFacts(g.data.roles); });
           return;
         }
         case 'GUILD_DELETE': {
@@ -234,7 +240,9 @@ export function createDirectory(db: Db, seal: Sealer) {
           if (r.success) {
             change(hash, r.data.guild_id, now, x => {
               x.roles[r.data.role.id] = r.data.role.permissions;
-              if (r.data.role.name !== undefined) x.roleNames = { ...x.roleNames, [r.data.role.id]: r.data.role.name };
+              const f = factsOf(r.data.role);
+              const { [r.data.role.id]: _was, ...rest } = x.roleFacts ?? {};
+              x.roleFacts = f ? { ...rest, [r.data.role.id]: f } : rest;
             });
           }
           return;
@@ -244,7 +252,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           if (r.success) {
             change(hash, r.data.guild_id, now, x => {
               delete x.roles[r.data.role_id];
-              if (x.roleNames) delete x.roleNames[r.data.role_id];
+              if (x.roleFacts) delete x.roleFacts[r.data.role_id];
               if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id);
             });
           }
@@ -315,19 +323,27 @@ export function createDirectory(db: Db, seal: Sealer) {
         if (!parsed.success || parsed.data.session !== session) return [];
         const g = parsed.data;
         if (!Object.keys(g.channels).some(id => want.has(id))) return [];
-        const held = new Map((g.myRoles ?? []).flatMap(id => (g.roleNames?.[id] === undefined ? [] : [[id, g.roleNames[id]!] as const])));
+        // Every role the bot holds, named or not: each one counts toward the bot's highest role.
+        const held = new Map((g.myRoles ?? []).map(id => [id, g.roleFacts?.[id]?.name ?? ''] as const));
         return [{ id: g.id, name: g.name, permissions: serverPermissions(g, self), held }];
       });
     },
 
     /**
-     * The name of a role the bot holds in a server this session sent, or null. A role the bot does
-     * not hold, one in another server, and any role while the server is not current are null.
+     * What the one rule for a work-type role reads of a role in a server this session sent
+     * (`countedWork`): the role, whether the bot holds it, and the position of the bot's highest
+     * role. Null for a role Discord has not described, one in another server, and any role while the
+     * server is not current.
      */
-    heldRole(hash: string, guildId: string, roleId: string): string | null {
+    roleFacts(hash: string, guildId: string, roleId: string): RoleFacts | null {
       const g = guild(hash, guildId);
-      if (!g || g.session !== sessionOf(hash) || g.session === null || !g.myRoles?.includes(roleId)) return null;
-      return g.roleNames?.[roleId] ?? null;
+      if (!g || g.session !== sessionOf(hash) || g.session === null) return null;
+      const f = g.roleFacts?.[roleId];
+      const permissions = g.roles[roleId];
+      if (!f || permissions === undefined) return null;
+      const mine = g.myRoles ?? [];
+      const top = Math.max(0, ...mine.map(id => g.roleFacts?.[id]?.position ?? 0));
+      return { role: { id: roleId, name: f.name, position: f.position, managed: f.managed, permissions: BigInt(permissions).toString() }, held: mine.includes(roleId), top };
     },
 
     /** Drops everything kept for any other bot token. */

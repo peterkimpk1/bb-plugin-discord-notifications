@@ -749,7 +749,9 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   work types. Among the mentions the message opens with, before or after the
   bot's own, it only addresses the bot and names nothing. Anywhere else it is
   not read, like a tag before the end (`@chore` in the reply's not-read list),
-  and nothing is started. The text keeps it where it was typed.
+  and nothing is started. That is found by the role's id in the text
+  (`<@&id>`) for every role Discord lists as mentioned, so brackets or
+  punctuation against it do not hide it. The text keeps it where it was typed.
 
 ### Work-type roles
 
@@ -774,22 +776,30 @@ it.
   or the time it was made. A role named like a work type that someone else made
   is left alone and named in status, and no role is made for that work type
   while it is there. A create whose answer was lost is recorded as unknown and
-  named in status; it is made again only once the server has no role of that
-  name at all.
-- A role of the plugin's is given to the bot, and counted in `status`, only
-  while it has no permissions and sits below the bot's own top role; otherwise
-  it is left alone and named. Discord refusing one role is that role's
-  problem; the server's other roles are still kept.
+  named in status. No create for that work type is sent again for ten minutes
+  from when the lost one ended, whichever process looks: a create is in flight
+  for at most its 15-second deadline, so by then Discord has made the role or
+  never will. After that it is made again only while the server has no role of
+  that name at all; one that exists is reported and never taken.
+- One rule decides whether a role counts (`countedWork`), and the keeper's
+  status, the bot's lookup for each message, whether a message addresses the
+  bot, the final read of its tags and the start gate all use it: the plugin
+  recorded the role by id for that work type, the bot holds it now, it is named
+  after the work type, has no permissions, is not managed by an integration and
+  sits below the bot's own top role. A role of the plugin's that fails it is
+  not given to the bot and is named in status. Discord refusing one role is
+  that role's problem; the server's other roles are still kept.
 - One pass at a time keeps a server's roles: it claims the server in the
   database first (`bot_role_claims`), so two processes never make the same
   role. Every write checks that the claim and the token the pass began with
   are still current; removing or replacing the token in settings stops the
   pass before its next write.
-- A mention counts only while the bot holds the role in that server and the
-  role's name is a registry work type now. It is checked when the message
-  arrives and again when a run is started: a role taken from the bot in
-  between neither addresses the bot nor names the work. A role the bot does
-  not hold, or any other role, is never a tag and does not address the bot.
+- A mention counts only while the role counts by that rule and its work type
+  is in the registry now. It is checked when the message arrives and again when
+  a run is started: a role that stopped counting in between neither addresses
+  the bot nor names the work. A message stores only the role ids, never a
+  name, so a work key of any length Discord allows (100) is stored as safely as
+  a short one. Any other role is never a tag and does not address the bot.
 - Without Manage Roles nothing is asked of Discord in that server. `status`
   (`intake.bot.roles`) names the server and the missing permission, and the
   Intake page says so. Typed `#tags` work either way. An unreadable registry

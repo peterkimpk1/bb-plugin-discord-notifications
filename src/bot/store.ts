@@ -51,7 +51,8 @@ export const MENTION_MIGRATIONS: string[] = [
 export const ROLE_MENTION_MIGRATIONS: string[] = [
   `ALTER TABLE bot_messages ADD COLUMN role_mentions TEXT`,
 ];
-const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.record(z.string().regex(/^\d{1,20}$/), z.string().min(1).max(40)) });
+/** Ids only: Discord's snowflakes. No name is stored, so no work key's length can make a stored message unreadable. */
+const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
 const rolesOf = (json: string | null): RoleMentions | undefined => {
   if (!json) return undefined;
   try { const r = roleMentionsSchema.safeParse(JSON.parse(json)); return r.success ? r.data : undefined; } catch { return undefined; }

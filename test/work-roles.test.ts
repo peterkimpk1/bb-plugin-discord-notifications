@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { parseMessage } from '../src/intake/parse.ts';
+import { SETTLE_MS } from '../src/bot/roles.ts';
 import { BOT_USER } from './fakes/discord.ts';
 import { AK, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
 
@@ -46,21 +47,21 @@ const WORK = Object.keys((JSON.parse(readFileSync(registryPath, 'utf8')) as { wo
  * each change. `manage`: whether the bot's role carries Manage Roles. `refuse`: Discord answers every
  * write with Missing Permissions all the same.
  */
-function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean; holdList?: Promise<void> } = {}) {
+function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean; heldTriage?: boolean; holdList?: Promise<void> } = {}) {
   const roles: Role[] = [
     { id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: String(CHANNEL_PERMS) },
     { id: DESIGNERS, name: 'designers', position: 1, mentionable: true, managed: false, permissions: '0' },
     ...(o.theirTriage ? [{ id: THEIR_TRIAGE, name: 'triage', position: 2, mentionable: false, managed: false, permissions: '0' }] : []),
     { id: BOT_ROLE, name: 'factory-bot', position: 10, mentionable: false, managed: true, permissions: String(o.manage === false ? 0n : MANAGE_ROLES) },
   ];
-  // The bot holds its own role and, given by hand, `designers`.
-  const held = new Set([BOT_ROLE, DESIGNERS]);
+  // The bot holds its own role and, given by hand, `designers`, and with `heldTriage` someone else's `triage`.
+  const held = new Set([BOT_ROLE, DESIGNERS, ...(o.heldTriage ? [THEIR_TRIAGE] : [])]);
   const writes: Write[] = [];
   const reads: string[] = [];
   /** Discord refuses to give a role to the bot, as when the role was moved above the bot's own. */
   const gives = { blocked: false };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const gatewayRole = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions });
+  const gatewayRole = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions, position: r.position, managed: r.managed });
   const memberUpdate = () => t.gw.dispatch('GUILD_MEMBER_UPDATE', { guild_id: GUILD, user: { id: BOT_USER.id }, roles: [...held] });
   t.http.control.respond = call => {
     const roleAt = call.path.match(/^\/guilds\/(\d+)\/roles(?:\/(\d+))?$/);
@@ -101,7 +102,13 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
   const ours = () => roles.filter(r => r.id !== GUILD && r.id !== BOT_ROLE && r.id !== DESIGNERS && r.id !== THEIR_TRIAGE);
   /** Takes a role from the bot, as a server admin does. */
   const revoke = (id: string) => { held.delete(id); memberUpdate(); };
-  return { roles, held, writes, reads, ours, gives, revoke, roleOf: (work: string) => ours().find(r => r.name === work)! };
+  /** Changes a role as a server admin does in Discord's settings, and tells the gateway. */
+  const adminEdit = (id: string, patch: Partial<Role>) => {
+    const role = roles.find(r => r.id === id)!;
+    Object.assign(role, patch);
+    t.gw.dispatch('GUILD_ROLE_UPDATE', { guild_id: GUILD, role: gatewayRole(role) });
+  };
+  return { roles, held, writes, reads, ours, gives, revoke, adminEdit, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
 type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; orphaned: { work: string; roleId: string }[] };
@@ -300,7 +307,9 @@ async function keeperWorld() {
   const clock = { now: Date.now() };
   const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + BigInt(Math.floor(Math.random() * 4_000_000)));
   const roles: Role[] = [{ id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: '0' }, { id: BOT_ROLE, name: 'factory-bot', position: 10, mentionable: false, managed: true, permissions: String(MANAGE_ROLES) }];
-  const o = { lose: false, list: null as Promise<void> | null, refuseGive: new Set<string>() };
+  const o = { lose: false, later: false, list: null as Promise<void> | null, refuseGive: new Set<string>() };
+  /** Creates Discord took in and has not carried out yet (`later`). */
+  const pending: Role[] = [];
   const writes: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch = (async (url: string | URL, init?: RequestInit) => {
@@ -310,7 +319,10 @@ async function keeperWorld() {
     writes.push(`${method} ${path}`);
     if (method === 'POST') {
       const body = JSON.parse(String(init!.body)) as { name: string };
-      roles.push({ id: idAt(clock.now), name: body.name, position: 1, mentionable: true, managed: false, permissions: '0' });
+      const role = { id: idAt(clock.now), name: body.name, position: 1, mentionable: true, managed: false, permissions: '0' };
+      // The request timed out on its way, and Discord carries it out later.
+      if (o.later) { pending.push(role); return new Response('gateway timeout', { status: 504 }); }
+      roles.push(role);
       // Discord made it, and the answer never came back.
       if (o.lose) return new Response('bad gateway', { status: 502 });
       return json(roles.at(-1));
@@ -325,7 +337,8 @@ async function keeperWorld() {
   });
   const row = (work: string) => db.prepare('SELECT role_id FROM bot_work_roles WHERE work=?').get(work) as { role_id: string | null } | undefined;
   const keeper = () => createRoleKeeper({ db: db as never, now: () => clock.now });
-  return { db, clock, idAt, roles, o, writes, input, row, keeper };
+  const land = () => { roles.push(...pending.splice(0)); };
+  return { db, clock, idAt, roles, o, writes, input, row, keeper, land };
 }
 const sync = (k: { sync: (i: never, s: AbortSignal) => Promise<{ state: string; servers: ServerStatus[] }> }, input: unknown) => k.sync(input as never, AbortSignal.timeout(5000));
 
@@ -338,8 +351,8 @@ test('a create whose answer was lost is recorded as unknown and never claimed by
   assert.match(first.servers[0]!.problems.join(' '), /the role for chore may or may not have been made/);
   assert.deepEqual(w.row('chore'), { role_id: null }, 'recorded as unknown');
   w.o.lose = false;
-  w.clock.now += 1000;
-  // The lost create did make it: a role named chore made a second ago. It is not taken, and nothing more is made.
+  w.clock.now += SETTLE_MS;
+  // The lost create did make it: a role named chore made ten minutes ago. It is not taken, and nothing more is made.
   const again = await sync(k, w.input(['chore']));
   assert.deepEqual(w.row('chore'), { role_id: null });
   assert.equal(w.roles.filter(r => r.name === 'chore').length, 1, 'not made twice');
@@ -437,4 +450,137 @@ test('a token cleared in settings while a pass waits on Discord stops the pass: 
     await new Promise(r => setTimeout(r, 300));
     assert.deepEqual(g.writes, [], 'nothing written after the token was cleared');
   } finally { release?.(); await t.stop(); }
+});
+
+test('after a create whose outcome is unknown, no create for that work type is sent until it has settled, whichever pass or keeper looks; then a role of that name is never made again or taken (read 2, finding 2)', async () => {
+  const w = await keeperWorld();
+  w.o.later = true;
+  const first = await sync(w.keeper(), w.input(['chore']));
+  assert.match(first.servers[0]!.problems.join(' '), /the role for chore may or may not have been made/);
+  w.o.later = false;
+  // The claim is released, and another keeper lists the roles before Discord has carried out the first create.
+  const posts = () => w.writes.filter(x => x.startsWith('POST')).length;
+  for (const k of [w.keeper(), w.keeper()]) {
+    w.clock.now += 60_000;
+    const r = await sync(k, w.input(['chore']));
+    assert.equal(posts(), 1, 'no second create while the first may still land');
+    assert.match(r.servers[0]!.problems.join(' '), /the role for chore may have been made; no create is sent for it until \d+ more minutes have passed/);
+  }
+  // It lands. Once settled, the role of that name is reported, never taken, and nothing more is made.
+  w.land();
+  w.clock.now += SETTLE_MS;
+  const settled = await sync(w.keeper(), w.input(['chore']));
+  assert.equal(posts(), 1);
+  assert.deepEqual([w.roles.filter(r => r.name === 'chore').length, w.row('chore')], [1, { role_id: null }]);
+  assert.match(settled.servers[0]!.problems.join(' '), /a role of that name exists/);
+});
+
+test('a create that never landed is sent again only once the settle period has passed since it ended', async () => {
+  const w = await keeperWorld();
+  w.o.later = true;
+  await sync(w.keeper(), w.input(['chore']));
+  w.o.later = false;
+  w.clock.now += SETTLE_MS - 1;
+  await sync(w.keeper(), w.input(['chore']));
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 1);
+  w.clock.now += 1;
+  const r = await sync(w.keeper(), w.input(['chore']));
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 2);
+  assert.deepEqual([r.state, r.servers[0]!.roles, w.row('chore')?.role_id], ['ok', ['chore'], w.roles.find(x => x.name === 'chore')!.id]);
+});
+
+test('one rule decides whether a role counts: recorded by the plugin, held, no permissions, not managed, below the bot\'s own; a role that fails it neither addresses the bot nor names the work (read 2, finding 1)', async () => {
+  const t = await setup({ discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
+  try {
+    const g = server(t, { theirTriage: true, heldTriage: true });
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length - 1, 8000);
+    const unanswered = async (role: string, why: string) => {
+      await t.drain();
+      const m = t.send({ content: `Fix the dated marketing test <@&${role}>`, mentions: [], mention_roles: [role], guild_id: GUILD });
+      await t.drain();
+      assert.deepEqual([t.repliesIn(m), stateOf(t, m)], [[], undefined], why);
+    };
+    // Someone else's role named after a work type, held by the bot: not recorded, so it does not count.
+    await unanswered(THEIR_TRIAGE, 'a role the plugin did not make');
+    const chore = g.roleOf('chore').id;
+    const review = g.roleOf('review').id;
+    const planning = g.roleOf('planning').id;
+    g.adminEdit(chore, { permissions: '8' });
+    await unanswered(chore, 'a role that gained permissions');
+    g.adminEdit(review, { position: 10 });
+    await unanswered(review, 'a role moved up to the bot\'s own');
+    g.adminEdit(planning, { managed: true });
+    await unanswered(planning, 'a role an integration manages');
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+test('a role that stops counting while its request waits to start starts nothing (read 2, finding 1)', async () => {
+  const t = await setup({ discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    const chore = g.roleOf('chore').id;
+    let release!: () => void;
+    const held = new Promise<void>(r => { release = r; });
+    let reached = false;
+    t.world.bb.hostsGate = () => { reached = true; return held; };
+    const m = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
+    await until(() => reached, 8000);
+    // The bot still holds it; an admin gives it Administrator.
+    g.adminEdit(chore, { permissions: '8' });
+    // Messages wait behind the held one, so the gateway event is given time instead of a sentinel.
+    await new Promise(r => setTimeout(r, 300));
+    t.world.bb.hostsGate = null;
+    release();
+    await until(() => !['queued', 'handling', undefined].includes(stateOf(t, m)?.state), 8000);
+    assert.equal(t.world.spawns.length, 0, stateOf(t, m)?.detail);
+    assert.deepEqual(stateOf(t, m), { state: 'ignored', detail: 'the channel answers only when the bot is mentioned' });
+  } finally { await t.stop(); }
+});
+
+test('a work-type role mentioned in the body is found by its id whatever punctuation touches it, and starts nothing (read 2, finding 3)', async () => {
+  const ctx = { workKeys: ['chore', 'ui'], keywords: [], roles: { '1': 'chore' } };
+  const misplaced = (text: string) => parseMessage(text, ctx).misplaced;
+  for (const text of ['Fix (<@&1>) the login #ui', 'Fix the login,<@&1>, #ui', 'Fix the login <@&1>. #ui', 'Fix x<@&1>y the login #ui', 'Fix the login\n><@&1>\n#ui', 'Fix the login #ui <@&1>.']) {
+    assert.ok(misplaced(text).includes('@chore'), `${text}: ${misplaced(text).join()}`);
+  }
+  for (const text of ['<@&1> Fix the login #ui', '<@&1>, Fix the login #ui', `<@${BOT_USER.id}><@&1> Fix the login #ui`, 'Fix the login <@&1>', 'Fix the login #dry <@&1>']) {
+    assert.deepEqual(misplaced(text), [], text);
+  }
+
+  const t = await setup({ discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length, 8000);
+    const chore = g.roleOf('chore').id;
+    for (const content of [`Fix the dated (<@&${chore}>) marketing test #chore`, `Fix the dated marketing test,<@&${chore}> #chore`]) {
+      const m = t.send({ content, mentions: [], mention_roles: [chore], guild_id: GUILD });
+      await until(() => t.repliesIn(m).length === 1, 8000);
+      assert.match(t.repliesIn(m)[0]!, /It has a tag before its end, so nothing was started[\s\S]*@chore/, content);
+    }
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+test('only role ids are stored with a message: work keys of 41 and 100 characters start from their roles (read 2, finding 4)', async () => {
+  const registry = registryCopy();
+  const long41 = `docs-${'a'.repeat(36)}`;
+  const long100 = `docs-${'b'.repeat(95)}`;
+  assert.deepEqual([long41.length, long100.length], [41, 100]);
+  editWork(registry, w => { w[long41] = ['chores-reviews']; w[long100] = ['chores-reviews']; });
+  const t = await setup({ registryPath: registry, discordStarts: true, startsAtOnce: 5, startsPerDay: 20 }, { runsAtOnce: 5 }, { live: true, rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await until(async () => (await rolesStatus(t)).servers[0]?.roles.length === WORK.length + 2, 8000);
+    for (const work of [long41, long100]) {
+      const role = g.roleOf(work).id;
+      const m = t.send({ content: `Write the onboarding notes <@&${role}>`, mentions: [], mention_roles: [role], guild_id: GUILD });
+      await until(() => t.repliesIn(m).length === 1, 8000);
+      assert.match(t.repliesIn(m)[0]!, new RegExp(`^\\*\\*Started\\.\\*\\* ${work} → `), t.repliesIn(m)[0]);
+      const stored = t.rows<{ role_mentions: string }>('SELECT role_mentions FROM bot_messages WHERE id=?', m)[0]!.role_mentions;
+      assert.deepEqual(JSON.parse(stored), { guildId: GUILD, ids: [role] }, 'ids only, no name');
+    }
+    assert.equal(t.world.spawns.length, 2);
+  } finally { await t.stop(); }
 });

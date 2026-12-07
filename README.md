@@ -98,14 +98,19 @@ in each server that holds a configured channel, and holds each one itself
 (`src/bot/roles.ts`): typing `@chore` autocompletes. A mention of such a role
 addresses the bot, and in the run of tags at the end of a message it names the
 work as `#chore` would; at the start it only addresses the bot, and anywhere
-else it is not read, like a tag before the end. Typed `#tags` keep working. It
+else, found by its id whatever punctuation touches it, it is not read, like a
+tag before the end, and nothing starts. Typed `#tags` keep working. It
 records each role it made by id, never edits or gives any other role, and
 deletes no role at all: a role whose work type left the registry stays, listed
 in status as orphaned. A role of someone else's with a work type's name is left
 alone and named in status, and a create whose answer was lost is recorded as
-unknown, never matched to a role by its name. A role counts only while the bot
-holds it and its name is a registry work type, checked again when a run is
-started. Without Manage Roles nothing is asked of Discord, and status and the
+unknown, never matched to a role by its name, and blocks any further create for
+that work type for ten minutes. One rule decides whether a role counts, as
+addressing the bot or as a tag: the plugin recorded it by id for that work
+type, the bot holds it, it is named after the work type, has no permissions, is
+not managed and sits below the bot's own highest role. It is checked when the
+message arrives and again when a run is started; a message stores only role
+ids. Without Manage Roles nothing is asked of Discord, and status and the
 Intake page say the permission is missing. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.

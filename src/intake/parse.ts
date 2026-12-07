@@ -8,7 +8,7 @@
  * - `#<work>`: a registry work key (`#chore`) or one of the channel's keywords (`#css`);
  * - `seat:`, `model:`, `effort:`, `project:`, `task:` or `work:` with one value in that key's form;
  * - `#dry`, `#dry-run` or `#dryrun`;
- * - a mention of a work-type role the bot holds (`<@&id>`, `context.roles`): that work's tag, as `#<work>`.
+ * - a mention of a work-type role that counts (`<@&id>`, `context.roles`, `countedWork`): that work's tag, as `#<work>`.
  * Read backwards from the last token, the run ends at the first token that is none of these: a
  * word, a tag with anything written against it (`#chore.`, `#chore[notes](link)`), or a key with a
  * value it cannot have. Everything before the run is the request as typed, and nothing in it is
@@ -20,8 +20,9 @@
  * - a key the channel ceiling owns (`mode:`, `pr:`, `deploy:` and the rest) anywhere is refused;
  * - a work tag or a specifier key before the run is listed in `Parsed.misplaced`. It was not read,
  *   so the message asked for something by name that it would not get, and nothing is started from it.
- *   So is a work-type role mentioned before the run, as `@<work>`, unless it stands among the
- *   mentions the message opens with: there it addresses the bot and names nothing.
+ *   So is a work-type role (`context.roles`) mentioned anywhere but among the mentions the message
+ *   opens with, where it addresses the bot and names nothing, and the run of tags, where it is the
+ *   tag: as `@<work>`. It is found by its id (`<@&id>`) wherever it stands, whatever touches it.
  * A key is the word and its colon, whatever follows: `project:other`, `project: other` and a bare
  * `project:` are all the key. A key with a space after its colon is not a whole tag, so the run
  * ends there.
@@ -96,8 +97,8 @@ export function asksDry(text: string): boolean {
 }
 
 const ROLE_MENTION = /^<@&(\d{1,20})>$/;
-/** A mention of a user or a role, whole: what a message addressed to someone opens with. */
-const MENTION = /^<@[!&]?\d{1,20}>$/;
+/** The mentions of users and roles a message opens with, and the space between them. */
+const OPENING = /^(?:\s*<@[!&]?\d{1,20}>)*/;
 
 export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[]; roles?: Record<string, string> }): Parsed {
   const roles = context.roles ?? {};
@@ -172,13 +173,16 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     for (const m of head.matchAll(hashtag)) misplaced.push(`#${m[1]!.toLowerCase()}`);
   }
   for (const m of head.matchAll(SPECIFIER)) misplaced.push(`${m[1]!.toLowerCase()}:`);
-  // A work-type role before the run, past the mentions the message opens with.
-  let opening = true;
-  for (const token of tokens.slice(0, first)) {
-    opening &&= MENTION.test(token[0]);
-    const role = ROLE_MENTION.exec(token[0])?.[1];
-    const work = role !== undefined && Object.hasOwn(roles, role) ? roles[role]! : undefined;
-    if (!opening && work !== undefined && context.workKeys.includes(work)) misplaced.push(`@${work}`);
+  // A work-type role between the opening mentions and the run of tags, found by its id in the text
+  // itself, so no punctuation against it hides it.
+  const opened = OPENING.exec(raw)![0].length;
+  const run = first < tokens.length ? tokens[first]!.index : raw.length;
+  for (const [id, work] of Object.entries(roles)) {
+    if (!context.workKeys.includes(work)) continue;
+    const mention = `<@&${id}>`;
+    for (let at = raw.indexOf(mention); at !== -1; at = raw.indexOf(mention, at + 1)) {
+      if (at + mention.length > opened && at < run) { misplaced.push(`@${work}`); break; }
+    }
   }
 
   const text = head.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim();

@@ -32,11 +32,12 @@ export interface Envelope {
 }
 
 /**
- * The work-type roles a message mentioned when it arrived: its server, and the work each role was
- * named after, by role id. Every later check asks again whether the bot still holds each one
- * (`heldRoles`): a role taken from the bot since neither addresses it nor names the work.
+ * The work-type roles a message mentioned that counted when it arrived: its server and the role ids,
+ * and nothing else. Every later check resolves each id again by the one rule (`heldRoles`,
+ * `countedWork`): a role that stopped counting since neither addresses the bot nor names the work,
+ * and the work a role names is read then, never from what was stored.
  */
-export interface RoleMentions { guildId: string; ids: Record<string, string> }
+export interface RoleMentions { guildId: string; ids: string[] }
 
 /**
  * What every later check knows of a message: where it is, who sent it, and whether it mentioned the
@@ -46,15 +47,18 @@ export interface RoleMentions { guildId: string; ids: Record<string, string> }
 export interface Asked { id: string; channelId: string; authorId: string; mentioned: boolean; roles?: RoleMentions }
 export const askedOf = (e: Envelope): Asked => ({ id: e.id, channelId: e.channelId, authorId: e.authorId, mentioned: e.mentioned === true, ...(e.roles ? { roles: e.roles } : {}) });
 
-/** Of the work-type roles a message mentioned, the ones the bot holds now, still named after the same work: role id to work. */
+/** Of the work-type roles a message mentioned, the ones that count now (`GateView.workRole`): role id to the work it names now. */
 export function heldRoles(roles: RoleMentions | undefined, view: Pick<GateView, 'workRole'>): Record<string, string> {
   const out: Record<string, string> = {};
   if (!roles || !view.workRole) return out;
-  for (const [id, work] of Object.entries(roles.ids)) if (view.workRole(roles.guildId, id) === work) out[id] = work;
+  for (const id of roles.ids) {
+    const work = view.workRole(roles.guildId, id);
+    if (work !== null) out[id] = work;
+  }
   return out;
 }
 
-/** Whether the message addresses the bot now: it mentioned the bot's user, or a work-type role the bot still holds. */
+/** Whether the message addresses the bot now: it mentioned the bot's user, or a work-type role that counts now. */
 export const addressed = (at: Pick<Asked, 'mentioned' | 'roles'>, view: Pick<GateView, 'workRole'>) => at.mentioned || Object.keys(heldRoles(at.roles, view)).length > 0;
 
 export interface GateView {
@@ -69,8 +73,8 @@ export interface GateView {
   thread(discordThreadId: string): BoundThread | null;
   person(discordUserId: string): Person | null;
   /**
-   * The registry work type a role names, when the bot holds that role in this server and its name is
-   * a registry work key; otherwise null. Any other role mention is never a tag.
+   * The registry work type a role names when it counts by the one rule (`roles.ts`, `countedWork`),
+   * and that work type is in the registry now; otherwise null. Every role check goes through this.
    */
   workRole?(guildId: string, roleId: string): string | null;
 }
@@ -165,15 +169,11 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
-/** The work-type roles a message mentions: each one the bot holds that names a registry work type, by role id. Undefined when none. */
+/** The work-type roles a message mentions that count now, by id (`mention_roles`). Undefined when none. */
 export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): RoleMentions | undefined {
   if (!m.guild_id || !view.workRole) return undefined;
-  const ids: Record<string, string> = {};
-  for (const id of m.mention_roles ?? []) {
-    const work = view.workRole(m.guild_id, id);
-    if (work) ids[id] = work;
-  }
-  return Object.keys(ids).length ? { guildId: m.guild_id, ids } : undefined;
+  const ids = [...new Set(m.mention_roles ?? [])].filter(id => view.workRole!(m.guild_id!, id) !== null);
+  return ids.length ? { guildId: m.guild_id, ids } : undefined;
 }
 
 export function gate(m: DiscordMessage, view: GateView): Admission {

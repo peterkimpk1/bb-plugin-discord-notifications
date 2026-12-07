@@ -34,7 +34,7 @@ import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createKinds } from './kinds.ts';
-import { createRoleKeeper, type RoleSyncInput } from './roles.ts';
+import { countedWork, createRoleKeeper, type RoleSyncInput } from './roles.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
 
@@ -126,13 +126,16 @@ export function createBot(
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
     ...(live ? { logins: live.logins } : {}),
     kinds,
-    // A role counts only while the bot holds it in that server and its name is a registry work type now.
+    // The one rule (`countedWork`), on what the gateway says of the role now and what the keeper
+    // recorded, and the work type still in the registry.
     workRole: (guildId, roleId) => {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return null;
-      const name = directory.heldRole(tokenHash(s.token), guildId, roleId);
-      const reg = name === null ? null : intake.registry();
-      return name !== null && reg && !(reg instanceof RegistryError) && own(reg.work, name) ? name : null;
+      const hash = tokenHash(s.token);
+      const facts = directory.roleFacts(hash, guildId, roleId);
+      const work = facts && countedWork(facts, roles.recorded(hash, guildId, roleId));
+      const reg = work ? intake.registry() : null;
+      return work && reg && !(reg instanceof RegistryError) && own(reg.work, work) ? work : null;
     },
     current: () => {
       const s = settings.current();
