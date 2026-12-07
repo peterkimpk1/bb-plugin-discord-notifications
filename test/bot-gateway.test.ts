@@ -53,8 +53,9 @@ test('Reconnect, a resumable close and a missed heartbeat ACK all resume with th
   gw.message({ id: '1', content: 'a' });
   gw.message({ id: '2', content: 'b' });
 
+  gw.heartbeatMs = 10;
   gw.current.push({ op: 7 });
-  await gw.until(() => gw.sent(6).length === 1);
+  await gw.until(() => gw.sent(6).length === 1 && gw.current.sent.some(p => p.op === 1));
   assert.equal(gw.sockets[1]!.url, 'wss://resume.test/?v=10&encoding=json');
   assert.deepEqual(gw.sent(6)[0]!.d, { token: 'bot-token-1', session_id: 'sess-1', seq: 3 });
 
@@ -63,7 +64,6 @@ test('Reconnect, a resumable close and a missed heartbeat ACK all resume with th
 
   // The next connection beats every 10 ms and Discord stops acknowledging: a zombie, so it resumes again.
   gw.ack = false;
-  gw.heartbeatMs = 10;
   gw.current.serverClose(1006);
   await gw.until(() => gw.sent(6).length >= 4, 3000);
   assert.equal(gw.sent(2).length, 1, 'never identified again');
@@ -380,5 +380,50 @@ test('a committed advance resets the stall count, then three consecutive stalled
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(gw.sent(2).length, 1);
     assert.deepEqual(gw.sent(6).map(p => (p.d as { seq: number }).seq), [1, 1, 1, 2, 2, 2]);
+  } finally { ac.abort(); await run; }
+});
+
+test('a completed empty resume breaks a streak of unfinished handshakes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (socket, p) => { if (p.op !== 6) received(socket, p); };
+  const { o } = options(gw, { wait: async () => {} });
+  o.session.save({ sessionId: 'saved', resumeUrl: 'wss://resume.test', seq: 19, user: { id: '999', username: 'bot' } });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(gw.sent(6).length, attempt);
+      if (attempt === 3) {
+        gw.current.push({ op: 0, t: 'RESUMED', s: null, d: {} });
+        gw.current.push({ op: 7 });
+      } else {
+        t.mock.timers.tick(30_000);
+      }
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(gw.sent(2).length, 1, 'the three unfinished handshakes after RESUMED exhaust the limit');
+  } finally { ac.abort(); await run; }
+});
+
+test('repeated immediate closes after advancing RESUMED frames still identify fresh', async () => {
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (socket, p) => {
+    if (p.op !== 6) { received(socket, p); return; }
+    socket.push({ op: 0, t: 'RESUMED', s: 19 + gw.sent(6).length, d: {} });
+    socket.push({ op: 11 }); // Unsolicited: no post-resume heartbeat was sent.
+    socket.serverClose(1006);
+  };
+  const { o } = options(gw);
+  o.session.save({ sessionId: 'saved', resumeUrl: 'wss://resume.test', seq: 19, user: { id: '999', username: 'bot' } });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1 || gw.sent(6).length > 3);
+    assert.equal(gw.sent(2).length, 1);
+    assert.deepEqual(gw.sent(6).map(p => (p.d as { seq: number }).seq), [19, 20, 21]);
   } finally { ac.abort(); await run; }
 });

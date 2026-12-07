@@ -767,3 +767,40 @@ test('malformed READY after RESUMED at cursor 19 identifies fresh and admits the
     assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', id).length, 1);
   } finally { await t.stop(); }
 });
+
+test('three quiet resumes at 19 preserve the gap mention at 20 on the fourth reconnect', async context => {
+  const t = await setup();
+  try {
+    t.gw.seq = 18;
+    t.gw.dispatch('EVENT', {});
+    const received = t.gw.received.bind(t.gw);
+    t.gw.received = (socket, packet) => {
+      if (packet.op === 6 && t.gw.sent(6).length <= 3) {
+        socket.live = true;
+        socket.push({ op: 0, t: 'RESUMED', s: 19, d: {} });
+      } else {
+        received(socket, packet);
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await waitForConnection(() => t.gw.sent(6).length === attempt);
+      const socket = t.gw.current;
+      // No dispatches in the quiet channel. Discord acknowledges the scheduled heartbeats.
+      context.mock.timers.tick(30_000);
+      context.mock.timers.tick(60_000);
+      assert.ok(socket.sent.filter(p => p.op === 1).length >= 2);
+      if (attempt === 2) socket.serverClose(1006);
+      else socket.push({ op: 7 });
+    }
+    const mention = t.send({ content: 'Check the build #chore' });
+    assert.equal(t.gw.seq, 20);
+    context.mock.timers.reset();
+    await until(() => t.gw.current.live && t.gw.current.closedWith === null, 8000);
+    assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', mention).length, 1, 'gap mention at 20');
+    await until(() => t.repliesIn(mention).length === 1);
+    assert.deepEqual(t.gw.sent(6).map(p => (p.d as { seq: number }).seq), [19, 19, 19, 19]);
+    assert.equal(t.gw.sent(2).length, 1, 'only the initial Identify');
+  } finally { context.mock.timers.reset(); await t.stop(); }
+});

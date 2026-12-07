@@ -62,7 +62,7 @@ type Outcome =
   | { kind: 'fatal'; reason: string }
   | { kind: 'reconnect'; resume: boolean; ready: boolean; reason?: string };
 
-/** Identify after this many consecutive resumes without a committed cursor advance. */
+/** Limit incomplete handshakes and repeated disconnects immediately after a completed resume. */
 const MAX_FAILED_RESUMES = 3;
 
 /**
@@ -91,6 +91,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
   const identified = o.identified ?? inMemory();
   let delay = min;
   let stalledResumes = 0;
+  let unconfirmedResumes = 0;
 
   const pause = async (ms: number) => {
     try { await wait(ms, signal); return true; } catch { return false; }
@@ -128,18 +129,19 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       }
     }
 
-    // Count the attempt until it commits a newer cursor.
+    // Count the attempt until it commits a newer cursor or receives RESUMED.
     if (session) stalledResumes += 1;
     const out = await connect(url, session);
     if (out.kind === 'abort') return null;
     if (out.kind === 'fatal') return out.reason;
     if (out.ready) delay = min;
     // Discord asks for a random 1 to 5 second wait after an invalid session; the backoff covers it.
-    const canResume = out.resume && stalledResumes < MAX_FAILED_RESUMES;
+    const canResume = out.resume && stalledResumes < MAX_FAILED_RESUMES && unconfirmedResumes < MAX_FAILED_RESUMES;
     let reason = out.reason ?? 'Discord gateway disconnected';
     if (!canResume) {
       o.session.save(null);
       stalledResumes = 0;
+      unconfirmedResumes = 0;
       reason += '. Opening a new session. Messages during the gap may have been missed';
     }
     const hold = Math.round(delay * (0.5 + random() / 2));
@@ -154,8 +156,9 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       const ws = o.socket(`${base.replace(/\/?(\?.*)?$/, '')}/?${GATEWAY_QUERY}`);
       let seq = session?.seq ?? null;
       let user = session?.user ?? null;
-      let acked = true;
+      let pendingHeartbeat: 'handshake' | 'ready' | null = null;
       let ready = false;
+      let deliveredOrAcknowledged = false;
       let first: ReturnType<typeof setTimeout> | undefined;
       let beats: ReturnType<typeof setInterval> | undefined;
       let settled = false;
@@ -173,6 +176,12 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       const finish = (out: Outcome) => {
         if (settled) return;
         settled = true;
+        if (session && out.kind === 'reconnect') {
+          // A quiet socket proves liveness with a heartbeat sent and acknowledged after RESUMED.
+          // A durable event also proves delivery, including replay before RESUMED.
+          if (deliveredOrAcknowledged) unconfirmedResumes = 0;
+          else if (ready) unconfirmedResumes += 1;
+        }
         clearTimeout(resumeDeadline);
         clearTimeout(silent);
         clearTimeout(first);
@@ -193,8 +202,8 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       const send = (payload: unknown) => { try { ws.send(JSON.stringify(payload)); } catch { /* close follows */ } };
       const beat = () => {
         // No ACK since the last heartbeat: the connection is a zombie. Reconnect and resume.
-        if (!acked) { drop({ kind: 'reconnect', resume: true, ready, reason: 'Discord missed a heartbeat ACK' }); return; }
-        acked = false;
+        if (pendingHeartbeat !== null) { drop({ kind: 'reconnect', resume: true, ready, reason: 'Discord missed a heartbeat ACK' }); return; }
+        pendingHeartbeat = ready ? 'ready' : 'handshake';
         send({ op: OP.heartbeat, d: seq });
       };
 
@@ -231,12 +240,17 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
             }
             return;
           }
-          case OP.heartbeatAck: acked = true; return;
+          case OP.heartbeatAck:
+            if (pendingHeartbeat === 'ready') deliveredOrAcknowledged = true;
+            pendingHeartbeat = null;
+            return;
           case OP.heartbeat: send({ op: OP.heartbeat, d: seq }); return;
           case OP.reconnect: drop({ kind: 'reconnect', resume: true, ready }); return;
           case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, ready }); return;
           case OP.dispatch: {
             if (!p.t) return;
+            const resumed = p.t === 'RESUMED';
+            if (resumed && (!session || !greeted || ready)) return;
             const opening = p.t === 'READY' ? readySchema.safeParse(p.d) : null;
             if (opening && !opening.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
             try {
@@ -248,6 +262,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               } else if (typeof p.s === 'number' && (seq === null || p.s > seq)) {
                 o.session.saveSeq(p.s);
                 seq = p.s;
+                if (!resumed) deliveredOrAcknowledged = true;
                 stalledResumes = 0;
                 if (session && greeted && !ready) armHandshakeTimeout();
               }
@@ -255,7 +270,8 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               drop({ kind: 'reconnect', resume: true, ready });
               return;
             }
-            if (user && (opening || p.t === 'RESUMED')) {
+            if (user && (opening || resumed)) {
+              if (resumed) stalledResumes = 0;
               clearTimeout(silent);
               clearTimeout(resumeDeadline);
               ready = true;
