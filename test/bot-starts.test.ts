@@ -16,7 +16,7 @@ import { AK, CH, hostSetup, NO_RECORD, notifyHook, PETER, registryPath, until, t
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}, extra: { spawnMs?: number } = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true, ...extra });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true, ...extra });
 
 const spawned = (t: Host) => t.world.spawns as { projectId: string; title: string; input: { type: string; text?: string }[]; environment: Record<string, unknown>; providerId: string; model: string; reasoningLevel: string; permissionMode: string; pluginMetadata: Record<string, string> }[];
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
@@ -108,27 +108,12 @@ test('the reply names the pull-request limit the brief gives, and nothing descri
 });
 
 test('with starting runs off the bot is today\'s dry run, and no live-only check applies (finding 22)', async () => {
-  const t = await setup({}, { startWork: ['chore'], perUserDailyCap: 0, channelDailyCap: 0, runsAtOnce: 0 });
+  const t = await setup({}, { perUserDailyCap: 0, channelDailyCap: 0, runsAtOnce: 0 });
   try {
     const { m, reply } = await said(t, 'Fix the dated marketing test #chore');
     assert.match(reply, /^\*\*Dry run\.\*\* This bot starts nothing\.\nRoute: chore → chores-reviews/);
     assert.deepEqual(t.world.spawns, []);
     assert.equal(stateOf(t, m)!.state, 'replied');
-  } finally { await t.stop(); }
-});
-
-test('a channel saved before these fields existed loads with safe defaults and starts nothing until its work types are set', async () => {
-  const t = await live({}, { startWork: [] });
-  try {
-    const db = t.database();
-    const row = db.prepare("SELECT body FROM intake_channels WHERE id='factory'").get() as { body: string };
-    const { startWork: _w, runsAtOnce: _r, ...asMainSavedIt } = JSON.parse(row.body) as Record<string, unknown>;
-    db.prepare("UPDATE intake_channels SET body=? WHERE id='factory'").run(JSON.stringify(asMainSavedIt));
-    const channel = (await t.rpc<{ channels: { id: string; startWork: string[]; runsAtOnce: number }[] }>('channels.list')).channels.find(c => c.id === 'factory')!;
-    assert.deepEqual([channel.startWork, channel.runsAtOnce], [[], 1]);
-    const { reply } = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(reply, /^\*\*Not started\.\*\* #factory starts no work yet; its work types are set on the Channels page\./);
-    assert.deepEqual(t.world.spawns, []);
   } finally { await t.stop(); }
 });
 
@@ -205,15 +190,6 @@ test('only the owner\'s own typed text starts a run: every other source is refus
     t.send({ content: 'Also tidy the fixtures #chore', channel_id: d.m });
     await until(() => t.repliesIn(d.m).length === 2);
     assert.match(t.repliesIn(d.m)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
-    assert.deepEqual(t.world.spawns, []);
-  } finally { await t.stop(); }
-});
-
-test('a work type the channel does not list starts nothing, and the reply names the ones it does', async () => {
-  const t = await live({}, { startWork: ['ui-small'] });
-  try {
-    const { reply } = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(reply, /^\*\*Not started\.\*\* This reads as chore, and #factory starts only ui-small\.\nRoute: chore → chores-reviews/);
     assert.deepEqual(t.world.spawns, []);
   } finally { await t.stop(); }
 });
@@ -305,7 +281,7 @@ test('an unsure reading asks the owner in plain words and starts nothing; no ans
     assert.ok(factory.messages >= 2);
   } finally { await t.stop(); }
   // A question asked before starts were on is the same: its answer shows a route.
-  const u = await setup({}, { startWork: ['chore', 'ui-small'] }, { live: true });
+  const u = await setup({}, {}, { live: true });
   try {
     const q = await said(u, 'Fix the css cleanup on the dashboard');
     assert.match(q.reply, /starts nothing/);
@@ -337,7 +313,7 @@ test('a route whose seat\'s provider is not signed in on the owner\'s machine st
 });
 
 test('the dry-run reply names the login a start would need, before starting runs is on', async () => {
-  const t = await setup({}, { startWork: ['chore'] });
+  const t = await setup({}, {});
   try {
     t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
     const { reply } = await said(t, 'Fix the dated marketing test #chore');
@@ -367,7 +343,6 @@ test('authorization is read again just before the spawn: a pause, a removal, a c
     ['starts off', t => t.harness.behavior.setSettings({ discordStarts: false }).then(() => undefined)],
     ['removed from the list', t => t.setChannel({ allowedUserIds: [AK] })],
     ['machine cleared', t => t.setPerson(PETER, { hostId: null })],
-    ['work type dropped', t => t.setChannel({ startWork: ['ui-small'] })],
     ['owner changed', t => t.harness.behavior.setSettings({ ownerDiscordUserId: AK }).then(() => undefined)],
     ['effort dropped from the registry', async (_t, registry) => editRegistry(registry, r => { r.effortOrder = (r.effortOrder as string[]).filter(e => e !== 'max'); })],
   ];

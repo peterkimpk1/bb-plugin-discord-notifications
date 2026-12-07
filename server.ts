@@ -83,7 +83,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
     // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
     discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
-      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project and with a work type the channel allows, within the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and posts nothing of the run after that. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
+      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), within the channel\'s ceiling and the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and posts nothing of the run after that. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
     startsPerDay: { type: 'number', label: 'Runs from Discord a day, across channels', default: 5,
       experimental_schema: z.number().int().min(0).max(100) },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
@@ -326,7 +326,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       intake: {
         phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
-            : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, within the channel\'s work types and the caps; everyone else gets the route only'
+            : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, for any work type, within the channel\'s ceiling and the caps; everyone else gets the route only'
               : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
         starts: { on: current.discordStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce,
           environments: (() => { const e = parseProjectEnvironments(current.projectEnvironments); return e instanceof Error ? e.message : Object.keys(e); })() },

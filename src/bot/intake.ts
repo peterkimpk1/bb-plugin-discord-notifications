@@ -483,7 +483,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       : e.authorId !== owner ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
-            : bound ? (channel.startWork.length === 0 ? 'starts-nothing' : 'thread')
+            : bound ? 'thread'
               : !unchanged ? 'redacted'
                 : !hasRequest(c.parsed.text) ? 'no-request'
                   : c.parsed.misplaced.length ? 'tag-place'
@@ -493,7 +493,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One with no tag of its own is exactly that message: the tag is what it lacks.
-    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel), channel }, signal);
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel) }, signal);
     if (bound) {
       // A correction counts only once the work it names has passed the registry and every route check:
       // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.
@@ -705,7 +705,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    */
   async function replyFor(
     c: Classification, author: string, about: { request: string; messageId: string },
-    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string; reach: say.Reach; channel: Channel }, signal: AbortSignal,
+    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string; reach: say.Reach }, signal: AbortSignal,
   ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
@@ -725,11 +725,10 @@ export function createBotIntake(d: BotIntakeDeps) {
       const machine = await machineNote(author, o.options, signal);
       if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on, live.reach)) };
       // No answer starts a run. The question says the request sent again with its tag starts it only
-      // when this channel starts every option on its own seat: the start gate refuses any other.
-      const ch = live.channel;
-      const startable = o.options.every(x => ch.startWork.includes(x.work) && x.seats.length === 1);
-      const does: say.AnswerDoes = !live.mayStart ? 'dry' : startable ? 'resend'
-        : ch.startWork.length === 0 ? { startsNothing: true, channel: ch.name } : { startsOnly: ch.startWork, channel: ch.name };
+      // when every option runs on one seat: the start gate refuses paired work. Every channel starts
+      // every work type, so the channel is not asked.
+      const startable = o.options.every(x => x.seats.length === 1);
+      const does: say.AnswerDoes = !live.mayStart ? 'dry' : startable ? 'resend' : 'paired';
       const choice = { options, ...about };
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
       if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };

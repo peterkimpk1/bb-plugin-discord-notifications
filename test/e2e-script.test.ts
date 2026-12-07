@@ -55,7 +55,7 @@ fail('fake bb has no answer for: ' + argv.join(' '));
 
 const testChannel = (patch: Record<string, unknown> = {}) => ({
   id: 'factory-test', name: 'factory-test', discordChannelId: TEST_CHANNEL, projectId: PROJECT, allowedUserIds: ['owner1'],
-  startWork: [], runsAtOnce: 1, updatedAt: 5, ...patch,
+  runsAtOnce: 1, updatedAt: 5, ...patch,
 });
 const otherChannel = { ...testChannel(), id: 'factory', name: 'factory', discordChannelId: '1500000000000000001' };
 
@@ -99,13 +99,14 @@ test('the check changes no setting and no channel: it says what the owner sets b
   assert.equal(go.status, 1, go.stdout + go.stderr);
   assert.match(go.stderr, /this check changes nothing/);
 
-  const before = installed({ channels: [testChannel(), { ...otherChannel, startWork: ['chore'] }] });
+  const before = installed({ channels: [testChannel({ runsAtOnce: 0 }), otherChannel, { ...otherChannel, id: 'unbound', name: 'unbound', discordChannelId: '' }, { ...otherChannel, id: 'closed', name: 'closed', discordChannelId: '1500000000000000002', runsAtOnce: 0 }] });
   const h = harness(before);
   const said = h.run('--task', 'NM-1');
   assert.equal(said.status, 0, said.stdout + said.stderr);
   assert.match(said.stdout, /Peter sets by hand, in this order:/);
-  assert.match(said.stdout, /clear the work types to start on factory\b/);
-  assert.match(said.stdout, /factory-test: add "chore"/);
+  // Every channel starts every work type: only one that reads a Discord channel and allows a run is asked to close.
+  assert.match(said.stdout, /set "Runs going at once" to 0 on factory\. /);
+  assert.match(said.stdout, /factory-test: set "Runs going at once" to 1\./);
   assert.match(said.stdout, /last of all: turn on "Start runs from Discord"/);
   assert.match(said.stdout, /#chore task:NM-1 Reply with the single word pong/);
 

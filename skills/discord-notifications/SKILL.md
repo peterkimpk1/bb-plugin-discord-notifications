@@ -319,9 +319,9 @@ plain message means.
 
 - Hashtags, specifiers and learned rules route as before, and a keyword still
   suggests its work type.
-- A plain request never dead-ends. It gets a numbered choice of the work types
-  the channel lists under **Starting runs**, or of the registry's when it lists
-  none, within the ceiling. Only a ceiling that fits none of them refuses it.
+- A plain request never dead-ends. It gets a numbered choice of the registry's
+  work types, within the ceiling. Only a ceiling that fits none of them
+  refuses it.
 - Without the key there is no reading of whether a request touches production
   or needs a decision first. The text check for merge, deploy and production
   words still runs on every message.
@@ -331,9 +331,9 @@ plain message means.
   addressed to the bot, and in the bot's thread a reply needs a mention too,
   unless it answers the question open there.
 - No answer to a question starts a run. When starting is on, the owner's
-  question says the request sent again with its tag starts it only when the
-  channel starts every kind it lists; when it starts none, or not all of them,
-  the question says so. In a mention channel the example tag carries the
+  question says the request sent again with its tag starts it only when every
+  kind it lists runs on one seat; when one is paired work, the question says
+  paired work starts in BB. In a mention channel the example tag carries the
   mention.
 - No reply names the classifier's key or the setting. The Intake and Channels
   pages say what is off.
@@ -360,8 +360,13 @@ when all of these hold, read again just before the spawn call:
   sent there starts, and the reply is tried again like any send that failed,
   five times at most; if Discord answers that the bot may not see the channel,
   the reply fails and is not tried again.
-- It routes to one seat, for a work type the channel lists under **Starting
-  runs** on the Channels page. A channel lists none until someone picks them.
+- It routes to one seat. Any work type in the routing registry may start in any
+  channel, including one added to the registry later: channels separate
+  concerns (area, project, keywords), not work types, and there is no
+  per-channel work-type list. A channel record saved with one before (the old
+  `startWork` field) loads without it, and a save that still sends it is
+  refused. To stop a channel starting anything, set **Runs going at once** to 0
+  under **Starting runs** on the Channels page.
 - The owner's People record names a connected machine and the project. The run
   goes to that machine; seat, model and effort are the registry's, within the
   ceiling. Message text never picks the machine, the permission mode or where
@@ -673,14 +678,17 @@ The end-to-end check is `npm run e2e:live-start -- --task <KEY>`, from a
 checkout of this repository. It works only in `factory-test` and runs only after
 review and the owner's approval. It only reads: it changes no setting and no
 channel, and never posts to Discord. It says what is ready and what the owner
-still has to set by hand (factory-test's work types, no other channel with
-any, the project's environment command, and last the switch), and prints the
+still has to set by hand (**Runs going at once** at 1 or more on factory-test
+and 0 on every other channel that reads a Discord channel, since every channel
+starts every work type; the project's environment command; and last the
+switch), and prints the
 message to type. The owner types it a minute after the switch, copies the
 message's link, and runs the check again with `--message <link>`. It then
 follows the start of that one message through the `starts.recent` RPC, and
 passes only when BB named the run's thread and Discord took the one reply that
 says so. A reply that said "Not confirmed" never passes. It does not follow the
-run. Afterwards the owner turns the switch off again by hand.
+run. Afterwards the owner turns the switch off again by hand, and puts back
+**Runs going at once** on any channel set to 0 for the check.
 
 The `threads.channels` RPC takes 1 to 200 BB thread ids and answers, for each
 one this plugin started, the id of the channel record it was started from

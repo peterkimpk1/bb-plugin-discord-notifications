@@ -66,11 +66,10 @@ export const channelInputSchema = z.object({
   channelDailyCap: z.number().int().min(0).max(500),
   unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
   /**
-   * The work types an owner's message here may start, when starting runs from Discord is on. Empty:
-   * this channel starts nothing. A message that reads as any other work type starts nothing either.
+   * Runs this channel's messages may have going at once. 0: this channel starts nothing. A channel
+   * names no work types: it may start every work type in the registry, including ones added later.
+   * Channels separate concerns (area, project, keywords), not which work may start.
    */
-  startWork: z.array(z.string().min(1).max(40)).max(30).default([]),
-  /** Runs this channel's messages may have going at once. */
   runsAtOnce: z.number().int().min(0).max(20).default(1),
   trigger: z.enum(TRIGGERS).default('mention'),
   level: z.enum(LEVELS).default('full'),
@@ -83,7 +82,7 @@ export function blankChannel(id: string, name: string): ChannelInput {
   return {
     id, name, area: '', projectId: '', otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
     ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', startWork: [], runsAtOnce: 1,
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', runsAtOnce: 1,
     trigger: 'mention', level: 'full',
   };
 }
@@ -103,8 +102,6 @@ export function channelProblems(input: ChannelInput, known: { seats: string[]; w
     if (known && !known.work.includes(k.work)) out.push(`Keyword "${k.word}" points at ${k.work}, which the registry does not list`);
   }
   if (known) for (const s of input.ceiling.seats) if (!known.seats.includes(s)) out.push(`Seat ${s} is not in the registry`);
-  if (known) for (const w of input.startWork) if (!known.work.includes(w)) out.push(`Work type ${w} is not in the registry`);
-  if (new Set(input.startWork).size !== input.startWork.length) out.push('A work type to start is listed twice');
   if (new Set(input.allowedUserIds).size !== input.allowedUserIds.length) out.push('A Discord user is listed twice');
   if (input.otherProjectIds.includes(input.projectId)) out.push('The main project is also listed as another project');
   if (input.perUserDailyCap > input.channelDailyCap) out.push('A person cannot have a larger daily cap than the channel');
@@ -115,7 +112,8 @@ export function createChannelStore(db: Db) {
   const read = (row: unknown): Channel => {
     const r = z.object({ id: z.string(), body: z.string(), updated_at: z.number() }).parse(row);
     // Phase A stored a channel-level runner; the machine now comes from the sender's People record.
-    const { collaboratorRunner: _moved, ...stored } = JSON.parse(r.body) as Record<string, unknown>;
+    // A channel once listed the work types it started; every channel now starts every one (NM-3645).
+    const { collaboratorRunner: _moved, startWork: _everyWork, ...stored } = JSON.parse(r.body) as Record<string, unknown>;
     const body = channelInputSchema.parse(stored);
     return { ...body, isDefault: r.id === DEFAULT_CHANNEL_ID, updatedAt: r.updated_at };
   };

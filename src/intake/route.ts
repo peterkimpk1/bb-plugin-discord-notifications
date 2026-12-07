@@ -280,8 +280,7 @@ export function route(input: RouteInput): Outcome {
     const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
     const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
     if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [reason, 'channel keywords suggest these; pick one'] };
-    const listed = (channel.startWork.length ? channel.startWork : Object.keys(reg.work)).filter(w => own(reg.work, w));
-    const offered = listed.map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
+    const offered = Object.keys(reg.work).map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
     if (offered.length) return { kind: 'choose', options: offered, projectId, task, dry: spec.dry, machine, why: [reason, `#${channel.name}'s kinds of work to pick from`], kinds: true };
     return { kind: 'refused', why: [reason, `none of #${channel.name}'s kinds of work fits its ceiling`] };
   }

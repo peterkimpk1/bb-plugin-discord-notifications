@@ -18,7 +18,7 @@ const asksDry = (text: string) => (grammar as unknown as { asksDry(text: string)
 const setup = hostSetup(createFakePluginHost as never);
 const live = () => setup(
   { discordStarts: true, startsAtOnce: 20, startsPerDay: 100, typesafeApiKey: JEV_KEY },
-  { startWork: ['chore', 'ui-small'], runsAtOnce: 20, perUserDailyCap: 100, channelDailyCap: 100 },
+  { runsAtOnce: 20, perUserDailyCap: 100, channelDailyCap: 100 },
   { live: true },
 );
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];

@@ -271,7 +271,6 @@ export const dayOf = (moment: number): Day => {
   next.setDate(next.getDate() + 1);
   return { from: startOfDay(moment), to: next.getTime() };
 };
-const listOf = (items: string[]) => items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 const lowerMode = (a: string, b: string): PermissionMode => {
   const rank = (m: string) => { const i = (PERMISSION_MODES as readonly string[]).indexOf(m); return i < 0 ? 0 : i; };
   return PERMISSION_MODES[Math.min(rank(a), rank(b))]!;
@@ -321,8 +320,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The channel found the way the settings check above found it, and still the record it was classified under.
   const place = placeOf(ask.message.channelId, v.gate);
   const channel = place.channel;
-  // The record itself, as last saved: the classifier read it, and routing took the project, the work
-  // types and the ceilings from it. A record saved since is another record, whatever was changed in it.
+  // The record itself, as last saved: the classifier read it, and routing took the project, the keywords
+  // and the ceilings from it. A record saved since is another record, whatever was changed in it.
   if (!channel || channel.id !== ask.channel || channel.updatedAt !== ask.channelUpdatedAt) return no('the channel settings for this Discord channel changed while this waited; send it again');
   // Everything else routing read: the route this request gets now is the one it was given. A
   // `project:` name is resolved against BB's projects as just read, and a tagged task's project is
@@ -335,12 +334,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (v.kind !== 'channel') return no('this Discord channel is a thread or holds no threads; a run starts only from a message in a text channel');
   const here = shownChannel(channel.name);
   const o = ask.route;
+  // Every channel may start every work type in the registry: channels separate concerns, not work.
   if (o.seats.length !== 1) return no(`${o.work} needs ${o.seats.length} seats working together; start paired work in BB`);
-  if (!channel.startWork.includes(o.work)) {
-    return no(channel.startWork.length === 0
-      ? `${here} starts no work yet; its work types are set on the Channels page`
-      : `this reads as ${o.work}, and ${here} starts only ${listOf(channel.startWork)}`);
-  }
 
   // The sender's own machine, from their People record. Never another one.
   const person = v.person(ask.message.authorId);

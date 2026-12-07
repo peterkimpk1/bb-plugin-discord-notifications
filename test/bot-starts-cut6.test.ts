@@ -18,7 +18,7 @@ import { hasRequest, parseMessage } from '../src/intake/parse.ts';
 import { AK, hostSetup, JEV_KEY, registryPath, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
-const LIMITS = { startWork: ['chore', 'ui-small'], runsAtOnce: 20, perUserDailyCap: 100, channelDailyCap: 100 };
+const LIMITS = { runsAtOnce: 20, perUserDailyCap: 100, channelDailyCap: 100 };
 const live = () => setup({ discordStarts: true, startsAtOnce: 20, startsPerDay: 100, typesafeApiKey: JEV_KEY }, LIMITS, { live: true });
 const off = () => setup({ discordStarts: false, typesafeApiKey: JEV_KEY }, LIMITS);
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];

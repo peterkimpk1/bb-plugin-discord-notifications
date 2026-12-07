@@ -18,7 +18,7 @@ import { seal } from './fakes/seal.ts';
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
-  setup({ discordStarts: true, ...settings }, { startWork: ['chore', 'ui-small'], ...channel }, { live: true });
+  setup({ discordStarts: true, ...settings }, { ...channel }, { live: true });
 const reactions = (t: Host, id: string) => t.http.reactions(id).map(r => r.sign);
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; };
 /** What a full form shows and a summary channel must never get. */
@@ -72,7 +72,7 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   const replies: say.Reply[] = [
     say.dryRoute(route, machine, 'thread', reach), say.dryRoute(route, machine, null),
     say.question([option], machine, reach), say.unsure([option], () => hostile, machine, reach),
-    say.pickKind([option], () => hostile, machine, { startsNothing: true, channel: hostile }, true, reach),
+    say.pickKind([option], () => hostile, machine, 'paired', true, reach),
     say.twoRoutes([option], machine, true, reach), say.refused([hostile], true, reach), say.notStarted(hostile, route, reach),
     say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', hostId: hostile, title: hostile, threadId: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
     say.unconfirmed({ hostId: hostile, title: hostile, task: 'NM-9', requestId: hostile }), say.bbRefused(reach),
@@ -86,11 +86,13 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   // The command a "Not confirmed" reply gives works as written in both forms: the request's ID is a typed value.
   for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed({ hostId: 'host_peter', title: 'Discord request', task: 'NM-9', requestId: '900000000000000301' }), level), /`bb discord-notifications clear-start 900000000000000301`/);
   // The next step the owner's question gives works as written: in a mention channel its example carries the mention,
-  // and it is offered only when the channel starts every kind listed.
+  // and it is offered only when every kind listed runs on one seat.
   const resend = say.render(say.unsure([option], () => 'UI work', machine, reach, 'resend'), 'full');
   assert.match(resend, /for example `@factory-bot #ui-small`/);
   assert.match(resend, /Mention @factory-bot in your answer or any new message/);
-  assert.doesNotMatch(say.render(say.unsure([option], () => 'UI work', machine, reach, { startsNothing: true, channel: 'factory' }), 'full'), /To start it/);
+  const paired = say.render(say.unsure([option], () => 'UI work', machine, reach, 'paired'), 'full');
+  assert.doesNotMatch(paired, /To start it/);
+  assert.match(paired, /Paired work starts in BB, not from Discord, so your answer shows the route and starts nothing\./);
   // A file the bot did not keep is named in full and left unnamed in a summary.
   assert.equal(say.render(say.skipped([{ name: 'specimen.png', reason: 'not-image' }], 1024), 'summary'), '**Skipped 1 file:**\n- not an image type (PNG, JPEG, WebP or GIF)');
   // A typed value that is not shaped as its kind is left out or named as unnamed.
@@ -160,20 +162,21 @@ test('the routes shown to a sender who is not the owner say a request sent again
   } finally { await t.stop(); }
 });
 
-test('a question promises a start only when the channel starts every kind it lists; with no work to start it says so, and the answer starts nothing (read 1, finding 7)', async () => {
-  const t = await live({}, { startWork: [], keywords: [] });
+test('a question promises a start only by sending the request again with its tag, and the answer itself starts nothing (read 1, finding 7; NM-3645)', async () => {
+  const t = await live({}, { keywords: [] });
   try {
     const m = t.send({ content: 'Fix the dated marketing test' });
     await until(() => t.repliesIn(m).length === 1);
     const asked = t.repliesIn(m)[0]!;
     assert.match(asked, /^\*\*Which kind of work is this\?\*\*/);
-    assert.doesNotMatch(asked, /starts the run/);
-    assert.match(asked, /#factory starts no work yet, so your answer shows the route and starts nothing/);
+    assert.doesNotMatch(asked, /starts the run|starts no work/);
+    // Every channel starts every work type, so the way on is the request sent again with its tag.
+    assert.match(asked, /To start it, send it again in the channel with the tag of the one you mean/);
     const answer = t.send({ content: '1', channel_id: m });
     await until(() => t.repliesIn(m).length === 2);
     assert.equal(t.world.spawns.length, 0);
     const reply = t.repliesIn(m)[1]!;
-    assert.match(reply, /^\*\*Dry run\.\*\* This channel starts no work yet/);
+    assert.match(reply, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
     assert.doesNotMatch(reply, /to start a run|starts the run/);
     assert.ok(answer);
   } finally { await t.stop(); }

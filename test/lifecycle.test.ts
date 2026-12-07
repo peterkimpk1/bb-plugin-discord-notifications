@@ -146,7 +146,7 @@ const BOT_WAITS: { name: string; settings?: Record<string, string>; arrange(t: H
 
 // A dry reply names the sender's machine by its id and reads nothing of BB's machine list. A start does read it.
 test('the bot service stops at once while a start waits on BB\'s machine list, and the next load starts nothing for the request', async () => {
-  const t = await setup({ discordStarts: true }, { startWork: ['chore'] }, { live: true });
+  const t = await setup({ discordStarts: true }, {}, { live: true });
   try {
     t.world.dead.hosts = true;
     const id = t.send({ content: 'Fix the dated marketing test #chore' });

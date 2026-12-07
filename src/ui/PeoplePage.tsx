@@ -124,7 +124,7 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
       </div>
       <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
         {overview.bot.startsOn && person.isOwner
-          ? `${person.name}'s own messages can start a run on this machine, within each channel's work types and caps.`
+          ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling and caps.`
           : `${person.name}'s messages get a dry run that names this machine. They start nothing.`}
       </p>
       <Card title="Their machine" description={overview.bot.startsOn && person.isOwner ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}

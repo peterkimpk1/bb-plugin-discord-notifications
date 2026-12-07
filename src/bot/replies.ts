@@ -53,7 +53,7 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
  * to give: the bot starts nothing at all.
  */
-export type DryWhy = 'not-owner' | 'asked-dry' | 'redacted' | 'no-request' | 'tag-place' | 'no-tag' | 'thread' | 'thread-run' | 'starts-nothing';
+export type DryWhy = 'not-owner' | 'asked-dry' | 'redacted' | 'no-request' | 'tag-place' | 'no-tag' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
   'no-request': 'It has no word of your own. Tags, mentions, links and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
   'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`. The route below was picked without the tags that were not read; send the message again with every tag after the last word.',
@@ -63,7 +63,6 @@ const DRY_WHY: Record<DryWhy, string> = {
   redacted: REDACTED,
   thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
-  'starts-nothing': 'This channel starts no work yet, so nothing was started. Its work types are set on the Channels page.',
 };
 
 /** Where a tag goes, said wherever a tag before the end was not read. */
@@ -83,8 +82,7 @@ const FIXED = {
   'answer-resend': 'To start it, send it again in the channel with the hashtag of the one you mean. A number replied here shows that route and starts nothing.',
   'answer-dry-off': `Your answer shows the route. ${NOTHING_STARTED}`,
   'answer-dry-on': 'Your answer shows the route and starts nothing.',
-  'answer-starts-nothing': 'This channel starts no work yet, so your answer shows the route and starts nothing. Its work types are set on the Channels page.',
-  'answer-starts-other': 'This channel does not start every one of these, so your answer shows the route and starts nothing.',
+  'answer-paired': 'Paired work starts in BB, not from Discord, so your answer shows the route and starts nothing.',
   'two-routes': '**Two possible routes.** Send it again in the channel with the hashtag of the one you mean.',
   'possible-routes': '**Possible routes.** Send it again in the channel with the hashtag of the one you mean.',
   'routes-dry-off': `Dry run: ${NOTHING_STARTED}`,
@@ -207,7 +205,7 @@ const routeLine = (o: { work: string; seats: SeatRoute[] }): Reply => ({ full: [
  */
 const DRY_ASKS_FOR_MESSAGE: Record<DryWhy, boolean> = {
   redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, thread: true, 'thread-run': true,
-  'not-owner': false, 'asked-dry': false, 'starts-nothing': false,
+  'not-owner': false, 'asked-dry': false,
 };
 
 /**
@@ -239,19 +237,17 @@ export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: Machin
 
 /**
  * What a question says its answer does. No answer starts a run: `resend` says the request sent again
- * with its tag starts it, which holds only when the channel starts every kind the question lists.
+ * with its tag starts it, which holds only when every kind the question lists runs on one seat.
+ * `paired`: one of them needs seats working together, which starts only in BB.
  */
-export type AnswerDoes = 'resend' | 'dry' | { startsNothing: true; channel: string } | { startsOnly: string[]; channel: string };
+export type AnswerDoes = 'resend' | 'dry' | 'paired';
 function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Reach): Reply {
   if (does === 'resend') {
     const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
     return { full: [`To start it, send it again in the channel with the tag of the one you mean, for example \`${example}\`. A number replied here shows that route and starts nothing.`], summary: [{ say: 'answer-resend' }, ...hashtagOf(options)] };
   }
   if (does === 'dry') return fixed(live ? 'answer-dry-on' : 'answer-dry-off');
-  if ('startsNothing' in does) {
-    return { full: [`#${does.channel} starts no work yet, so your answer shows the route and starts nothing. Its work types are set on the Channels page.`], summary: [{ say: 'answer-starts-nothing' }] };
-  }
-  return { full: [`#${does.channel} starts only ${listOf(does.startsOnly)}, so your answer shows the route and starts nothing.`], summary: [{ say: 'answer-starts-other' }] };
+  return fixed('answer-paired');
 }
 
 /** The summary's example of a hashtag: the first option's, when there is one. */
@@ -270,7 +266,7 @@ export function question(options: Candidate[], machine: MachineNote, r: Reach = 
 /**
  * The owner's question when starting is on, worded for someone who does not know the work types:
  * what each kind of work is, in plain words. No answer starts a run: the request is sent again with
- * its tag, and the question says so only when the channel starts every kind it lists.
+ * its tag, and the question says so only when every kind it lists runs on one seat.
  */
 export function unsure(options: Candidate[], plain: (work: string) => string, machine: MachineNote, r: Reach = null, does: AnswerDoes = 'resend'): Reply {
   return join(
@@ -284,10 +280,10 @@ export function unsure(options: Candidate[], plain: (work: string) => string, ma
 
 /**
  * The question when nothing read what the request means: no hashtag, keyword or learned rule picked
- * the work, and no classifier answered. It lists the kinds of work this channel takes, in plain words,
- * and names no classifier and no setting, so a plain request never ends without a way on. No answer
- * starts a run; it says sending the request again with its tag does only when this channel starts
- * every kind it lists.
+ * the work, and no classifier answered. It lists the registry's kinds of work this channel's ceiling
+ * allows, in plain words, and names no classifier and no setting, so a plain request never ends
+ * without a way on. No answer starts a run; it says sending the request again with its tag does only
+ * when every kind it lists runs on one seat.
  */
 export function pickKind(options: Candidate[], plain: (work: string) => string, machine: MachineNote, does: AnswerDoes, live: boolean, r: Reach = null): Reply {
   return join(
@@ -371,8 +367,6 @@ export const pickAgain = (count: number, r: Reach = null): Reply => join(
 export const setupUnavailable = (live = false, r: Reach = null): Reply => join(fixed(live ? 'setup-on' : 'setup-off'), reach(r));
 /** A reply, a forward or a quote may carry someone else's words. Fixed text: nothing of the message is repeated. */
 export const typedOnly = (live = false, r: Reach = null): Reply => join(fixed(live ? 'typed-on' : 'typed-off'), reach(r));
-
-const listOf = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
 /**
  * The one way a sender's file name goes into a reply. The name is untrusted text: one line, cut
