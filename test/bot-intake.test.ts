@@ -670,3 +670,25 @@ test('a reply is checked again before every request it makes: a pause or a remov
     }
   } finally { await t.stop(); }
 });
+
+test('a mention sent during a gateway outage after reload is recorded and answered once on resume', async () => {
+  const t = await setup();
+  try {
+    t.gw.heartbeatMs = 25;
+    await t.restart();
+    await t.online();
+    const resumed = t.gw.current;
+    t.gw.ack = false;
+    t.gw.hello = false;
+    await until(() => resumed.closedWith !== null && t.gw.current !== resumed);
+    assert.equal((await t.status()).intake.bot.state, 'connecting');
+    const message = t.send({ content: 'Check the build #chore' });
+    t.gw.ack = true;
+    t.gw.hello = true;
+    t.gw.current.push({ op: 10, d: { heartbeat_interval: 60_000 } });
+    await t.online();
+    await until(() => t.repliesIn(message).length === 1);
+    assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', message).length, 1);
+    assert.equal(t.gw.sent(2).length, 1);
+  } finally { await t.stop(); }
+});

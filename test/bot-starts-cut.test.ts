@@ -117,7 +117,7 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     // the window opened two minutes before the message was sent.
     t.wallStep(-120_000);
     await t.harness.behavior.setSettings({ discordStarts: true });
-    await refused(t, 'Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord had been on for a minute/, late);
+    await refused(t, 'Fix the dated marketing test #chore', /Discord's time has not been read since starting runs from Discord came on/, late);
     assert.deepEqual(t.world.spawns, [], 'a message sent while starts were off started nothing');
     // The time for the window was asked of Discord, in a call that carries no token.
     const asked = t.http.calls.filter(c => c.path === '/gateway');
@@ -132,7 +132,8 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     await t.harness.behavior.setSettings({ discordStarts: true });
     t.step(61_000);
     await refused(t, 'Fix the dated marketing test #chore', /Discord's time has not been read since starting runs from Discord came on/);
-    // Discord answers: the minute counts from that answer, by Discord's clock.
+    // Once the clocks agree again, the minute counts from Discord's next answer.
+    t.wallStep(-480_000);
     t.http.control.respond = null;
     await refused(t, 'Fix the dated marketing test #chore', /had been on for a minute/);
     assert.deepEqual(t.world.spawns, []);
@@ -327,5 +328,18 @@ test('the owner\'s words reach the owner\'s run as typed: a mention keeps the ac
     const out = toDiscord(t);
     for (const part of ['111111111111111111', '222222222222222222', '333333333333333333', '@everyone', '@here', 'xxxx']) assert.ok(!out.includes(part), `Discord was sent "${part}"`);
     assert.equal(t.repliesIn(r.m).length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a CDN Age of 24,300 seconds still allows a start after the ordinary one-minute window', async () => {
+  const t = await live({ discordStarts: false });
+  try {
+    t.http.control.respond = call => call.path === '/gateway'
+      ? new Response(null, { headers: { date: new Date(Date.now()).toUTCString(), age: '24300' } })
+      : undefined;
+    await t.harness.behavior.setSettings({ discordStarts: true });
+    await t.pastSlack();
+    await started(t, 'Check the build #chore');
+    assert.equal(spawned(t).length, 1);
   } finally { await t.stop(); }
 });

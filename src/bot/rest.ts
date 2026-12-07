@@ -38,21 +38,20 @@ export function safeReason(error: unknown): string {
 
 /**
  * Discord's own time, read from the `Date` header of its answer to `GET /gateway`: a public read that
- * needs no token, and none is sent. The time returned is meant to be no earlier than the moment the
- * call was made: the header is whole seconds, so a second is added, and an answer a cache kept is
- * asked not to be given and has its stated age added. Null when Discord did not answer with a time.
- * Never this machine's clock.
+ * needs no token. Accept a whole-second Date only if that second overlaps the local request
+ * interval. Use its upper edge. Age describes cache residence, not a correction to Date.
+ * A disagreement leaves the window unanchored so a later request can retry.
  */
 export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): Promise<number | null> {
   try {
+    const requested = Date.now();
     const response = await fetcher('https://discord.com/api/v10/gateway', {
       method: 'GET', redirect: 'error', cache: 'no-store', headers: { 'Cache-Control': 'no-cache' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
     await response.body?.cancel().catch(() => undefined);
     const at = response.ok ? Date.parse(response.headers.get('date') ?? '') : NaN;
-    const age = Number(response.headers.get('age') ?? 0);
-    return Number.isFinite(at) ? at + 1000 + (Number.isFinite(age) && age > 0 ? age * 1000 : 0) : null;
+    return at + 1000 > requested && at <= Date.now() ? at + 1000 : null;
   } catch (error) {
     if (signal.aborted) throw error;
     return null;

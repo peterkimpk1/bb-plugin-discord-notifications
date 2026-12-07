@@ -104,7 +104,9 @@ and the caps (`src/bot/starts.ts`). The bot replies once with the route and the
 BB thread, in fixed words over ids and registry keys, never a name or title BB
 or anyone else wrote, and posts nothing of the run after that. No start is
 decided by the machine's wall clock: a message's time and its start window's
-are both Discord's. Everything that allowed a start is read again in the same
+are both Discord's. The plugin accepts a Discord HTTP Date only if its second overlaps
+the local request interval. It ignores CDN Age. If the clocks disagree, the window
+waits for a fresh reading before a message can start a run. Everything that allowed a start is read again in the same
 turn as the spawn call (the bot running with a usable token, the switch, a
 pause, the start window, the channel record as last saved, the owner, and the
 route itself, made again under the registry file and the records as they are,

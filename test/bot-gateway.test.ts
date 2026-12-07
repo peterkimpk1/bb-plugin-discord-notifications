@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { INTENTS } from '../src/bot/discord.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { IDENTIFY_INTERVAL_MS, runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
-import { createRest, DiscordHttpError } from '../src/bot/rest.ts';
+import { createRest, discordTime, DiscordHttpError } from '../src/bot/rest.ts';
 import { BOT_CAPABILITIES } from '../src/bot/seam.ts';
 import { botTransport } from '../src/discord/webhook.ts';
 import { FakeGateway } from './fakes/discord.ts';
@@ -227,4 +227,63 @@ test('Identify is spaced 5 seconds apart across reconnects and restarts, and the
   assert.deepEqual(await restart(1000), [IDENTIFY_INTERVAL_MS - 1000]);
   assert.deepEqual(await restart(IDENTIFY_INTERVAL_MS), []);
   assert.equal(marks.length, 4);
+});
+
+test('a current Discord Date with CDN Age anchors within one second of the local clock', async t => {
+  const now = 1_800_000_000_321;
+  t.mock.method(Date, 'now', () => now);
+  const date = new Date(now).toUTCString();
+  const at = await discordTime(async () => new Response(null, { headers: { date, age: '24300' } }), new AbortController().signal);
+  assert.equal(at, Date.parse(date) + 1000);
+  assert.ok(at <= now + 1000);
+});
+
+test('a skewed Discord Date leaves the start window unanchored', async () => {
+  for (const offset of [86_400_000, -86_400_000]) {
+    const date = new Date(Date.now() + offset).toUTCString();
+    assert.equal(await discordTime(async () => new Response(null, { headers: { date } }), new AbortController().signal), null);
+  }
+});
+
+test('a missed heartbeat ACK clears ready during the reconnect wait', async () => {
+  const gw = new FakeGateway();
+  gw.heartbeatMs = 10;
+  gw.ack = false;
+  const ac = new AbortController();
+  const { o, states } = options(gw, {
+    wait: async () => { ac.abort(); },
+  });
+  await runGateway(o, ac.signal);
+  assert.equal(states.at(-1), 'waiting');
+});
+
+test('a reload that gets heartbeat ACKs but no RESUMED retries and receives the missed mention', async () => {
+  const gw = new FakeGateway();
+  gw.heartbeatMs = 10;
+  const seen: string[] = [];
+  const { o, states } = options(gw, {
+    helloMs: 50,
+    onDispatch: (type, data) => { if (type === 'MESSAGE_CREATE') seen.push((data as { id: string }).id); },
+  });
+  const first = new AbortController();
+  const original = runGateway(o, first.signal);
+  await gw.until(() => states.includes('ready'));
+  first.abort();
+  await original;
+  const received = gw.received.bind(gw);
+  gw.received = (socket, packet) => {
+    if (packet.op === 6 && gw.sockets.length === 2) return;
+    received(socket, packet);
+  };
+  const ac = new AbortController();
+  const reload = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(6).length === 1 && gw.current.sent.some(p => p.op === 1));
+    gw.message({ id: '42', content: 'Please check #chore' });
+    await gw.until(() => seen.length > 0);
+    assert.deepEqual(seen, ['42']);
+    assert.equal(gw.sent(2).length, 1);
+    assert.equal(gw.sent(6).length, 2);
+    assert.equal(states.at(-1), 'ready');
+  } finally { ac.abort(); await reload; }
 });

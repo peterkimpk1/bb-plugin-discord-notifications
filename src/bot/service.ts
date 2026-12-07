@@ -273,7 +273,10 @@ export function createBot(
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
-    if (!parsed.success) return;
+    if (!parsed.success) {
+      bb.log.warn('discord bot missed a MESSAGE_CREATE with unexpected fields');
+      return;
+    }
     const result = handler.admit(parsed.data);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
@@ -316,6 +319,7 @@ export function createBot(
           onDispatch: dispatch,
           onState: s => {
             state = s;
+            if (s.kind === 'waiting') bb.log.warn(line(`discord bot waiting: ${s.reason}`));
             if (s.kind === 'ready') self = s.user;
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
