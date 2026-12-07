@@ -602,9 +602,10 @@ export function createStartStore(db: Db, seal: Sealer) {
       db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
     },
     /**
-     * The channel record each of these BB threads was started from, for the ones this plugin started
-     * and still keeps a start for. Only the record's id goes out: a slug the owner chose in BB, never
-     * a name, title or text from Discord. A thread with no start here is left out.
+     * The channel record each of these BB threads was started from, for the ones this plugin still
+     * keeps a start for. Only the record's id goes out: a slug the owner chose in BB, never a name,
+     * title or text from Discord. A thread with no start here is left out; `channelsWritten` reads
+     * the rest from the threads themselves.
      */
     channelsOf(threadIds: readonly string[]): Map<string, string> {
       if (threadIds.length === 0) return new Map();
@@ -621,7 +622,7 @@ const CHANNEL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export type Threads = Pick<BbPluginApi['sdk']['threads'], 'list' | 'get' | 'getPluginMetadata'>;
 /** A thread this plugin started that BB shows working, with what the plugin wrote on it at the start: its request, its channel record and its task's id. */
 export interface Working { threadId: string; request: string | null; channel: string | null; taskId: string | null }
-const threadSchema = z.object({ id: z.string(), status: z.string(), archivedAt: z.number().nullish(), deletedAt: z.number().nullish() }).passthrough();
+const threadSchema = z.object({ id: z.string(), status: z.string(), archivedAt: z.number().nullish(), deletedAt: z.number().nullish(), originPluginId: z.string().nullish() }).passthrough();
 const listedSchema = z.array(threadSchema);
 /** The longest one read of BB may take. The host's calls take no signal. */
 const HOST_MS = 10_000;
@@ -705,6 +706,37 @@ export async function workingAmong(threads: Threads, ids: readonly string[], sig
   } catch {
     return null;
   }
+}
+
+/** How many threads `channelsWritten` reads from BB at once, and how many answers it remembers. */
+const READS_AT_ONCE = 8;
+const KNOWN_MOST = 5_000;
+
+/**
+ * The channel record each of these threads was started from, as this plugin wrote it on the thread
+ * when it started it: for a run whose start is gone (pruned a month after its request) or never named
+ * its thread (a start the owner cleared before BB showed it). Only a thread BB says this plugin
+ * started is read, and only a channel record id is kept. `known` remembers each thread's answer for
+ * this load, since the plugin writes it when it creates the thread and never changes it. A thread BB
+ * cannot read now is left out, and asked about again next time.
+ */
+export async function channelsWritten(threads: Threads, threadIds: readonly string[], known: Map<string, string | null>): Promise<Map<string, string>> {
+  const unread = [...new Set(threadIds)].filter(id => !known.has(id));
+  if (known.size + unread.length > KNOWN_MOST) known.clear();
+  for (let i = 0; i < unread.length; i += READS_AT_ONCE) {
+    await Promise.all(unread.slice(i, i + READS_AT_ONCE).map(async threadId => {
+      try {
+        const thread = await unlessGone(async () => threadSchema.parse(await bounded(threads.get({ threadId }), undefined, HOST_MS)));
+        if (thread === GONE || thread.originPluginId !== PLUGIN_ID) { known.set(threadId, null); return; }
+        const meta = await unlessGone(() => bounded(threads.getPluginMetadata({ threadId }), undefined, HOST_MS));
+        const channel = meta === GONE ? null : meta?.channel;
+        known.set(threadId, typeof channel === 'string' && CHANNEL_ID.test(channel) ? channel : null);
+      } catch {
+        // Not an answer: the thread is asked about again next time.
+      }
+    }));
+  }
+  return new Map(threadIds.flatMap(id => { const channel = known.get(id); return channel ? [[id, channel] as const] : []; }));
 }
 
 export type Found = { kind: 'found'; threadId: string } | { kind: 'absent' } | { kind: 'unreadable' };

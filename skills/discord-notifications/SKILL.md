@@ -683,12 +683,13 @@ says so. A reply that said "Not confirmed" never passes. It does not follow the
 run. Afterwards the owner turns the switch off again by hand.
 
 The `threads.channels` RPC takes 1 to 200 BB thread ids and answers, for each
-one this plugin started and still keeps a start for, the id of the channel
-record it was started from (`{ "channels": { "thr_…": "factory-test" } }`).
+one this plugin started, the id of the channel record it was started from
+(`{ "channels": { "thr_…": "factory-test" } }`). The answer comes from the
+start record, or, once that is pruned or for a start cleared before BB showed
+its thread, from the channel the plugin wrote on the thread when it started it.
 Threads it did not start are left out. Nothing else about the start, and no
 text from Discord, is in the answer. Cursor Sidebar reads it to show the
-Discord mark and `#factory-test` on the run's row (NM-3625). A start record is
-pruned a month after its request, and its mark goes with it.
+Discord mark and `#factory-test` on the run's row (NM-3625).
 
 ### Message grammar
 

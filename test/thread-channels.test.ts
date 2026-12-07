@@ -35,6 +35,30 @@ test('a stored channel of any shape other than a record id is never shown', asyn
   try {
     await start(t, 'Fix the dated marketing test #chore');
     t.database().prepare('UPDATE bot_starts SET channel=? WHERE run_thread_id=?').run('Factory <@everyone>', 'thr_run1');
+    t.world.bb.threads.find(x => x.id === 'thr_run1')!.metadata.channel = 'Factory <@everyone>';
     assert.deepEqual(await channels(t, ['thr_run1']), {});
+  } finally { await t.stop(); }
+});
+
+test('a run whose start record is gone, or never named its thread, answers with the channel the plugin wrote on it; only threads this plugin started are read', async () => {
+  const t = await live();
+  try {
+    await start(t, 'Fix the dated marketing test #chore');
+    // The start is pruned a month after its request: the thread still carries the channel it was started from.
+    t.database().prepare('DELETE FROM bot_starts WHERE run_thread_id=?').run('thr_run1');
+    const thread = (id: string, originPluginId: string | null, metadata: Record<string, unknown>) => ({
+      id, projectId: 'proj_npi', title: id, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_${id}`,
+      originPluginId, visibility: 'visible' as const, metadata, status: 'idle',
+    });
+    t.world.bb.threads.push(
+      // BB created it after the spawn call timed out and the owner cleared the start: no start names it.
+      thread('thr_late', 'discord-notifications', { discordRequest: '123', channel: 'factory' }),
+      thread('thr_foreign', 'factory-views', { channel: 'factory' }),
+      thread('thr_odd', 'discord-notifications', { channel: 'Factory <@everyone>' }),
+    );
+    assert.deepEqual(
+      await channels(t, ['thr_run1', 'thr_late', 'thr_foreign', 'thr_odd', 'thr_missing']),
+      { thr_run1: 'factory', thr_late: 'factory' },
+    );
   } finally { await t.stop(); }
 });
