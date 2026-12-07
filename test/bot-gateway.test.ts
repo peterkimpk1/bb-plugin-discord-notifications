@@ -367,9 +367,12 @@ test('a committed advance resets the stall count, then three consecutive stalled
       await new Promise<void>(resolve => setImmediate(resolve));
       assert.equal(gw.sent(6).length, attempt);
       if (attempt === 3) {
+        gw.current.push({ op: 0, t: 'RESUMED', s: 1, d: {} });
         gw.current.push({ op: 0, t: 'EVENT', s: 2 });
-        // A malformed handshake packet cannot invalidate the session that just committed 2.
-        gw.current.push({ op: 0, t: 'READY', d: {} });
+        gw.current.serverClose(1006);
+      } else if (attempt > 3) {
+        gw.current.push({ op: 0, t: 'RESUMED', s: 2, d: {} });
+        gw.current.serverClose(1006);
       } else {
         t.mock.timers.tick(30_000);
       }

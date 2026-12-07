@@ -739,3 +739,31 @@ async function waitForConnection(connected: () => boolean) {
     await sleep(2);
   }
 }
+
+test('malformed READY after RESUMED at cursor 19 identifies fresh and admits the next mention', async () => {
+  const t = await setup();
+  try {
+    t.gw.seq = 18;
+    t.gw.dispatch('EVENT', {}); // The saved cursor is 19 before the disconnect.
+    const received = t.gw.received.bind(t.gw);
+    t.gw.received = (socket, packet) => {
+      if (packet.op === 6) {
+        socket.push({ op: 0, t: 'RESUMED', s: 19, d: {} });
+        socket.push({ op: 0, t: 'READY', s: 20, d: {} });
+        socket.push({ op: 0, t: 'MESSAGE_CREATE', s: 21, d: {
+          id: nextId(), channel_id: CH, author: { id: PETER }, type: 0,
+          content: `<@${BOT_USER.id}> Check the build #chore`, mentions: [BOT_USER],
+        } });
+        return;
+      }
+      received(socket, packet);
+    };
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sent(2).length === 2 || t.gw.sent(6).length >= 8, 8000);
+    assert.equal(t.gw.sent(2).length, 2, 'fresh Identify after malformed READY');
+    assert.deepEqual(t.gw.sent(6).map(p => (p.d as { seq: number }).seq), [19]);
+    const id = t.send({ content: 'Check the build #chore' });
+    assert.equal(t.gw.seq, 21);
+    assert.equal(t.rows('SELECT id FROM bot_messages WHERE id=?', id).length, 1);
+  } finally { await t.stop(); }
+});

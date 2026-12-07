@@ -62,7 +62,7 @@ type Outcome =
   | { kind: 'fatal'; reason: string }
   | { kind: 'reconnect'; resume: boolean; ready: boolean; reason?: string };
 
-/** Identify after this many consecutive resumes with neither a committed advance nor RESUMED. */
+/** Identify after this many consecutive resumes without a committed cursor advance. */
 const MAX_FAILED_RESUMES = 3;
 
 /**
@@ -128,12 +128,12 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       }
     }
 
-    // Count the attempt until it commits a newer cursor or completes its handshake.
+    // Count the attempt until it commits a newer cursor.
     if (session) stalledResumes += 1;
     const out = await connect(url, session);
     if (out.kind === 'abort') return null;
     if (out.kind === 'fatal') return out.reason;
-    if (out.ready) { delay = min; stalledResumes = 0; }
+    if (out.ready) delay = min;
     // Discord asks for a random 1 to 5 second wait after an invalid session; the backoff covers it.
     const canResume = out.resume && stalledResumes < MAX_FAILED_RESUMES;
     let reason = out.reason ?? 'Discord gateway disconnected';
@@ -238,7 +238,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
           case OP.dispatch: {
             if (!p.t) return;
             const opening = p.t === 'READY' ? readySchema.safeParse(p.d) : null;
-            if (opening && !opening.success) { drop({ kind: 'reconnect', resume: !!session || ready, ready }); return; }
+            if (opening && !opening.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
             try {
               o.onDispatch(p.t, p.d);
               if (opening) {
@@ -248,10 +248,8 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               } else if (typeof p.s === 'number' && (seq === null || p.s > seq)) {
                 o.session.saveSeq(p.s);
                 seq = p.s;
-                if (session && greeted && !ready) {
-                  stalledResumes = 0;
-                  armHandshakeTimeout();
-                }
+                stalledResumes = 0;
+                if (session && greeted && !ready) armHandshakeTimeout();
               }
             } catch {
               drop({ kind: 'reconnect', resume: true, ready });
