@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { bounded } from '../src/lifecycle.ts';
-import { createLimiter } from '../src/discord/limiter.ts';
-import { botScope } from '../src/discord/webhook.ts';
-import { BOT_TOKEN, PETER, hostSetup, until } from './fakes/host.ts';
+import { CH, PETER, factory, hostSetup, until } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
@@ -17,7 +15,8 @@ for (const fault of ['limiter hold', 'delayed response', 'HTTP 502', 'no respons
     let release!: (response: Response) => void;
     const held = new Promise<Response>(resolve => { release = resolve; });
     try {
-      if (fault === 'limiter hold') createLimiter(t.database()).block(botScope(BOT_TOKEN), 'gateway', 60_000);
+      if (fault === 'limiter hold') t.http.control.respond = call => call.path === '/gateway'
+        ? Response.json({ retry_after: 60 }, { status: 429 }) : undefined;
       if (fault === 'no response') t.http.control.dead = /^\/gateway$/;
       if (fault === 'delayed response' || fault === 'HTTP 502') {
         t.http.control.respond = call => {
@@ -42,3 +41,28 @@ for (const fault of ['limiter hold', 'delayed response', 'HTTP 502', 'no respons
     }
   });
 }
+
+test('a public clock probe with a 60 s global 429 leaves a live start in another channel available', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    await t.restart();
+    await t.online();
+    await t.pastSlack();
+    const socket = t.gw.current;
+    t.http.control.respond = call => call.path === '/gateway'
+      ? Response.json({ global: true, retry_after: 60 }, { status: 429 }) : undefined;
+    const saved = await t.rpc<{ ok: boolean }>('channels.save', {
+      channel: { ...factory, id: 'other', name: 'other', discordChannelId: '123456789012345675' }, expectedUpdatedAt: null,
+    });
+    assert.ok(saved.ok);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const before = t.http.calls.length;
+    const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
+    const state = () => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id);
+    await until(() => ['started', 'refused'].includes(String(state())));
+    assert.equal(state(), 'started');
+    assert.ok(t.http.calls.slice(before).some(c => c.method === 'GET' && c.path === `/channels/${CH}` && c.auth !== null));
+    assert.equal(t.world.spawns.length, 1);
+    assert.equal(t.gw.current, socket);
+  } finally { await t.stop(); }
+});

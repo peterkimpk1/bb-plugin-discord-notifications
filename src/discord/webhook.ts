@@ -4,7 +4,7 @@ import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { workNamed } from '../bot/role-names.ts';
 import { API, messageSchema as intakeMessageSchema, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
-import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
+import { GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
@@ -395,12 +395,12 @@ export async function archiveQuietThread(options: BotRequestOptions, candidate: 
   return updated.success && updated.data.id === id && updated.data.thread_metadata.archived ? 'archived' : null;
 }
 
-/** Verified Discord time for history enrollment, sharing every global hold on this bot. */
-export async function botEnrollmentTime(o: BotRequestOptions, signal: AbortSignal): Promise<number | null> {
+/** Verified Discord time for history enrollment from the public gateway endpoint. */
+export async function botEnrollmentTime(o: Pick<BotRequestOptions, 'limiter' | 'fetch'>, signal: AbortSignal): Promise<number | null> {
   const url = new URL(`${API}/gateway`);
   url.searchParams.set('clock_probe', randomUUID());
   const outcome = await discordRequest(url, 'GET', null, [], signal, {
-    limiter: o.limiter, scope: botScope(o.token), route: 'gateway', fetch: o.fetch,
+    limiter: o.limiter, scope: PUBLIC_DISCORD_SCOPE, route: 'gateway', fetch: o.fetch,
     headers: { 'Cache-Control': 'no-cache' },
   });
   return outcome.ok ? outcome.originAt : null;

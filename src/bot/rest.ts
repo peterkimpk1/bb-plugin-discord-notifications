@@ -63,7 +63,7 @@ export interface DiscordRest {
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }
 
-/** One request, at most ten seconds, on the bot's shared rate-limit scope. A failure throws fixed text. */
+/** The public clock read and authenticated gateway lookup each use their own limiter scope. */
 export function createRest(o: { token: string; limiter: Limiter; fetch?: typeof fetch }): DiscordRest {
   return {
     async enrollmentTime(signal) {

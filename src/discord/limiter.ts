@@ -1,7 +1,7 @@
 /**
  * Discord's rate limits, kept in the plugin database so every sender shares them and a reload does
  * not forget them. A scope is one identity Discord limits: `bot:<token hash>` for everything the bot
- * token sends (the gateway lookup, threads and messages alike), `webhook:<id>` for one webhook.
+ * token sends, `webhook:<id>` for one webhook and `discord:public` for unauthenticated API reads.
  * Each scope has its route buckets and one global bucket.
  *
  * Nothing here sleeps. A sender asks `waitMs` before a request and, when the answer is not zero,
@@ -15,6 +15,9 @@ export const LIMITER_MIGRATIONS = [
 
 /** The bucket that holds every route of its scope. */
 export const GLOBAL_BUCKET = '*';
+
+/** Discord limits unauthenticated API traffic by IP, independently of the configured bot. */
+export const PUBLIC_DISCORD_SCOPE = 'discord:public';
 
 export interface Limiter {
   /** How long `scope` must hold a request on `route`: the later of its global bucket and that route's. Zero means go. */

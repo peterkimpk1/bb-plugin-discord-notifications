@@ -148,6 +148,27 @@ test('the gateway lookup shares the bot\'s rate limit with its sends, never slee
   assert.deepEqual(await other.gatewayBot(signal), { url: 'wss://gateway.test', remaining: 990, resetAfterMs: 5 });
 });
 
+for (const global of [false, true]) {
+  test(`a public ${global ? 'global' : 'route'} 429 holds new enrollment probes across bot changes until retry-after`, async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    let calls = 0;
+    const options = { limiter: freshLimiter(), fetch: async () => {
+      if (++calls === 1) return Response.json({ global, retry_after: 60 }, { status: 429 });
+      return Response.json({}, { headers: { date: new Date(now).toUTCString(), 'cf-cache-status': 'MISS' } });
+    } };
+    const signal = new AbortController().signal;
+    assert.equal(await createRest({ ...options, token: TOKEN }).enrollmentTime(signal), null);
+    const next = createRest({ ...options, token: 'replacement' });
+    now += 59_999;
+    assert.equal(await next.enrollmentTime(signal), null);
+    assert.equal(calls, 1);
+    now++;
+    assert.equal(await next.enrollmentTime(signal), Math.floor(now / 1000) * 1000);
+    assert.equal(calls, 2);
+  });
+}
+
 test('a runtime error that quotes the token never reaches a status reason or an error message', async () => {
   const leaky = new TypeError(`Headers.append: "Bot ${TOKEN}\nX" is an invalid header value.`);
   const reasons: string[] = [];

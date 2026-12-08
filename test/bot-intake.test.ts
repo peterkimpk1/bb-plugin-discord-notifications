@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
-import { botScope } from '../src/discord/webhook.ts';
+import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
@@ -466,7 +465,7 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     const b = t.send({ content: 'Fix the second dated test #chore' });
     await until(() => messageRow(t, b)?.state === 'replied');
     await new Promise(r => setTimeout(r, 300));
-    assert.equal(t.http.calls.length, during, 'while Discord holds the bot, not even another message\'s thread start leaves');
+    assert.equal(t.http.calls.slice(during).filter(c => c.auth !== null).length, 0, 'while Discord holds the bot, not even another message\'s thread start leaves');
     assert.deepEqual([replyRows(t, a)[0]!.status, replyRows(t, b)[0]!.status], ['pending', 'pending']);
     // `a` was posted twice: Discord refused the first unprocessed (429), so sending it again is safe.
     await until(() => t.repliesIn(a).length === 2 && t.repliesIn(b).length === 1, 5000);
@@ -799,12 +798,12 @@ test('history includes a thread bound after dial and before the replacement hand
   } finally { await t.stop(); }
 });
 
-test('enrollment respects the shared global hold and discards a clock read canceled by token removal', async () => {
+test('enrollment respects the public global hold and discards a clock read canceled by token removal', async () => {
   const t = await setup();
   try {
     const held = '123456789012345670', canceled = '123456789012345671';
     const start = t.http.calls.length;
-    createLimiter(t.database()).block(botScope(BOT_TOKEN), GLOBAL_BUCKET, 60_000);
+    createLimiter(t.database()).block(PUBLIC_DISCORD_SCOPE, GLOBAL_BUCKET, 60_000);
     await t.setChannel({ discordChannelId: held });
     assert.equal(t.http.calls.slice(start).filter(c => c.path === '/gateway').length, 0);
     t.step(61000);
