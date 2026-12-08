@@ -154,9 +154,7 @@ for (const global of [false, true]) {
     t.mock.method(Date, 'now', () => now);
     let calls = 0;
     const options = { limiter: freshLimiter(), fetch: async () => {
-      if (++calls === 1) return new Response(new ReadableStream(), {
-        status: 429, headers: { 'retry-after': '60', 'x-ratelimit-global': String(global) },
-      });
+      if (++calls === 1) return Response.json({ global, retry_after: 60 }, { status: 429 });
       return Response.json({}, { headers: { date: new Date(now).toUTCString(), 'cf-cache-status': 'MISS' } });
     } };
     const signal = new AbortController().signal;

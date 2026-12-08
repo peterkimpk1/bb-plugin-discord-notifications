@@ -1282,8 +1282,9 @@ test('a place carried over with an unknown start is proven against its first ver
     await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
     assert.deepEqual(pages, [null, upper, null, old]);
     assert.equal(messageRow(t, old), undefined);
-    assert.deepEqual(t.rows('SELECT window_start,enrolled_from FROM bot_history WHERE place=?', CH),
-      [{ window_start: upper, enrolled_from: upper }]);
+    // Main's columns keep PR #15's unknown start; the baseline lives on the proof track.
+    assert.deepEqual(t.rows('SELECT window_start,enrolled_from,proof_bound FROM bot_history WHERE place=?', CH),
+      [{ window_start: null, enrolled_from: upper, proof_bound: upper }]);
     assert.equal(t.database().prepare('SELECT count(*) FROM bot_history_uncertain').pluck().get(), 0);
   } finally { await t.stop(); }
 });
@@ -1301,7 +1302,7 @@ test('a carried-over place without a verified end gets its baseline from the fir
     await t.online();
     await historyEnd(t, CH);
     const upper = String(t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(CH));
-    assert.deepEqual(t.rows('SELECT window_start,proof_bound FROM bot_history WHERE place=?', CH), [{ window_start: upper, proof_bound: upper }]);
+    assert.deepEqual(t.rows('SELECT window_start,proof_bound FROM bot_history WHERE place=?', CH), [{ window_start: null, proof_bound: upper }]);
     t.gw.current.push({ op: 7 });
     await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
     assert.equal(messageRow(t, old), undefined);

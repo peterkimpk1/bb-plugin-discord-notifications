@@ -65,7 +65,6 @@ interface Sender {
   limiter: Limiter;
   scope: string;
   route: string;
-  headersOnly?: boolean;
   headers?: Record<string, string>;
   fetch?: typeof fetch;
 }
@@ -104,13 +103,9 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
     const originAt = originDate(response, requested, Date.now());
     const pauseMs = bucketPause(response.headers);
     let json: unknown = null;
-    if (sender.headersOnly) {
-      void response.body?.cancel().catch(() => undefined);
-    } else {
-      try { json = (response.headers.get('content-type') ?? '').includes('json') || response.status === 429 || response.ok ? await response.json() : null; }
-      catch { json = null; }
-      finally { await response.body?.cancel().catch(() => undefined); }
-    }
+    try { json = (response.headers.get('content-type') ?? '').includes('json') || response.status === 429 || response.ok ? await response.json() : null; }
+    catch { json = null; }
+    finally { await response.body?.cancel().catch(() => undefined); }
     // A canceled read may still finish in its transport after the owning connection retired.
     if (method === 'GET') signal.throwIfAborted();
     const retryMs = sender.limiter.note(sender.scope, sender.route, response, json);
@@ -405,7 +400,7 @@ export async function botEnrollmentTime(o: Pick<BotRequestOptions, 'limiter' | '
   const url = new URL(`${API}/gateway`);
   url.searchParams.set('clock_probe', randomUUID());
   const outcome = await discordRequest(url, 'GET', null, [], signal, {
-    limiter: o.limiter, scope: PUBLIC_DISCORD_SCOPE, route: 'gateway', headersOnly: true, fetch: o.fetch,
+    limiter: o.limiter, scope: PUBLIC_DISCORD_SCOPE, route: 'gateway', fetch: o.fetch,
     headers: { 'Cache-Control': 'no-cache' },
   });
   return outcome.ok ? outcome.originAt : null;

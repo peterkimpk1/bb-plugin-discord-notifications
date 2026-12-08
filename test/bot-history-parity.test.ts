@@ -233,3 +233,78 @@ for (const retry of ['stalled', '65 s global 429'] as const) {
     } finally { await t.stop(); }
   });
 }
+
+// Review read 6. Catch-up's page count is main's in every enrollment state, because main's columns
+// alone decide it: the probe answers at save decide those columns exactly as on main. Unknown and
+// carried-over starts are the read 3 and upgrade cases above. Each case saves a mention-only channel,
+// skips a live message in it, then reconnects with two full pages between that skip and the save.
+// Discord answers main's pages plus one page for the live channel and one lookup, then a 31 s 429.
+const probeStates = {
+  'verified': { pages: 3, probe: null },
+  'pre-save header only': { pages: 1, probe: 'stalled' },
+  'delayed body': { pages: 1, probe: 'delayed' },
+  'post-save only': { pages: 1, probe: 'pre-save 502' },
+  'failed probe': { pages: 4, probe: '502' },
+} as const;
+for (const [name, { pages, probe }] of Object.entries(probeStates)) {
+  test(`read 6: a channel saved with a ${name} enrollment probe reads main's ${pages} page${pages === 1 ? '' : 's'} and leaves a slot for a live lookup`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    const X = HEALTHY, X_HISTORY = `/channels/${X}/messages`;
+    const bodies: ReadableStreamDefaultController<Uint8Array>[] = [];
+    try {
+      await t.restart();
+      await t.stopService('deliver');
+      await t.online();
+      await t.pastSlack();
+      historyGuild(t);
+      let probes = 0;
+      t.http.control.respond = call => {
+        if (call.path !== '/gateway') return;
+        const first = ++probes === 1;
+        if (probe === '502' || (probe === 'pre-save 502' && first)) return new Response(null, { status: 502 });
+        if ((probe === 'stalled' || probe === 'delayed') && first) {
+          return new Response(new ReadableStream<Uint8Array>({ start: c => { bodies.push(c); } }), { headers: {
+            'content-type': 'application/json', 'cf-cache-status': 'MISS', date: new Date(Date.now()).toUTCString(),
+          } });
+        }
+      };
+      assert.ok((await t.rpc<{ ok: boolean }>('channels.save', {
+        channel: { ...factory, id: 'x', name: 'x', discordChannelId: X, trigger: 'mention' }, expectedUpdatedAt: null,
+      })).ok);
+      if (probe === 'delayed') for (const c of bodies) { c.enqueue(new TextEncoder().encode('{"url":"wss://gateway.test"}')); c.close(); }
+      const anchored = () => !!t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(X);
+      if (probe === '502') await new Promise(resolve => setTimeout(resolve, 50));
+      else await until(anchored);
+      t.http.control.respond = null;
+      // The skip comes after the enrollment end, so main freezes it as a live checkpoint.
+      t.step(2000);
+      const skip = t.send({ channel_id: X, content: 'not addressed to the bot', mentions: [] });
+      await until(() => !!t.database().prepare('SELECT 1 FROM bot_history_skips WHERE message_id=?').get(skip));
+      const history = [
+        ...Array.from({ length: 200 }, (_, i) => ({ id: String(BigInt(skip) - BigInt(i + 1)), channel_id: X, type: 0, author: { id: STRANGER }, mentions: [], content: 'chatter' })),
+        ...Array.from({ length: 5 }, (_, i) => ({ id: t.idSentAt(-3_600_000 - i), channel_id: X, type: 0, author: { id: STRANGER }, mentions: [], content: 'older' })),
+      ];
+      let slots = pages + 2;
+      const spent: string[] = [];
+      t.http.control.respond = call => {
+        const metered = call.auth !== null && call.path.startsWith('/channels/');
+        if (metered && --slots < 0) return Response.json({ global: true, retry_after: 31 }, { status: 429 });
+        if (metered) spent.push(call.path);
+        if (call.method !== 'GET') return;
+        if (call.path === X_HISTORY) return historyPage(call, history);
+        if (call.path === HISTORY) return Response.json([]);
+      };
+      t.gw.current.serverClose(1006);
+      await until(() => spent.filter(p => p === X_HISTORY).length === pages && spent.includes(HISTORY));
+      await tick();
+      const id = t.send({ content: 'Fix the live fixture #chore' });
+      await until(() => state(t, id) === 'started');
+      assert.equal(spent.filter(p => p === X_HISTORY).length, pages);
+      assert.equal(spent.at(-1), `/channels/${CH}`);
+      assert.equal(t.world.spawns.length, 1);
+    } finally {
+      for (const c of bodies) { try { c.close(); } catch { /* already closed */ } }
+      await t.stop();
+    }
+  });
+}
