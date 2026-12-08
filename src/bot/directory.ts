@@ -16,7 +16,6 @@
  * owner and an administrator have every permission; otherwise @everyone's and the bot's roles at the
  * server, then the channel's @everyone, role and member overwrites, each denied before allowed.
  */
-import type { RoleFacts } from './roles.ts';
 import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
@@ -37,7 +36,7 @@ export const NEEDED: readonly { name: string; bit: bigint }[] = [
   { name: 'Send Messages in Threads', bit: bit(38) },
   { name: 'Add Reactions', bit: bit(6) },
 ];
-/** Server-wide: the bot keeps one role per work type (`roles.ts`). Not a channel permission, so not in `NEEDED`. */
+/** Server-wide: Claudia creates one role per work type (`roles.ts`). Not a channel permission, so not in `NEEDED`. */
 export const MANAGE_ROLES = bit(28);
 /** What the invite link asks for: exactly the permissions the bot needs. */
 export const INVITE_PERMISSIONS = NEEDED.reduce((all, p) => all | p.bit, MANAGE_ROLES);
@@ -48,17 +47,12 @@ const TEXT_TYPES = new Set([0, 5]);
 const CATEGORY = 4;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
-/**
- * The shape of what the directory keeps. A session kept by an older one (2: role names, positions
- * and managed flags were added) is not current, and the gateway identifies again for a full snapshot.
- */
-export const DIRECTORY_VERSION = 2;
 const overwriteSchema = z.object({ id: snowflake, type: z.number().int(), allow: z.string().regex(/^\d+$/), deny: z.string().regex(/^\d+$/) });
 const channelSchema = z.object({
   id: snowflake, type: z.number().int(), name: z.string().nullish(), position: z.number().nullish(), parent_id: snowflake.nullish(),
   permission_overwrites: z.array(overwriteSchema).nullish(), flags: z.number().int().nullish(), guild_id: snowflake.nullish(),
 });
-const roleSchema = z.object({ id: snowflake, permissions: z.string().regex(/^\d+$/), name: z.string().optional(), position: z.number().int().optional(), managed: z.boolean().optional() });
+const roleSchema = z.object({ id: snowflake, permissions: z.string().regex(/^\d+$/) });
 const memberSchema = z.object({ user: z.object({ id: snowflake }).optional(), roles: z.array(snowflake) });
 const guildSchema = z.object({
   id: snowflake, name: z.string(), owner_id: snowflake, roles: z.array(roleSchema),
@@ -68,11 +62,6 @@ const guildSchema = z.object({
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
   id: z.string(), name: z.string(), ownerId: z.string(), roles: z.record(z.string(), z.string()), myRoles: z.array(z.string()).nullable(),
-  /**
-   * Each role's name, position and whether an integration manages it, by id: what the one rule for a
-   * work-type role reads (`roles.ts`, `countedWork`). Absent in a row kept before these were.
-   */
-  roleFacts: z.record(z.string(), z.object({ name: z.string(), position: z.number(), managed: z.boolean() })).optional(),
   /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
   session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
@@ -86,6 +75,15 @@ const toChannel = (c: z.infer<typeof channelSchema>): StoredChannel => ({
   id: c.id, name: c.name ?? '', type: c.type, position: c.position ?? 0, parentId: c.parent_id ?? null,
   overwrites: c.permission_overwrites ?? [], obfuscated: ((c.flags ?? 0) & OBFUSCATED) !== 0,
 });
+
+/** The bot's permissions across a server, before any channel's overwrites, or null while its own member record is not known. */
+export function serverPermissions(g: Guild, self: string): bigint | null {
+  if (g.ownerId === self) return ~0n;
+  if (!g.myRoles) return null;
+  const perms = (id: string) => BigInt(g.roles[id] ?? '0');
+  const p = g.myRoles.reduce((all, id) => all | perms(id), perms(g.id));
+  return (p & ADMINISTRATOR) === ADMINISTRATOR ? ~0n : p;
+}
 
 /** The bot's permissions in a channel, or null while its own member record is not known. */
 export function permissionsIn(g: Guild, c: StoredChannel, self: string): bigint | null {
@@ -132,20 +130,6 @@ export interface DirectoryView {
   waiting: number;
 }
 
-/** A role's name, position and managed flag, when Discord sent its name and position. */
-const factsOf = (r: z.infer<typeof roleSchema>) => (r.name === undefined || r.position === undefined ? null : { name: r.name, position: r.position, managed: r.managed ?? false });
-/** Every role's facts by id, for the roles Discord sent them for. */
-const allFacts = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => { const f = factsOf(r); return f ? [[r.id, f] as const] : []; }));
-
-/** The bot's permissions across a server, before any channel's overwrites, or null while its own member record is not known. */
-export function serverPermissions(g: Guild, self: string): bigint | null {
-  if (g.ownerId === self) return ~0n;
-  if (!g.myRoles) return null;
-  const perms = (id: string) => BigInt(g.roles[id] ?? '0');
-  const p = g.myRoles.reduce((all, id) => all | perms(id), perms(g.id));
-  return (p & ADMINISTRATOR) === ADMINISTRATOR ? ~0n : p;
-}
-
 /** What the page shows for a channel. */
 export const channelLabel = (c: { id: string; name: string }) => (c.name ? `#${c.name}` : `Hidden channel ${c.id}`);
 
@@ -168,13 +152,10 @@ export function createDirectory(db: Db, seal: Sealer) {
     const parsed = z.object({ guildIds: z.array(snowflake) }).safeParse(read(hash, 'member'));
     return parsed.success ? parsed.data.guildIds : null;
   };
-  /**
-   * The session the last READY started, or null before one was kept. A session kept by another
-   * version of the directory (`DIRECTORY_VERSION`) is none: nothing kept under it is current.
-   */
+  /** The session the last READY started, or null before one was kept. */
   const sessionOf = (hash: string): string | null => {
-    const parsed = z.object({ id: z.string().min(1), version: z.number().optional() }).safeParse(read(hash, 'session'));
-    return parsed.success && parsed.data.version === DIRECTORY_VERSION ? parsed.data.id : null;
+    const parsed = z.object({ id: z.string().min(1) }).safeParse(read(hash, 'session'));
+    return parsed.success ? parsed.data.id : null;
   };
   const change = (hash: string, id: string | null | undefined, now: number, edit: (g: Guild) => void) => {
     const g = id ? guild(hash, id) : null;
@@ -195,7 +176,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           const ready = z.object({ session_id: z.string().min(1), application: z.object({ id: snowflake }).optional(), guilds: z.array(z.object({ id: snowflake })).optional() }).safeParse(data);
           if (!ready.success) return;
           // A new session: nothing kept for a server is current until this session sends it.
-          write(hash, 'session', { id: ready.data.session_id, version: DIRECTORY_VERSION }, now);
+          write(hash, 'session', { id: ready.data.session_id }, now);
           if (ready.data.application) write(hash, 'app', { applicationId: ready.data.application.id }, now);
           // A new session lists every server the bot is in. One no longer listed removed the bot while it was away.
           if (ready.data.guilds) {
@@ -215,7 +196,6 @@ export function createDirectory(db: Db, seal: Sealer) {
           write(hash, `guild:${g.data.id}`, {
             id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
-            roleFacts: allFacts(g.data.roles),
             myRoles: me ? me.roles : before?.myRoles ?? null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
             session: sessionOf(hash),
@@ -228,7 +208,7 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_UPDATE': {
           const g = guildSchema.safeParse(data);
           if (!g.success) return;
-          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleFacts = allFacts(g.data.roles); });
+          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); });
           return;
         }
         case 'GUILD_DELETE': {
@@ -245,25 +225,12 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_ROLE_CREATE':
         case 'GUILD_ROLE_UPDATE': {
           const r = z.object({ guild_id: snowflake, role: roleSchema }).safeParse(data);
-          if (r.success) {
-            change(hash, r.data.guild_id, now, x => {
-              x.roles[r.data.role.id] = r.data.role.permissions;
-              const f = factsOf(r.data.role);
-              const { [r.data.role.id]: _was, ...rest } = x.roleFacts ?? {};
-              x.roleFacts = f ? { ...rest, [r.data.role.id]: f } : rest;
-            });
-          }
+          if (r.success) change(hash, r.data.guild_id, now, x => { x.roles[r.data.role.id] = r.data.role.permissions; });
           return;
         }
         case 'GUILD_ROLE_DELETE': {
           const r = z.object({ guild_id: snowflake, role_id: snowflake }).safeParse(data);
-          if (r.success) {
-            change(hash, r.data.guild_id, now, x => {
-              delete x.roles[r.data.role_id];
-              if (x.roleFacts) delete x.roleFacts[r.data.role_id];
-              if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id);
-            });
-          }
+          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
           return;
         }
         case 'CHANNEL_CREATE':
@@ -316,11 +283,11 @@ export function createDirectory(db: Db, seal: Sealer) {
     },
 
     /**
-     * The servers this session sent that hold one of `discordChannelIds`, with what the role keeper
-     * needs of each: the bot's permissions across it, and the roles the bot holds, by id and name.
-     * A server not current in this session is left out: what was kept for it may be out of date.
+     * The servers this session sent that hold one of `discordChannelIds`, with the bot's permissions
+     * across each: where the role keeper works (`roles.ts`). A server not current in this session is
+     * left out: what was kept for it may be out of date.
      */
-    servers(hash: string, self: string | null, discordChannelIds: readonly string[]): { id: string; name: string; permissions: bigint | null; held: Map<string, string> }[] {
+    servers(hash: string, self: string | null, discordChannelIds: readonly string[]): { id: string; name: string; permissions: bigint | null }[] {
       const session = sessionOf(hash);
       if (!self || session === null) return [];
       const want = new Set(discordChannelIds.filter(Boolean));
@@ -330,38 +297,21 @@ export function createDirectory(db: Db, seal: Sealer) {
         try { parsed = storedSchema.safeParse(JSON.parse(r.body)); } catch { return []; }
         if (!parsed.success || parsed.data.session !== session) return [];
         const g = parsed.data;
-        if (!Object.keys(g.channels).some(id => want.has(id))) return [];
-        // Every role the bot holds, named or not: each one counts toward the bot's highest role.
-        const held = new Map((g.myRoles ?? []).map(id => [id, g.roleFacts?.[id]?.name ?? ''] as const));
-        return [{ id: g.id, name: g.name, permissions: serverPermissions(g, self), held }];
+        return Object.keys(g.channels).some(id => want.has(id)) ? [{ id: g.id, name: g.name, permissions: serverPermissions(g, self) }] : [];
       });
     },
 
     /**
-     * What the one rule for a work-type role reads of a role in a server this session sent
-     * (`countedWork`): the role, whether the bot holds it, and the position of the bot's highest
-     * role. Null for a role Discord has not described, one in another server, and any role while the
-     * server is not current.
+     * A role's permissions in a server this session sent, as Discord's decimal bit set (`'0'` is
+     * none), or null: a role that is not there, one in another server, and any role while the server
+     * is not current.
      */
-    roleFacts(hash: string, guildId: string, roleId: string): RoleFacts | null {
+    rolePermissions(hash: string, guildId: string, roleId: string): string | null {
       const g = guild(hash, guildId);
-      if (!g || g.session !== sessionOf(hash) || g.session === null) return null;
-      const f = g.roleFacts?.[roleId];
-      const permissions = g.roles[roleId];
-      if (!f || permissions === undefined) return null;
-      const mine = g.myRoles ?? [];
-      // A role whose position is not known makes the bot's highest role unknown: nothing is guessed.
-      if (mine.some(id => g.roleFacts?.[id] === undefined)) return null;
-      const top = Math.max(0, ...mine.map(id => g.roleFacts![id]!.position));
-      return { role: { id: roleId, name: f.name, position: f.position, managed: f.managed, permissions: BigInt(permissions).toString() }, held: mine.includes(roleId), top };
+      if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
+      const p = g.roles[roleId];
+      return p === undefined ? null : BigInt(p).toString();
     },
-
-    /**
-     * Whether a session this version of the directory kept is on record for `hash`. When it is not,
-     * the gateway's stored session is not resumed (`service.ts`): a resume sends no server again, and
-     * only a new session's GUILD_CREATE fills in what this version keeps.
-     */
-    current(hash: string): boolean { return sessionOf(hash) !== null; },
 
     /** Drops everything kept for any other bot token. */
     forgetOthers(hash: string) {

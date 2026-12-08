@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
 import { INTENTS } from './discord.ts';
-import type { Asked, Envelope, RoleMentions } from './gate.ts';
+import type { Asked, Envelope } from './gate.ts';
 import type { Session } from './gateway.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
@@ -42,13 +42,6 @@ export const SEAL_MIGRATIONS: string[] = [
 export const MENTION_MIGRATIONS: string[] = [
   `ALTER TABLE bot_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0`,
 ];
-
-/** Ids only: Discord's snowflakes. No name is stored, so no work key's length can make a stored message unreadable. */
-const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
-const rolesOf = (json: string | null): RoleMentions | undefined => {
-  if (!json) return undefined;
-  try { const r = roleMentionsSchema.safeParse(JSON.parse(json)); return r.success ? r.data : undefined; } catch { return undefined; }
-};
 
 /**
  * Every inbound message moves through one state machine and is answered at most once:
@@ -98,6 +91,8 @@ const toChoice = (stored: string | null): OpenChoice | null => {
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };
 
+/** Ids only: Discord's snowflakes. A role's work is read again each time (`tagRoles`), never stored. */
+const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
 const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
@@ -139,9 +134,9 @@ export function createBotStore(db: Db, seal: Sealer) {
       const changed = e.text === given.text ? 0 : 1;
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned,role_mentions)
-        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed, e.mentioned === true ? 1 : 0, given.roles ? JSON.stringify(given.roles) : null).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?,?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed, e.mentioned === true ? 1 : 0).changes === 1;
     },
     /**
      * Whether the message's stored text is the text its sender typed: the seal changed nothing in
@@ -157,8 +152,8 @@ export function createBotStore(db: Db, seal: Sealer) {
      * first time, so a duplicate delivery cannot tell its sender twice.
      */
     dispose(m: Asked, state: Settled, why: string, now = Date.now()): boolean {
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at,mentioned,role_mentions) VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now, m.mentioned ? 1 : 0, m.roles ? JSON.stringify(m.roles) : null).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,detail,created_at,updated_at,mentioned) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(m.id, m.channelId, m.authorId, state, seal.text(why).slice(0, 500), now, now, m.mentioned ? 1 : 0).changes === 1;
     },
     /**
      * Up to `limit` admitted messages not yet handled, oldest first: `ready` ones have no image still
@@ -219,10 +214,8 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
     /** A recorded message as every later check reads it: where it came from, and whether it mentioned the bot. */
     origin(id: string): Asked | null {
-      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId, mentioned, role_mentions AS roles FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string; mentioned: number; roles: string | null } | undefined;
-      if (!row) return null;
-      const roles = rolesOf(row.roles);
-      return { id: row.id, channelId: row.channelId, authorId: row.authorId, mentioned: row.mentioned === 1, ...(roles ? { roles } : {}) };
+      const row = db.prepare('SELECT id, discord_channel_id AS channelId, author_id AS authorId, mentioned FROM bot_messages WHERE id=?').get(id) as { id: string; channelId: string; authorId: string; mentioned: number } | undefined;
+      return row ? { id: row.id, channelId: row.channelId, authorId: row.authorId, mentioned: row.mentioned === 1 } : null;
     },
     /**
      * Messages settled since `since` whose 👀 was queued and whose ending was not: each still shows

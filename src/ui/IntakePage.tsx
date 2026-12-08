@@ -58,7 +58,7 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-lg font-semibold">Discord intake</h1>
-          <StatusLine o={o} />
+          <StatusLine o={o} onChange={() => void overview.reload()} />
         </div>
         {route.tab === 'channels' && !route.creating && (
           <Button variant="primary" onClick={() => navigate('channels/new')}><Icon name="plus" className="size-3.5" />New channel</Button>
@@ -121,10 +121,10 @@ function Tab({ current, onClick, children }: { current: boolean; onClick: () => 
 }
 
 /** What can and cannot happen today, in one line. Problems turn into badges a reader can act on. */
-function StatusLine({ o }: { o: Overview }) {
+function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
   return (
     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      <BotBadge bot={o.bot} />
+      <BotBadge bot={o.bot} onChange={onChange} />
       {o.registry.ok
         ? <span className="tabular-nums">Routing registry v{o.registry.version} · {o.registry.seats.length} seats</span>
         : <Badge tone="bad"><Icon name="alert" className="size-3" />Routing registry: {o.registry.error ?? 'not set'}</Badge>}
@@ -139,7 +139,7 @@ function StatusLine({ o }: { o: Overview }) {
   );
 }
 
-function BotBadge({ bot }: { bot: Overview['bot'] }) {
+function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => void }) {
   if (bot.state === 'off') return <><Badge tone="info">Bot off</Badge><span>Set the bot token in plugin settings to read Discord. Until then nothing is read.</span></>;
   if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>The bot reads nothing and replies to nothing until you turn the pause off in plugin settings.</span></>;
   if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped: {bot.reason}</Badge>;
@@ -151,7 +151,7 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
       <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
         ? `The owner's own messages can start runs; everyone else gets a dry run. Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
         : 'Every reply is a dry run: the bot starts nothing.'}</span>
-      <RolesNote roles={bot.roles} />
+      <RolesNote roles={bot.roles} onChange={onChange} />
     </>
   );
 }
@@ -159,9 +159,22 @@ function BotBadge({ bot }: { bot: Overview['bot'] }) {
 /**
  * What keeping the work-type roles lacks: Manage Roles in a server, or anything it could not do. And
  * the roles it made for work types the registry no longer has: the plugin deletes no role, so they
- * stay until someone deletes them in Discord.
+ * stay until someone deletes them in Discord. A create whose outcome is unknown waits for Create
+ * again; check the server's roles in Discord first, since a role of that name blocks a new one.
  */
-function RolesNote({ roles }: { roles: Overview['bot']['roles'] }) {
+function RolesNote({ roles, onChange }: { roles: Overview['bot']['roles']; onChange: () => void }) {
+  const api = useApi();
+  const toast = useToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const unconfirmed = roles.servers.flatMap(s => s.unconfirmed.map(work => ({ guildId: s.id, server: s.name, work })));
+  const again = async (u: { guildId: string; server: string; work: string }) => {
+    setBusy(`${u.guildId}:${u.work}`);
+    try {
+      const r = await api.call('roles.createAgain', { guildId: u.guildId, work: u.work });
+      toast(r.cleared ? `The ${u.work} role in ${u.server} is made on the next pass` : `Nothing was waiting for ${u.work} in ${u.server}`);
+      onChange();
+    } finally { setBusy(null); }
+  };
   const orphaned = roles.servers.flatMap(s => s.orphaned.map(o => `${s.name}: ${o.work} (role ${o.roleId})`));
   if (roles.state !== 'problem' && !orphaned.length) return null;
   const lacking = roles.servers.filter(s => s.missing.length);
@@ -174,6 +187,11 @@ function RolesNote({ roles }: { roles: Overview['bot']['roles'] }) {
         {lacking.length ? `Give the bot Manage Roles in ${lacking.map(s => s.name).join(', ')} so @work mentions name the work. Typed #tags still work. ` : ''}
         {problems.join(' ')}
       </span>
+      {unconfirmed.map(u => (
+        <Button key={`${u.guildId}:${u.work}`} size="sm" disabled={busy !== null} onClick={() => void again(u)}>
+          Create again: {u.work} in {u.server}
+        </Button>
+      ))}
     </>
   );
 }

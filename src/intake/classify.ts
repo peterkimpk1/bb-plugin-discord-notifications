@@ -94,7 +94,7 @@ export async function classify(ctx: IntakeContext, input: {
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
   /** The message is meant for the bot (`RouteInput.addressed`). */
   addressed?: boolean;
-  /** The work-type roles the message mentions that the bot holds now, role id to work (`parseMessage`). */
+  /** The work-type roles the message mentions that are tags now, role id to work (`tagRoles`, `parseMessage`). */
   roles?: Record<string, string>;
   /**
    * The BB project of the task the request tags, as the caller read it from BB Tasks, or null when

@@ -19,13 +19,14 @@ export const botStatusSchema = z.object({
   /** Starts tried today, by state: sent, confirmed, unknown or cleared. */
   starts: z.record(z.string(), z.number()),
   /**
-   * The work-type roles (`roles.ts`): per server with a configured channel, the roles the bot holds,
-   * the permissions it lacks (Manage Roles), what it could not do or left alone, and the roles it made
-   * for work types the registry no longer has, which it leaves in place.
+   * The work-type roles (`roles.ts`): per server with a configured channel, the work types whose role
+   * works as a tag, the permissions the bot lacks (Manage Roles), what it could not do or left alone,
+   * the work types whose create is unconfirmed until Create again, and the roles it made for work
+   * types the registry no longer has, which it leaves in place.
    */
   roles: z.object({
     state: z.enum(['off', 'ok', 'problem']), checkedAt: z.number().nullable(),
-    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
+    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), unconfirmed: z.array(z.string()), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
   }),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;
@@ -169,6 +170,8 @@ export const rpcContract = defineRpcContract({
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },
+  /** Create again: clears a work-type role create whose outcome is unknown, so the next pass may make it (`roles.ts`). */
+  'roles.createAgain': { input: z.object({ guildId: z.string().regex(/^\d{1,20}$/), work: z.string().min(1).max(100) }).strict(), output: z.object({ cleared: z.boolean() }) },
   'learning.get': { input: z.null(), output: learningSchema },
   'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },
   'learning.apply': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },

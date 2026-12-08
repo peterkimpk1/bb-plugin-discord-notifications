@@ -109,9 +109,8 @@ export const messageSchema = z.object({
    */
   mentions: z.array(z.object({ id: snowflake })).optional(),
   /**
-   * The roles the message mentions, by id. A mention of a role the bot holds that is named after a
-   * registry work type addresses the bot and names the work (`gate.ts`, `roles.ts`). The bot always
-   * identifies with Message Content, so such a message carries its text.
+   * The roles the message mentions, by id. A work-type role Claudia made is a tag in the run of tags
+   * at the end of the text (`gate.ts`, `roles.ts`); it never addresses the bot.
    */
   mention_roles: z.array(snowflake).optional(),
   /**

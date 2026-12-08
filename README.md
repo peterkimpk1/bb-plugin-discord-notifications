@@ -93,25 +93,19 @@ user, reacts with 👀 as soon as it reads one, and replies in a thread under it
 with the route the message would take. The bot always asks Discord for the
 Message Content intent, so it has to be turned on for the bot in the developer
 portal (Bot, Privileged Gateway Intents) in every setup.
-With Manage Roles, the bot keeps one mentionable role per registry work type
-in each server that holds a configured channel, and holds each one itself
-(`src/bot/roles.ts`): typing `@chore` autocompletes. A mention of such a role
-addresses the bot, and in the run of tags at the end of a message it names the
-work as `#chore` would; at the start it only addresses the bot, and anywhere
-else, found by its id whatever punctuation touches it, it is not read, like a
-tag before the end, and nothing starts. Typed `#tags` keep working. It
-records each role it made by id, never edits or gives any other role, and
-deletes no role at all: a role whose work type left the registry stays, listed
-in status as orphaned. A role of someone else's with a work type's name is left
-alone and named in status, and a create whose answer was lost is recorded as
-unknown, never matched to a role by its name, and blocks any further create for
-that work type for ten minutes. One rule decides whether a role counts, as
-addressing the bot or as a tag: the plugin recorded it by id for that work
-type, the bot holds it, it is named after the work type, has no permissions, is
-not managed and sits below the bot's own highest role. It is checked when the
-message arrives and again when a run is started; a message stores only role
-ids. Without Manage Roles nothing is asked of Discord, and status and the
-Intake page say the permission is missing. A channel can instead
+With Manage Roles, Claudia creates one mentionable role with no permissions
+per registry work type in each server that holds a configured channel, once,
+and records its id for that server (`src/bot/roles.ts`): typing `@chore`
+autocompletes. In the run of tags at the end of a message such a role names
+the work as `#chore` would, while it is still in the server with no
+permissions; anywhere before the end, found by its id, it is not read and
+nothing starts. It never addresses the bot. After creating a role Claudia
+never edits, renames, assigns or deletes one. A recorded role missing from the
+server is made again only after a later list confirms it is gone. A create
+whose outcome is unknown is never retried on its own: status lists it as
+unconfirmed until the owner chooses Create again on the Intake page. Without
+Manage Roles nothing is asked of Discord, and status and the Intake page say
+the permission is missing. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
 Without a TypeSafe key, a plain request gets the registry's kinds of work that

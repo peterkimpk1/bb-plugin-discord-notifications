@@ -309,6 +309,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'people.list': () => intake.listPeople(),
     'people.save': ({ person, expectedUpdatedAt }) => intake.savePerson(person, expectedUpdatedAt),
     'people.remove': ({ id }) => intake.removePerson(id),
+    'roles.createAgain': ({ guildId, work }) => bot.createRoleAgain(guildId, work),
     'learning.get': () => intake.learningView(),
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),

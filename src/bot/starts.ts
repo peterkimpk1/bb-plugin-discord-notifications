@@ -69,7 +69,7 @@ import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
 import { own } from '../own.ts';
-import { allowed, heldRoles, placeOf, sentAt, type Asked, type GateView, type Refusal } from './gate.ts';
+import { allowed, placeOf, sentAt, tagRoles, type Asked, type GateView, type Refusal, type RoleMentions } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
@@ -196,6 +196,8 @@ export interface StartAsk {
    * it goes to the owner's own run as it is, quoted in the brief as data.
    */
   classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null; addressed?: boolean };
+  /** The work-type roles the message mentioned (`Envelope.roles`): each is a tag only while it counts now. */
+  roles?: RoleMentions;
   route: Extract<Outcome, { kind: 'route' }>;
   /** The request carried a `project:` tag: the project is the owner's choice, and nothing changes it. */
   projectTagged: boolean;
@@ -389,8 +391,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (reg instanceof Error) return no('the routing registry could not be read');
   // The grammar, read again from the same text under the registry and the channel's keywords as they
   // are now: a hashtag that became a work tag while this waited is a tag before the end.
-  // A work-type role counts as its tag only while the bot still holds it.
-  const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords, roles: heldRoles(ask.message.roles, v.gate) });
+  // A work-type role is its tag only while it counts now (`tagRoles`).
+  const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords, roles: tagRoles(ask.roles, v.gate) });
   if (read.spec.dry) return no('#dry was given');
   if (!hasRequest(read.text)) return no('it has no word of your own');
   if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');

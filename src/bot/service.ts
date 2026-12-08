@@ -34,7 +34,7 @@ import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createKinds } from './kinds.ts';
-import { countedWork, createRoleKeeper, type RoleSyncInput } from './roles.ts';
+import { createRoleKeeper, type RoleSyncInput } from './roles.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
 
@@ -104,7 +104,7 @@ export function createBot(
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
   const directory = createDirectory(intake.db, intake.seal);
-  /** One mentionable role per registry work type, held by the bot (`roles.ts`). */
+  /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
   const roles = createRoleKeeper({ db: intake.db });
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
@@ -126,15 +126,14 @@ export function createBot(
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
     ...(live ? { logins: live.logins } : {}),
     kinds,
-    // The one rule (`countedWork`), on what the gateway says of the role now and what the keeper
-    // recorded, and the work type still in the registry.
+    // A tag while Claudia recorded the role for this server, the gateway says it is still there with
+    // no permissions, and its work type is still in the registry.
     workRole: (guildId, roleId) => {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return null;
-      if (!self) return null;
-      const facts = directory.roleFacts(tokenHash(s.token), guildId, roleId);
-      const work = facts && countedWork(facts, roles.recorded(self.id, guildId, roleId));
-      const reg = work ? intake.registry() : null;
+      const work = roles.recorded(guildId, roleId);
+      if (!work || directory.rolePermissions(tokenHash(s.token), guildId, roleId) !== '0') return null;
+      const reg = intake.registry();
       return work && reg && !(reg instanceof RegistryError) && own(reg.work, work) ? work : null;
     },
     current: () => {
@@ -285,17 +284,20 @@ export function createBot(
     const hash = tokenHash(token);
     const reg = intake.registry();
     return {
-      http: { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, self: self.id,
+      http: { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) },
       servers: directory.servers(hash, self.id, intake.channels.list().map(c => c.discordChannelId)),
       work: reg instanceof RegistryError ? null : Object.keys(reg.work),
       current,
     };
   }
   let wakeRoles: (() => void) | null = null;
+  /** Set when something the change check cannot see happened (a role deleted, Create again): the next look runs a pass. */
+  let rolesAsked = false;
+  const lookAtRoles = () => { rolesAsked = true; wakeRoles?.(); };
   /**
-   * Keeps the work-type roles while the service runs: at once when the servers, the bot's roles, its
-   * permissions or the registry's work types changed, and otherwise every ten minutes, or a minute
-   * after a problem. Nothing waits on it, and a stop ends it in the same turn.
+   * Keeps the work-type roles while the service runs: at once when the servers, the bot's permissions
+   * or the registry's work types changed, or a role was deleted, and otherwise every ten minutes, or a
+   * minute after a problem. Nothing waits on it, and a stop ends it in the same turn.
    */
   async function keepRoles(token: string, signal: AbortSignal) {
     let seen = '';
@@ -304,9 +306,10 @@ export function createBot(
       const input = rolesInput(token, signal);
       if (!input) { roles.off(); seen = ''; }
       else {
-        const now = JSON.stringify([tokenHash(token), input.self, input.work, input.servers.map(x => [x.id, String(x.permissions), [...x.held.keys()].sort()])]);
+        const now = JSON.stringify([tokenHash(token), input.work, input.servers.map(x => [x.id, String(x.permissions)])]);
         const every = roles.status().state === 'problem' ? ROLES_RETRY_MS : ROLES_EVERY_MS;
-        if (now !== seen || Date.now() - at >= every) {
+        if (rolesAsked || now !== seen || Date.now() - at >= every) {
+          rolesAsked = false;
           seen = now;
           at = Date.now();
           const r = await roles.sync(input, signal).catch(error => { bb.log.warn(line(`discord roles: ${safeReason(error)}`)); return null; });
@@ -338,8 +341,8 @@ export function createBot(
       try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
       catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
     }
-    // A server sent, or the bot's own roles changed: the role keeper looks now, not at its next tick.
-    if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_DELETE') wakeRoles?.();
+    // A server sent, the bot's own roles changed or a role was deleted: the role keeper looks now, not at its next tick.
+    if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
     // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
@@ -377,8 +380,6 @@ export function createBot(
         }
         const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
         directory.forgetOthers(tokenHash(token));
-        // A directory another version kept is filled in only by a new session's servers: no resume.
-        if (!directory.current(tokenHash(token))) store.session(token).save(null);
         const run = new AbortController();
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
@@ -492,6 +493,15 @@ export function createBot(
       if (kind === 'thread') return `Discord says ${discordChannelId} is a thread, not a channel. ${use}`;
       if (kind === 'other') return `Discord says ${discordChannelId} is not a text or announcement channel, so no thread can be started under a message there. ${use}`;
       return null;
+    },
+    /**
+     * Create again: the owner clears a work-type role create whose outcome is unknown, and the keeper
+     * looks at once. Clears nothing else: a made role, or a create that is not unconfirmed, stays.
+     */
+    createRoleAgain(guildId: string, work: string): { cleared: boolean } {
+      const cleared = roles.retry(guildId, work);
+      if (cleared) lookAtRoles();
+      return { cleared };
     },
     /** The owner says a start BB never showed no longer counts (`starts.ts`). */
     clearStart(requestId: string): { cleared: boolean; state: string | null } {
