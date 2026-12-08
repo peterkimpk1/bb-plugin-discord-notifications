@@ -274,15 +274,16 @@ test('the Seats view lists each seat, the work types using it, the registry pool
     assert.deepEqual(v.pools, ['claude', 'codex']);
     const ui = v.seats.find(s => s.name === 'ui-author')!;
     assert.deepEqual({ ...ui }, { name: 'ui-author', provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude', subagents: null, floor: 'high', work: ['ui', 'ui-small', 'ui-revamp-pair'],
-      overrides: [{ work: 'ui-small', effort: 'high', floor: 'high' }] },
-      'no service tier is shown');
+      overrides: [{ work: 'ui-small', effort: 'high', floor: 'high' }], serviceTier: null },
+      'a seat naming no service tier shows none');
+    assert.equal(v.seats.find(s => s.name === 'hard-backend')!.serviceTier, 'default', 'the stored tier, as stored');
     assert.deepEqual(v.seats.find(s => s.name === 'lead')!.subagents, { model: 'claude-opus-5-5', effort: 'high' });
     assert.deepEqual(v.providers.map(p => [p.id, p.label, p.seatPool, p.error, p.models.map(m => m.model)]), [
       ['claude-code', 'Claude Code', 'claude', null, ['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']],
       ['codex', 'Codex', 'codex', null, ['gpt-6.2-astra', 'gpt-6.2-sol']],
       ['custom-acp', 'custom-acp', 'claude', 'BB does not have provider custom-acp; the seat keeps it until you move it', []],
     ]);
-    assert.ok(!('tiers' in v.providers[1]!));
+    assert.deepEqual(v.providers.map(p => p.tiers), [[], ['default', 'fast'], []], 'the tiers BB reports for each provider, for a seat on one Claude Code and Codex do not cover');
     assert.deepEqual(v.providers[0]!.models[0], { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max'] });
     assert.deepEqual(providers.reads.sort(), ['claude-code', 'codex'], 'models are asked of BB for each provider BB has');
   } finally { await harness.lifecycle.dispose(); }

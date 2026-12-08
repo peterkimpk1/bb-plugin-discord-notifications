@@ -13,6 +13,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { installDom, type FakeElement } from './fakes/dom.ts';
+import Database from 'better-sqlite3';
+import { migrateLocal } from '../src/db.ts';
+import { classify, historyChannel, type IntakeContext } from '../src/intake/classify.ts';
+import { BASE_CRITERIA } from '../src/intake/jev.ts';
+import { createLedger } from '../src/intake/ledger.ts';
 import { checkDispatch, loadRegistry, parseRegistry, readRegistryFile } from '../src/intake/registry.ts';
 import { allowedEfforts } from '../src/intake/seat-rules.ts';
 import { spawnArgs } from '../src/intake/brief.ts';
@@ -20,6 +25,7 @@ import { applySeatChanges, catalogFrom, readToken, seatsView, writeSeats, type S
 import { loginProblem, providerLoginSource } from '../src/bot/logins.ts';
 import { fakeProviders, GOOGLE, googleInfo, googleModels, withGoogle } from './fakes/models.ts';
 import { hostSetup, registryPath, until, type Host } from './fakes/host.ts';
+import { seal } from './fakes/seal.ts';
 
 const document = installDom();
 const { act, createElement, useState } = await import('react');
@@ -61,49 +67,126 @@ const installGoogle = (t: Host, status = 'ready') => {
   t.world.bb.logins.host_peter = { [GOOGLE]: status };
 };
 
-const TIERS = [{ id: 'default', label: 'Default' }, { id: 'fast', label: 'Fast' }];
-/** Each case: the tier the seat names, the tiers BB reports for Google Neon now, and the tier a start sends. */
-const TIER_CASES = [
-  [undefined, ['default', 'fast'], undefined],
-  ['default', ['default', 'fast'], 'default'],
-  ['fast', ['default', 'fast'], 'default'],
-  ['default', [], undefined],
-  ['fast', ['default'], undefined],
-] as const;
+const TIERS = [{ id: 'default', label: 'Default' }, { id: 'priority', label: 'Priority' }];
+/** Google Neon reporting service tiers `default` and `priority`; `fast` is one it does not report. */
+const tieredCatalog = () => {
+  const g = withGoogle();
+  g.infos[GOOGLE] = { ...googleInfo(), serviceTiers: TIERS };
+  return catalogFrom(fakeProviders(g.catalog, [], g.infos).area);
+};
+/** The tiers a seat on Google Neon may have stored: none, and three names, `fast` and `priority` among them. */
+const STORED_TIERS = [undefined, 'default', 'fast', 'priority'] as const;
 
-test('a start on a provider BB added sends a tier only while BB reports tiers for it and the seat\'s tier is one of them (read 1, finding 4)', async () => {
-  for (const [stored, reported, sent] of TIER_CASES) {
+test('a start on a provider BB added sends the seat\'s stored tier exactly as stored, or none, and never asks BB for its providers (read 2, findings 2 and 3)', async () => {
+  for (const stored of STORED_TIERS) {
     const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle(stored ? { serviceTier: stored } : {})) }, {}, { live: true });
     try {
       installGoogle(t);
-      t.world.bb.providers.infos[GOOGLE] = { ...googleInfo(), serviceTiers: TIERS.filter(x => (reported as readonly string[]).includes(x.id)) };
+      // BB's provider list never answers here: a start or a dry run that waited on it would never finish.
+      t.world.bb.providers.beforeList = () => new Promise<void>(() => {});
+      const calls = t.world.bb.providers.listCalls;
+      const label = stored ?? 'no tier';
       const s = await startOne(t, 'Fix the dated marketing test #chore');
-      const label = `${stored ?? 'no tier'} with BB reporting [${reported.join(', ')}]`;
       assert.deepEqual([s.providerId, s.model, s.reasoningLevel], [GOOGLE, 'gemini-neon-2', 'ultra'], 'an effort the registry does not order starts as the seat names it');
-      assert.equal(s.serviceTier, sent, label);
-      assert.equal('serviceTier' in s, sent !== undefined, `${label}: no tier field at all without one`);
-      assert.equal(s.executionInputSources.serviceTier, sent && 'explicit', label);
-      assert.equal('serviceTier' in s.executionInputSources, sent !== undefined, label);
+      assert.equal(s.serviceTier, stored, label);
+      assert.equal('serviceTier' in s, stored !== undefined, `${label}: no tier field at all without one`);
+      assert.equal(s.executionInputSources.serviceTier, stored && 'explicit', label);
+      assert.equal('serviceTier' in s.executionInputSources, stored !== undefined, label);
 
       const [command] = (await t.rpc<{ commands: string[] }>('channels.try', { id: 'factory', text: 'Fix the dated marketing test #chore', user: '' })).commands;
       assert.ok(command, label);
-      assert.equal(command.includes('--service-tier default'), sent !== undefined, `the dry command, ${label}: ${command}`);
-      assert.ok(!command.includes('--service-tier fast'), label);
+      assert.equal(/--service-tier (\S+)/.exec(command)?.[1], stored, `the dry command, ${label}: ${command}`);
+      assert.equal(t.world.bb.providers.listCalls, calls, `${label}: the start and the dry run read no provider list`);
     } finally { await t.stop(); }
   }
 });
 
-test('the dry run\'s command for a seat on a provider BB added names a tier only from BB\'s tiers for it (read 1, finding 4)', () => {
+test('the dry run\'s command names a seat\'s stored tier as stored on a provider BB added, and the standard one on Claude Code and Codex as on main (read 2, finding 2)', () => {
   const options = { projectId: 'proj_npi', permissionMode: 'accept-edits', title: 't', machine: null };
   const seat = { seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', shape: 'one-thread' as const };
-  const tier = (s: Parameters<typeof spawnArgs>[0], tiers: readonly string[] | null) => {
-    const args = spawnArgs(s, { ...options, tiers });
+  const tier = (s: Parameters<typeof spawnArgs>[0]) => {
+    const args = spawnArgs(s, options);
     return args.includes('--service-tier') ? args[args.indexOf('--service-tier') + 1] : null;
   };
-  for (const [stored, reported, sent] of TIER_CASES) assert.equal(tier({ ...seat, ...(stored ? { serviceTier: stored } : {}) }, reported), sent ?? null, `${stored} [${reported.join(', ')}]`);
-  assert.equal(tier({ ...seat, serviceTier: 'default' }, null), null, 'BB could not say: no tier');
-  assert.equal(tier({ ...seat, provider: 'claude-code' }, null), 'default', 'Claude Code as on main');
-  assert.equal(tier({ ...seat, provider: 'codex' }, []), 'default', 'Codex as on main');
+  for (const stored of STORED_TIERS) assert.equal(tier({ ...seat, ...(stored ? { serviceTier: stored } : {}) }), stored ?? null, String(stored));
+  assert.equal(tier({ ...seat, provider: 'claude-code' }), 'default', 'Claude Code as on main');
+  assert.equal(tier({ ...seat, provider: 'codex', serviceTier: 'fast' }), 'default', 'Codex as on main');
+});
+
+test('history import and classification ask BB for nothing about providers: a seat\'s stored tier is read from the registry (read 2, finding 4)', async () => {
+  const registry = parseRegistry(onGoogle({ serviceTier: 'fast' }));
+  const db = new Database(':memory:');
+  migrateLocal(db);
+  let asked = 0;
+  const ctx = {
+    registry, criteria: BASE_CRITERIA, ledger: createLedger(db, seal), jev: null, threshold: 0.7, projects: [{ id: 'proj_history', name: 'history' }],
+    owner: null, personOf: () => null, seal, images: () => [],
+    // What read 1 asked BB on this path; nothing may call it now.
+    tiers: async () => { asked++; return ['default', 'fast']; },
+  } as IntakeContext;
+  for (const source of ['seed', 'cli'] as const) {
+    const c = await classify(ctx, { text: 'Fix the dated marketing test #chore', channel: historyChannel(registry), author: null, source, id: `${source}:1`, record: source === 'seed' });
+    assert.equal(c.plans.length, 1, source);
+    assert.match(c.plans[0]!.command.join(' '), /--service-tier fast/, source);
+  }
+  assert.equal(asked, 0);
+});
+
+test('an effort BB reports for a model on a provider BB added, once the Seats save takes it, is one its start sends: one rule for both (read 2, finding 1)', async () => {
+  const g = withGoogle();
+  const acp = { ...googleModels()[0]!, id: 'neon-acp', model: 'neon-acp', displayName: 'Neon ACP', supportedReasoningEfforts: [{ reasoningEffort: 'deep', description: 'deep effort' }] };
+  (g.catalog[GOOGLE] as unknown[]).push(acp);
+  const catalog = await catalogFrom(fakeProviders(g.catalog, [], g.infos).area);
+  const path = registryAt(fixture());
+  const saved = writeSeats(path, { token: readToken(path), changes: [{ seat: 'chores-reviews', provider: GOOGLE, model: 'neon-acp', effort: 'deep', pool: 'google-neon', newPool: true }] }, catalog);
+  assert.ok(saved.ok, problemsOf(saved as never));
+  const t = await setup({ discordStarts: true, registryPath: path }, {}, { live: true });
+  try {
+    installGoogle(t);
+    const s = await startOne(t, 'Fix the dated marketing test #chore');
+    assert.deepEqual([s.providerId, s.model, s.reasoningLevel], [GOOGLE, 'neon-acp', 'deep']);
+  } finally { await t.stop(); }
+});
+
+test('the Seats save takes a service tier for a provider BB added only when BB reports it for that provider, and writes exactly the one picked (read 2, finding 2)', async () => {
+  const catalog = await tieredCatalog();
+  const move = (over: Partial<SeatChange> = {}): SeatChange => ({ seat: 'light', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', pool: 'claude', ...over });
+  for (const tier of ['default', 'priority']) {
+    const r = applySeatChanges(fixture(), [move({ serviceTier: tier })], catalog);
+    assert.ok(r.ok, problemsOf(r));
+    assert.equal(r.raw.seats.light.serviceTier, tier);
+  }
+  const none = applySeatChanges(fixture(), [move()], catalog);
+  assert.ok(none.ok, problemsOf(none));
+  assert.equal('serviceTier' in none.raw.seats.light, false, 'no tier picked: none stored');
+  assert.equal(problemsOf(applySeatChanges(fixture(), [move({ serviceTier: 'fast' })], catalog)), 'seat light: BB reports no service tier fast for google-neon (it reports default, priority)');
+  assert.equal(problemsOf(applySeatChanges(fixture(), [move({ serviceTier: 'default' })], await googleCatalog())), 'seat light: BB reports no service tier default for google-neon (it reports none)');
+  // A seat whose stored tier BB stopped reporting is fixed on the page: keeping it is refused, picking one BB reports saves.
+  const stale = onGoogle({ serviceTier: 'fast' });
+  const keep = { seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'none', pool: 'google-neon' };
+  assert.match(problemsOf(applySeatChanges(stale, [{ ...keep, serviceTier: 'fast' }], catalog)), /seat chores-reviews: BB reports no service tier fast for google-neon/);
+  const fixed = applySeatChanges(stale, [{ ...keep, serviceTier: 'priority' }], catalog);
+  assert.ok(fixed.ok, problemsOf(fixed));
+  assert.equal(fixed.registry.seats['chores-reviews']!.serviceTier, 'priority');
+  // Claude Code and Codex keep main's tier: the save names none for them.
+  for (const provider of ['claude-code', 'codex']) {
+    const model = provider === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet-5-5';
+    assert.equal(problemsOf(applySeatChanges(fixture(), [{ seat: 'light', provider, model, effort: 'high', pool: provider === 'codex' ? 'codex' : 'claude', serviceTier: 'default' }], catalog)),
+      `seat light: ${provider} runs on its standard tier; a save names no tier for it`);
+  }
+});
+
+test('a start that BB does not confirm on a provider BB added names the seat, so the owner can check it on the Seats page (read 2, scope cut)', async () => {
+  const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle({ serviceTier: 'fast' })) }, {}, { live: true });
+  try {
+    installGoogle(t);
+    t.world.bb.spawn = 'error';
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    const reply = t.repliesIn(m)[0]!;
+    assert.match(reply, /^\*\*Not confirmed\.\*\* /);
+    assert.match(reply, /If BB refused it, the chores-reviews seat may name a service tier or effort BB no longer takes for `google-neon`: change the seat on the Seats page\./);
+  } finally { await t.stop(); }
 });
 
 test('one effort rule for a provider BB added: the names BB reports, the floor ranking only names the registry orders (read 1, finding 2)', () => {
@@ -245,8 +328,8 @@ test('the Seats RPC takes a new pool only as the owner\'s explicit choice', asyn
 });
 
 /** Mounts the Seats page on a registry file with Google Neon installed; `saves` is every request it sent. */
-async function mount(path: string) {
-  const catalog = await googleCatalog();
+async function mount(path: string, catalog?: Awaited<ReturnType<typeof googleCatalog>>) {
+  catalog ??= await googleCatalog();
   const read = () => seatsView(path, { ...readRegistryFile(path), real: path }, catalog);
   const saves: { changes: SeatChange[] }[] = [];
   const api = {
@@ -285,7 +368,8 @@ async function mount(path: string) {
     assert.ok(choice, `${label} has no option ${option}`);
     await click(choice);
   };
-  return { saves, view: () => view, byLabel, click, options, pick, shown: (label: string) => byLabel(label).textContent, text: () => container.textContent, unmount: () => act(async () => root.unmount()) };
+  const has = (label: string) => container.findAll(e => e.getAttribute('aria-label') === label).length > 0;
+  return { saves, view: () => view, byLabel, has, click, options, pick, shown: (label: string) => byLabel(label).textContent, text: () => container.textContent, unmount: () => act(async () => root.unmount()) };
 }
 
 test('on the Seats page, moving a seat to a provider no seat uses offers a new pool named for it, and Save writes it', async () => {
@@ -313,6 +397,51 @@ test('on the Seats page, moving a seat to a provider no seat uses offers a new p
     const seat = page.view().seats.find(s => s.name === 'ui-author')!;
     assert.equal(seatChange(page.view(), seat, { provider: GOOGLE, model: 'gemini-neon-2-lite', effort: 'high', pool: 'neon-2' }), null, 'a name the page did not offer is no change');
   } finally { await page.unmount(); }
+});
+
+test('on the Seats page, a seat on a provider BB added picks its tier from the ones BB reports, and one whose stored tier BB stopped reporting is picked again (read 2, finding 2)', async () => {
+  const path = registryAt(onGoogle({ serviceTier: 'fast' }));
+  const page = await mount(path, await tieredCatalog());
+  try {
+    assert.equal(page.has('light tier'), false, 'Claude Code and Codex seats show no tier, as on main');
+    assert.equal(page.has('hard-backend tier'), false);
+    assert.deepEqual(await page.options('chores-reviews tier'), ['No tier', 'default', 'priority']);
+    assert.equal(page.shown('chores-reviews tier'), 'Choose…', 'a stored tier BB does not report is not shown as picked');
+    assert.match(page.text(), /BB no longer reports service tier fast for Google Neon\. Pick one it reports/);
+    await page.pick('chores-reviews effort', 'none');
+    assert.equal(page.byLabel('Save chores-reviews').hasAttribute('disabled'), true, 'not saved with a tier BB does not report');
+    await page.pick('chores-reviews tier', 'priority');
+    assert.equal(page.byLabel('Save chores-reviews').hasAttribute('disabled'), false);
+    await page.click(page.byLabel('Save chores-reviews'));
+    assert.deepEqual(page.saves.map(s => s.changes), [[{ seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'none', pool: 'google-neon', serviceTier: 'priority' }]]);
+    assert.equal(loadRegistry(path).seats['chores-reviews']!.serviceTier, 'priority');
+    assert.equal(page.shown('chores-reviews tier'), 'priority');
+
+    // Moving another seat to it starts with no tier until the owner picks one.
+    await page.pick('light model', 'Gemini Neon 2');
+    assert.equal(page.shown('light tier'), 'No tier');
+    await page.pick('light effort', 'ultra');
+    await page.pick('light tier', 'No tier');
+    await page.click(page.byLabel('Save light'));
+    assert.deepEqual(page.saves.at(-1)!.changes, [{ seat: 'light', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', pool: 'google-neon' }]);
+    assert.equal(loadRegistry(path).seats.light!.serviceTier, undefined);
+  } finally { await page.unmount(); }
+});
+
+test('the Seats RPC takes a tier for a provider BB added and refuses one BB does not report', async () => {
+  const t = await setup({ registryPath: registryAt(onGoogle()) });
+  try {
+    installGoogle(t);
+    t.world.bb.providers.infos[GOOGLE] = { ...googleInfo(), serviceTiers: TIERS };
+    const view = await t.rpc<{ token: { path: string; hash: string }; providers: { id: string; tiers: string[] }[]; seats: { name: string; serviceTier: string | null }[] }>('seats.get');
+    assert.deepEqual(view.providers.find(p => p.id === GOOGLE)?.tiers, ['default', 'priority']);
+    assert.equal(view.seats.find(s => s.name === 'chores-reviews')?.serviceTier, null);
+    const change = { seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', pool: 'google-neon' };
+    const refused = await t.rpc<{ ok: boolean; problems: string[] }>('seats.save', { token: view.token, changes: [{ ...change, serviceTier: 'fast' }] });
+    assert.deepEqual([refused.ok, refused.problems], [false, ['seat chores-reviews: BB reports no service tier fast for google-neon (it reports default, priority)']]);
+    const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('seats.save', { token: view.token, changes: [{ ...change, serviceTier: 'priority' }] });
+    assert.ok(saved.ok, saved.problems?.join('; '));
+  } finally { await t.stop(); }
 });
 
 test('a sign-in problem names a provider the plugin does not know as BB names it, and by its id when BB\'s name is not plain', async () => {
