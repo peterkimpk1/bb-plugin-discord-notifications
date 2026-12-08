@@ -787,6 +787,11 @@ code is `src/bot/roles.ts`.
   directory stores that fact as a number, never as text the sealer could
   rewrite, so a work key that looks like a credential, or one that reads
   `[redacted]`, gets the same answer in intake and `status`.
+- Each server row in the directory carries its format (`DIRECTORY_FORMAT`).
+  A row of any older format is never used: at start it is dropped with the
+  stored gateway session, so the bot identifies fresh and Discord sends every
+  server whole, names reduced as above. That also removes role names an
+  older version kept. A row of the current format resumes as before.
 - A recorded role renamed in Discord is not a tag, whatever its new name, even
   another work type's. `status` names roles only by work type and id: "Claudia's
   chore role (ID) no longer has the name chore; rename it back". No

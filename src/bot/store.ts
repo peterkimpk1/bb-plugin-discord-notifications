@@ -336,6 +336,8 @@ export function createBotStore(db: Db, seal: Sealer) {
         },
       };
     },
+    /** Drops the stored gateway session, whatever token it is for: the next connection identifies. */
+    forgetSession() { db.prepare('DELETE FROM bot_session WHERE id=1').run(); },
     /** The bot's user from the stored session for this token. */
     sessionUser(token: string): { id: string; username: string } | null {
       const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;

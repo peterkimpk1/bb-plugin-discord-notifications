@@ -75,11 +75,12 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     t.gw.dispatch('GUILD_ROLE_CREATE', { guild_id: GUILD, role: gatewayRole(role) });
     return json(role);
   };
-  // Discord sends the server once the session is up: its channels, its roles and the bot's own member record.
-  t.gw.dispatch('GUILD_CREATE', {
+  // Discord sends the server once a session is up: its channels, its roles and the bot's own member record.
+  const snapshot = () => t.gw.dispatch('GUILD_CREATE', {
     id: GUILD, name: 'Acme Studio', owner_id: '710000000000000009', roles: roles.map(gatewayRole),
     channels: [{ id: CH, type: 0, name: 'factory', position: 0 }], members: [{ user: { id: BOT_USER.id }, roles: [BOT_ROLE] }],
   });
+  snapshot();
   const ours = () => roles.filter(r => ![GUILD, BOT_ROLE, DESIGNERS, THEIR_TRIAGE].includes(r.id));
   /** Changes a role as a server admin does in Discord's settings, and tells the gateway. */
   const adminEdit = (id: string, patch: Partial<Role>) => {
@@ -92,7 +93,7 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     roles.splice(roles.findIndex(r => r.id === id), 1);
     t.gw.dispatch('GUILD_ROLE_DELETE', { guild_id: GUILD, role_id: id });
   };
-  return { roles, writes, reads, ours, adminEdit, adminDelete, roleOf: (work: string) => ours().find(r => r.name === work)! };
+  return { roles, writes, reads, ours, adminEdit, adminDelete, snapshot, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
 type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; unconfirmed: { work: string; attempt: number }[]; orphaned: { work: string; roleId: string }[]; others: { work: string; roleId: string }[] };
@@ -280,6 +281,55 @@ for (const key of [`ghp_${'Kw4'.repeat(12)}`, '[redacted]']) {
     } finally { await t.stop(); }
   });
 }
+
+/** Whether a mention of `role` routes `work`, as intake reads it now. */
+const routesAs = async (t: Host, role: string, work: string) => {
+  const m = t.send({ content: `Fix the dated marketing test <@&${role}>`, mention_roles: [role], guild_id: GUILD });
+  await until(() => t.repliesIn(m).length === 1, 8000);
+  return new RegExp(`Route: ${work} → `).test(t.repliesIn(m)[0]!);
+};
+
+test('a directory row an older format wrote (2e3fc94: role names, no format) with a stored session is never used: the bot identifies fresh, the recorded role is a tag again from the snapshot, and no role name is left in SQLite (read 9)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    // The server's row as 2e3fc94's writer kept it: every role's name, no format, no work keys.
+    const db = t.database();
+    const row = db.prepare('SELECT token_hash, key, body FROM bot_directory WHERE key=?').get(`guild:${GUILD}`) as { token_hash: string; key: string; body: string };
+    const { format: _f, roleWork: _w, ...older } = JSON.parse(row.body) as Record<string, unknown>;
+    db.prepare('UPDATE bot_directory SET body=? WHERE token_hash=? AND key=?').run(JSON.stringify({ ...older, roleNames: Object.fromEntries(g.roles.map(r => [r.id, r.name])) }), row.token_hash, row.key);
+    assert.equal(t.rows('SELECT id FROM bot_session').length, 1, 'a stored session to resume');
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(2).length === identified + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'the stored session was not resumed');
+    assert.ok(!everything(t).includes('designers'), 'the older row\'s role names are gone');
+    // Discord sends the server whole to the new session; the recorded role is a tag from it.
+    g.snapshot();
+    assert.equal(await routesAs(t, chore, 'chore'), true);
+    assert.ok(!everything(t).includes('designers'), 'no role name is stored from the snapshot');
+  } finally { await t.stop(); }
+});
+
+test('a directory row of the current format is kept: a restart resumes the stored session, and the recorded role is a tag at once (read 9)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(6).length === resumed + 1, 8000);
+    assert.equal(t.gw.sent(2).length, identified, 'no fresh identify');
+    assert.equal(await routesAs(t, chore, 'chore'), true, 'a tag with no new snapshot');
+  } finally { await t.stop(); }
+});
 
 test('a trailing @chore role mention and a typed #chore get the same outcome in every channel mode, mentioned or not, with no classifier: the role never addresses Claudia in a mention-only channel (read 2, finding 2)', async () => {
   const t = await setup({}, { keywords: [] }, { rolesTickMs: 20 });

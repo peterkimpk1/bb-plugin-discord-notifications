@@ -113,6 +113,9 @@ export function createBot(
     const reg = intake.registry();
     return knownWork(intake.db, reg && !(reg instanceof RegistryError) ? Object.keys(reg.work) : []);
   });
+  // A server row of an older format is never used: it is dropped with the stored session, so the bot
+  // identifies and Discord sends every server whole (`DIRECTORY_FORMAT`).
+  if (directory.dropOlder()) store.forgetSession();
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
   /** Only goes forward: when the role keeper looks next. */
   const mono = deps.mono ?? (() => performance.now());
