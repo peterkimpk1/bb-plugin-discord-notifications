@@ -789,27 +789,29 @@ code is `src/bot/roles.ts`.
   page showed and opens only that attempt while it is `unconfirmed`: a create
   still `sending`, a made role and an older attempt from a stale page are
   refused. Rows are never deleted, so an attempt number is never reused.
-- A create's answer is recorded for its own attempt while no later attempt
-  exists, whether the row is `sending` or `unconfirmed`; a late success always
-  records the role. No elapsed wall-clock time turns a `sending` create into
-  `unconfirmed`. The keeper that sent it does that when its own request ends
-  without a confirmed answer. A `sending` row sent by no keeper of this
-  process (one left by an earlier process) is read as unconfirmed only after
-  this keeper has run for a request's deadline (`REQUEST_MS`, 15 seconds) on
-  its own monotonic clock. Create again opens only an `unconfirmed` attempt.
-- Right before every create the server's roles are listed again. A role with
-  the work type's name that Claudia did not record, someone else's or an
-  earlier attempt's that landed late, is found-unowned (`unowned` in status),
-  and no create is sent for that work type.
+- Only the process that sent a create changes its `sending` row again, when
+  the request ends, however it ends. That write is retried with backoff (six
+  tries); if the database stays locked it is written before that process's
+  next pass, with no restart. A pass that takes over a claim never changes a
+  row. Rows left `sending` by a process that exited become `unconfirmed`
+  once, when the next process starts, before its first pass.
+- Right before every create, including one Create again opened, the
+  server's roles are listed again. A role with the work type's name that
+  Claudia did not record, someone else's or an earlier attempt's that landed
+  late, is found-unowned (`unowned` in status), and no create is sent for
+  that work type.
+- Discord takes no idempotency key, so a second role after a crash or a
+  second process cannot be ruled out; it is made impossible to miss instead.
+  A create that succeeds is recorded as the work type's role when none is
+  recorded yet, whatever attempt it was. When one is already recorded, the
+  new role is a duplicate: `status` lists it under `duplicates` with its work
+  type and id, and says Claudia created it, it is not used, and it is safe to
+  delete. A duplicate is never adopted and never deleted; it leaves status
+  once it is gone from the server.
 - The wall clock decides no row's state. It is written for people to read
-  (`updated_at`, `missing_since`, `checkedAt`), and it times out a claim
-  (`bot_role_claims.expires_at`), which only decides which pass works next: a
-  pass that takes over a claim leaves every `sending` row to its sender, and
-  creates only from `open`. When the keeper looks next is measured on the
-  monotonic clock. Check the server's roles in Discord
-  first: a role of that name that Claudia did not record, the lost create's
-  included, is reported and left alone, and no role is made for that work type
-  while it is there.
+  (`updated_at`, `missing_since`, `found_at`, `checkedAt`), and it times out
+  a claim (`bot_role_claims.expires_at`), which only keeps one pass at a
+  time.
 - One pass per server at a time, whatever the process or bot account
   (`bot_role_claims`, by the server alone). Before each create the pass renews
   its claim and checks that the token it began with is still the bot's;

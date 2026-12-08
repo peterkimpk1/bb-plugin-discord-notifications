@@ -108,9 +108,9 @@ export function createBot(
   const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
   const directory = createDirectory(intake.db, intake.seal);
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
-  /** Only goes forward: when the role keeper looks next, and how long it has run (`roles.ts`). */
+  /** Only goes forward: when the role keeper looks next. */
   const mono = deps.mono ?? (() => performance.now());
-  const roles = createRoleKeeper({ db: intake.db, mono });
+  const roles = createRoleKeeper({ db: intake.db });
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
   /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
