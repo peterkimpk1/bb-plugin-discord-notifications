@@ -226,13 +226,14 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
           if (!g.success) return;
           const me = g.data.members?.find(m => m.user?.id === self);
           const before = guild(hash, g.data.id);
+          const session = sessionOf(hash);
           write(hash, `guild:${g.data.id}`, {
             format: DIRECTORY_FORMAT, id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
             roleWork: roleWorkOf(g.data.roles),
-            myRoles: me ? me.roles : before?.myRoles ?? null,
+            myRoles: me ? me.roles : session && before?.session === session ? before.myRoles : null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
-            session: sessionOf(hash),
+            session,
           } satisfies Guild, now);
           // A server the bot joined after READY is one it is in from now on.
           const member = memberOf(hash);

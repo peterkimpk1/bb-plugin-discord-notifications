@@ -180,9 +180,11 @@ test('window IDs seen on a validated page are counted even if directory verifica
   const f = fixture();
   forgetChannelHistory(f.db, '1');
   f.history.anchor(f.history.unanchored('1', '4194304')!, '16777216');
-  await f.history.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async url =>
-    Response.json(new URL(String(url)).searchParams.has('before') ? [] : [{ id: '8000000', channel_id: '1', type: 0, author: { id: '2' }, content: '' }]) },
-    new AbortController().signal, () => undefined, m => f.admitted.push(m.id));
+  let readable = true;
+  await f.history.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async url => {
+    readable = false;
+    return Response.json(new URL(String(url)).searchParams.has('before') ? [] : [{ id: '8000000', channel_id: '1', type: 0, author: { id: '2' }, content: '' }]); } },
+    new AbortController().signal, () => ({ readable, guild: '10' }), m => f.admitted.push(m.id));
   assert.match(f.history.problems()[0]!.problem, /1 message/);
   assert.deepEqual(f.admitted, []);
   f.db.close();
@@ -204,3 +206,28 @@ test('a short nonempty page above the lower edge still follows before to prove t
   assert.deepEqual(f.admitted, []);
   f.db.close();
 });
+
+test('a later channel permission grant cannot certify an empty history page', async () => {
+  const f = fixture();
+  let readable = false;
+  let requests = 0;
+  await f.history.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async () => {
+    requests++;
+    readable = true;
+    return Response.json([]);
+  } }, new AbortController().signal, () => ({ readable, guild: '10' }), () => assert.fail());
+  assert.equal(f.db.prepare('SELECT pending FROM bot_history').pluck().get(), 1);
+  assert.match(f.history.problems()[0]!.problem, /Read Message History/);
+  assert.equal(requests, 0);
+  f.db.close();
+});
+
+for (const status of [403, 404]) {
+  test(`a verified history GET returning ${status} leaves the checkpoint pending`, async () => {
+    const f = fixture();
+    await f.run(async () => Response.json({}, { status }));
+    assert.equal(f.db.prepare('SELECT pending FROM bot_history').pluck().get(), 1);
+    assert.match(f.history.problems()[0]!.problem, new RegExp(String(status)));
+    f.db.close();
+  });
+}

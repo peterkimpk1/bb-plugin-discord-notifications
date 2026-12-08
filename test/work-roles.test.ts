@@ -1064,8 +1064,9 @@ test('fresh history waits for the guild snapshot before admitting a misplaced ro
     };
     t.step(6000);
     t.gw.current.serverClose(4007);
-    await until(() => fetched);
+    await until(() => t.gw.sent(2).length === 2);
     await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(fetched, false, 'no GET before GUILD_CREATE');
     assert.equal(stateOf(t, id), undefined, 'no admission before GUILD_CREATE');
     g.snapshot();
     await until(() => t.repliesIn(id).length === 1);

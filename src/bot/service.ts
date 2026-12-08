@@ -34,7 +34,7 @@ import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { placeOf } from './gate.ts';
-import { createHistory, recordMembership, type RegisterEnrollment, type HistoryPlace } from './history.ts';
+import { createHistory, historyProblems, recordMembership, type RegisterEnrollment, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
@@ -617,6 +617,7 @@ export function createBot(
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
+      historyFailure = null;
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();
@@ -681,14 +682,14 @@ export function createBot(
     status() {
       const s = settings.current();
       const shown: BotState = s.token ? shownState() : { kind: 'off' };
-      const recorded = history?.problems() ?? [];
+      const recorded = historyProblems(intake.db, s.token && isBotToken(s.token) ? tokenHash(s.token) : null);
       const currentPlaces = recorded.length ? new Set(places().map(p => p.id)) : null;
       const gaps = recorded.filter(p => currentPlaces?.has(p.place));
-      const coverage = historyFailure ?? (gaps.length ? 'Possible history gap: ' + gaps.map(p => `${p.place} (${p.problem})`).join(', ')
-        : scanning ? 'Checking recent Discord history' : null);
+      const stateReason = shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null;
+      const coverage = gaps.length ? 'Possible history gap: ' + gaps.map(p => `${p.place} (${p.problem})`).join(', ') : null;
       return {
         state: shown.kind,
-        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : coverage,
+        reason: [stateReason, coverage, historyFailure, scanning && !coverage && 'Checking recent Discord history'].filter(Boolean).join('. ') || null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,

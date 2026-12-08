@@ -711,6 +711,7 @@ test('routine resumes and fresh sessions catch up channel and bound thread histo
 test('five full history pages or denied access report the place and possible gap', async () => {
   const t = await setup();
   try {
+    historyGuild(t);
     const first = t.send({ content: 'Initial #chore' });
     await until(() => t.repliesIn(first).length === 1);
     let pages = 0;
@@ -994,5 +995,69 @@ test('a failed pre-commit sample uses the commit clock margin and a delayed post
     await until(() => !!messageRow(t, later));
     for (const id of [duringProbe, insideMargin, beforeMargin]) assert.equal(messageRow(t, id), undefined);
     assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*2 messages`));
+  } finally { await t.stop(); }
+});
+
+for (const [outcome, code] of [['session-start hold', 4007], ['fatal close', 4014]] as const) {
+  test(`status retains a recorded 403 gap alongside the reason for a ${outcome}`, async () => {
+    const t = await setup();
+    try {
+      historyGuild(t);
+      t.http.control.respond = call => call.path === `/channels/${CH}/messages` && call.method === 'GET'
+        ? Response.json({}, { status: 403 }) : undefined;
+      t.gw.current.push({ op: 7 });
+      await until(async () => /403/.test((await t.status()).intake.bot.reason ?? ''));
+      const gap = new RegExp(`Possible history gap.*${CH}.*403`);
+      const sockets = t.gw.sockets.length;
+      t.gw.hello = false;
+      t.gw.current.push({ op: 7 });
+      await until(() => t.gw.sockets.length > sockets);
+      const connecting = (await t.status()).intake.bot;
+      assert.equal(connecting.state, 'connecting');
+      assert.match(connecting.reason ?? '', gap);
+      const received = t.gw.received.bind(t.gw);
+      t.gw.received = (socket, packet) => { if (packet.op !== 6) received(socket, packet); };
+      t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+      const resuming = (await t.status()).intake.bot;
+      assert.equal(resuming.state, 'resuming');
+      assert.match(resuming.reason ?? '', gap);
+      t.http.control.respond = call => call.path === '/gateway/bot' ? Response.json({
+        url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 0, reset_after: 3600000, max_concurrency: 1 },
+      }) : undefined;
+      t.gw.current.serverClose(code);
+      const stateReason = code === 4007 ? /session starts today/ : /Message Content intent/;
+      await until(async () => stateReason.test((await t.status()).intake.bot.reason ?? ''));
+      assert.match((await t.status()).intake.bot.reason ?? '', gap);
+      await t.harness.behavior.setSettings({ discordBotToken: '' });
+      const off = (await t.status()).intake.bot;
+      assert.equal(off.state, 'off');
+      assert.match(off.reason ?? '', new RegExp(`No bot token.*Possible history gap.*${CH}.*403`));
+    } finally { await t.stop(); }
+  });
+}
+
+test('fresh history cannot use the previous session’s member roles or a later permission grant', async () => {
+  const t = await setup();
+  try {
+    const guild = { id: '987', name: 'Factory', owner_id: PETER,
+      roles: [{ id: '765', permissions: String((1 << 10) | (1 << 16)) }], channels: [{ id: CH, type: 0 }] };
+    const member = { user: { id: BOT_USER.id }, roles: ['765'] };
+    t.gw.dispatch('GUILD_CREATE', { ...guild, members: [member] });
+    let gets = 0;
+    t.http.control.respond = call => {
+      if (call.method === 'GET' && call.path === `/channels/${CH}/messages`) {
+        gets++;
+        return Response.json([]);
+      }
+    };
+    t.step(6000);
+    t.gw.current.serverClose(4007);
+    await until(() => t.gw.sent(2).length === 2);
+    t.gw.dispatch('GUILD_CREATE', guild);
+    await until(async () => /Read Message History unverified/.test((await t.status()).intake.bot.reason ?? ''));
+    t.gw.dispatch('GUILD_MEMBER_UPDATE', { ...member, guild_id: guild.id });
+    assert.equal(gets, 0);
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`Possible history gap.*${CH}`));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', CH), [{ pending: 1 }]);
   } finally { await t.stop(); }
 });
