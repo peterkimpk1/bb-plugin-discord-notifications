@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
+import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
@@ -1178,7 +1179,7 @@ test('catch-up keeps live admissions and gate skips inside the enrollment second
 });
 
 for (const seconds of [1, 31]) {
-  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async () => {
+  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async ctx => {
     const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
     try {
       await t.restart();
@@ -1194,7 +1195,7 @@ for (const seconds of [1, 31]) {
       };
       t.gw.current.serverClose(1006);
       await until(() => pages === 2);
-      const received = performance.now();
+      const advance = seconds === 31 ? lookupClock(ctx) : null;
       const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
       if (seconds === 1) {
         await new Promise(resolve => setTimeout(resolve, 60));
@@ -1205,8 +1206,13 @@ for (const seconds of [1, 31]) {
         await until(() => messageRow(t, id)?.state === 'started', 4000);
         assert.equal(t.world.spawns.length, 1);
       } else {
-        await until(() => messageRow(t, id)?.state === 'refused', 32_000);
-        assert.ok(performance.now() - received >= 29_900, 'the request stays unsettled through the lookup budget');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.ok(advance);
+        advance(29_999);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(messageRow(t, id)?.state, 'handling');
+        advance(1);
+        await until(() => messageRow(t, id)?.state === 'refused');
         assert.match(messageRow(t, id)!.detail ?? '', /rate limit.*30 seconds|30 seconds.*rate limit/i);
         assert.equal(t.world.spawns.length, 0);
       }
@@ -1234,5 +1240,71 @@ test('clearing the token interrupts a live channel lookup waiting on its own 429
     assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
     assert.equal(lookups, 1);
     assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+/** Puts the database back to PR #15's schema, as deployed, so the next load applies this branch's upgrade. */
+async function asDeployedByPr15(t: Host, row: Record<string, string | number | null>) {
+  await t.stopService('discord-bot');
+  await t.stopService('deliver');
+  const db = t.database();
+  for (const column of ['proof_bound', 'unproven', 'upgrade_baseline']) db.exec(`ALTER TABLE bot_history DROP COLUMN ${column}`);
+  db.prepare('DELETE FROM _bb_migrations WHERE id>?').run(MIGRATIONS.findIndex(sql => sql.startsWith('CREATE TABLE bot_history (')));
+  const set = Object.keys(row).map(k => `${k}=?`).join(',');
+  db.prepare(`UPDATE bot_history SET ${set} WHERE place=?`).run(...Object.values(row), CH);
+}
+
+test('a place carried over with an unknown start is proven against its first verified end on main\'s pages', async () => {
+  const t = await setup();
+  try {
+    await historyEnd(t, CH);
+    historyGuild(t);
+    const db = t.database();
+    const upper = String(db.prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(CH));
+    const old = String(BigInt(upper) - 1n);
+    db.prepare('INSERT OR IGNORE INTO bot_history_uncertain SELECT enrollment,? FROM bot_history WHERE place=?')
+      .run(old.padStart(20, '0'), CH);
+    await asDeployedByPr15(t, { window_start: null, lower_bound: null, pending: 1 });
+    let returned = upper;
+    const pages: (string | null)[] = [];
+    t.http.control.respond = call => {
+      if (call.path !== `/channels/${CH}/messages` || call.method !== 'GET') return;
+      pages.push(new URL(call.url).searchParams.get('before'));
+      return historyPage(call, [{ id: returned, channel_id: CH, author: { id: PETER }, type: 0, content: '' }]);
+    };
+    await t.reload();
+    await t.online();
+    await until(async () => pages.length === 2 && /no older message/.test((await t.status()).intake.bot.reason ?? ''));
+    // Main's pages for an unknown start: until an empty page.
+    assert.deepEqual(pages, [null, upper]);
+    returned = old;
+    t.gw.current.push({ op: 7 });
+    await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
+    assert.deepEqual(pages, [null, upper, null, old]);
+    assert.equal(messageRow(t, old), undefined);
+    // Main's columns keep PR #15's unknown start; the baseline lives on the proof track.
+    assert.deepEqual(t.rows('SELECT window_start,enrolled_from,proof_bound FROM bot_history WHERE place=?', CH),
+      [{ window_start: null, enrolled_from: upper, proof_bound: upper }]);
+    assert.equal(t.database().prepare('SELECT count(*) FROM bot_history_uncertain').pluck().get(), 0);
+  } finally { await t.stop(); }
+});
+
+test('a carried-over place without a verified end gets its baseline from the first anchor', async () => {
+  const t = await setup();
+  try {
+    await historyEnd(t, CH);
+    historyGuild(t);
+    await asDeployedByPr15(t, { window_start: null, enrolled_from: null, latest: null, lower_bound: null, pending: 1 });
+    const old = t.idSentAt(-10_000);
+    t.http.control.respond = call => call.method === 'GET' && call.path === `/channels/${CH}/messages`
+      ? historyPage(call, [{ id: old, channel_id: CH, author: { id: PETER }, type: 0, content: 'Old #chore' }]) : undefined;
+    await t.reload();
+    await t.online();
+    await historyEnd(t, CH);
+    const upper = String(t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(CH));
+    assert.deepEqual(t.rows('SELECT window_start,proof_bound FROM bot_history WHERE place=?', CH), [{ window_start: null, proof_bound: upper }]);
+    t.gw.current.push({ op: 7 });
+    await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
+    assert.equal(messageRow(t, old), undefined);
   } finally { await t.stop(); }
 });

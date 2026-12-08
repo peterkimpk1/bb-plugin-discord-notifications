@@ -50,6 +50,16 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE bot_history_uncertain (enrollment INTEGER NOT NULL REFERENCES bot_history(enrollment) ON DELETE CASCADE,
      message_id TEXT NOT NULL, PRIMARY KEY(enrollment,message_id));
    CREATE TABLE bot_history_skips (token_hash TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(token_hash,message_id))`,
+  // Coverage moves to its own columns; main's columns, which decide paging, are left as PR #15
+  // wrote them. A place whose start was unknown at upgrade gets its verified end as a one-time
+  // baseline for admission and proof: the window before it is dropped, and only a message strictly
+  // older than the end proves coverage.
+  `ALTER TABLE bot_history ADD COLUMN proof_bound TEXT;
+   ALTER TABLE bot_history ADD COLUMN unproven INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE bot_history ADD COLUMN upgrade_baseline INTEGER NOT NULL DEFAULT 0;
+   UPDATE bot_history SET proof_bound=lower_bound, unproven=pending WHERE window_start IS NOT NULL;
+   UPDATE bot_history SET upgrade_baseline=1, proof_bound=enrolled_from, unproven=pending WHERE window_start IS NULL;
+   DELETE FROM bot_history_uncertain WHERE enrollment IN (SELECT enrollment FROM bot_history WHERE upgrade_baseline=1)`,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
 import { createHistory, forgetChannelHistory } from '../src/bot/history.ts';
 import { freshLimiter } from './fakes/limiter.ts';
+import { botScope } from '../src/discord/webhook.ts';
 
 function fixture(count = 1) {
   const db = new Database(':memory:');
@@ -235,7 +236,7 @@ for (const status of [403, 404]) {
   });
 }
 
-test('26 carried-over places use durable live checkpoints and give unfetched places the next reconnect', async () => {
+test('26 places with unknown starts page to their live checkpoints as main does and give unfetched places the next reconnect', async () => {
   const f = fixture(26);
   const liveId = (place: string) => String(16_777_216 + Number(place) * 10);
   for (const { id } of f.places) {
@@ -268,7 +269,9 @@ test('26 carried-over places use durable live checkpoints and give unfetched pla
       assert.equal(requests[0], '26');
       assert.equal(requests.length, 26);
       assert.deepEqual(f.admitted.filter(id => id === missed), [missed]);
-      assert.deepEqual(reader.problems(), []);
+      // NM-3700: the checkpoint ends the pages, but proves nothing about an unknown start.
+      assert.deepEqual(new Set(reader.problems().map(p => p.problem)), new Set(['no older message to confirm; enrollment start unknown']));
+      assert.equal(reader.problems().length, 26);
     }
   }
   f.db.close();
@@ -297,4 +300,78 @@ test('waiting for one guild directory leaves time to fetch later places', async 
     });
     assert.deepEqual(requests, ['/api/v10/channels/2/messages']);
   } finally { socket.abort(); f.db.close(); }
+});
+
+// NM-3700. Main pages to the live checkpoint, and so does this branch: the checkpoint only decides how
+// far catch-up reads. Coverage needs a message strictly older than a verified boundary.
+test('after a 403 a newer live skip cannot conceal a recoverable request or clear an unknown boundary', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1')!, '4194304');
+  f.history.freeze(f.places);
+  await f.run(async () => new Response(null, { status: 403 }));
+  f.history.skip('33554432');
+  f.history.observe('1', '33554432', 'live');
+  f.history.freeze(f.places);
+  const requests: (string | null)[] = [];
+  await f.run(async url => {
+    const before = new URL(String(url)).searchParams.get('before');
+    requests.push(before);
+    return Response.json(before ? [] : [{ id: '8388608', channel_id: '1', author: { id: '2' }, type: 0, content: 'Fix this #chore' }]);
+  });
+  assert.deepEqual(requests, [null], 'one page, as main reads');
+  assert.deepEqual(f.admitted, ['8388608']);
+  assert.match(f.history.problems()[0]?.problem ?? '', /no older message to confirm; enrollment start unknown/);
+  f.db.close();
+});
+
+test('a reconnect before the first GET preserves an unknown start across a newer live skip', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1')!, '4194304');
+  f.history.freeze(f.places);
+  const stop = new AbortController();
+  const limiter = freshLimiter();
+  limiter.block(botScope('test'), 'messages:1', 1000);
+  const held = f.history.scan(f.places, { token: 'test', limiter, fetch: async () => assert.fail('held GET') },
+    stop.signal, () => ({ readable: true, guild: '10' }), () => assert.fail());
+  f.history.skip('33554432');
+  f.history.observe('1', '33554432', 'live');
+  stop.abort();
+  await held;
+  f.history.freeze(f.places);
+  await f.run(async url => Response.json(new URL(String(url)).searchParams.has('before') ? [] : [
+    { id: '8388608', channel_id: '1', author: { id: '2' }, type: 0, content: 'Fix this #chore' },
+  ]));
+  assert.deepEqual(f.admitted, ['8388608']);
+  assert.match(f.history.problems()[0]?.problem ?? '', /enrollment start unknown/);
+  f.db.close();
+});
+
+test('a verified boundary is proven by a strictly older message on the pages main reads, and only then', async () => {
+  const f = fixture();
+  const page = (ids: string[]) => async () => Response.json(ids.map(id => ({ id, channel_id: '1', author: { id: '2' }, type: 0, content: '' })));
+  // The fixture's boundary is 4194304. An equal ID proves nothing; an older one does.
+  await f.run(page(['4194304']));
+  assert.match(f.history.problems()[0]?.problem ?? '', /no older message to confirm/);
+  f.history.freeze(f.places);
+  await f.run(page(['4194304', '4194303']));
+  assert.deepEqual(f.history.problems(), []);
+  f.db.close();
+});
+
+test('an unknown start is proven by a message strictly older than its verified end, never by a live ID', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1')!, '8388608');
+  f.history.observe('1', '33554432', 'live');
+  const page = (ids: string[]) => async (url: RequestInfo | URL) => Response.json(new URL(String(url)).searchParams.has('before') ? []
+    : ids.map(id => ({ id, channel_id: '1', author: { id: '2' }, type: 0, content: '' })));
+  f.history.freeze(f.places);
+  await f.run(page(['16777216', '8388608']));
+  assert.match(f.history.problems()[0]?.problem ?? '', /no older message to confirm; enrollment start unknown/);
+  f.history.freeze(f.places);
+  await f.run(page(['16777216', '8388607']));
+  assert.deepEqual(f.history.problems().map(p => p.problem), ['1 message in the enrollment window']);
+  f.db.close();
 });
