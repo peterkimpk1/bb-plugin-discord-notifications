@@ -796,20 +796,21 @@ code is `src/bot/roles.ts`.
   row. Rows left `sending` by a process that exited become `unconfirmed`
   once, when the next process starts, before its first pass.
 - Right before every create, including one Create again opened, the
-  server's roles are listed again. A role with the work type's name that
-  Claudia did not record, someone else's or an earlier attempt's that landed
-  late, is found-unowned (`unowned` in status), and no create is sent for
-  that work type.
+  server's roles are listed again, and no create is sent while a role with
+  the work type's name is in the server.
 - Discord takes no idempotency key, so a second role after a crash or a
-  second process cannot be ruled out; it is made impossible to miss instead.
-  A create that succeeds is recorded as the work type's role when none is
-  recorded yet, whatever attempt it was. When one is already recorded, the
-  new role is a duplicate: `status` lists it under `duplicates` with its work
-  type and id, and says Claudia created it, it is not used, and it is safe to
-  delete. A duplicate is never adopted and never deleted; it leaves status
-  once it is gone from the server.
+  second process cannot be ruled out; it is made impossible to miss instead,
+  from Discord rather than from memory. Each pass reports, from its own
+  latest role list, every role named for a work type that is not the role
+  recorded for it, or every such role when none is recorded: `status` lists
+  each under `others` and says "another role named chore (ID) exists; Claudia
+  does not use it; if Claudia made it, it is safe to delete". A pass that
+  sent a create lists the server again after it, so the status is always
+  read from one list taken after the pass's last create. A create that
+  succeeds is recorded when the work type has no recorded role yet, whatever
+  its attempt; nothing is ever adopted by name, and no role is deleted.
 - The wall clock decides no row's state. It is written for people to read
-  (`updated_at`, `missing_since`, `found_at`, `checkedAt`), and it times out
+  (`updated_at`, `missing_since`, `checkedAt`), and it times out
   a claim (`bot_role_claims.expires_at`), which only keeps one pass at a
   time.
 - One pass per server at a time, whatever the process or bot account

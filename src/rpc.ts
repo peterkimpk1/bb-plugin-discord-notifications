@@ -26,7 +26,7 @@ export const botStatusSchema = z.object({
    */
   roles: z.object({
     state: z.enum(['off', 'ok', 'problem']), checkedAt: z.number().nullable(),
-    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), unconfirmed: z.array(z.object({ work: z.string(), attempt: z.number().int() })), unowned: z.array(z.object({ work: z.string(), roleIds: z.array(z.string()) })), duplicates: z.array(z.object({ work: z.string(), roleId: z.string() })), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
+    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), unconfirmed: z.array(z.object({ work: z.string(), attempt: z.number().int() })), others: z.array(z.object({ work: z.string(), roleId: z.string() })), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
   }),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;

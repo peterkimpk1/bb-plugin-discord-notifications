@@ -95,7 +95,7 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
   return { roles, writes, reads, ours, adminEdit, adminDelete, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
-type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; unconfirmed: { work: string; attempt: number }[]; orphaned: { work: string; roleId: string }[]; unowned: { work: string; roleIds: string[] }[]; duplicates: { work: string; roleId: string }[] };
+type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; unconfirmed: { work: string; attempt: number }[]; orphaned: { work: string; roleId: string }[]; others: { work: string; roleId: string }[] };
 const rolesStatus = async (t: Host) => (await t.status() as unknown as { intake: { bot: { roles: { state: string; servers: ServerStatus[] } } } }).intake.bot.roles;
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const allMade = (t: Host, n = WORK.length) => until(async () => (await rolesStatus(t)).servers[0]?.roles.length === n, 8000);
@@ -168,7 +168,7 @@ test('a role mention names work only while its id is recorded for that server an
     const g = server(t, { theirTriage: true });
     await allMade(t, WORK.length - 1);
     const status = await rolesStatus(t);
-    assert.match(status.servers[0]!.problems.join(' '), new RegExp(`a role named triage \\(${THEIR_TRIAGE}\\) that Claudia did not make is in the server, so none is made for triage`));
+    assert.match(status.servers[0]!.problems.join(' '), new RegExp(`another role named triage \\(${THEIR_TRIAGE}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
     assert.ok(!g.ours().some(r => r.name === 'triage'));
     const route = async (role: string) => {
       const m = t.send({ content: `Sort the incoming bug reports <@&${role}>`, mention_roles: [role], guild_id: GUILD });
@@ -325,14 +325,14 @@ async function keeperWorld() {
     servers: [{ id: GUILD, name: 'Acme Studio', permissions: MANAGE_ROLES }],
   });
   const row = (work: string) => db.prepare('SELECT state, attempt, role_id FROM bot_work_roles WHERE guild_id=? AND work=?').get(GUILD, work) as { state: string; attempt: number; role_id: string | null } | undefined;
-  // The database as the keeper sees it: with `locked`, that many writes of a row's state fail as
-  // SQLite's busy lock does.
+  // The database as the keeper sees it: with `locked`, that many writes of how a create ended fail as
+  // SQLite's busy lock does (a row's state, or, on c8fce62, a duplicate's record).
   const seen = new Proxy(db, {
     get(target, key, receiver) {
       if (key !== 'prepare') { const v = Reflect.get(target, key, receiver); return typeof v === 'function' ? v.bind(target) : v; }
       return (sql: string) => {
         const st = target.prepare(sql);
-        if (!sql.startsWith('UPDATE bot_work_roles SET state')) return st;
+        if (!/^(UPDATE bot_work_roles SET state|INSERT INTO bot_role_duplicates)/.test(sql)) return st;
         return new Proxy(st, { get(t, k) {
           if (k !== 'run') { const v = Reflect.get(t, k); return typeof v === 'function' ? v.bind(t) : v; }
           return (...a: unknown[]) => { if (o.locked > 0) { o.locked--; throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); } return t.run(...a); };
@@ -344,8 +344,7 @@ async function keeperWorld() {
   const keeper = () => createRoleKeeper({ db: seen as never, now: () => clock.now, sleep: async ms => { sleeps.push(ms); } });
   const posts = () => writes.filter(x => x.startsWith('POST')).length;
   const land = () => { roles.push(...pending.splice(0)); };
-  const duplicates = () => db.prepare('SELECT work, role_id FROM bot_role_duplicates WHERE guild_id=? ORDER BY role_id').all(GUILD) as { work: string; role_id: string }[];
-  return { db, clock, roles, o, writes, reads, sleeps, input, row, keeper, posts, land, duplicates };
+  return { db, clock, roles, o, writes, reads, sleeps, input, row, keeper, posts, land };
 }
 const sync = (k: { sync: (i: never, s: AbortSignal) => Promise<{ state: string; servers: ServerStatus[] }> }, input: unknown, signal = AbortSignal.timeout(5000)) => k.sync(input as never, signal);
 
@@ -456,8 +455,12 @@ test('a create the same process has out is never changed by its own next pass, n
   assert.equal(w.posts(), 1);
 });
 
-test('the reviewer\'s two-process replay: a second process starts while the first waits on its create, reads it unconfirmed, and Create again makes a role; the first create\'s late 200 is reported as a duplicate, so both role ids are accounted for (read 5)', async () => {
-  const w = await keeperWorld();
+/**
+ * The reviewer's two-process setup: process 1's create is held; process 2 starts, reads it unconfirmed,
+ * Create again makes attempt 2's role. Resolves with the role recorded, process 1's pass still out
+ * and the hand that lets its create land.
+ */
+async function twoProcesses(w: Awaited<ReturnType<typeof keeperWorld>>) {
   const k1 = w.keeper();
   let release!: () => void;
   w.o.hold = new Promise<void>(r => { release = r; });
@@ -471,27 +474,86 @@ test('the reviewer\'s two-process replay: a second process starts while the firs
   assert.equal(k2.retry(GUILD, 'chore', 1), true, 'Create again on the unconfirmed row');
   w.o.hold = null;
   const second = await sync(k2, w.input(['chore']));
-  const recorded = w.roles.filter(r => r.name === 'chore');
-  assert.equal(recorded.length, 1);
-  assert.deepEqual([second.servers[0]!.roles, w.row('chore')], [['chore'], { state: 'made', attempt: 2, role_id: recorded[0]!.id }]);
-  // The first create lands after all.
-  release();
-  const late = await first;
+  const recorded = w.roles.find(r => r.name === 'chore')!;
+  assert.deepEqual([second.servers[0]!.roles, w.row('chore')], [['chore'], { state: 'made', attempt: 2, role_id: recorded.id }]);
+  return { k2, first, release, recorded };
+}
+const extraOf = (w: Awaited<ReturnType<typeof keeperWorld>>, recorded: { id: string }) => {
   const both = w.roles.filter(r => r.name === 'chore');
   assert.equal(both.length, 2);
-  const extra = both.find(r => r.id !== recorded[0]!.id)!;
-  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 2, role_id: recorded[0]!.id }, 'the recorded role stays the work type\'s');
-  assert.deepEqual(w.duplicates(), [{ work: 'chore', role_id: extra.id }]);
-  assert.deepEqual(late.servers[0]!.duplicates, [{ work: 'chore', roleId: extra.id }]);
-  // Status keeps saying so, in either process, until someone deletes it in Discord.
+  return both.find(r => r.id !== recorded.id)!;
+};
+
+test('the reviewer\'s two-process replay: the first create\'s late 200 is never adopted, and every pass after it reports the extra role from its own list, until it is deleted in Discord (read 5; read 6)', async () => {
+  const w = await keeperWorld();
+  const { k2, first, release, recorded } = await twoProcesses(w);
+  release();
+  const late = await first;
+  const extra = extraOf(w, recorded);
+  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 2, role_id: recorded.id }, 'the recorded role stays the work type\'s');
+  assert.deepEqual(late.servers[0]!.others, [{ work: 'chore', roleId: extra.id }], 'the late pass lists the server after its create');
   const after = await sync(k2, w.input(['chore']));
-  assert.deepEqual(after.servers[0]!.duplicates, [{ work: 'chore', roleId: extra.id }]);
-  assert.match(after.servers[0]!.problems.join(' '), new RegExp(`a second chore role \\(${extra.id}\\) was created by Claudia; it is not used, and it is safe to delete`));
+  assert.deepEqual(after.servers[0]!.others, [{ work: 'chore', roleId: extra.id }]);
+  assert.match(after.servers[0]!.problems.join(' '), new RegExp(`another role named chore \\(${extra.id}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
   assert.ok(!w.writes.some(x => x.includes(extra.id)), 'never edited or deleted');
   w.roles.splice(w.roles.indexOf(extra), 1);
   const cleared = await sync(k2, w.input(['chore']));
-  assert.deepEqual([cleared.state, cleared.servers[0]!.duplicates, w.duplicates()], ['ok', [], []]);
+  assert.deepEqual([cleared.state, cleared.servers[0]!.others], ['ok', []]);
   assert.equal(w.posts(), 2);
+});
+
+test('the reviewer\'s stale-list replay: a pass whose list was taken before the extra role landed never hides it; the next pass\'s list shows it (read 6, finding 1)', async () => {
+  const w = await keeperWorld();
+  const { k2, first, release, recorded } = await twoProcesses(w);
+  // Process 2's next pass takes its list; process 1's create lands before that pass finishes.
+  let listed!: () => void;
+  w.o.list = new Promise<void>(r => { listed = r; });
+  const reads = w.reads.n;
+  const stale = sync(k2, w.input(['chore']));
+  await until(() => w.reads.n === reads + 1, 2000);
+  release();
+  await until(() => w.roles.filter(r => r.name === 'chore').length === 2, 2000);
+  await new Promise(r => setTimeout(r, 50));
+  w.o.list = null;
+  listed();
+  await Promise.all([stale, first]);
+  const extra = extraOf(w, recorded);
+  const next = await sync(k2, w.input(['chore']));
+  assert.ok(next.servers[0]!.problems.join(' ').includes(extra.id), 'the extra role is in status');
+  assert.deepEqual(next.servers[0]!.others, [{ work: 'chore', roleId: extra.id }]);
+  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 2, role_id: recorded.id });
+});
+
+test('the reviewer\'s exit replay: the end of a create that made an extra role cannot be written, and the process exits; the next pass of the other process reports the role from its list (read 6, finding 2)', async () => {
+  const w = await keeperWorld();
+  const { k2, first, release, recorded } = await twoProcesses(w);
+  w.o.locked = 1000;
+  release();
+  await first;
+  w.o.locked = 0;
+  // Process 1 exits here, with whatever it held only in memory.
+  const extra = extraOf(w, recorded);
+  const next = await sync(k2, w.input(['chore']));
+  assert.ok(next.servers[0]!.problems.join(' ').includes(extra.id), 'the extra role is in status');
+  assert.deepEqual(next.servers[0]!.others, [{ work: 'chore', roleId: extra.id }]);
+  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 2, role_id: recorded.id });
+  assert.equal(w.posts(), 2);
+});
+
+test('a create that made its role but whose end was never written, in a process that exited, is unconfirmed on the next start, and the role is reported from the list, never adopted (read 6)', async () => {
+  const w = await keeperWorld();
+  const k1 = w.keeper();
+  await sync(k1, w.input([]));
+  w.o.locked = 1000;
+  await sync(k1, w.input(['chore']));
+  w.o.locked = 0;
+  const made = w.roles.find(r => r.name === 'chore')!;
+  const k2 = w.keeper();
+  const r = await sync(k2, w.input(['chore']));
+  assert.deepEqual([w.row('chore'), r.servers[0]!.unconfirmed, r.servers[0]!.others], [{ state: 'unconfirmed', attempt: 1, role_id: null }, [{ work: 'chore', attempt: 1 }], [{ work: 'chore', roleId: made.id }]]);
+  assert.equal(k2.retry(GUILD, 'chore', 1), true);
+  const again = await sync(k2, w.input(['chore']));
+  assert.deepEqual([w.posts(), w.row('chore'), again.servers[0]!.others], [1, { state: 'open', attempt: 1, role_id: null }, [{ work: 'chore', roleId: made.id }]], 'no second create, nothing adopted');
 });
 
 test('the SQLite-lock replay: the write of how a create ended fails while the database is locked; it is tried again with backoff and lands, recording the role, with no restart (read 5)', async () => {
@@ -530,7 +592,7 @@ test('the SQLite-lock replay: a lock that outlasts every try leaves the end of t
   assert.deepEqual(w.row('chore'), { state: 'made', attempt: 2, role_id: w.roles.find(x => x.name === 'chore')!.id });
 });
 
-test('a role an earlier attempt made that lands between attempts is found by the list right before the create: no second POST, and it is found-unowned in status (read 4)', async () => {
+test('a role an earlier attempt made that lands between attempts is found by the list right before the create: no second POST, and it is reported from that list (read 4; read 6)', async () => {
   const w = await keeperWorld();
   const k = w.keeper();
   w.o.later = true;
@@ -549,8 +611,8 @@ test('a role an earlier attempt made that lands between attempts is found by the
   const r = await pass;
   const landed = w.roles.find(x => x.name === 'chore')!;
   assert.equal(w.posts(), 1, 'no second create');
-  assert.deepEqual(r.servers[0]!.unowned, [{ work: 'chore', roleIds: [landed.id] }]);
-  assert.match(r.servers[0]!.problems.join(' '), new RegExp(`a role named chore \\(${landed.id}\\) that Claudia did not make is in the server, so none is made for chore`));
+  assert.deepEqual(r.servers[0]!.others, [{ work: 'chore', roleId: landed.id }]);
+  assert.match(r.servers[0]!.problems.join(' '), new RegExp(`another role named chore \\(${landed.id}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
   assert.deepEqual(w.row('chore'), { state: 'open', attempt: 1, role_id: null }, 'never taken as hers');
   await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 1);
@@ -596,7 +658,7 @@ test('a lost create that did make its role is never taken after Create again: th
   const r = await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 1);
   assert.deepEqual(w.row('chore'), { state: 'open', attempt: 1, role_id: null }, 'no role recorded');
-  assert.match(r.servers[0]!.problems.join(' '), /a role named chore \(\d+\) that Claudia did not make is in the server/);
+  assert.match(r.servers[0]!.problems.join(' '), /another role named chore \(\d+\) exists; Claudia does not use it; if Claudia made it, it is safe to delete/);
 });
 
 test('a create cut off by a stop is unconfirmed too, and is not sent again by the next pass (rule 4)', async () => {
@@ -680,6 +742,6 @@ test('the role schema is one step at the end of the migration list, keyed by ser
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);
   assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['attempt', 0], ['role_id', 0], ['missing_since', 0], ['updated_at', 0]]);
-  assert.deepEqual(columns('bot_role_duplicates'), [['guild_id', 1], ['role_id', 2], ['work', 0], ['found_at', 0]]);
+  assert.deepEqual(columns('bot_role_duplicates'), [], 'no duplicate bookkeeping');
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
 });
