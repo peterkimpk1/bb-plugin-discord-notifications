@@ -216,17 +216,23 @@ load never loses it; a view with another token (a reload, a refresh, a
 changed path) discards it, and the tab says which seat lost it. The registry reader refuses a
 seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
-Service tiers are not edited: a saved seat on a provider BB
-reports tiers for is on `default`, the tier Discord starts pin, and one
-without tiers has no field. Every Claude Code and Codex start names
-`default`, as before. Any other seat is sent `default` only while it names a
-tier and BB, asked at that start or dry run, reports both that tier and
-`default` for its provider; otherwise it is sent no tier. Claude Code and
+Claude Code and Codex seats are saved as before: on `default`, the tier
+Discord starts pin, where BB reports tiers for the provider, and with no field
+otherwise; every Claude Code and Codex start names `default`. A seat on any
+other provider gets a **Tier** picker with the tiers BB reports for its
+provider, or none; the save refuses a tier BB does not report (`serviceTier`
+in the request), and a stored tier BB stopped reporting must be picked again
+before the seat saves. A start or dry run of such a seat sends its stored tier
+exactly as stored, or none, and asks BB nothing about providers: starts, dry
+commands, classification and history import make no `providers.list` call.
+If BB no longer takes the seat's tier or effort and does not confirm the
+start, the reply names the seat to change on the Seats page. Claude Code and
 Codex keep main's effort rule everywhere (reader, Seats page, save, start): an
 effort must be in the registry's `effortOrder`, at or above the floor. On any
 other provider the efforts are the names BB reports for the model; a name the
 registry orders must meet the floor, or a higher one a work type the seat
-serves sets, and a name it does not order always passes. A move to such a
+serves sets, and a name it does not order always passes. A start applies the
+same rule to the seat's stored effort, never a fixed list of reasoning levels. A move to such a
 provider is refused, naming them, when an `effortByWork` effort for a work
 type the seat serves, or its subagents, would not run on the new model; the
 page never rewrites them. A sign-in problem

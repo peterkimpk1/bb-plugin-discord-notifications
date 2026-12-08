@@ -2,13 +2,18 @@ import { useEffect, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { draftOf, edited, effortOptions, listed, modelKey, modelOptions, otherFile, poolChoices, providerLabel, retarget, routeBlockers, seatChange, type SeatDraft, type SeatsState } from './seats.ts';
+import { draftOf, edited, effortOptions, listed, modelKey, modelOptions, otherFile, poolChoices, providerLabel, retarget, routeBlockers, seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState } from './seats.ts';
+
+/** A tier choice's value: the tier, or null for none, so no tier name can stand for "none". */
+const tierKey = (tier: string | null) => JSON.stringify(tier);
 
 /**
  * Each routing registry seat's model and effort (NM-3670), on any provider BB has (NM-3681). Models
  * are what BB lists for each provider; efforts are what BB reports for the model, stopping at the
  * seat's floor where the registry orders them; a provider change asks for the registry pool, or the
- * owner picks a new one for a provider no seat uses yet. Service tiers are not edited here.
+ * owner picks a new one for a provider no seat uses yet. A seat on a provider other than Claude Code
+ * and Codex picks its service tier from those BB reports for the provider, or none; Claude Code and
+ * Codex seats stay on their standard tier, as before.
  *
  * One seat is edited at a time, and its draft belongs to the file it was started on. While a save is
  * in flight the tab is read-only. A committed save ends the draft and the tab reads its view from
@@ -123,16 +128,27 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                     onChange={effort => set({ ...d, effort })}
                   />
                 </Field>
-                {moves ? (
-                  <Field label="Pool" hint="The usage pool its runs count against" error={d.pool ? undefined : 'Pick a pool'}>
-                    <Listbox label={`${seat.name} pool`} disabled={locked} value={d.pool} invalid={!d.pool} options={poolChoices(view, seat, d.provider)} onChange={pool => set({ ...d, pool })} />
-                  </Field>
-                ) : (
-                  <div className="min-w-0">
-                    <span className="text-xs font-medium text-muted-foreground">Pool</span>
-                    <p className="mt-1.5 truncate text-sm">{seat.pool}</p>
-                  </div>
-                )}
+                <div className="grid min-w-0 gap-3">
+                  {moves ? (
+                    <Field label="Pool" hint="The usage pool its runs count against" error={d.pool ? undefined : 'Pick a pool'}>
+                      <Listbox label={`${seat.name} pool`} disabled={locked} value={d.pool} invalid={!d.pool} options={poolChoices(view, seat, d.provider)} onChange={pool => set({ ...d, pool })} />
+                    </Field>
+                  ) : (
+                    <div className="min-w-0">
+                      <span className="text-xs font-medium text-muted-foreground">Pool</span>
+                      <p className="mt-1.5 truncate text-sm">{seat.pool}</p>
+                    </div>
+                  )}
+                  {showsTier(view, d) && (
+                    <Field label="Tier" error={tierValid(view, d) ? undefined : `BB no longer reports service tier ${d.serviceTier} for ${providerLabel(view, d.provider)}. Pick one it reports`}>
+                      <Listbox
+                        label={`${seat.name} tier`} disabled={locked} value={tierValid(view, d) ? tierKey(d.serviceTier) : ''} invalid={!tierValid(view, d)}
+                        options={[{ value: tierKey(null), label: 'No tier' }, ...tierOptions(view, d.provider).map(t => ({ value: tierKey(t), label: t }))]}
+                        onChange={key => set({ ...d, serviceTier: JSON.parse(key) as string | null })}
+                      />
+                    </Field>
+                  )}
+                </div>
                 <div className="flex items-center justify-end gap-1.5 sm:pt-5">
                   {changed && <Button size="sm" variant="ghost" aria-label={`Discard ${seat.name}`} disabled={saving} onClick={discard}>Discard</Button>}
                   <Button size="sm" variant={changed ? 'primary' : 'outline'} aria-label={`Save ${seat.name}`} disabled={saving || !mine || !seatChange(view, seat, d)} onClick={() => { void save(); }}>
@@ -147,7 +163,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
         })}
       </ul>
       <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
-        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A saved seat runs on its provider's standard service tier, where it has tiers.
+        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A Claude Code or Codex seat runs on its standard service tier; a seat on another provider runs on the tier picked here from BB's, or none, and BB is not asked again when it starts.
       </p>
     </Card>
   );

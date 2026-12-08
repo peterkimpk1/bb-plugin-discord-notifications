@@ -124,11 +124,10 @@ test('history import and classification ask BB for nothing about providers: a se
     // What read 1 asked BB on this path; nothing may call it now.
     tiers: async () => { asked++; return ['default', 'fast']; },
   } as IntakeContext;
-  for (const source of ['seed', 'cli'] as const) {
-    const c = await classify(ctx, { text: 'Fix the dated marketing test #chore', channel: historyChannel(registry), author: null, source, id: `${source}:1`, record: source === 'seed' });
-    assert.equal(c.plans.length, 1, source);
-    assert.match(c.plans[0]!.command.join(' '), /--service-tier fast/, source);
-  }
+  // History import classifies through here; the dry run's command is shown asking BB nothing above.
+  const c = await classify(ctx, { text: 'Fix the dated marketing test #chore', channel: historyChannel(registry), author: null, source: 'seed', id: 'seed:1', record: true });
+  assert.equal(c.plans.length, 1);
+  assert.match(c.plans[0]!.command.join(' '), /--service-tier fast/);
   assert.equal(asked, 0);
 });
 
@@ -217,7 +216,7 @@ test('a model reporting a ranked name below the floor and an unranked one is off
   const light = view.seats.find(s => s.name === 'light')!;
   assert.deepEqual(effortOptions(view, light, GOOGLE, 'gemini-neon-2-mix'), ['ultra']);
   const change = { seat: 'light', provider: GOOGLE, model: 'gemini-neon-2-mix', effort: 'ultra', pool: 'claude' };
-  assert.ok(seatChange(view, light, { provider: GOOGLE, model: 'gemini-neon-2-mix', effort: 'ultra', pool: 'claude' }), 'the page sends it');
+  assert.ok(seatChange(view, light, { provider: GOOGLE, model: 'gemini-neon-2-mix', effort: 'ultra', pool: 'claude', serviceTier: null }), 'the page sends it');
   const saved = writeSeats(path, { token: readToken(path), changes: [change] }, catalog);
   assert.ok(saved.ok, problemsOf(saved as never));
   assert.equal(loadRegistry(path).seats.light!.effort, 'ultra');
@@ -395,7 +394,7 @@ test('on the Seats page, moving a seat to a provider no seat uses offers a new p
     assert.equal(page.shown('ui-author pool'), 'google-neon');
     assert.deepEqual(await page.options('ui-author pool'), ['claude', 'codex', 'google-neon']);
     const seat = page.view().seats.find(s => s.name === 'ui-author')!;
-    assert.equal(seatChange(page.view(), seat, { provider: GOOGLE, model: 'gemini-neon-2-lite', effort: 'high', pool: 'neon-2' }), null, 'a name the page did not offer is no change');
+    assert.equal(seatChange(page.view(), seat, { provider: GOOGLE, model: 'gemini-neon-2-lite', effort: 'high', pool: 'neon-2', serviceTier: null }), null, 'a name the page did not offer is no change');
   } finally { await page.unmount(); }
 });
 

@@ -10,21 +10,17 @@ const NEVER = 'Never merge, never deploy, never touch production or production d
  * an instruction to the run; nothing in BB or the plugin enforces it or checks the run's output.
  */
 export const DISCORD_DATA = 'Data: this run was started from Discord. Do not open, copy, quote or summarize customer data, consultation records or Cultivera data, and do not use production access: work against seeded preview data only. This is an instruction for you to follow, and nothing enforces it: if the work needs that data, stop and ask Peter on the task.';
-/** Every spawn that names a service tier pins this one; it never follows a client preference. */
+/** Every Claude Code and Codex spawn pins this service tier; it never follows a client preference. */
 export const SERVICE_TIER = 'default';
 /**
- * The service tier a start names for a seat, `tiers` being the tiers BB reports for the seat's
- * provider now (null when BB could not say). On Claude Code and Codex the standard one, always, as
- * on main (`FIRST_PROVIDERS`). On any other provider the standard one only while the seat names a
- * tier and BB reports both that tier and the standard one now (review read 1 of PR #18, finding 4);
- * otherwise none, so a provider with no tiers is never sent one.
+ * The service tier a start names for a seat. On Claude Code and Codex the standard one, always, as
+ * on main (`FIRST_PROVIDERS`). On any other provider the tier the registry stores for the seat,
+ * exactly as stored, or none when it stores none: the Seats save checked it against BB's tiers, and
+ * a start asks BB nothing about providers (review read 2 of PR #18).
  */
-export function startTier(seat: { provider: string; serviceTier?: string | undefined }, tiers: readonly string[] | null | undefined): typeof SERVICE_TIER | null {
-  if (FIRST_PROVIDERS.has(seat.provider)) return SERVICE_TIER;
-  return seat.serviceTier !== undefined && !!tiers?.includes(seat.serviceTier) && tiers.includes(SERVICE_TIER) ? SERVICE_TIER : null;
+export function startTier(seat: { provider: string; serviceTier?: string | undefined }): string | null {
+  return FIRST_PROVIDERS.has(seat.provider) ? SERVICE_TIER : seat.serviceTier ?? null;
 }
-/** Whether a start for this seat needs BB's tiers for its provider: only a seat on another provider than Claude Code and Codex that names a tier. */
-export const needsTiers = (seat: { provider: string; serviceTier?: string | undefined }) => !FIRST_PROVIDERS.has(seat.provider) && seat.serviceTier !== undefined;
 const PR_WORDS = { none: 'commit on the branch; open no pull request', draft: 'open a draft pull request at most', ready: 'a ready pull request at most' } as const;
 
 /** Remove what could break out of the quote or ping people. The text stays readable. */
@@ -113,10 +109,10 @@ export function requestLabel(r: { channel: string; work: string | null; task: st
 
 /**
  * The command a dry run prints; nothing in this plugin runs it. The brief goes on stdin, never in
- * argv. `machine` is the sender's own machine from their People record. `tiers` are the tiers BB
- * reports for the seat's provider now (`startTier`).
+ * argv. `machine` is the sender's own machine from their People record.
  */
-export function spawnArgs(seat: SeatRoute, options: { projectId: string; permissionMode: string; title: string; machine: string | null; tiers?: readonly string[] | null }): string[] {
+export function spawnArgs(seat: SeatRoute, options: { projectId: string; permissionMode: string; title: string; machine: string | null }): string[] {
+  const tier = startTier(seat);
   const place = options.machine ? ['--machine', options.machine, '--new-environment', 'worktree'] : ['--new-environment', 'worktree'];
   return [
     'bb', 'thread', 'spawn',
@@ -125,7 +121,7 @@ export function spawnArgs(seat: SeatRoute, options: { projectId: string; permiss
     '--provider', seat.provider,
     '--model', seat.model,
     '--reasoning-level', seat.effort,
-    ...(startTier(seat, options.tiers) ? ['--service-tier', SERVICE_TIER] : []),
+    ...(tier ? ['--service-tier', tier] : []),
     '--permission-mode', options.permissionMode,
     '--title', options.title,
     '--prompt-file', '-',

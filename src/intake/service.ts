@@ -15,7 +15,7 @@ import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { catalogFrom, providerTiers, seatsView, writeSeats, type Catalog, type SeatChange, type SeatsToken } from './seats.ts';
+import { catalogFrom, seatsView, writeSeats, type Catalog, type SeatChange, type SeatsToken } from './seats.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 import { own } from '../own.ts';
@@ -132,7 +132,6 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       seal,
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
       owner: s.ownerDiscordUserId || null, personOf: id => people.get(id), images: images.of,
-      tiers: (provider, sig) => providerTiers(bb.sdk.providers, provider, sig),
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, seal, cache: ledger.cache() }) : null,
     };
   }

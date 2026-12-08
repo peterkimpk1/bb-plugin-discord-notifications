@@ -119,7 +119,9 @@ export type SummaryLine =
   /** How a work type is named in a message: `#` and its name. The example is one of the options listed. */
   | { hashtag: string }
   /** The name of the Discord thread a reply goes into. */
-  | { thread: ThreadLabel };
+  | { thread: ThreadLabel }
+  /** The seat of an unconfirmed start on a provider other than Claude Code and Codex, to check on the Seats page. */
+  | { seatCheck: { seat: string; provider: string } };
 
 /**
  * What a Discord thread under a request is named from: the request's work type and task key, when it
@@ -140,6 +142,7 @@ export function renderSummary(lines: SummaryLine[]): string {
       return reasons.length ? [`**Skipped ${reasons.length === 1 ? '1 file' : `${reasons.length} files`}:**`, bullets(reasons.map(r => skipWords(r, max)))] : [];
     }
     if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
+    if ('seatCheck' in l) return NAME.test(l.seatCheck.seat) && NAME.test(l.seatCheck.provider) ? [seatCheck(l.seatCheck)] : [];
     if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
     if ('thread' in l) {
       const task = summaryTask(l.thread.task);
@@ -350,11 +353,19 @@ export function started(s: { work: string; seat: string; model: string; effort: 
   );
 }
 
-/** BB did not answer the start, and reading BB did not show the thread. */
-export const unconfirmed = (s: { hostId: string; title: string; task: string | null; requestId: string }): Reply => ({
-  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on your machine ${shownId(s.hostId)}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.`],
-  summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }],
+/**
+ * BB did not answer the start, and reading BB did not show the thread. `check` is the seat of a
+ * start on a provider other than Claude Code and Codex: its tier and effort were checked against BB
+ * when the seat was saved, not at the start, so if BB refused it the reply names the seat to fix on
+ * the Seats page. Claude Code and Codex starts are answered as on main.
+ */
+export const unconfirmed = (s: { hostId: string; title: string; task: string | null; requestId: string; check?: { seat: string; provider: string } | null }): Reply => ({
+  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on your machine ${shownId(s.hostId)}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.${s.check ? ` ${seatCheck(s.check)}` : ''}`],
+  summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }, ...(s.check ? [{ seatCheck: s.check }] : [])],
 });
+/** Made of the registry's seat name and BB's provider id, both typed values. */
+export const seatCheck = (c: { seat: string; provider: string }) =>
+  `If BB refused it, the ${c.seat} seat may name a service tier or effort BB no longer takes for ${shownId(c.provider)}: change the seat on the Seats page.`;
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
 export const bbRefused = (r: Reach = null): Reply => join(fixed('bb-refused'), reach(r));

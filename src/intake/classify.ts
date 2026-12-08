@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { buildBrief, needsTiers, requestLabel, shellQuote, spawnArgs } from './brief.ts';
+import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
 import type { Sealer } from '../egress.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { keptCount, type MessageImage } from './images.ts';
@@ -14,8 +14,6 @@ import type { Registry } from './registry.ts';
 
 export interface IntakeContext {
   registry: Registry;
-  /** The service tiers BB reports now for a provider, or null when it cannot say. Without it, a dry command names a tier only for Claude Code and Codex. */
-  tiers?: (provider: string, signal?: AbortSignal) => Promise<readonly string[] | null>;
   criteria: WorkCriteria;
   ledger: Ledger;
   jev: JevClient | null;
@@ -69,17 +67,12 @@ export function historyChannel(registry: Registry): Channel {
 }
 
 /** `channel` is the channel as the sender sees it: its ceiling already narrowed by theirs. */
-/** The seats each plan of an outcome would start. */
-const plannedSeats = (outcome: Outcome): SeatRoute[] =>
-  outcome.kind === 'route' ? outcome.seats : outcome.kind === 'choose' ? outcome.options.map(o => o.seats[0]!) : [];
-
-/** `tiers`: the service tiers BB reports now for each provider whose seat needs them (`needsTiers`). */
-export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null, collaborator: boolean, tiers: ReadonlyMap<string, readonly string[] | null> = new Map()): Plan[] {
+export function plansFor(outcome: Outcome, channel: Channel, request: string, author: string | null, collaborator: boolean): Plan[] {
   if (outcome.kind !== 'route' && outcome.kind !== 'choose') return [];
   const machine = outcome.machine;
   const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
     seat,
-    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work, task }), machine, tiers: tiers.get(seat.provider) ?? null }),
+    command: spawnArgs(seat, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work, task }), machine }),
     brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));
@@ -140,12 +133,7 @@ export async function classify(ctx: IntakeContext, input: {
   const taskProject = parsed.spec.task && !parsed.spec.project ? input.taskProject ?? null : null;
   const outcome = routeWith(ctx, { channel, parsed, author: input.author, jev, jevError, replay: input.source === 'seed', images, taskProject, addressed: input.addressed });
   const collaborator = input.author !== null && input.author !== ctx.owner;
-  // The dry command's service tier follows BB now. Discord never shows the command, so a Discord message asks BB nothing more.
-  const tiers = new Map<string, readonly string[] | null>();
-  if (input.source !== 'discord' && ctx.tiers) {
-    for (const provider of new Set(plannedSeats(outcome).filter(needsTiers).map(s => s.provider))) tiers.set(provider, await ctx.tiers(provider, input.signal));
-  }
-  const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator, tiers);
+  const plans = plansFor(outcome, channelFor(channel, person), parsed.text, input.author, collaborator);
   let messageId: string | null = null;
   let row: MessageRecord | null = null;
   if (input.record) {

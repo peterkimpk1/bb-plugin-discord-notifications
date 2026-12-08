@@ -50,8 +50,8 @@
 import type { RegisterEnrollment } from './history.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
-import { needsTiers } from '../intake/brief.ts';
 import type { Channel, Level } from '../intake/channels.ts';
+import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import { classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
@@ -84,8 +84,6 @@ export interface StartDeps {
   tasks: TaskSource;
   /** Discord's own time, asked now; null when Discord did not give one (`rest.ts`). Never this machine's clock. */
   discordTime(signal: AbortSignal): Promise<number | null>;
-  /** The service tiers BB reports now for a provider, or null when it cannot say. Without it, only Claude Code and Codex starts name a tier. */
-  tiers?: (provider: string, signal: AbortSignal) => Promise<readonly string[] | null>;
 }
 
 export interface BotIntakeDeps {
@@ -556,7 +554,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel))) });
     await anchor(signal);
     await settleUnshown(signal);
-    const { facts, began } = await startFacts(route.task, ask.message.authorId, route.seats[0] ?? null, signal);
+    const { facts, began } = await startFacts(route.task, ask.message.authorId, signal);
     if (signal.aborted) throw new Stopped('stopped');
     // From here to the spawn call nothing is awaited: the gate reads every setting and record as it
     // is now, and the request is routed again under them, with the classifier's answer as given.
@@ -643,7 +641,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * spawn call is made only while that reading is no older than `FRESH_MS` (`startFor`), so that is
    * the longest such a change can go unseen.
    */
-  async function startFacts(taskKey: string | null, author: string, seat: { provider: string; serviceTier?: string } | null, signal: AbortSignal): Promise<{ facts: StartFacts; began: number }> {
+  async function startFacts(taskKey: string | null, author: string, signal: AbortSignal): Promise<{ facts: StartFacts; began: number }> {
     const s = d.starts!;
     const failed = <T>(fallback: T) => (e: unknown): T => { if (signal.aborted) throw e; return fallback; };
     const read = async () => {
@@ -657,15 +655,12 @@ export function createBotIntake(d: BotIntakeDeps) {
         const working = await workingAmong(s.threads, task.threads, signal);
         return working ? { ...task, working } : 'unreadable';
       };
-      // BB's tiers for the seat's provider, only where the seat needs them: Claude Code and Codex starts read what they read on main.
-      const tiersOf = seat && needsTiers(seat) && s.tiers ? seat.provider : null;
-      const [hosts, projects, logins, task, working, tiers] = await Promise.all([
+      const [hosts, projects, logins, task, working] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
         d.intake.projectsNow(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
         taskKey ? taskNow(taskKey).catch(failed<'unreadable'>('unreadable')) : Promise.resolve(undefined),
         workingThreads(s.threads, signal, late),
-        tiersOf ? s.tiers!(tiersOf, signal).catch(failed(null)).then(t => ({ provider: tiersOf, tiers: t })) : Promise.resolve(null),
       ]);
       if (signal.aborted) throw new Stopped('stopped');
       // What the gate reads of them, in one fixed order, so two readings compare as text.
@@ -675,9 +670,8 @@ export function createBotIntake(d: BotIntakeDeps) {
         logins: logins && [logins.hostId, logins.logins && [...logins.logins].map(([id, l]) => [id, l.status]).sort()],
         task: task === undefined ? 'untagged' : task === null || task === 'unreadable' ? task : [task.taskId, task.key, task.bbProjectId, [...task.working].sort()],
         working: working && working.map(w => [w.threadId, w.channel, w.taskId]).sort(),
-        ...(tiers ? { tiers: [tiers.provider, tiers.tiers && [...tiers.tiers].sort()] } : {}),
       });
-      return { facts: { hosts, projects, logins, task, working, tiers }, shown, began, took: mono() - began };
+      return { facts: { hosts, projects, logins, task, working }, shown, began, took: mono() - began };
     };
     const first = await read();
     const second = await read();
@@ -793,7 +787,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
-    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId }) };
+    // A seat on another provider than Claude Code and Codex had its tier and effort checked when it was saved, not now: name it.
+    const check = FIRST_PROVIDERS.has(r.provider) ? null : { seat: r.seat, provider: r.provider };
+    return {
+      state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}${check ? `; check seat ${check.seat} on ${check.provider} on the Seats page` : ''}`,
+      reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId, check }),
+    };
   }
 
   /**

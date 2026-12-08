@@ -170,21 +170,29 @@ export const seatsViewSchema = z.object({
     work: z.array(z.string()),
     /** The efforts `effortByWork` sets for work types this seat serves, with each work's floor: a move must keep them runnable. */
     overrides: z.array(z.object({ work: z.string(), effort: z.string(), floor: z.string().nullable() })),
+    /** The service tier the registry stores for the seat, as stored; null when it names none. */
+    serviceTier: z.string().nullable(),
   })),
   /**
    * BB's providers, and any a seat names that BB does not have. `error` when a provider is
    * unavailable: it offers no models and no seat can be saved to it. `seatPool` is the pool its seats
    * in the registry share, to preset on a move; null when none uses it or they differ.
    */
-  providers: z.array(z.object({ id: z.string(), label: z.string(), seatPool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema) })),
+  providers: z.array(z.object({
+    id: z.string(), label: z.string(), seatPool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema),
+    /** The service tiers BB reports for the provider now. */
+    tiers: z.array(z.string()),
+  })),
 });
 export type SeatsView = z.infer<typeof seatsViewSchema>;
 /**
- * Exactly what the person picked. No service tier: a saved seat is on its provider's standard tier.
- * `newPool` is present only when the owner picked a new pool for a provider no seat uses yet.
+ * Exactly what the person picked. `newPool` is present only when the owner picked a new pool for a
+ * provider no seat uses yet. `serviceTier` only for a seat on a provider other than Claude Code and
+ * Codex, which stay on their standard tier: one BB reports for the provider, or absent for none.
  */
 export const seatChangeSchema = z.object({
   seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), pool: z.string().min(1), newPool: z.literal(true).optional(),
+  serviceTier: z.string().min(1).optional(),
 }).strict();
 /**
  * A committed save is a success with the token of the bytes written. `view` is the seats read again

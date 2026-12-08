@@ -60,8 +60,6 @@ export interface LiveDeps {
   /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
   logins: LoginSource;
   tasks: TaskSource;
-  /** The service tiers BB reports now for a provider, or null when it cannot say (`providerTiers`). */
-  tiers: NonNullable<StartDeps['tiers']>;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -177,7 +175,7 @@ export function createBot(
       return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
     },
     ...(live ? { starts: {
-      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks, tiers: live.tiers,
+      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
       discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
     } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.

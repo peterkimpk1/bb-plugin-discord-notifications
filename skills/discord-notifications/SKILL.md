@@ -212,10 +212,13 @@ BB lists for a provider BB has; its effort, from those BB reports for the
 model and never below the floor where the registry orders them (Claude Code
 and Codex take only efforts the registry orders, as before); and on a
 provider change its pool, from the registry's pools, or a new pool the owner
-picks for a provider other than Claude Code and Codex that no seat uses yet. It
-never edits a service tier: a saved seat is on `default` where its provider has
-tiers. Claude Code and Codex starts always get `default`; any other start gets
-it only while the seat names a tier BB reports for its provider at that start.
+picks for a provider other than Claude Code and Codex that no seat uses yet.
+Claude Code and Codex seats are saved on `default` where the provider has
+tiers, and their starts always get `default`, as before. A seat on any other
+provider picks its tier from those BB reports for the provider, or none; the
+save refuses one BB does not report, and its start sends the stored tier as
+stored without asking BB. If BB does not confirm such a start, the reply names
+the seat to fix on the Seats page.
 A move that would leave an `effortByWork` effort or subagents the new model
 cannot run is refused, naming them. A save
 rewrites only the file the tab read, with those bytes, through a rename, with

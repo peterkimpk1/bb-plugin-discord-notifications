@@ -59,7 +59,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
-import { buildBrief, requestLabel, startTier, type SERVICE_TIER } from '../intake/brief.ts';
+import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
@@ -124,9 +124,13 @@ export type Workspace = typeof WORKSPACES[number];
 /** BB's states for a thread with no work going. Any other state, one this plugin has never seen included, counts as working. */
 export const AT_REST: ReadonlySet<string> = new Set(['idle', 'error']);
 
-/** BB's reasoning levels. A registry effort outside them is not started. */
-const REASONING = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
-type Reasoning = typeof REASONING[number];
+/**
+ * BB's reasoning levels. A Claude Code or Codex seat's effort outside them is not started, as on
+ * main. Any other provider's seat is judged by the rule its Seats save used, never by this list.
+ */
+const REASONING: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'];
+type Reasoning = SpawnArgs['reasoningLevel'];
+type Tier = NonNullable<SpawnArgs['serviceTier']>;
 
 /** Everything a start runs with, decided by the gate from trusted fields only. */
 export interface StartPlan {
@@ -140,9 +144,9 @@ export interface StartPlan {
   work: string;
   provider: string;
   model: string;
-  effort: Reasoning;
-  /** The standard tier, or null for a seat that gets none (`startTier`). */
-  serviceTier: typeof SERVICE_TIER | null;
+  effort: string;
+  /** The tier the seat starts on, or null for one that names none (`startTier`). */
+  serviceTier: string | null;
   permissionMode: PermissionMode;
   /** What the brief asks about pull requests. Only asked: nothing enforces it. */
   pullRequest: PullRequestLimit;
@@ -155,8 +159,7 @@ export interface StartPlan {
   brief: string;
 }
 
-export interface StartRecord extends Omit<StartPlan, 'brief' | 'effort' | 'serviceTier'> {
-  effort: string;
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier'> {
   state: StartState;
   runThreadId: string | null;
   detail: string | null;
@@ -224,12 +227,6 @@ export interface StartFacts {
   logins: { hostId: string; logins: Logins | null } | null;
   /** The threads this plugin started that BB shows working now, or null when BB could not be read to the end. */
   working: readonly Working[] | null;
-  /**
-   * The service tiers BB reports now for the provider of the routed seat, when it needs them
-   * (`needsTiers`); `tiers` null when BB could not say. Absent or null otherwise: Claude Code and
-   * Codex are never asked.
-   */
-  tiers?: { provider: string; tiers: readonly string[] | null } | null;
   /** These facts are not the ones read just before them: something changed while BB was being read. */
   changed: boolean;
   /** BB took longer than a start allows to answer this read. */
@@ -410,16 +407,15 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
-  // An effort the registry orders, or the one it names for this seat and work: a model's own name the order leaves out (NM-3681).
   // An effort the registry orders. On a provider other than Claude Code and Codex, also the one the
-  // registry names for this seat and work: a model's own name the order leaves out (NM-3681).
+  // registry names for this seat and work: a model's own name the order leaves out, which the Seats
+  // save took from BB's names for the model (NM-3681). `checkDispatch` applies the floor to ranked names only.
   if (!isEffort(reg, route.effort) && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
     return no(`effort ${route.effort} is no longer in the registry`);
   }
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
   if (dispatch.length) return no(dispatch.join('; '));
-  const effort = (REASONING as readonly string[]).includes(route.effort) ? route.effort as Reasoning : null;
-  if (!effort) return no(`effort ${route.effort} is not a BB reasoning level`);
+  if (FIRST_PROVIDERS.has(seat.provider) && !REASONING.includes(route.effort)) return no(`effort ${route.effort} is not a BB reasoning level`);
   const seen = channelFor(channel, person);
   if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
   // The seat's provider, signed in on that machine as of this read. No other seat or provider is tried.
@@ -447,8 +443,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
-      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
-      serviceTier: startTier(seat, facts.tiers?.provider === seat.provider ? facts.tiers.tiers : null),
+      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort: route.effort,
+      serviceTier: startTier(seat),
       permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
@@ -486,7 +482,8 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
     environment: plan.workspace === 'project-command'
       ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
       : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
-    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort, ...(plan.serviceTier ? { serviceTier: plan.serviceTier } : {}), permissionMode: plan.permissionMode,
+    // Another provider's own effort and tier names are BB's to judge: the SDK's types list only the first providers' names.
+    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort as Reasoning, ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
     executionInputSources: {
       providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
     } as const,

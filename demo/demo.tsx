@@ -228,15 +228,16 @@ let seatsView: SeatsView = {
     subagents: s.subagents || null, floor: REG.effortFloor ?? null, work: Object.entries(REG.work).filter(([, x]) => x.includes(name)).map(([w]) => w),
     overrides: Object.entries(REG.work).filter(([w, x]) => x.includes(name) && REG.effortByWork?.[w] !== undefined)
       .map(([w]) => ({ work: w, effort: REG.effortByWork![w]!, floor: REG.effortFloor ?? null })),
+    serviceTier: s.serviceTier ?? null,
   })),
   providers: [
     { id: 'claude-code', label: 'Claude Code', seatPool: 'claude', error: null, models: [
       { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts }, { model: 'claude-fable-5-2', label: 'Fable 5.2', efforts },
       { model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts }, { model: 'claude-haiku-5-5', label: 'Haiku 5.5', efforts: ['low', 'medium', 'high'] },
-    ] },
+    ], tiers: [] },
     { id: 'codex', label: 'Codex', seatPool: 'codex', error: null, models: [
       { model: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', efforts: efforts.slice(0, 4) }, { model: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: efforts.slice(0, 4) },
-    ] },
+    ], tiers: ['default', 'fast'] },
   ],
 };
 

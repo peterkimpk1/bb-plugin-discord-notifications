@@ -1,15 +1,20 @@
 /**
  * What the Seats page offers for one seat, from the Seats view: each provider's models as their own
  * choices, the efforts the seat's floor and the chosen model allow, and on a provider change the
- * registry pool, or a new one for a provider no seat uses yet (NM-3681). Plain data, so the page and
- * its tests read the same answer.
+ * registry pool, or a new one for a provider no seat uses yet, and on a provider other than Claude
+ * Code and Codex the service tiers BB reports for it (NM-3681). Plain data, so the page and its
+ * tests read the same answer.
  */
 import { allowedEfforts, FIRST_PROVIDERS, newPoolName, routeProblems } from '../intake/seat-rules.ts';
 import type { SeatsView } from '../rpc.ts';
 
 type Seat = SeatsView['seats'][number];
-/** `pool` is empty until one is picked for a provider no other seat uses. A pool the registry does not have is the new one `newPool` offers. */
-export interface SeatDraft { provider: string; model: string; effort: string; pool: string }
+/**
+ * `pool` is empty until one is picked for a provider no other seat uses. A pool the registry does not
+ * have is the new one `newPool` offers. `serviceTier` is the seat's stored tier, or null for none; on
+ * Claude Code and Codex it is never sent, as they stay on main's tier.
+ */
+export interface SeatDraft { provider: string; model: string; effort: string; pool: string; serviceTier: string | null }
 export interface ModelOption { value: string; label: string; group: string; detail: string }
 
 const providerIn = (view: SeatsView, id: string) => view.providers.find(p => p.id === id);
@@ -22,7 +27,17 @@ export const fromModelKey = (key: string) => {
   return { provider, model };
 };
 
-export const draftOf = (seat: Seat): SeatDraft => ({ provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool });
+export const draftOf = (seat: Seat): SeatDraft => ({ provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool, serviceTier: seat.serviceTier });
+
+/**
+ * The tiers a seat on a provider can pick: those BB reports for it now. None on Claude Code and Codex,
+ * whose seats stay on main's tier, and none on a provider BB reports no tiers for.
+ */
+export const tierOptions = (view: SeatsView, provider: string): string[] => FIRST_PROVIDERS.has(provider) ? [] : providerIn(view, provider)?.tiers ?? [];
+/** Whether the page shows a tier for the draft: on a provider with tiers, or holding one to clear. */
+export const showsTier = (view: SeatsView, d: SeatDraft) => !FIRST_PROVIDERS.has(d.provider) && (tierOptions(view, d.provider).length > 0 || d.serviceTier !== null);
+/** Whether the draft's tier can be saved: none, or one BB reports. Always on Claude Code and Codex. */
+export const tierValid = (view: SeatsView, d: SeatDraft) => FIRST_PROVIDERS.has(d.provider) || d.serviceTier === null || tierOptions(view, d.provider).includes(d.serviceTier);
 
 const listedModel = (view: SeatsView, provider: string, model: string) => providerIn(view, provider)?.models.find(m => m.model === model);
 /** Whether BB lists this model for this provider now. */
@@ -102,24 +117,28 @@ export function poolChoices(view: SeatsView, seat: Seat, provider: string): { va
 export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, key: string): SeatDraft {
   const { provider, model } = fromModelKey(key);
   const pool = provider === draft.provider ? draft.pool : provider === seat.provider ? seat.pool : providerIn(view, provider)?.seatPool ?? '';
-  return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool };
+  // The tier stays while the provider does; back on its own provider the seat's own; else none until the owner picks one.
+  const serviceTier = provider === draft.provider ? draft.serviceTier : provider === seat.provider ? seat.serviceTier : null;
+  return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool, serviceTier };
 }
 
-const same = (a: SeatDraft, b: SeatDraft) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.pool === b.pool;
+const same = (a: SeatDraft, b: SeatDraft) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.pool === b.pool && a.serviceTier === b.serviceTier;
 export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
 
 /**
  * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
  * full: a model BB lists for its provider now, an effort the seat may take with that model, a
- * registry pool or the new one the page offered, which the change then asks for, and no route to the
- * seat its model cannot run (`routeBlockers`).
+ * registry pool or the new one the page offered, which the change then asks for, a tier BB reports
+ * or none (`tierValid`), and no route to the seat its model cannot run (`routeBlockers`). The tier is
+ * sent only for a provider other than Claude Code and Codex, and only when there is one.
  */
 export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
   const fresh = !view.pools.includes(d.pool) && d.pool === newPool(view, seat, d.provider);
   const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (view.pools.includes(d.pool) || fresh)
-    && routeBlockers(view, seat, d).length === 0;
+    && tierValid(view, d) && routeBlockers(view, seat, d).length === 0;
   if (!valid || !edited(seat, d)) return null;
-  return { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}) };
+  const tier = FIRST_PROVIDERS.has(d.provider) ? null : d.serviceTier;
+  return { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}), ...(tier !== null ? { serviceTier: tier } : {}) };
 }
 
 type Token = NonNullable<SeatsView['token']>;

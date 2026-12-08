@@ -3,8 +3,9 @@
  * (NM-3681). The page offers only models BB reports for a provider BB has, the efforts BB reports for
  * the model (at or above the seat's floor where the registry orders them), and on a provider change
  * the registry's pools, or a new pool the owner picks for a provider no seat uses yet; this module
- * checks the same again. Service tiers are not edited: a saved seat is on the standard tier Discord
- * starts pin (`SERVICE_TIER`), or has none where BB reports no tiers.
+ * checks the same again. A Claude Code or Codex seat is saved on the standard tier Discord starts pin
+ * (`SERVICE_TIER`), or none where BB reports no tiers, as on main. A seat on any other provider is
+ * saved with the tier the owner picked from those BB reports for the provider, or none.
  * A save rewrites the file the page read, and only that file with those bytes, through a rename, with
  * the old file kept beside it as a hard link, then reads the result back with the starts path's reader.
  */
@@ -28,7 +29,7 @@ export type Catalog = Record<string, ProviderEntry>;
  * `newPool` is the owner asking for `pool` to be added to the registry; without it, a pool the
  * registry does not have is refused.
  */
-export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string; newPool?: true }
+export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string; newPool?: true; serviceTier?: string }
 /** What the page read: the file's real path and its content hash. A save writes only that file with those bytes. */
 export interface SeatsToken { path: string; hash: string }
 
@@ -64,21 +65,6 @@ export async function catalogFrom(providers: Pick<BbPluginApi['sdk']['providers'
     }
   }));
   return Object.fromEntries(entries);
-}
-
-/**
- * The service tiers BB reports for a provider now, or null when BB could not say or does not have
- * it turned on. Read on every start and dry run that needs it (`needsTiers`), never kept.
- */
-export async function providerTiers(providers: Pick<BbPluginApi['sdk']['providers'], 'list'>, id: string, signal?: AbortSignal): Promise<string[] | null> {
-  try {
-    const listed = await bounded(providers.list(signal ? { signal } : {}), signal, BB_MS);
-    const p = listed.find(x => x.id === id);
-    return p?.available ? (p.serviceTiers ?? []).map(t => t.id) : null;
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    return null;
-  }
 }
 
 /** The pool a provider's seats in the registry share, to preset on a provider change; null when none uses it or they differ. */
@@ -130,6 +116,18 @@ export function unsafeNumbers(text: string): string[] {
     } else i++;
   }
   return out;
+}
+
+/**
+ * Why a change cannot have its service tier, or null. Claude Code and Codex keep main's tier, so a
+ * change names none for them. Any other provider takes only a tier BB reports for it now: a start
+ * sends the stored tier as it is and asks BB nothing (review read 2 of PR #18).
+ */
+function serviceTierProblem(c: SeatChange, tiers: readonly string[]): string | null {
+  if (c.serviceTier === undefined) return null;
+  if (FIRST_PROVIDERS.has(c.provider)) return `seat ${c.seat}: ${c.provider} runs on its standard tier; a save names no tier for it`;
+  if (!tiers.includes(c.serviceTier)) return `seat ${c.seat}: BB reports no service tier ${c.serviceTier} for ${c.provider} (it reports ${tiers.join(', ') || 'none'})`;
+  return null;
 }
 
 /**
@@ -186,6 +184,8 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
       if (!passesFloor(c.provider, reg.effortOrder, floor, c.effort)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
     }
     if (!allowedEfforts(c.provider, reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+    const tierProblem = serviceTierProblem(c, entry.tiers);
+    if (tierProblem) { problems.push(tierProblem); continue; }
     if (c.newPool) {
       const why = newPoolProblem(reg, next, seat.provider, c);
       if (why) { problems.push(why); continue; }
@@ -198,7 +198,8 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     out.model = c.model;
     out.effort = c.effort;
     out.pool = c.pool;
-    if (entry.tiers.length) out.serviceTier = SERVICE_TIER;
+    const tier = FIRST_PROVIDERS.has(c.provider) ? (entry.tiers.length ? SERVICE_TIER : undefined) : c.serviceTier;
+    if (tier !== undefined) out.serviceTier = tier;
     else delete out.serviceTier;
   }
   if (problems.length) return { ok: false, problems };
@@ -284,14 +285,14 @@ export function seatsView(path: string, read: (ReturnType<typeof readRegistryFil
       name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool,
       subagents: s.subagents ? { model: s.subagents.model, effort: s.subagents.effort } : null,
       floor: seatFloor(reg, name), work: Object.entries(reg.work).filter(([, seats]) => seats.includes(name)).map(([work]) => work),
-      overrides: seatRoutes(reg, name).overrides,
+      overrides: seatRoutes(reg, name).overrides, serviceTier: s.serviceTier ?? null,
     })),
     providers: ids.map(id => {
       const entry = own(catalog, id);
       const base = { id, seatPool: seatPool(reg, id) };
-      if (!entry) return { ...base, label: id, error: `BB does not have provider ${id}; the seat keeps it until you move it`, models: [] };
-      if ('error' in entry) return { ...base, label: entry.label, error: entry.error, models: [] };
-      return { ...base, label: entry.label, error: null, models: entry.models };
+      if (!entry) return { ...base, label: id, error: `BB does not have provider ${id}; the seat keeps it until you move it`, models: [], tiers: [] };
+      if ('error' in entry) return { ...base, label: entry.label, error: entry.error, models: [], tiers: [] };
+      return { ...base, label: entry.label, error: null, models: entry.models, tiers: entry.tiers };
     }),
   };
 }
