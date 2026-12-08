@@ -329,7 +329,19 @@ interface ArchiveCandidate {
   atRest(): Promise<boolean>;
 }
 
-export async function archiveQuietThread(options: BotRequestOptions, candidate: ArchiveCandidate, signal: AbortSignal) {
+// The sweep visits candidates sequentially. Keep one validated guild (or a failed read)
+// per parent for this pass, including when Discord holds the parent's route.
+async function archiveParentGuild(parentId: string, signal: AbortSignal, sender: Sender, cache: Map<string, string | null>) {
+  const cached = cache.get(parentId);
+  if (cached !== undefined) return cached;
+  const parent = await discordRequest(new URL(`${API}/channels/${parentId}`), 'GET', null, [], signal, { ...sender, route: `channel:${parentId}` });
+  const place = parent.ok ? guildChannelSchema.safeParse(parent.json) : null;
+  const guild = place?.success && place.data.id === parentId && channelKind(place.data.type) === 'channel' ? place.data.guild_id : null;
+  cache.set(parentId, guild);
+  return guild;
+}
+
+export async function archiveQuietThread(options: BotRequestOptions, candidate: ArchiveCandidate, signal: AbortSignal, parentGuilds: Map<string, string | null>) {
   const { id, parentId } = candidate;
   if (!SNOWFLAKE.test(id) || !SNOWFLAKE.test(parentId)) return null;
   const url = new URL(`${API}/channels/${id}`);
@@ -341,11 +353,8 @@ export async function archiveQuietThread(options: BotRequestOptions, candidate: 
   const thread = boundThreadSchema.safeParse(channel.json);
   if (!thread.success || thread.data.id !== id || channelKind(thread.data.type) !== 'thread' || thread.data.parent_id !== parentId) return null;
 
-  // Intake configures a Discord channel ID. Read its guild from Discord before accepting this thread.
-  const parent = await discordRequest(new URL(`${API}/channels/${parentId}`), 'GET', null, [], signal, { ...sender, route: `channel:${parentId}` });
-  if (!parent.ok) return null;
-  const place = guildChannelSchema.safeParse(parent.json);
-  if (!place.success || place.data.id !== parentId || channelKind(place.data.type) !== 'channel' || place.data.guild_id !== thread.data.guild_id) return null;
+  const guild = await archiveParentGuild(parentId, signal, sender, parentGuilds);
+  if (guild !== thread.data.guild_id) return null;
   if (thread.data.thread_metadata.archived) return 'archived';
 
   if (signal.aborted || !await candidate.atRest()) return null;
