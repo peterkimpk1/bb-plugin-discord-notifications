@@ -602,6 +602,7 @@ test('a reply is checked once more when it is sent: a sender removed, or a chann
       assert.equal(replyRows(t, m)[0]!.error, change.error);
       t.http.control.respond = null;
       await change.undo();
+      t.step(2000); // A restored mapping has a new enrollment window.
       await t.drain();
       assert.deepEqual(t.repliesIn(m), [], 'never sent, also not after the change was undone');
     }
@@ -665,6 +666,7 @@ test('a reply is checked again before every request it makes: a pause or a remov
       assert.equal(replyRows(t, m)[0]!.error, change.error);
       t.http.control.respond = null;
       await change.undo();
+      t.step(2000); // A restored mapping has a new enrollment window.
       await t.drain();
       assert.deepEqual(t.repliesIn(m), [], `${change.name}: nothing was posted into the thread, then or later`);
     }
@@ -1135,5 +1137,42 @@ test('a host three minutes fast cannot certify a lower edge after an unverified 
     assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*1 message`));
     assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', place), [{ pending: 1 }]);
     assert.equal(messageRow(t, sent), undefined);
+  } finally { await t.stop(); }
+});
+
+test('live delivery withholds a request sent during a pending channel enrollment and counts it once across history', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    const channel = '123456789012345675';
+    let now = Math.ceil(Date.now() / 1000) * 1000 + 50;
+    Date.now = () => now;
+    const pre = deferred<Response>();
+    let probes = 0;
+    t.http.control.respond = call => {
+      if (call.path === '/gateway' && ++probes === 1) return pre.promise;
+    };
+    const saving = t.saveChannel({ discordChannelId: channel });
+    await until(() => probes === 1);
+    const record = (id: string) => ({ id, channel_id: channel, type: 0, author: { id: PETER }, mentions: [], content: 'Fix the dated fixture #chore' });
+    const before = record(t.idSentAt(0));
+    pre.resolve(new Response('{}', { headers: { date: new Date(now).toUTCString(), 'cf-cache-status': 'MISS' } }));
+    assert.ok((await saving).ok);
+    const during = record(t.idSentAt(200));
+    now += 2000;
+    for (const m of [before, during]) t.gw.dispatch('MESSAGE_CREATE', m);
+    const after = record(t.idSentAt(0));
+    t.gw.dispatch('MESSAGE_CREATE', after);
+    await until(() => t.repliesIn(after.id).length === 1);
+    assert.equal(t.world.spawns.length, 1);
+    for (const m of [before, during]) assert.equal(messageRow(t, m.id), undefined);
+    const gap = new RegExp(`${channel}[^)]*2 messages`);
+    assert.match((await t.status()).intake.bot.reason ?? '', gap);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: channel, type: 0 }] });
+    t.http.control.respond = call => call.path === `/channels/${channel}/messages` && call.method === 'GET'
+      ? historyPage(call, [after, during, before, record('1')]) : undefined;
+    t.gw.current.push({ op: 7 });
+    await until(() => t.database().prepare('SELECT pending FROM bot_history WHERE place=?').pluck().get(channel) === 0);
+    assert.match((await t.status()).intake.bot.reason ?? '', gap);
+    assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
 });

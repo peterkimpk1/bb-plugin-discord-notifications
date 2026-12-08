@@ -49,7 +49,7 @@ test('a restart during the second page keeps the frozen boundary despite a newer
   const page = Array.from({ length: 100 }, (_, i) => message(newest - i));
   await f.run(async url => {
     if (!new URL(String(url)).searchParams.has('before')) return Response.json(page);
-    f.history.observe('1', '16000000');
+    f.history.observe('1', '16000000', 'live');
     stop.abort();
     return Response.json([]);
   }, stop.signal);
@@ -157,7 +157,7 @@ test('a live checkpoint and a full page inside the enrollment window cannot prov
   forgetChannelHistory(f.db, '1');
   const enrollment = f.history.unanchored('1', '4194304')!;
   f.history.anchor(enrollment, '16777216');
-  f.history.observe('1', '33554432');
+  f.history.observe('1', '33554432', 'live');
   f.history.freeze(f.places);
   const ids = Array.from({ length: 100 }, (_, i) => String(10_000_000 - i));
   const seen: (string | null)[] = [];
@@ -167,7 +167,7 @@ test('a live checkpoint and a full page inside the enrollment window cannot prov
     const page = cursor === null ? ids : ['4194304', '1'];
     return Response.json(page.map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' })));
   };
-  assert.equal(f.history.canReplay('1', ids[0]!), false);
+  assert.equal(f.history.canAdmit('1', ids[0]!), false);
   await f.run(pages);
   assert.deepEqual(seen, [null, ids.at(-1)]);
   assert.deepEqual(f.admitted, []);
@@ -234,3 +234,67 @@ for (const status of [403, 404]) {
     f.db.close();
   });
 }
+
+test('26 carried-over places use durable live checkpoints and give unfetched places the next reconnect', async () => {
+  const f = fixture(26);
+  const liveId = (place: string) => String(16_777_216 + Number(place) * 10);
+  for (const { id } of f.places) {
+    forgetChannelHistory(f.db, id);
+    f.history.anchor(f.history.unanchored(id)!, '4194304');
+    f.history.observe(id, liveId(id), 'live');
+  }
+  const missed = '40000000';
+  for (const pass of [1, 2]) {
+    const reader = createHistory(f.db, 'bot');
+    reader.freeze(f.places);
+    const requests: string[] = [];
+    await reader.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async url => {
+      const route = new URL(String(url));
+      const id = route.pathname.split('/').at(-2)!;
+      requests.push(id);
+      const older = String(Number(liveId(id)) - 1);
+      const newer = String(33_554_432 + Number(id));
+      let items = [older];
+      if (!route.searchParams.has('before')) {
+        if (pass === 1) items = [newer];
+        else if (id === '26') items = [missed, older];
+      }
+      return Response.json(items.map(mid => ({ id: mid, channel_id: id, type: 0, author: { id: '2' }, content: '' })));
+    } }, new AbortController().signal, () => ({ readable: true, guild: '10' }), m => f.admitted.push(m.id));
+    if (pass === 1) {
+      assert.equal(requests.length, 50);
+      assert.equal(new Set(requests).size, 25);
+    } else {
+      assert.equal(requests[0], '26');
+      assert.equal(requests.length, 26);
+      assert.deepEqual(f.admitted.filter(id => id === missed), [missed]);
+      assert.deepEqual(reader.problems(), []);
+    }
+  }
+  f.db.close();
+});
+
+test('waiting for one guild directory leaves time to fetch later places', async t => {
+  const f = fixture(2);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const requests: string[] = [];
+  const socket = new AbortController();
+  try {
+    await f.history.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async url => {
+      requests.push(new URL(String(url)).pathname);
+      return Response.json([]);
+    } }, socket.signal, parent => {
+      if (parent === '2') return { readable: true, guild: '10' };
+      elapsed = 119_800;
+    }, () => assert.fail(), {
+      current: () => true,
+      waitDirectory: (_parent, signal) => new Promise(resolve => {
+        const done = () => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => { elapsed = 120_000; done(); }, 250);
+        signal.addEventListener('abort', done, { once: true });
+      }),
+    });
+    assert.deepEqual(requests, ['/api/v10/channels/2/messages']);
+  } finally { socket.abort(); f.db.close(); }
+});

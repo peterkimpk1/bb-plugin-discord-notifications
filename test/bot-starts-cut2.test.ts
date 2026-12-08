@@ -41,6 +41,13 @@ const pointChannelAt = (t: Host, discordChannelId: string) => {
   const row = t.rows<{ body: string }>("SELECT body FROM intake_channels WHERE id='factory'")[0]!;
   t.database().prepare("UPDATE intake_channels SET body=?, updated_at=updated_at+1 WHERE id='factory'").run(JSON.stringify({ ...JSON.parse(row.body) as object, discordChannelId }));
 };
+// Reconnect as an existing install would, so messages can reach the channel-kind check.
+async function enrollLegacyMapping(t: Host, id: string) {
+  pointChannelAt(t, id);
+  t.gw.current.push({ op: 7 });
+  await until(() => !!t.database().prepare('SELECT 1 FROM bot_history WHERE place=? AND enrolled_from IS NOT NULL').get(id));
+  t.step(2000);
+}
 /** Thread-start requests the outbox made, by the channel each was made in. */
 const threadCalls = (t: Host) => t.http.threads().map(c => c.path.split('/')[2]!);
 
@@ -192,7 +199,7 @@ test('a thread is not a channel: a channel record cannot be pointed at one, a me
     assert.deepEqual(threadCalls(t), [CH], 'no thread was asked for under a message in a thread');
 
     // A record that points at a thread the bot did not open: Discord says what it is, and a message there is not read as a request.
-    pointChannelAt(t, foreign);
+    await enrollLegacyMapping(t, foreign);
     const inThread = t.send({ content: 'Tidy the other fixture records #chore', channel_id: foreign });
     await settled(t, inThread);
     assert.equal(stateOf(t, inThread)!.state, 'ignored');
@@ -207,7 +214,7 @@ test('while Discord has not said what kind of channel an id is, nothing starts t
   const t = await live({ startsAtOnce: 9 }, { runsAtOnce: 9 });
   try {
     const fresh = '700000000000000004';
-    pointChannelAt(t, fresh);
+    await enrollLegacyMapping(t, fresh);
     // Discord does not answer for the channel.
     t.http.control.respond = call => (call.method === 'GET' && call.path === `/channels/${fresh}` ? new Response(JSON.stringify({ message: 'Internal Server Error', code: 0 }), { status: 500, headers: { 'content-type': 'application/json' } }) : undefined);
     const m = t.send({ content: 'Tidy the fixture records #chore', channel_id: fresh });

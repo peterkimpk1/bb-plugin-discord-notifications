@@ -290,17 +290,31 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   const discordNow = () => Date.now() + discordAhead;
   http.control.clock = discordNow;
   const idAt = (ms: number) => String((BigInt(ms - 1_420_070_400_000) << 22n) + BigInt(++snow % 4_000_000));
+  const step = (ms: number) => {
+    const base = Date.now;
+    Date.now = () => base() + ms;
+  };
   const pastSlack = async () => {
     // A plugin that asks Discord the time for a start window has its answer first: the minute counts from there.
     const db = host.bb.storage.database();
     const asks = (db.prepare('PRAGMA table_info(bot_start_windows)').all() as { name: string }[]).some(c => c.name === 'discord_at');
     if (asks) await until(() => !db.prepare('SELECT 1 FROM bot_start_windows WHERE closed_at IS NULL AND discord_at IS NULL').get());
-    const base = Date.now;
-    Date.now = () => base() + 61_000;
+    step(61_000);
   };
   if (extra.live) await pastSlack();
+  else if (settings.discordBotToken === undefined) {
+    // Ordinary traffic starts after the configured channel's enrollment second.
+    step(2000);
+  }
+
+  const visited = new Set([CH]);
 
   const send = (m: { content: string; author?: Record<string, unknown>; channel_id?: string } & Record<string, unknown>) => {
+    if (m.channel_id && !visited.has(m.channel_id) && m.id === undefined) {
+      // An ordinary first reply follows the binding. Timing regressions supply their own snowflake.
+      visited.add(m.channel_id);
+      step(2000);
+    }
     const id = idAt(discordNow());
     gw.message({ id, author: { id: PETER }, ...m });
     return id;
@@ -340,7 +354,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     /** A Discord message id for a message sent `ms` from now, the way Discord encodes the time in it. */
     idSentAt(ms: number) { return idAt(discordNow() + ms); },
     /** Time passes, for the plugin's machine and for Discord alike. */
-    step(ms: number) { const base = Date.now; Date.now = () => base() + ms; },
+    step,
     /**
      * Sets the plugin's machine's clock forward or back by `ms`, as an operator or a time sync does.
      * Discord's clock is not this machine's and does not move.

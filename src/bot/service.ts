@@ -443,19 +443,17 @@ export function createBot(
     if (!parsed.success) return;
     const place = trackedPlace(parsed.data.channel_id);
     // The replay itself can deliver a newer message in a thread bound since dial.
-    if (place && replaying && history) {
-      history.freeze([place]);
-      if (!history.canReplay(place.id, parsed.data.id)) return;
-    }
-    admitMessage(parsed.data, place);
-    if (place) history?.observe(place.id, parsed.data.id);
+    if (place && replaying) history?.freeze([place]);
+    if (admitMessage(parsed.data, place) && place) history?.observe(place.id, parsed.data.id, replaying ? 'recovery' : 'live');
   }
   function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id)) {
-    if (place && history?.skipped(message.id)) return;
+    if (place && !history?.canAdmit(place.id, message.id)) return false;
+    if (place && history?.skipped(message.id)) return true;
     const result = handler.admit(message);
     if (place && result.kind === 'skip') history?.skip(message.id);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
+    return true;
   }
 
   bb.background.service('discord-bot', {
