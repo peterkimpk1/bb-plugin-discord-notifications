@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
-import { own } from '../own.ts';
+import { own, recordOf } from '../own.ts';
 
 /**
  * The routing registry (NM-3411) is the only source for seat, model and effort.
@@ -21,11 +21,12 @@ const registrySchema = z.object({
   effortOrder: z.array(z.string()).min(1),
   /** The floor for every work type unless `effortFloorByWork` names one. Optional: the registry decides. */
   effortFloor: z.string().optional(),
-  effortFloorByWork: z.record(z.string(), z.string()).optional(),
-  pools: z.record(z.string(), z.string()),
-  seats: z.record(z.string(), seatSchema),
-  work: z.record(z.string(), z.array(z.string()).min(1)),
-  effortByWork: z.record(z.string(), z.string()).optional(),
+  // Tables keyed by names from the file: any name, `__proto__` and `constructor` included, is its own entry.
+  effortFloorByWork: recordOf(z.string()).optional(),
+  pools: recordOf(z.string()),
+  seats: recordOf(seatSchema),
+  work: recordOf(z.array(z.string()).min(1)),
+  effortByWork: recordOf(z.string()).optional(),
 });
 export type Registry = z.infer<typeof registrySchema>;
 export type Seat = z.infer<typeof seatSchema>;
@@ -41,6 +42,11 @@ export function parseRegistry(json: unknown): Registry {
 }
 
 export function loadRegistry(path: string): Registry {
+  return readRegistryFile(path).registry;
+}
+
+/** The registry and the exact text it was read from, in one read: the Seats page hashes that text. */
+export function readRegistryFile(path: string): { text: string; json: unknown; registry: Registry } {
   if (!path) throw new RegistryError('Set registryPath to the routing registry.json');
   let text: string;
   try { text = readFileSync(path, 'utf8'); }
@@ -48,7 +54,7 @@ export function loadRegistry(path: string): Registry {
   let json: unknown;
   try { json = JSON.parse(text); }
   catch { throw new RegistryError(`The registry at ${path} is not JSON`); }
-  return parseRegistry(json);
+  return { text, json, registry: parseRegistry(json) };
 }
 
 const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortOrder.indexOf(effort) : -1;
@@ -61,8 +67,20 @@ export const belowFloor = (reg: Registry, effort: string | undefined, work?: str
 };
 export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.includes(effort);
 
-/** Same checks as `validate_registry` in check_routing.py, plus per-work floors when the registry has them. */
+/** Names every JavaScript object already has a meaning for. A seat or work type may not take one. */
+export const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * Same checks as `validate_registry` in check_routing.py, plus per-work floors when the registry has
+ * them, and reserved names: this reader is the one gate, so no seat or work type named `__proto__`,
+ * `constructor` or `prototype` reaches the page, the RPC or the ledger.
+ */
 export function validateRegistry(reg: Registry): string[] {
+  const reserved = [
+    ...Object.keys(reg.seats).filter(n => RESERVED_NAMES.includes(n)).map(n => `seat name ${n} is reserved`),
+    ...Object.keys(reg.work).filter(n => RESERVED_NAMES.includes(n)).map(n => `work name ${n} is reserved`),
+  ];
+  if (reserved.length) return [`${reserved.join('; ')}. Rename it in the registry; ${RESERVED_NAMES.join(', ')} cannot name a seat or work type`];
   const floors = [reg.effortFloor, ...Object.values(reg.effortFloorByWork ?? {})].filter((f): f is string => f !== undefined);
   const badFloor = floors.find(f => rank(reg, f) < 0);
   if (badFloor) return [`effort floor ${badFloor} is not in effortOrder`];

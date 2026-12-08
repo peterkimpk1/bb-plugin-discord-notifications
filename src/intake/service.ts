@@ -1,8 +1,8 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
-import type { ChannelView, ImageResult, ImageView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import type { ChannelView, ImageResult, ImageView, LearningView, SeatsView, TryResult, VersionView } from '../rpc.ts';
 import type { Sealer } from '../egress.ts';
 import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
@@ -14,7 +14,8 @@ import { createImageStore, type MessageImage } from './images.ts';
 import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
-import { loadRegistry, RegistryError, type Registry } from './registry.ts';
+import { loadRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
+import { catalogFrom, seatsView, writeSeats, type Catalog, type SeatChange, type SeatsToken } from './seats.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 import { own } from '../own.ts';
@@ -32,6 +33,17 @@ export interface IntakeSettings {
 }
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
+
+/** The promise, or a rejection as soon as the signal aborts, so a stopping plugin is not left waiting on it. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
 
 export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }, seal: Sealer) {
   const db = openDatabase(bb);
@@ -151,6 +163,19 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     }));
   }
 
+  /** The Seats page: the registry file the path names now, with BB's providers, models and tiers now. */
+  async function seats(signal?: AbortSignal): Promise<SeatsView> {
+    const path = settings.current().registryPath;
+    let read: (ReturnType<typeof readRegistryFile> & { real: string }) | RegistryError;
+    try {
+      let real: string;
+      try { real = realpathSync(path); } catch { real = path; }
+      read = { ...readRegistryFile(real), real };
+    } catch (e) { read = e instanceof RegistryError ? e : new RegistryError(String(e)); }
+    const catalog = read instanceof RegistryError ? {} : await catalogFrom(bb.sdk.providers, signal);
+    return seatsView(path, read, catalog);
+  }
+
   const webhookSet = (id: string) => {
     const s = settings.current();
     if (id === DEFAULT_CHANNEL_ID) return !!s.webhookUrl && validateWebhook(s.webhookUrl);
@@ -212,6 +237,33 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS] },
         hosts: await hosts(),
       };
+    },
+
+    seats,
+
+    /**
+     * Switches seats' models and efforts in the routing file, checked against what BB lists now. The
+     * next start reads the new file; a run already started keeps what it started with.
+     */
+    async saveSeats(token: SeatsToken, changes: SeatChange[], signal?: AbortSignal) {
+      let catalog: Catalog;
+      try { catalog = await catalogFrom(bb.sdk.providers, signal); }
+      catch (e) {
+        if (signal?.aborted) throw e;
+        return { ok: false as const, stale: false, problems: ['BB did not list its providers, so no model can be checked. Try again.'] };
+      }
+      // The active path, read after the last await: the write below is synchronous, so nothing changes it in between.
+      const result = writeSeats(settings.current().registryPath, { token, changes }, catalog);
+      if (!result.ok) return { ok: false as const, stale: result.stale, problems: result.problems };
+      // Committed. From here on nothing can fail the save, not even the plugin stopping: it answers with the token written.
+      const saved = { ok: true as const, token: result.token };
+      try {
+        registryNow();
+        bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${c.effort} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
+        return { ...saved, view: await untilAborted(seats(signal), signal), refreshProblem: null };
+      } catch {
+        return { ...saved, view: null, refreshProblem: 'Saved, but the seats could not be read again. Reload the Seats tab.' };
+      }
     },
 
     listChannels() { return { channels: channels.list().map(view) }; },

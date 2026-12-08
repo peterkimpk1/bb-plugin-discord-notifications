@@ -1,7 +1,7 @@
 import { ranked, type JevAnswers } from './jev.ts';
 import type { Ledger } from './ledger.ts';
 import type { Outcome } from './route.ts';
-import { own } from '../own.ts';
+import { own, table } from '../own.ts';
 import { seatsForModel, type Registry } from './registry.ts';
 
 /** TypeSafe bills input tokens only: $0.042 per million for Jev 1.13 and 1.14 (docs.typesafe.ai/models). */
@@ -55,7 +55,7 @@ export async function accuracyReport(ledger: Ledger, registry: Registry, options
   const labelled = rows.filter(r => r.label);
 
   const byWorkMap = new Map<string, AccuracyBucket>();
-  const confusion: Record<string, Record<string, number>> = {};
+  const confusion = table<Record<string, number>>();
   for (const r of labelled) {
     const b = byWorkMap.get(r.label!) ?? { work: r.label!, n: 0, correct: 0, wrong: 0, asked: 0, askedWithLabel: 0, other: 0 };
     b.n++;
@@ -64,7 +64,8 @@ export async function accuracyReport(ledger: Ledger, registry: Registry, options
     else b.other++;
     byWorkMap.set(r.label!, b);
     const got = r.outcome === 'route' ? r.routedWork! : r.outcome === 'choose' ? `asked (${r.options.join(' / ')})` : r.outcome;
-    (confusion[r.label!] ??= {})[got] = (confusion[r.label!]![got] ?? 0) + 1;
+    const row = confusion[r.label!] ??= table();
+    row[got] = (row[got] ?? 0) + 1;
   }
   const order = Object.keys(registry.work);
   const byWork = [...byWorkMap.values()].sort((a, b) => order.indexOf(a.work) - order.indexOf(b.work));

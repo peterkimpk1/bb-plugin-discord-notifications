@@ -209,7 +209,9 @@ test('plugin uses only public SDK and package-local imports', async () => {
   const host = (v: { file: string; specifier: string }) => /^(app\.tsx|src\/ui\/|demo\/)/.test(v.file) && /^react(\/jsx-runtime)?$/.test(v.specifier);
   // The standalone demo mounts the pages itself, with the react-dom that @get-bb/plugin-sdk brings in.
   const demo = (v: { file: string; specifier: string }) => v.file.startsWith('demo/') && v.specifier === 'react-dom/client';
-  assert.deepEqual(result.violations.filter(v => !local(v) && !host(v) && !demo(v)), []);
+  // The DOM tests mount the pages with React and compile them with the TypeScript the repo checks types with.
+  const dom = (v: { file: string; specifier: string }) => v.file.startsWith('test/') && ['react', 'react-dom/client', 'typescript'].includes(v.specifier);
+  assert.deepEqual(result.violations.filter(v => !local(v) && !host(v) && !demo(v) && !dom(v)), []);
   assert.deepEqual(result.privateDependencies, []);
 });
 

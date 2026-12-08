@@ -1,3 +1,4 @@
+import { own, table } from '../own.ts';
 import { EXAMPLE_LIMIT } from './jev.ts';
 import type { Learned, LabelledMessage, Ledger, Replay, ReplayScore, Score, Version } from './ledger.ts';
 import { proseOf, phraseIn } from './parse.ts';
@@ -39,7 +40,7 @@ export function phrasesOf(text: string): Set<string> {
   return out;
 }
 
-const emptyScore = (): Score => ({ total: 0, correct: 0, wrong: 0, asked: 0, byWork: {} });
+const emptyScore = (): Score => ({ total: 0, correct: 0, wrong: 0, asked: 0, byWork: table() });
 
 export async function replay(messages: LabelledMessage[], learned: Learned, predict: Predictor, threshold: number): Promise<ReplayScore> {
   const score: ReplayScore = { discord: emptyScore(), seed: emptyScore() };
@@ -111,7 +112,7 @@ export function proposeExamples(messages: LabelledMessage[], current: Learned, o
   const inUse = new Set(Object.values(current.examples).flat().map(e => e.id));
   const fresh = messages.filter(m => m.labelSource === 'signal' && m.predicted !== null && m.predicted !== m.label && !inUse.has(m.id));
   if (fresh.length === 0) return null;
-  const next: Learned['examples'] = Object.fromEntries(Object.entries(current.examples).map(([w, list]) => [w, [...list]]));
+  const next: Learned['examples'] = table(Object.entries(current.examples).map(([w, list]) => [w, [...list]]));
   for (const m of fresh) {
     const text = m.parsed.text.replace(/\s+/g, ' ').trim().slice(0, EXAMPLE_LIMIT);
     (next[m.label] ??= []).push({ id: m.id, text });
@@ -151,7 +152,7 @@ export async function learn(ledger: Ledger, predict: Predictor, options: { thres
     const after = await replay(heldOut, candidate, predict, options.threshold);
     const { status, replay: r } = judge(before, after, options.gate);
     const added = Object.values(examples).flat().length - Object.values(current.content.examples).flat().length;
-    const works = Object.keys(examples).filter(w => examples[w]!.some(e => !current.content.examples[w]?.some(c => c.id === e.id)));
+    const works = Object.entries(examples).filter(([w, list]) => list.some(e => !own(current.content.examples, w)?.some(c => c.id === e.id))).map(([w]) => w);
     const summary = `+${Math.max(added, 0)} example${added === 1 ? '' : 's'} for ${works.join(', ')}`;
     runs.push({ kind: 'examples', version: ledger.addVersion({ kind: 'examples', status, summary, content: candidate, replay: r, now }) });
   }

@@ -176,6 +176,44 @@ Classification uses TypeSafe's Jev (`jev-1.14.0`) through plain `fetch`, with
 answers cached in the plugin database. Routing reads the routing skill's
 `registry.json` from the `registryPath` setting.
 
+The intake page's **Seats** tab lists each registry seat with its provider,
+model, effort, pool and the work types that use it, and switches a seat's
+model and effort (`src/intake/seats.ts`). Providers are the ones BB has
+(`providers.list`), never the registry's rows, and each provider's models are
+the ones BB lists for it (`providers.models`), offered as their own choices
+even when two providers share a model id. One seat is edited at a time: the
+other rows stay locked until its edit is saved or discarded. Save sends only
+that seat; it names the provider and model picked and saves exactly that pair. A provider
+whose answer is not its own is unavailable: it offers no models and no seat is
+saved to it. On a provider change the tab asks for the registry pool, preset to
+the one that provider's other seats use; a pool picked stays through model
+changes on that provider. Save stays off until the seat's edit is valid in
+full: a model BB lists for its provider now, an effort BB reports for that
+model at or above the floor, and a pool; the server refuses the same. While a
+save is in flight the tab is read-only. A committed save ends the edit and the
+tab reads the file again. The edit is kept with the token of the file it was
+started on, above the tab and any error view, so leaving the tab or a failed
+load never loses it; a view with another token (a reload, a refresh, a
+changed path) discards it, and the tab says which seat lost it. The registry reader refuses a
+seat or work type named `__proto__`, `constructor` or `prototype`; tables
+keyed by names have no prototype, so any other name works.
+Service tiers are not edited: a saved seat on a provider BB
+reports tiers for is on `default`, the tier Discord starts pin, and one
+without tiers has no field. Efforts stop at the registry's floor, or a higher
+one a work type the seat serves sets.
+
+The tab's token is the file's real path and content hash. A save reads the
+active `registryPath` again after its last wait on BB and is refused when it
+names another file, the content changed, or the file holds a number a parse
+and stringify would change; it may normalise formatting, never values. It
+writes a temporary file, reads it back with the starts path's reader,
+hard-links the old file as `registry.json.bak-<UTC time>`, checks the link
+still has the token's hash and the path still names that file, and renames. A
+committed save always answers with the token of the bytes written, even when
+the plugin stops before it answers; reading the seats again afterwards can fail
+on its own without undoing it. The next start
+reads the new file; a run already started keeps its model.
+
 `scripts/intake.ts` runs the same code outside BB against a local ledger in
 `.intake/` to seed from history and measure accuracy:
 
