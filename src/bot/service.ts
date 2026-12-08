@@ -15,6 +15,7 @@
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
  * before its commit) and is handled on the next start.
  */
+import { once } from 'node:events';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
@@ -32,6 +33,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
+import { placeOf } from './gate.ts';
 import { createHistory, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
@@ -193,6 +195,12 @@ export function createBot(
     const threads = intake.db.prepare('SELECT channel,discord_thread_id AS id,parent_channel_id AS parent FROM bot_threads').all() as (HistoryPlace & { channel: string })[];
     return [...Array.from(channels.values(), id => ({ id, parent: id })), ...threads.filter(t => channels.get(t.channel) === t.parent)];
   }
+  function trackedPlace(id: string): HistoryPlace | null {
+    const place = placeOf(id, { thread: store.thread, channel: intake.channels.get, channelByDiscordId: intake.channels.byDiscordId });
+    return place.channel ? { id, parent: place.channel.discordChannelId } : null;
+  }
+  const directoryChanges = new EventTarget();
+  let enrollmentRun: { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string } | null = null;
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
@@ -373,7 +381,7 @@ export function createBot(
    * stored here, synchronously, so a message the cursor has passed is either queued or settled for
    * good. A duplicate delivery or a resume replay finds its record and adds nothing.
    */
-  function dispatch(type: string, data: unknown) {
+  function dispatch(type: string, data: unknown, replaying: boolean) {
     const token = settings.current().token;
     if (type === 'READY') {
       const ready = readySchema.safeParse(data);
@@ -386,6 +394,7 @@ export function createBot(
       try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
       catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); throw error; }
     }
+    if (type.startsWith('GUILD_') || type.startsWith('CHANNEL_')) directoryChanges.dispatchEvent(new Event('change'));
     // A server sent, the bot's own roles changed, or a role was renamed, changed or deleted: the role
     // keeper looks now, not at its next tick, so status says what intake already reads (`notATag`).
     if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
@@ -394,13 +403,16 @@ export function createBot(
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
-    admitMessage(parsed.data);
-    if (intake.channels.byDiscordId(parsed.data.channel_id) || store.thread(parsed.data.channel_id)) {
-      history?.observe(parsed.data.channel_id, parsed.data.id);
-    }
+    const place = trackedPlace(parsed.data.channel_id);
+    // The replay itself can deliver a newer message in a thread bound since dial.
+    if (place && replaying) history?.freeze([place]);
+    admitMessage(parsed.data, place);
+    if (place) history?.observe(place.id, parsed.data.id);
   }
-  function admitMessage(message: DiscordMessage) {
+  function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id)) {
+    if (place && history?.skipped(message.id)) return;
     const result = handler.admit(message);
+    if (place && result.kind === 'skip') history?.skip(message.id);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
   }
@@ -434,12 +446,12 @@ export function createBot(
         const rest = createRest(options);
         const checkpoints = createHistory(intake.db, tokenHash(token));
         history = checkpoints;
-        let frozen: HistoryPlace[] = [];
         directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
+        enrollmentRun = { token, rest, signal: run.signal };
         // The roles are kept for this run's token only, on the run's own controller: a token removed
         // or replaced in settings aborts it (`settingsChanged`), and no write goes out after.
         void keepRoles(token, run.signal).catch(() => undefined);
@@ -456,33 +468,41 @@ export function createBot(
             const gateway = await rest.gatewayBot(signal);
             // Channels can be enrolled while the bot is off. Anchor those at its first connection.
             if (store.identified.last() === null) {
-              const untracked = places().filter(p => p.id === p.parent && !checkpoints.enrolled(p.id));
-              if (untracked.length) {
-                const at = await discordTime(deps.fetch ?? globalThis.fetch, signal);
+              const untracked = () => places().filter(p => p.id === p.parent && !checkpoints.enrolled(p.id));
+              if (untracked().length) {
+                const at = await rest.enrollmentTime(signal);
                 signal.throwIfAborted();
-                if (at !== null) for (const p of untracked) checkpoints.enroll(p.id, firstIdAt(at - 1000));
+                if (at !== null) for (const p of untracked()) checkpoints.enroll(p.id, firstIdAt(at));
               }
             }
             return gateway;
           },
           session: resumable(token), identified: store.identified,
           atomically: fn => intake.db.transaction(fn)(),
-          beforeReconnect: () => {
-            frozen = places();
-            checkpoints.freeze(frozen);
-          },
           catchUp: socket => {
+            const frozen = places();
+            checkpoints.freeze(frozen);
             scanning = true;
             historyFailure = null;
             const clear = () => { scanning = false; };
             socket.addEventListener('abort', clear, { once: true });
-            const permission = (parent: string) => {
-              for (const guild of directory.view(tokenHash(token), self?.id ?? null).guilds) {
+            const view = () => directory.view(tokenHash(token), self?.id ?? null);
+            const permission = (parent: string, current = view()) => {
+              for (const guild of current.guilds) {
                 const channel = guild.channels.find(c => c.id === parent);
                 if (channel) return { guild: guild.id, readable: !channel.missing.some(p => p === 'Read Message History' || p === 'View Channel') };
               }
             };
-            void checkpoints.scan(frozen, options, socket, permission, admitMessage)
+            void checkpoints.scan(frozen, options, socket, permission, admitMessage, {
+              current: p => trackedPlace(p.id)?.parent === p.parent,
+              async waitDirectory(parent, signal) {
+                while (!signal.aborted) {
+                  const current = view();
+                  if (permission(parent, current) || !current.waiting) return;
+                  await once(directoryChanges, 'change', { signal });
+                }
+              },
+            })
               .catch(() => { if (!socket.aborted) historyFailure = 'Possible history gap in ' + frozen.map(p => p.id).join(', '); })
               .finally(() => {
                 socket.removeEventListener('abort', clear);
@@ -497,6 +517,7 @@ export function createBot(
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
+        enrollmentRun = null;
         history = null;
         run.abort();
         signal.removeEventListener('abort', stop);
@@ -591,10 +612,13 @@ export function createBot(
     },
     /** Capture Discord time before enrolling a new channel. A failed/conflicting save never installs the boundary. */
     async enrollment(id: string) {
-      const token = settings.current().token;
-      if (!id || !token || !isBotToken(token) || intake.channels.byDiscordId(id)) return null;
-      const at = await discordTime(deps.fetch ?? globalThis.fetch, AbortSignal.timeout(10_000)).catch(() => null);
-      return () => createHistory(intake.db, tokenHash(token)).resetEnrollment(id, at === null ? null : firstIdAt(at - 1000));
+      const active = enrollmentRun;
+      if (!id || !active || active.signal.aborted || intake.channels.byDiscordId(id)) return null;
+      const at = await active.rest.enrollmentTime(active.signal);
+      return () => {
+        if (active !== enrollmentRun || active.signal.aborted || active.token !== settings.current().token) return;
+        createHistory(intake.db, tokenHash(active.token)).resetEnrollment(id, at === null ? null : firstIdAt(at));
+      };
     },
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a

@@ -34,7 +34,7 @@ export interface GatewayOptions {
    * only after `onDispatch` returned for that event.
    */
   session: { load(): Session | null; save(session: Session | null): void; saveSeq(seq: number): void };
-  onDispatch(type: string, data: unknown): void;
+  onDispatch(type: string, data: unknown, replaying: boolean): void;
   /**
    * Runs `fn` as one write: all of it lands or none (a SQLite transaction). READY's session is saved
    * in it together with what `onDispatch` keeps of READY (the directory's server list), so a session is
@@ -42,8 +42,7 @@ export interface GatewayOptions {
    */
   atomically?: (fn: () => void) => void;
   onState(state: GatewayState): void;
-  /** Freeze history bounds before replay and start the scan once the handshake commits. */
-  beforeReconnect?(): void;
+  /** Start history intake once the replacement handshake commits. */
   catchUp?(signal: AbortSignal): void;
   mono?: () => number;
   handshakeMs?: number;
@@ -134,7 +133,8 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
     else {
       try {
         // Bounded here as well as in the request: a lookup that never returns cannot hold a stop.
-        const bot = await bounded(o.gatewayBot(signal), signal, LOOKUP_MS);
+        const lookup = AbortSignal.any([signal, AbortSignal.timeout(LOOKUP_MS)]);
+        const bot = await bounded(o.gatewayBot(lookup), lookup, LOOKUP_MS);
         if (bot.remaining <= floor) {
           o.onState({ kind: 'waiting', reason: `Discord allows ${bot.remaining} more session starts today`, until: now() + bot.resetAfterMs });
           if (!await pause(bot.resetAfterMs)) return null;
@@ -159,7 +159,6 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
     }
 
     if (signal.aborted) return null;
-    if (reconnect) o.beforeReconnect?.();
     const out = await connect(url, session);
     if (out.kind === 'abort') {
       const kept = o.session.load();
@@ -310,7 +309,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
             try {
               atomically(() => {
                 if (readied) o.session.save(readied);
-                if (p.t) o.onDispatch(p.t, p.d);
+                if (p.t) o.onDispatch(p.t, p.d, session !== null && !handshakeComplete);
                 if (advanced && typeof p.s === 'number') o.session.saveSeq(p.s);
               });
               if (advanced) seq = p.s ?? seq;

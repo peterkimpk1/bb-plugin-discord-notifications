@@ -5,8 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Limiter } from '../discord/limiter.ts';
 import { originDate } from './discord.ts';
-import { botGateway } from '../discord/webhook.ts';
-import { Stopped } from '../lifecycle.ts';
+import { botEnrollmentTime, botGateway } from '../discord/webhook.ts';
+import { bounded, Stopped } from '../lifecycle.ts';
 
 /**
  * A Discord failure whose message is fixed text: the status and Discord's numeric code. Never
@@ -59,12 +59,17 @@ export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): P
 }
 
 export interface DiscordRest {
+  enrollmentTime(signal: AbortSignal): Promise<number | null>;
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }
 
 /** One request, at most ten seconds, on the bot's shared rate-limit scope. A failure throws fixed text. */
 export function createRest(o: { token: string; limiter: Limiter; fetch?: typeof fetch }): DiscordRest {
   return {
+    async enrollmentTime(signal) {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      return bounded(botEnrollmentTime(o, deadline), deadline, 10_000).catch(() => null);
+    },
     async gatewayBot(signal) {
       const r = await botGateway(o, signal);
       if (!r.ok) throw new DiscordHttpError(r.status, r.error, r.retryMs);

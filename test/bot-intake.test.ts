@@ -674,6 +674,7 @@ test('a reply is checked again before every request it makes: a pause or a remov
 test('routine resumes and fresh sessions catch up channel and bound thread history once, across reload', async () => {
   const t = await setup();
   try {
+    historyGuild(t);
     const root = t.send({ content: 'Fix the original #chore' });
     await until(() => t.repliesIn(root).length === 1);
     const channelGap = nextId(), threadGap = nextId();
@@ -695,7 +696,9 @@ test('routine resumes and fresh sessions catch up channel and bound thread histo
     const freshGap = nextId();
     pages.get(CH)!.unshift(history(freshGap, CH));
     t.gw.current.push({ op: 0, t: 'READY', s: 200, d: {} });
-    await until(() => t.gw.sent(2).length === 2 && t.repliesIn(freshGap).length === 1, 8000);
+    await until(() => t.gw.sent(2).length === 2, 8000);
+    historyGuild(t);
+    await until(() => t.repliesIn(freshGap).length === 1);
     t.gw.dispatch('MESSAGE_CREATE', history(freshGap, CH));
     await t.restart();
     await t.drain();
@@ -726,5 +729,92 @@ test('five full history pages or denied access report the place and possible gap
       return reason.includes(first) && reason.includes(CH) && /gap/i.test(reason);
     });
     assert.equal(pages, 5);
+  } finally { await t.stop(); }
+});
+
+function historyGuild(t: Host) {
+  t.gw.dispatch('GUILD_CREATE', {
+    id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: CH, type: 0, name: 'factory' }],
+  });
+}
+
+test('a skipped live message remains skipped after a trigger change, including a live/history overlap', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const content = 'Fix the dated fixture #chore';
+    const skipped = t.send({ content, mentions: [] });
+    const overlap = nextId();
+    let fetched = false;
+    const page = deferred<void>();
+    t.http.control.respond = call => {
+      if (call.path !== `/channels/${CH}/messages` || call.method !== 'GET') return;
+      fetched = true;
+      return page.promise.then(() => Response.json([overlap, skipped].map(id => ({
+        id, channel_id: CH, author: { id: PETER }, type: 0, mentions: [], content,
+      }))));
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => fetched);
+    t.send({ id: overlap, content, mentions: [] });
+    await t.setChannel({ trigger: 'every' });
+    page.resolve();
+    await until(async () => !(await t.status()).intake.bot.reason?.includes('Checking'));
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id IN (?,?)', skipped, overlap), []);
+  } finally { await t.stop(); }
+});
+
+test('history includes a thread bound after dial and before the replacement handshake', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    historyGuild(t);
+    const classifier = deferred<Response>();
+    t.http.control.respond = call => call.path === '/v1/systemone' ? classifier.promise : undefined;
+    const thread = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.jevCalls() > 0);
+    t.gw.hello = false;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sockets.length === 2);
+    classifier.resolve(jevDown());
+    await until(() => t.repliesIn(thread).length === 1);
+    const reply = nextId();
+    t.http.control.respond = call => {
+      if (call.method === 'GET' && call.path === `/channels/${thread}/messages`) return Response.json([{
+        id: reply, channel_id: thread, author: { id: PETER }, type: 0, mentions: [{ id: BOT_USER.id }], content: 'Actually #chore',
+      }]);
+    };
+    t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+    await until(() => t.repliesIn(thread).length === 2);
+  } finally { await t.stop(); }
+});
+
+test('enrollment respects the shared global hold and discards a clock read canceled by token removal', async () => {
+  const t = await setup();
+  try {
+    const held = '123456789012345670', canceled = '123456789012345671';
+    const start = t.http.calls.length;
+    t.http.control.respond = call => call.path === `/channels/${held}`
+      ? Response.json({ global: true, retry_after: 60 }, { status: 429 }) : undefined;
+    await t.setChannel({ discordChannelId: held });
+    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/gateway').length, 0);
+    t.step(61000);
+    const pending = deferred<Response>();
+    const clockRequest = deferred<AbortSignal>();
+    t.http.control.respond = (call, signal) => {
+      if (call.path !== '/gateway' || !signal) return;
+      clockRequest.resolve(signal);
+      return pending.promise;
+    };
+    let finished = false;
+    const saving = t.saveChannel({ discordChannelId: canceled }).then(r => { finished = true; return r; });
+    await until(() => t.http.calls.at(-1)?.path === '/gateway');
+    const signal = await clockRequest.promise;
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    try {
+      assert.equal(signal.aborted, true);
+      await until(() => finished, 1000);
+    } finally { pending.resolve(Response.json({})); }
+    await saving;
+    assert.deepEqual(t.rows('SELECT place FROM bot_history WHERE place=?', canceled), []);
   } finally { await t.stop(); }
 });

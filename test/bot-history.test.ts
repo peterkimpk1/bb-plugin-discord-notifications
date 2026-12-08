@@ -61,7 +61,7 @@ test('a restart during the second page keeps the frozen boundary despite a newer
     return Response.json([message(8_000_000), message(4_194_304), message(1)]);
   };
   await reloaded.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch }, new AbortController().signal,
-    () => undefined, m => f.admitted.push(m.id));
+    () => ({ readable: true, guild: '10' }), m => f.admitted.push(m.id));
   assert.deepEqual(f.admitted, ['4194304', '8000000', ...page.map(m => m.id).reverse()]);
   assert.deepEqual(reloaded.problems(), []);
   f.db.close();
@@ -75,5 +75,15 @@ test('a channel re-enrolled during an outstanding history read uses its new boun
   });
   assert.deepEqual(f.admitted, []);
   assert.deepEqual(f.history.problems(), []);
+  f.db.close();
+});
+
+test('an unknown enrollment boundary cannot admit pre-enrollment messages', async () => {
+  const f = fixture();
+  f.history.resetEnrollment('1', null);
+  f.history.freeze(f.places);
+  await f.run(async () => Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: 'old' }]));
+  assert.deepEqual(f.admitted, []);
+  assert.match(f.history.problems()[0]?.problem ?? '', /unknown/i);
   f.db.close();
 });

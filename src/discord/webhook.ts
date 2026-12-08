@@ -393,6 +393,17 @@ export async function archiveQuietThread(options: BotRequestOptions, candidate: 
   return updated.success && updated.data.id === id && updated.data.thread_metadata.archived ? 'archived' : null;
 }
 
+/** Verified Discord time for history enrollment, sharing every global hold on this bot. */
+export async function botEnrollmentTime(o: BotRequestOptions, signal: AbortSignal): Promise<number | null> {
+  const url = new URL(`${API}/gateway`);
+  url.searchParams.set('clock_probe', randomUUID());
+  const outcome = await discordRequest(url, 'GET', null, [], signal, {
+    limiter: o.limiter, scope: botScope(o.token), route: 'gateway', fetch: o.fetch,
+    headers: { 'Cache-Control': 'no-cache' },
+  });
+  return outcome.ok ? outcome.originAt : null;
+}
+
 export type GatewayLookup =
   | { ok: true; url: string; remaining: number; resetAfterMs: number }
   | { ok: false; status: number | null; retryMs: number | null; error: string };

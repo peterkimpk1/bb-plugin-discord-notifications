@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { parseMessage } from '../src/intake/parse.ts';
 import { BOT_USER } from './fakes/discord.ts';
-import { AK, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
+import { AK, CH, hostSetup, nextId, PETER, registryPath, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const GUILD = '710000000000000001';
@@ -1040,4 +1040,37 @@ test('the role schema is one contiguous group before the history migration, keye
   assert.deepEqual(columns('bot_role_duplicates'), [], 'no duplicate bookkeeping');
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
   assert.deepEqual(columns('bot_role_work_keys'), [['id', 1], ['work', 0]]);
+});
+
+test('fresh history waits for the guild snapshot before admitting a misplaced role tag', async () => {
+  const t = await setup(...STARTS);
+  try {
+    const g = server(t);
+    await allMade(t);
+    const role = g.roleOf('chore').id;
+    const content = `Fix <@&${role}> the dated fixture #chore`;
+    const live = t.send({ content, guild_id: GUILD, mention_roles: [role] });
+    await until(() => t.repliesIn(live).length === 1);
+    assert.match(t.repliesIn(live)[0]!, /tag before its end/);
+    const id = t.idSentAt(0);
+    const other = t.http.control.respond;
+    const history = { id, channel_id: CH, author: { id: PETER }, type: 0,
+      content, mentions: [{ id: BOT_USER.id }], mention_roles: [role] };
+    let fetched = false;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET' || call.path !== `/channels/${CH}/messages`) return other?.(call);
+      fetched = true;
+      return Response.json([history]);
+    };
+    t.step(6000);
+    t.gw.current.serverClose(4007);
+    await until(() => fetched);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(stateOf(t, id), undefined, 'no admission before GUILD_CREATE');
+    g.snapshot();
+    await until(() => t.repliesIn(id).length === 1);
+    assert.match(t.repliesIn(id)[0]!, /tag before its end/);
+    assert.deepEqual(stateOf(t, id), stateOf(t, live));
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
 });
