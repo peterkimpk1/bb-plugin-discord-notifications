@@ -1,11 +1,14 @@
 import { test } from 'node:test';
+import Database from 'better-sqlite3';
+import { migrateLocal } from '../src/db.ts';
+import { createLimiter } from '../src/discord/limiter.ts';
 import assert from 'node:assert/strict';
 import { INTENTS } from '../src/bot/discord.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { IDENTIFY_INTERVAL_MS, runGateway, type GatewayOptions, type Session } from '../src/bot/gateway.ts';
 import { createRest, DiscordHttpError } from '../src/bot/rest.ts';
 import { BOT_CAPABILITIES } from '../src/bot/seam.ts';
-import { botTransport } from '../src/discord/webhook.ts';
+import { archiveQuietThread, botChannel, botCreateRole, botHistory, botRoles, botScope, botTransport } from '../src/discord/webhook.ts';
 import { FakeGateway } from './fakes/discord.ts';
 import { freshLimiter } from './fakes/limiter.ts';
 
@@ -149,7 +152,7 @@ test('the gateway lookup shares the bot\'s rate limit with its sends, never slee
 });
 
 for (const global of [false, true]) {
-  test(`an authenticated ${global ? 'global' : 'route'} 429 holds enrollment until retry-after`, async t => {
+  test(`a public ${global ? 'global' : 'route'} 429 holds enrollment across bot changes until retry-after`, async t => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
     let calls = 0;
@@ -159,7 +162,7 @@ for (const global of [false, true]) {
     } };
     const signal = new AbortController().signal;
     assert.equal(await createRest({ ...options, token: TOKEN }).enrollmentTime(signal), null);
-    const next = createRest({ ...options, token: TOKEN });
+    const next = createRest({ ...options, token: 'replacement' });
     now += 59_999;
     assert.equal(await next.enrollmentTime(signal), null);
     assert.equal(calls, 1);
@@ -421,4 +424,49 @@ test('ACKs and old sequences cannot extend the 30-second replay idle deadline', 
     assert.deepEqual(gw.sent(6).map(p => (p.d as { seq: number }).seq), [19, 19, 19, 19]);
     assert.equal(gw.sent(2).length, 2);
   } finally { stop.abort(); await run; }
+});
+
+test('authenticated background reads leave five local slots for live traffic without quota headers', async t => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  migrateLocal(db);
+  const limiter = createLimiter(db);
+  const fetch = async () => Response.json({ id: '123', type: 0 });
+  const options = { token: TOKEN, limiter, fetch };
+  const signal = new AbortController().signal;
+  let now = 10;
+  t.mock.method(performance, 'now', () => now);
+  // Include a foreground call in the same sliding window.
+  assert.ok((await botChannel(options, '123', signal)).ok);
+  for (let i = 1; i < 45; i++) assert.ok((await botChannel(options, '123', signal, 'background')).ok);
+  const reloaded = { ...options, limiter: createLimiter(db) };
+  const held = await botChannel(reloaded, '123', signal, 'background');
+  assert.ok(!held.ok && held.held);
+  for (let i = 0; i < 5; i++) assert.ok((await botChannel(options, '123', signal)).ok);
+  now += 1000;
+  assert.ok((await botChannel(options, '123', signal, 'background')).ok);
+});
+
+test('a live lookup holds the bot background paths while the enrollment clock stays public', async () => {
+  const limiter = freshLimiter();
+  const calls: string[] = [];
+  const options = { token: TOKEN, limiter, fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push(new URL(String(url)).pathname);
+    assert.equal(new Headers(init?.headers).has('Authorization'), false);
+    return Response.json({}, { headers: { date: new Date().toUTCString(), 'cf-cache-status': 'MISS' } });
+  } };
+  const release = limiter.live(botScope(TOKEN));
+  const signal = new AbortController().signal;
+  try {
+    assert.equal((await botChannel(options, '123', signal, 'background')).ok, false);
+    assert.equal((await botHistory(options, '123', null, signal)).ok, false);
+    assert.equal((await botRoles(options, '123', [], signal)).ok, false);
+    assert.equal((await botCreateRole(options, '123', 'chore', signal)).ok, false);
+    await archiveQuietThread(options, { id: '123', parentId: '456', inScope: () => true, atRest: async () => true }, signal, new Map());
+    assert.ok(botTransport({ ...options, capabilities: BOT_CAPABILITIES }).blockedMs!() > 0);
+    const rest = createRest(options);
+    await assert.rejects(rest.gatewayBot(signal), DiscordHttpError);
+    assert.ok(await rest.enrollmentTime(signal));
+    assert.deepEqual(calls, ['/api/v10/gateway']);
+  } finally { release(); }
 });

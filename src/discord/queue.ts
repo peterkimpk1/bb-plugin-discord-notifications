@@ -233,7 +233,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
     async deliver(item: QueuedPayload, transport: DiscordTransport, signal: AbortSignal, now: () => number = Date.now, current: Current = () => transport): Promise<TransportResult> {
       if (!outbox.claim(item.id)) return { ok: false, retryMs: null, error: 'Another sender already took this message', code: null };
       let sent: Sent;
-      try { sent = await send(item.payload, current, signal, now, transport); }
+      try { sent = await send(item, current, signal, now, transport); }
       // A throw past this point is a bug or a stored row that no longer parses; the request may be out.
       catch { sent = { result: { ok: false, retryMs: null, error: 'The send stopped unexpectedly', code: null, ambiguous: true }, repeatable: false }; }
       outbox.record(item.id, sent.skipped !== undefined ? { kind: 'skipped', reason: sent.skipped } : outcomeOf(sent.result, sent.repeatable), now());
@@ -340,7 +340,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
    * `repeatable` says whether making the same request again could deliver it twice. It is true for
    * an edit and for a step that ended before any message was created.
    */
-  async function send(payload: DiscordPayload, current: Current, signal: AbortSignal, now: () => number, taken: DiscordTransport): Promise<Sent> {
+  async function send(item: QueuedPayload, current: Current, signal: AbortSignal, now: () => number, taken: DiscordTransport): Promise<Sent> {
+    const payload = item.payload;
     const keep = payload.keep ?? [];
     /**
      * What a create or an edit hands over, built from the stored row at the moment it is handed over:
@@ -418,6 +419,8 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         // A message has one thread at most, so starting it again after an unknown outcome is harmless.
         const started = await first.startThread(seal.data({ channelId: write.under.channelId, messageId: write.threadId, name: write.under.name }), signal);
         if (!started.ok) return { result: started, repeatable: true };
+        // A held post can retry directly in the confirmed thread, including after a reload.
+        db.prepare("UPDATE notices SET notice=json_set(notice,'$.payload.write.under',NULL) WHERE id=? AND status='sending'").run(item.id);
       }
       const to = destination();
       return ended(to) ? to : create(to, write.threadId, null);

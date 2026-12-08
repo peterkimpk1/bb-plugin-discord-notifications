@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
-import { botScope } from '../src/discord/webhook.ts';
+import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
 import { bounded } from '../src/lifecycle.ts';
 import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
@@ -801,26 +800,26 @@ test('history includes a thread bound after dial and before the replacement hand
   } finally { await t.stop(); }
 });
 
-test('enrollment respects the authenticated global hold and discards a clock read canceled by token removal', async () => {
+test('enrollment respects the public global hold and discards a clock read canceled by token removal', async () => {
   const t = await setup();
   try {
     const held = '123456789012345670', canceled = '123456789012345671';
     const start = t.http.calls.length;
-    createLimiter(t.database()).block(botScope(BOT_TOKEN), GLOBAL_BUCKET, 60_000);
+    createLimiter(t.database()).block(PUBLIC_DISCORD_SCOPE, GLOBAL_BUCKET, 60_000);
     await t.setChannel({ discordChannelId: held });
-    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/users/@me').length, 0);
+    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/gateway').length, 0);
     t.step(61000);
     const pending = deferred<Response>();
     const clockRequest = deferred<AbortSignal>();
     t.http.control.respond = (call, signal) => {
-      if (call.path !== '/users/@me' || !signal ||
+      if (call.path !== '/gateway' || !signal ||
         !t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(canceled)) return;
       clockRequest.resolve(signal);
       return pending.promise;
     };
     let finished = false;
     const saving = t.saveChannel({ discordChannelId: canceled }).then(r => { finished = true; return r; });
-    await until(() => t.http.calls.at(-1)?.path === '/users/@me');
+    await until(() => t.http.calls.at(-1)?.path === '/gateway');
     const signal = await clockRequest.promise;
     await t.harness.behavior.setSettings({ discordBotToken: '' });
     try {
@@ -844,7 +843,7 @@ test('channel enrollment samples after commit and history excludes a message fro
     const clock = deferred<Response>();
     const configuredAtProbe: boolean[] = [];
     t.http.control.respond = call => {
-      if (call.path !== '/users/@me') return;
+      if (call.path !== '/gateway') return;
       const committed = !!t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
       configuredAtProbe.push(committed);
       if (committed) return clock.promise;
@@ -951,7 +950,7 @@ test('an enrollment clock response from a retired socket cannot write the cutoff
     const pending = deferred<Response>();
     let probe: AbortSignal | undefined;
     t.http.control.respond = (call, signal) => {
-      if (call.path === '/users/@me' && t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(place)) {
+      if (call.path === '/gateway' && t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(place)) {
         probe = signal ?? undefined;
         return pending.promise;
       }
@@ -966,7 +965,7 @@ test('an enrollment clock response from a retired socket cannot write the cutoff
     assert.ok((await saving).ok);
     assert.equal(probe!.aborted, true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.deepEqual(t.rows("SELECT bucket FROM discord_limits WHERE bucket='users/@me'"), []);
+    assert.deepEqual(t.rows("SELECT bucket FROM discord_limits WHERE bucket='gateway'"), []);
     assert.deepEqual(t.rows('SELECT enrolled_from FROM bot_history WHERE place=?', place), [{ enrolled_from: null }]);
   } finally { await t.stop(); }
 });
@@ -980,7 +979,7 @@ test('a missing pre-commit sample counts every ID before the verified upper edge
     const clock = deferred<Response>();
     let probes = 0;
     t.http.control.respond = call => {
-      if (call.path !== '/users/@me') return;
+      if (call.path !== '/gateway') return;
       if (++probes === 1) {
         now += 60_000;
         return Response.json({}); // Missing origin Date.
@@ -1125,7 +1124,7 @@ test('a host three minutes fast cannot certify a lower edge after an unverified 
   try {
     const place = '123456789012345675';
     t.wallStep(180_000);
-    t.http.control.respond = call => call.path === '/users/@me' ? Response.json({}) : undefined;
+    t.http.control.respond = call => call.path === '/gateway' ? Response.json({}) : undefined;
     await t.setChannel({ discordChannelId: place });
     const sent = t.idSentAt(200);
     t.wallStep(-180_000);
@@ -1228,7 +1227,7 @@ for (const seconds of [1, 31]) {
         await t.rpc('channels.save', {
           channel: { ...factory, id: 'other', name: 'other', discordChannelId: channel }, expectedUpdatedAt: null,
         });
-        assert.ok(!t.http.calls.slice(background).some(c => c.path === '/users/@me' || c.path === `/channels/${channel}`));
+        assert.ok(!t.http.calls.slice(background).some(c => c.auth !== null && (c.path === '/users/@me' || c.path === `/channels/${channel}`)));
         validType.resolve(Response.json({ id: CH, type: 0 }));
         await until(() => messageRow(t, id)?.state === 'started', 6000);
         assert.equal(lookups, 2);
@@ -1322,7 +1321,7 @@ test('when an upgrade row lacks its end, its first connection samples before rea
     const old = t.idSentAt(-10_000);
     let sampling = false, pages = 0;
     t.http.control.respond = call => {
-      if (call.path === '/users/@me') { sampling = true; return clock.promise; }
+      if (call.path === '/gateway') { sampling = true; return clock.promise; }
       if (call.method === 'GET' && call.path === `/channels/${CH}/messages`) {
         pages++;
         return historyPage(call, [{ id: old, channel_id: CH, author: { id: PETER }, type: 0, content: 'Old #chore' }]);

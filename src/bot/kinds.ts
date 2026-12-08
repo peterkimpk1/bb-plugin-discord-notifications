@@ -23,8 +23,8 @@ export function createKinds(current: () => (BotRequestOptions & { lifetime: Abor
 
   function of(id: string, signal: AbortSignal): Promise<Answer>;
   function of(id: string, signal: AbortSignal, waitForLimit: boolean): Promise<Answer | 'rate-limited'>;
-  function of(id: string, signal: AbortSignal, mode: 'background'): Promise<Answer>;
-  async function of(id: string, signal: AbortSignal, mode: boolean | 'background' = false): Promise<Answer | 'rate-limited'> {
+  function of(id: string, signal: AbortSignal, mode: 'background' | 'normal'): Promise<Answer>;
+  async function of(id: string, signal: AbortSignal, mode: boolean | 'background' | 'normal' = false): Promise<Answer | 'rate-limited'> {
     const cached = known.get(id);
     if (cached) return cached;
     const bot = current();
@@ -34,14 +34,14 @@ export function createKinds(current: () => (BotRequestOptions & { lifetime: Abor
     // a new token must never continue a lookup started by the previous bot.
     const lifetime = AbortSignal.any([signal, bot.lifetime]);
     const waitForLimit = mode === true;
-    const background = mode === 'background';
-    const release = background ? undefined : bot.limiter.live(botScope(bot.token));
+    const priority = typeof mode === 'boolean' ? 'live' : mode;
+    const release = priority === 'live' ? bot.limiter.live(botScope(bot.token)) : undefined;
     const deadline = waitForLimit ? AbortSignal.timeout(START_LOOKUP_MS) : null;
     const request = deadline ? AbortSignal.any([lifetime, deadline]) : lifetime;
     let limited = false;
     const lookup = async (): Promise<Answer> => {
       while (!request.aborted) {
-        const r = await botChannel(bot, id, request, background);
+        const r = await botChannel(bot, id, request, priority);
         if (request.aborted) break;
         if (r.ok) {
           known.set(id, r.kind);

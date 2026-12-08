@@ -75,11 +75,10 @@ export function createHistory(db: Db, hash: string) {
     const window = row(place);
     return !!window && canRecover(window, id);
   }
-  function observe(place: string, id: string, source: 'live' | 'recovery') {
+  function observe(place: string, id: string) {
     const value = key(id);
-    db.prepare(`UPDATE bot_history SET latest=max(latest,?),
-      live_checkpoint=CASE WHEN ? THEN max(coalesce(live_checkpoint,''),?) ELSE live_checkpoint END
-      WHERE token_hash=? AND place=? AND enrolled_from<=?`).run(value, Number(source === 'live'), value, hash, place, value);
+    db.prepare(`UPDATE bot_history SET latest=max(latest,?)
+      WHERE token_hash=? AND place=? AND enrolled_from<=?`).run(value, hash, place, value);
   }
   // Only the ID is needed to preserve a skip. It never enters the intake ledger or outbox.
   const skip = (id: string) => db.prepare('INSERT OR IGNORE INTO bot_history_skips VALUES(?,?)').run(hash, id);
@@ -89,9 +88,9 @@ export function createHistory(db: Db, hash: string) {
       for (const { id } of places) {
         unanchored(id);
         db.prepare(`UPDATE bot_history SET pending=1,lower_bound=CASE
+          WHEN window_start IS NULL THEN NULL
           WHEN pending=0 THEN coalesce(latest,window_start)
-          WHEN lower_bound IS NOT NULL THEN lower_bound
-          WHEN enrolled_from IS NOT NULL AND last_fetch=0 AND problem IS NULL THEN live_checkpoint
+          ELSE lower_bound
           END WHERE token_hash=? AND place=?`).run(hash, id);
       }
     })();
@@ -205,7 +204,7 @@ export function createHistory(db: Db, hash: string) {
             if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; break; }
             if (!canRecover(window, m.id)) continue;
             admit({ ...m, guild_id: context.guild });
-            observe(id, m.id, 'recovery');
+            observe(id, m.id);
           }
         }
       } catch { problem = signal.aborted ? 'Time limit' : 'History read or intake write failed'; }

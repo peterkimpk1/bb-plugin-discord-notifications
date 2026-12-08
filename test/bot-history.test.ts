@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
 import { createHistory, forgetChannelHistory } from '../src/bot/history.ts';
 import { freshLimiter } from './fakes/limiter.ts';
+import { botScope } from '../src/discord/webhook.ts';
 
 function fixture(count = 1) {
   const db = new Database(':memory:');
@@ -49,7 +50,7 @@ test('a restart during the second page keeps the frozen boundary despite a newer
   const page = Array.from({ length: 100 }, (_, i) => message(newest - i));
   await f.run(async url => {
     if (!new URL(String(url)).searchParams.has('before')) return Response.json(page);
-    f.history.observe('1', '16000000', 'live');
+    f.history.observe('1', '16000000');
     stop.abort();
     return Response.json([]);
   }, stop.signal);
@@ -157,7 +158,7 @@ test('a live checkpoint and a full page inside the enrollment window cannot prov
   forgetChannelHistory(f.db, '1');
   const enrollment = f.history.unanchored('1', '4194304')!;
   f.history.anchor(enrollment, '16777216');
-  f.history.observe('1', '33554432', 'live');
+  f.history.observe('1', '33554432');
   f.history.freeze(f.places);
   const ids = Array.from({ length: 100 }, (_, i) => String(10_000_000 - i));
   const seen: (string | null)[] = [];
@@ -235,13 +236,13 @@ for (const status of [403, 404]) {
   });
 }
 
-test('26 carried-over places use durable live checkpoints and give unfetched places the next reconnect', async () => {
+test('26 places with verified boundaries give unfetched places the next reconnect', async () => {
   const f = fixture(26);
   const liveId = (place: string) => String(16_777_216 + Number(place) * 10);
   for (const { id } of f.places) {
     forgetChannelHistory(f.db, id);
-    f.history.anchor(f.history.unanchored(id)!, '4194304');
-    f.history.observe(id, liveId(id), 'live');
+    f.history.anchor(f.history.unanchored(id, liveId(id))!, liveId(id));
+    f.history.observe(id, liveId(id));
   }
   const missed = '40000000';
   for (const pass of [1, 2]) {
@@ -306,12 +307,36 @@ test('after a 403 a newer live skip cannot conceal a recoverable request or clea
   f.history.freeze(f.places);
   await f.run(async () => new Response(null, { status: 403 }));
   f.history.skip('33554432');
-  f.history.observe('1', '33554432', 'live');
+  f.history.observe('1', '33554432');
   f.history.freeze(f.places);
   await f.run(async url => Response.json(new URL(String(url)).searchParams.has('before') ? [] : [
     { id: '8388608', channel_id: '1', author: { id: '2' }, type: 0, content: 'Fix this #chore' },
   ]));
   assert.deepEqual(f.admitted, ['8388608']);
   assert.match(f.history.problems()[0]?.problem ?? '', /no older message to confirm/);
+  f.db.close();
+});
+
+test('a reconnect before the first GET preserves an unknown start across a newer live skip', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1')!, '4194304');
+  f.history.freeze(f.places);
+  const stop = new AbortController();
+  const limiter = freshLimiter();
+  limiter.block(botScope('test'), 'messages:1', 1000);
+  const held = f.history.scan(f.places, { token: 'test', limiter, fetch: async () => assert.fail('held GET') },
+    stop.signal, () => ({ readable: true, guild: '10' }), () => assert.fail());
+  f.history.skip('33554432');
+  f.history.observe('1', '33554432');
+  stop.abort();
+  await held;
+  assert.deepEqual(f.db.prepare('SELECT last_fetch,problem FROM bot_history').get(), { last_fetch: 0, problem: null });
+  f.history.freeze(f.places);
+  await f.run(async url => Response.json(new URL(String(url)).searchParams.has('before') ? [] : [
+    { id: '8388608', channel_id: '1', author: { id: '2' }, type: 0, content: 'Fix this #chore' },
+  ]));
+  assert.deepEqual(f.admitted, ['8388608']);
+  assert.match(f.history.problems()[0]?.problem ?? '', /enrollment start unknown/);
   f.db.close();
 });

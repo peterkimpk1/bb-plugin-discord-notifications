@@ -176,7 +176,10 @@ export function createBot(
     },
     ...(live ? { starts: {
       store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
-      discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
+      discordTime: signal => {
+        const token = settings.current().token;
+        return token ? discordTime({ token, limiter: outbox.limiter, fetch: deps.fetch }, AbortSignal.any([signal, kindLifetime.signal])) : Promise.resolve(null);
+      },
     } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
     download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
@@ -448,7 +451,7 @@ export function createBot(
       if (!history.canReplay(place.id, parsed.data.id)) return;
     }
     admitMessage(parsed.data, place);
-    if (place) history?.observe(place.id, parsed.data.id, replaying ? 'recovery' : 'live');
+    if (place) history?.observe(place.id, parsed.data.id);
   }
   function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id)) {
     const result = handler.admit(message);
@@ -592,7 +595,8 @@ export function createBot(
       };
       if (sender?.token !== s.token) {
         const transport = botTransport({
-          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
+          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, isChannel,
+          kinds: { known: kinds.known, of: (id, signal) => kinds.of(id, signal, 'normal') },
           opened: id => store.thread(id) !== null,
           onCreated: id => recordCreatedRunThread(intake.db, id),
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
@@ -605,13 +609,14 @@ export function createBot(
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       // A token removed ends the start window; a token replaced ends it and opens another.
-      if (next.token !== prev.token) openWindow(next);
-      else { store.windows.sync(startsOpen(next)); anchorWindow(); }
+      if (next.token !== prev.token) {
+        kindLifetime.abort();
+        kindLifetime = new AbortController();
+        openWindow(next);
+      } else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
-      kindLifetime.abort();
-      kindLifetime = new AbortController();
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();

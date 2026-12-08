@@ -15,12 +15,12 @@ for (const fault of ['limiter hold', 'delayed response', 'HTTP 502', 'no respons
     let release!: (response: Response) => void;
     const held = new Promise<Response>(resolve => { release = resolve; });
     try {
-      if (fault === 'limiter hold') t.http.control.respond = call => call.path === '/users/@me'
+      if (fault === 'limiter hold') t.http.control.respond = call => call.path === '/gateway'
         ? Response.json({ retry_after: 60 }, { status: 429 }) : undefined;
-      if (fault === 'no response') t.http.control.dead = /^\/users\/@me$/;
+      if (fault === 'no response') t.http.control.dead = /^\/gateway$/;
       if (fault === 'delayed response' || fault === 'HTTP 502') {
         t.http.control.respond = call => {
-          if (call.path !== '/users/@me') return;
+          if (call.path !== '/gateway') return;
           const saved = t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
           if (saved) return fault === 'HTTP 502' ? new Response(null, { status: 502 }) : held;
         };
@@ -86,6 +86,31 @@ test('saving a channel with one public clock slot left cannot starve a newly ope
     const state = () => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id);
     await until(() => ['started', 'refused'].includes(String(state())));
     assert.equal(state(), 'started');
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a channel save leaves the second unadvertised bot slot for a live channel lookup', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    await t.restart();
+    await t.online();
+    await t.pastSlack();
+    let remaining = 2;
+    const spent: string[] = [];
+    t.http.control.respond = call => {
+      if (!call.auth) return;
+      if (remaining-- <= 0) return Response.json({ global: true, retry_after: 31 }, { status: 429 });
+      spent.push(call.path);
+    };
+    const other = '123456789012345675';
+    assert.ok((await t.rpc<{ ok: boolean }>('channels.save', {
+      channel: { ...factory, id: 'other', name: 'other', discordChannelId: other }, expectedUpdatedAt: null,
+    })).ok);
+    assert.deepEqual(spent, [`/channels/${other}`]);
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id) === 'started');
+    assert.deepEqual(spent, [`/channels/${other}`, `/channels/${CH}`]);
     assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
 });

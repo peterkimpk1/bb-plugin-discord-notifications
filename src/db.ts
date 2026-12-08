@@ -4,7 +4,7 @@ import { BOT_MIGRATIONS, MENTION_MIGRATIONS, SEAL_MIGRATIONS } from './bot/store
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { IMAGE_MIGRATIONS } from './intake/images.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
-import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
+import { BOT_QUOTA_MIGRATION, LIMITER_MIGRATIONS } from './discord/limiter.ts';
 import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { PEOPLE_MIGRATIONS } from './intake/people.ts';
 import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS } from './bot/starts.ts';
@@ -57,6 +57,7 @@ export const MIGRATIONS: string[] = [
      WHERE window_start IS NULL;
    DELETE FROM bot_history_uncertain WHERE EXISTS (SELECT 1 FROM bot_history h
      WHERE h.enrollment=bot_history_uncertain.enrollment AND h.upgrade_baseline=1 AND message_id<h.enrolled_from)`,
+  BOT_QUOTA_MIGRATION,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
