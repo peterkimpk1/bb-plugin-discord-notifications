@@ -35,7 +35,7 @@ import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
-import { createRoleKeeper, type RoleSyncInput } from './roles.ts';
+import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
 
@@ -131,13 +131,15 @@ export function createBot(
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
     ...(live ? { logins: live.logins } : {}),
     kinds,
-    // A tag while Claudia recorded the role for this server, the gateway says it is still there with
-    // no permissions, and its work type is still in the registry.
+    // A tag while Claudia recorded the role for this server, the gateway says it is still there, named
+    // for its work type with no permissions (`notATag`, as status reads it), and its work type is
+    // still in the registry.
     workRole: (guildId, roleId) => {
       const s = settings.current();
       if (!s.token || !isBotToken(s.token)) return null;
       const work = roles.recorded(guildId, roleId);
-      if (!work || directory.rolePermissions(tokenHash(s.token), guildId, roleId) !== '0') return null;
+      const role = work ? directory.role(tokenHash(s.token), guildId, roleId) : null;
+      if (!work || !role || notATag(work, role) !== null) return null;
       const reg = intake.registry();
       return work && reg && !(reg instanceof RegistryError) && own(reg.work, work) ? work : null;
     },
@@ -296,12 +298,12 @@ export function createBot(
     };
   }
   let wakeRoles: (() => void) | null = null;
-  /** Set when something the change check cannot see happened (a role deleted, Create again): the next look runs a pass. */
+  /** Set when something the change check cannot see happened (a role changed or deleted, Create again): the next look runs a pass. */
   let rolesAsked = false;
   const lookAtRoles = () => { rolesAsked = true; wakeRoles?.(); };
   /**
    * Keeps the work-type roles while the service runs: at once when the servers, the bot's permissions
-   * or the registry's work types changed, or a role was deleted, and otherwise every ten minutes, or a
+   * or the registry's work types changed, or a role was changed or deleted, and otherwise every ten minutes, or a
    * minute after a problem. Nothing waits on it, and a stop ends it in the same turn.
    */
   async function keepRoles(token: string, signal: AbortSignal) {
@@ -346,8 +348,9 @@ export function createBot(
       try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
       catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
     }
-    // A server sent, the bot's own roles changed or a role was deleted: the role keeper looks now, not at its next tick.
-    if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
+    // A server sent, the bot's own roles changed, or a role was renamed, changed or deleted: the role
+    // keeper looks now, not at its next tick, so status says what intake already reads (`notATag`).
+    if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
     // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;

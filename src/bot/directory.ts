@@ -52,7 +52,9 @@ const channelSchema = z.object({
   id: snowflake, type: z.number().int(), name: z.string().nullish(), position: z.number().nullish(), parent_id: snowflake.nullish(),
   permission_overwrites: z.array(overwriteSchema).nullish(), flags: z.number().int().nullish(), guild_id: snowflake.nullish(),
 });
-const roleSchema = z.object({ id: snowflake, permissions: z.string().regex(/^\d+$/) });
+const roleSchema = z.object({ id: snowflake, name: z.string().optional(), permissions: z.string().regex(/^\d+$/) });
+/** Role id to name, for the roles Discord sent a name for. */
+const namesOf = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => r.name === undefined ? [] : [[r.id, r.name]]));
 const memberSchema = z.object({ user: z.object({ id: snowflake }).optional(), roles: z.array(snowflake) });
 const guildSchema = z.object({
   id: snowflake, name: z.string(), owner_id: snowflake, roles: z.array(roleSchema),
@@ -62,6 +64,8 @@ const guildSchema = z.object({
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
   id: z.string(), name: z.string(), ownerId: z.string(), roles: z.record(z.string(), z.string()), myRoles: z.array(z.string()).nullable(),
+  /** Role id to its current name. Absent in a row kept before names were: no role there has a known name. */
+  roleNames: z.record(z.string(), z.string()).optional(),
   /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
   session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
@@ -196,6 +200,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           write(hash, `guild:${g.data.id}`, {
             id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
+            roleNames: namesOf(g.data.roles),
             myRoles: me ? me.roles : before?.myRoles ?? null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
             session: sessionOf(hash),
@@ -208,7 +213,7 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_UPDATE': {
           const g = guildSchema.safeParse(data);
           if (!g.success) return;
-          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); });
+          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleNames = namesOf(g.data.roles); });
           return;
         }
         case 'GUILD_DELETE': {
@@ -225,12 +230,18 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_ROLE_CREATE':
         case 'GUILD_ROLE_UPDATE': {
           const r = z.object({ guild_id: snowflake, role: roleSchema }).safeParse(data);
-          if (r.success) change(hash, r.data.guild_id, now, x => { x.roles[r.data.role.id] = r.data.role.permissions; });
+          if (r.success) change(hash, r.data.guild_id, now, x => {
+            const { id, name, permissions } = r.data.role;
+            x.roles[id] = permissions;
+            const names = { ...x.roleNames };
+            if (name === undefined) delete names[id]; else names[id] = name;
+            x.roleNames = names;
+          });
           return;
         }
         case 'GUILD_ROLE_DELETE': {
           const r = z.object({ guild_id: snowflake, role_id: snowflake }).safeParse(data);
-          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
+          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; if (x.roleNames) delete x.roleNames[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
           return;
         }
         case 'CHANNEL_CREATE':
@@ -302,15 +313,15 @@ export function createDirectory(db: Db, seal: Sealer) {
     },
 
     /**
-     * A role's permissions in a server this session sent, as Discord's decimal bit set (`'0'` is
-     * none), or null: a role that is not there, one in another server, and any role while the server
-     * is not current.
+     * A role as a server this session sent has it now: its name (null when Discord sent none) and its
+     * permissions as Discord's decimal bit set (`'0'` is none). Null for a role that is not there, one
+     * in another server, and any role while the server is not current.
      */
-    rolePermissions(hash: string, guildId: string, roleId: string): string | null {
+    role(hash: string, guildId: string, roleId: string): { id: string; name: string | null; permissions: string } | null {
       const g = guild(hash, guildId);
       if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
       const p = g.roles[roleId];
-      return p === undefined ? null : BigInt(p).toString();
+      return p === undefined ? null : { id: roleId, name: g.roleNames?.[roleId] ?? null, permissions: BigInt(p).toString() };
     },
 
     /** Drops everything kept for any other bot token. */

@@ -19,8 +19,10 @@
  *   while a role of its name is in the server.
  * Discord has no idempotency key, so whether a create ended cannot be proven across processes. A
  * second role is made impossible to miss instead, from Discord rather than from memory: each pass
- * reports, from its own latest role list, every role named for a work type that is not the one
- * recorded for it (`others`). Claudia never adopts a role by name, and never deletes one.
+ * reports, from its own latest role list, every role named for a work type whose id is not recorded for
+ * any work type in that server (`others`). A recorded role is a tag only while it is named for its work
+ * type with no permissions (`notATag`); one renamed is reported as renamed, and not replaced while it
+ * exists. Claudia never adopts a role by name, and never deletes one.
  * Without Manage Roles nothing is asked of Discord in that server, and status says so. An unreadable
  * registry creates nothing. One pass per server at a time across every process and bot account
  * (`bot_role_claims`, by server): before each create a pass renews its claim and checks that its
@@ -73,8 +75,8 @@ export interface RoleServerStatus {
   /** Roles made for a work type the registry no longer has. They are left in place. */
   orphaned: { work: string; roleId: string }[];
   /**
-   * From the pass's latest role list: every role named for a work type that is not the role recorded
-   * for it (each such role when none is recorded). Claudia does not use it, and none is made for that
+   * From the pass's latest role list: every role named for a work type whose id is not recorded for
+   * any work type in this server. Claudia does not use it, and none is made for that
    * work type while it is there; if Claudia made it (a create whose answer was lost), it is safe to delete.
    */
   others: { work: string; roleId: string }[];
@@ -108,6 +110,17 @@ interface Notes { missing: string[]; problems: string[]; why: Map<string, string
 
 /** The pass may not write any more: its token was replaced or removed, its claim lapsed, or it was stopped. */
 class Halt extends Error {}
+
+/**
+ * Whether a role Claudia recorded for `work` works as its tag now: it must still be named `work` and
+ * have no permissions. Null when it does, else why not, in the words status uses. The keeper's status
+ * and intake (`GateView.workRole`) both ask this, so a role is a tag in one exactly when it is in the other.
+ */
+export function notATag(work: string, role: { id: string; name: string | null; permissions: string }): string | null {
+  if (role.name !== work) return `Claudia's ${work} role (${role.id}) has been renamed to ${role.name ?? 'a name Discord has not sent'}; it no longer works as a tag; rename it back to ${work}`;
+  if (BigInt(role.permissions) !== 0n) return `role ${role.id} for ${work} has permissions, so it is not a tag`;
+  return null;
+}
 
 const empty = (s: RoleServer): RoleServerStatus => ({ id: s.id, name: s.name, roles: [], missing: [], problems: [], unconfirmed: [], orphaned: [], others: [] });
 const endingOf = (call: RoleCall<GuildRole> | null): Ending =>
@@ -183,21 +196,22 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
     out.missing.push(...notes.missing);
     const byId = new Map(list.map(r => [r.id, r]));
     const wanted = work === null ? null : new Set(work);
-    const recorded = new Map<string, string>();
+    // Every role recorded for any work type here: none of them is ever reported as another role.
+    const recorded = new Set(rows(s.id).flatMap(r => r.state === 'made' ? [r.role_id!] : []));
     for (const row of rows(s.id)) {
       if (row.state === 'sending') out.problems.push(`the create for ${row.work} (attempt ${row.attempt}) is still waiting on Discord`);
       if (row.state === 'unconfirmed') { out.unconfirmed.push({ work: row.work, attempt: row.attempt }); out.problems.push(unconfirmedProblem(row.work, row.attempt, notes.why.get(`${row.work}\u0000${row.attempt}`))); }
       if (row.state !== 'made') continue;
-      recorded.set(row.work, row.role_id!);
       const role = byId.get(row.role_id!);
       if (!role) { out.problems.push(`role ${row.role_id} for ${row.work} is not in the server; it is made again on the next pass if it is still gone`); continue; }
       if (wanted && !wanted.has(row.work)) { out.orphaned.push({ work: row.work, roleId: role.id }); continue; }
-      if (role.permissions !== '0') out.problems.push(`role ${role.id} for ${row.work} has permissions, so it is not a tag`);
+      const why = notATag(row.work, role);
+      if (why) out.problems.push(why);
       else out.roles.push(row.work);
     }
     for (const w of new Set([...(work ?? []), ...rows(s.id).map(r => r.work)])) {
       for (const role of list) {
-        if (role.name !== w || role.id === recorded.get(w)) continue;
+        if (role.name !== w || recorded.has(role.id)) continue;
         out.others.push({ work: w, roleId: role.id });
         out.problems.push(otherProblem(w, role.id));
       }

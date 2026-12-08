@@ -770,11 +770,16 @@ code is `src/bot/roles.ts`.
   until someone deletes it in Discord; if the work type comes back, it is that
   work type's role again.
 - A role mention is a tag only in the run of tags at the end, and only while
-  its id is recorded for that server, the role is still in the server with no
-  permissions (as the gateway last said), and its work type is in the
-  registry. It is checked when the message arrives and again when a run is
-  started, so a role that gained permissions or was deleted in between names
-  nothing. A message stores only the role ids, in its stored envelope. It is
+  its id is recorded for that server, the role is still in the server, still
+  named exactly after its work type and with no permissions (as the gateway
+  last said), and its work type is in the registry. Intake and `status` use
+  the same check (`notATag`). It is checked when the message arrives and
+  again when a run is started, so a role that was renamed, gained permissions
+  or was deleted in between names nothing.
+- A recorded role renamed in Discord is not a tag, whatever its new name, even
+  another work type's. `status` says "Claudia's chore role (ID) has been
+  renamed to ui; it no longer works as a tag; rename it back to chore", and
+  no replacement is made while it exists. Renamed back, it is the tag again. A message stores only the role ids, in its stored envelope. It is
   read exactly as the typed `#tag`, and it is not a mention of the bot: a
   mention channel needs a mention of the bot as before. Any other role is
   never a tag.
@@ -801,8 +806,8 @@ code is `src/bot/roles.ts`.
 - Discord takes no idempotency key, so a second role after a crash or a
   second process cannot be ruled out; it is made impossible to miss instead,
   from Discord rather than from memory. Each pass reports, from its own
-  latest role list, every role named for a work type that is not the role
-  recorded for it, or every such role when none is recorded: `status` lists
+  latest role list, every role named for a work type whose id is not recorded
+  for any work type in that server: `status` lists
   each under `others` and says "another role named chore (ID) exists; Claudia
   does not use it; if Claudia made it, it is safe to delete". A pass that
   sent a create lists the server again after it, so the status is always
@@ -818,7 +823,7 @@ code is `src/bot/roles.ts`.
   its claim and checks that the token it began with is still the bot's;
   removing or replacing the token in settings stops it.
 - The keeper looks when a server arrives, the bot's own roles change or a
-  role is deleted, when the registry's work types change, after Create again,
+  role is changed or deleted, when the registry's work types change, after Create again,
   and every ten minutes otherwise, or a minute after a problem.
 - Without Manage Roles nothing is asked of Discord in that server. `status`
   (`intake.bot.roles`) names the server and the missing permission, and the

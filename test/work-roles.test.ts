@@ -192,6 +192,43 @@ test('a role mention names work only while its id is recorded for that server an
   } finally { await t.stop(); }
 });
 
+test('the reviewer\'s rename replay: Claudia\'s chore role renamed to ui in Discord is reported as renamed and never as another role safe to delete; a mention of it does not route chore, and no replacement is made while it exists (read 7)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    const ui = g.roleOf('ui').id;
+    const creates = g.writes.length;
+    const route = async (role: string) => {
+      const m = t.send({ content: `Fix the dated marketing test <@&${role}>`, mention_roles: [role], guild_id: GUILD });
+      await until(() => t.repliesIn(m).length === 1, 8000);
+      return t.repliesIn(m)[0]!;
+    };
+    assert.match(await route(chore), /Route: chore → chores-reviews/);
+    g.adminEdit(chore, { name: 'ui' });
+    await new Promise(r => setTimeout(r, 100));
+    // In Discord it reads @ui now: it routes neither chore nor ui; Claudia's ui role still routes ui.
+    const renamed = await route(chore);
+    assert.doesNotMatch(renamed, /Route: chore/, 'the renamed role does not route chore');
+    assert.doesNotMatch(renamed, /Route: ui/);
+    assert.match(await route(ui), /Route: ui /);
+    await until(async () => (await rolesStatus(t)).servers[0]?.problems.some(p => p.includes(chore)) === true, 8000);
+    const s = (await rolesStatus(t)).servers[0]!;
+    assert.deepEqual(s.problems.filter(p => p.includes(chore)), [`Claudia's chore role (${chore}) has been renamed to ui; it no longer works as a tag; rename it back to chore`], 'no delete advice');
+    assert.deepEqual(s.others, []);
+    assert.ok(!s.roles.includes('chore') && s.roles.includes('ui'), 'status and intake agree');
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(g.writes.length, creates, 'no replacement while it exists');
+    // Renamed back, it is the chore tag again.
+    g.adminEdit(chore, { name: 'chore' });
+    await new Promise(r => setTimeout(r, 100));
+    assert.match(await route(chore), /Route: chore → chores-reviews/);
+    await allMade(t);
+    assert.equal(g.writes.length, creates);
+  } finally { await t.stop(); }
+});
+
 test('a trailing @chore role mention and a typed #chore get the same outcome in every channel mode, mentioned or not, with no classifier: the role never addresses Claudia in a mention-only channel (read 2, finding 2)', async () => {
   const t = await setup({}, { keywords: [] }, { rolesTickMs: 20 });
   try {
@@ -347,6 +384,23 @@ async function keeperWorld() {
   return { db, clock, roles, o, writes, reads, sleeps, input, row, keeper, posts, land };
 }
 const sync = (k: { sync: (i: never, s: AbortSignal) => Promise<{ state: string; servers: ServerStatus[] }> }, input: unknown, signal = AbortSignal.timeout(5000)) => k.sync(input as never, signal);
+
+test('a recorded role is never reported as another role, whatever it is named now; one renamed away from its work type is reported as renamed, is not a tag, and is not replaced while it exists (read 7)', async () => {
+  const w = await keeperWorld();
+  const k = w.keeper();
+  await sync(k, w.input(['chore', 'ui']));
+  const chore = w.roles.find(r => r.name === 'chore')!;
+  for (const name of ['ui', 'misc']) {
+    chore.name = name;
+    const r = await sync(k, w.input(['chore', 'ui']));
+    assert.deepEqual([r.servers[0]!.others, r.servers[0]!.roles], [[], ['ui']], name);
+    assert.deepEqual(r.servers[0]!.problems, [`Claudia's chore role (${chore.id}) has been renamed to ${name}; it no longer works as a tag; rename it back to chore`]);
+    assert.equal(w.posts(), 2, 'no replacement');
+  }
+  chore.name = 'chore';
+  const back = await sync(k, w.input(['chore', 'ui']));
+  assert.deepEqual([back.state, back.servers[0]!.roles.sort()], ['ok', ['chore', 'ui']]);
+});
 
 test('a recorded role missing from the server is reported, and made again only on a later pass whose list confirms it is still gone (rule 3)', async () => {
   const w = await keeperWorld();
