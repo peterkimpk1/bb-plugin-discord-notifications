@@ -6,6 +6,7 @@
  * is imported by test files only.
  */
 import assert from 'node:assert/strict';
+import type { TestContext } from 'node:test';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { ChannelInput } from '../../src/intake/channels.ts';
 import type { PersonInput } from '../../src/intake/people.ts';
@@ -121,6 +122,24 @@ export async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
     if (performance.now() > end) throw new Error('timed out');
     await new Promise(r => setTimeout(r, 3));
   }
+}
+
+/** Advance the lookup's AbortSignal deadline without moving the gateway's heartbeat timers. */
+export function lookupClock(ctx: TestContext) {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = new Map<AbortController, number>();
+  let elapsed = 0;
+  ctx.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (ms !== 30_000) return timeout(ms);
+    const timer = new AbortController();
+    deadlines.set(timer, elapsed + ms);
+    return timer.signal;
+  });
+  return (ms: number) => {
+    assert.ok(deadlines.size, 'the lookup has requested its 30-second deadline');
+    elapsed += ms;
+    for (const [timer, at] of deadlines) if (elapsed >= at) timer.abort();
+  };
 }
 
 /** The part of the SDK's fake host this file uses. */

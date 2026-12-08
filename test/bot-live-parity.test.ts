@@ -15,12 +15,12 @@ for (const fault of ['limiter hold', 'delayed response', 'HTTP 502', 'no respons
     let release!: (response: Response) => void;
     const held = new Promise<Response>(resolve => { release = resolve; });
     try {
-      if (fault === 'limiter hold') t.http.control.respond = call => call.path === '/gateway'
+      if (fault === 'limiter hold') t.http.control.respond = call => call.path === '/users/@me'
         ? Response.json({ retry_after: 60 }, { status: 429 }) : undefined;
-      if (fault === 'no response') t.http.control.dead = /^\/gateway$/;
+      if (fault === 'no response') t.http.control.dead = /^\/users\/@me$/;
       if (fault === 'delayed response' || fault === 'HTTP 502') {
         t.http.control.respond = call => {
-          if (call.path !== '/gateway') return;
+          if (call.path !== '/users/@me') return;
           const saved = t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
           if (saved) return fault === 'HTTP 502' ? new Response(null, { status: 502 }) : held;
         };
@@ -64,5 +64,28 @@ test('a public clock probe with a 60 s global 429 leaves a live start in another
     assert.ok(t.http.calls.slice(before).some(c => c.method === 'GET' && c.path === `/channels/${CH}` && c.auth !== null));
     assert.equal(t.world.spawns.length, 1);
     assert.equal(t.gw.current, socket);
+  } finally { await t.stop(); }
+});
+
+test('saving a channel with one public clock slot left cannot starve a newly opened start window', async () => {
+  const t = await setup({}, { trigger: 'every' }, { live: true });
+  try {
+    let reset = 0;
+    t.http.control.respond = call => {
+      if (call.path !== '/gateway' || call.auth !== null) return;
+      if (Date.now() < reset) return Response.json({ global: true, retry_after: 1 }, { status: 429 });
+      reset = Date.now() + 1000;
+    };
+    assert.ok((await t.rpc<{ ok: boolean }>('channels.save', {
+      channel: { ...factory, id: 'other', name: 'other', discordChannelId: '123456789012345675' }, expectedUpdatedAt: null,
+    })).ok);
+    await t.harness.behavior.setSettings({ discordStarts: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.step(62_000);
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    const state = () => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id);
+    await until(() => ['started', 'refused'].includes(String(state())));
+    assert.equal(state(), 'started');
+    assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
 });

@@ -149,7 +149,7 @@ test('the gateway lookup shares the bot\'s rate limit with its sends, never slee
 });
 
 for (const global of [false, true]) {
-  test(`a public ${global ? 'global' : 'route'} 429 holds new enrollment probes across bot changes until retry-after`, async t => {
+  test(`an authenticated ${global ? 'global' : 'route'} 429 holds enrollment until retry-after`, async t => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
     let calls = 0;
@@ -159,7 +159,7 @@ for (const global of [false, true]) {
     } };
     const signal = new AbortController().signal;
     assert.equal(await createRest({ ...options, token: TOKEN }).enrollmentTime(signal), null);
-    const next = createRest({ ...options, token: 'replacement' });
+    const next = createRest({ ...options, token: TOKEN });
     now += 59_999;
     assert.equal(await next.enrollmentTime(signal), null);
     assert.equal(calls, 1);

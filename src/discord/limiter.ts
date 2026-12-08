@@ -22,6 +22,9 @@ export const PUBLIC_DISCORD_SCOPE = 'discord:public';
 export interface Limiter {
   /** How long `scope` must hold a request on `route`: the later of its global bucket and that route's. Zero means go. */
   waitMs(scope: string, route: string | null, now?: number): number;
+  /** Reserve the scope for a live lookup, including its retry waits. */
+  live(scope: string): () => void;
+  backgroundWaitMs(scope: string): number;
   block(scope: string, bucket: string, ms: number, now?: number): void;
   /**
    * Reads a response's rate-limit headers and, for a 429, its body. Returns how long a 429 asks to
@@ -31,7 +34,20 @@ export interface Limiter {
 }
 
 export function createLimiter(db: Db): Limiter {
+  const active = new Map<string, number>();
   const limiter: Limiter = {
+    live(scope) {
+      active.set(scope, (active.get(scope) ?? 0) + 1);
+      return () => {
+        const remaining = (active.get(scope) ?? 1) - 1;
+        if (remaining) active.set(scope, remaining);
+        else active.delete(scope);
+      };
+    },
+    backgroundWaitMs(scope) {
+      const until = db.prepare('SELECT max(blocked_until) FROM discord_limits WHERE scope=?').pluck().get(scope);
+      return Math.max(active.has(scope) ? 250 : 0, Number(until) - Date.now());
+    },
     waitMs(scope, route, now = Date.now()) {
       const row = db.prepare('SELECT max(blocked_until) AS until FROM discord_limits WHERE scope=? AND bucket IN (?,?)')
         .get(scope, GLOBAL_BUCKET, route ?? GLOBAL_BUCKET) as { until: number | null };
@@ -46,6 +62,8 @@ export function createLimiter(db: Db): Limiter {
     note(scope, route, response, json, now = Date.now()) {
       const headers = response.headers;
       const resetAfter = Number(headers.get('x-ratelimit-reset-after'));
+      if (headers.get('x-ratelimit-remaining') === '1' && Number.isFinite(resetAfter))
+        limiter.block(scope, 'background-reserve', resetAfter * 1000, now);
       if (headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(resetAfter) && resetAfter > 0) limiter.block(scope, route, resetAfter * 1000, now);
       if (response.status !== 429) return null;
       const body = (json ?? {}) as { retry_after?: unknown; global?: unknown };

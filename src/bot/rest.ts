@@ -63,7 +63,7 @@ export interface DiscordRest {
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }
 
-/** The public clock read and authenticated gateway lookup each use their own limiter scope. */
+/** Enrollment clocks and gateway lookups share the bot limiter. Only live starts use the public clock. */
 export function createRest(o: { token: string; limiter: Limiter; fetch?: typeof fetch }): DiscordRest {
   return {
     async enrollmentTime(signal) {

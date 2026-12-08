@@ -7,7 +7,7 @@ import { bounded } from '../lifecycle.ts';
 /** Register inside the membership transaction, then start the background clock probe after commit. */
 export type RegisterEnrollment = (places: string[]) => () => void;
 export interface HistoryPlace { id: string; parent: string }
-type Row = { enrollment: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null };
+type Row = { enrollment: number; upgrade_baseline: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null };
 const key = (id: string) => id.padStart(20, '0');
 
 const NO_PROOF = 'no older message to confirm';
@@ -34,7 +34,7 @@ export function historyProblems(db: Db, hash: string | null, places?: HistoryPla
 
 /** The frozen lower bound survives newer live writes, partial scans and process restarts. */
 export function createHistory(db: Db, hash: string) {
-  const row = (id: string) => db.prepare('SELECT enrollment,window_start,enrolled_from,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
+  const row = (id: string) => db.prepare('SELECT enrollment,upgrade_baseline,window_start,enrolled_from,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
   function unanchored(place: string, preCommitId?: string) {
     // Reserve the first scan down to the start of membership, even if live intake advances
     // latest before the first reconnect. A missing sample leaves the lower edge unknown.
@@ -47,11 +47,16 @@ export function createHistory(db: Db, hash: string) {
   }
   function anchor(enrollment: number, upperId: string) {
     const upper = key(upperId);
-    const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=? WHERE token_hash=? AND enrollment=?
-      AND enrolled_from IS NULL AND (window_start IS NULL OR window_start<=?)`).run(upper, upper, hash, enrollment, upper);
-    if (anchored.changes) {
-      // While the upper sample was outstanding the window was open-ended.
-      db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND message_id>=?').run(enrollment, upper);
+    const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=?,
+      window_start=CASE WHEN upgrade_baseline=1 THEN ? ELSE window_start END,
+      lower_bound=CASE WHEN upgrade_baseline=1 THEN ? ELSE lower_bound END
+      WHERE token_hash=? AND enrollment=? AND enrolled_from IS NULL AND (window_start IS NULL OR window_start<=?)
+      RETURNING upgrade_baseline`).pluck().get(upper, upper, upper, upper, hash, enrollment, upper);
+    if (anchored !== undefined) {
+      // A legacy baseline excludes the entire old window. For a new enrollment, retain
+      // uncertain messages below the verified end as evidence of its save window.
+      db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND (?=1 OR message_id>=?)')
+        .run(enrollment, anchored, upper);
     }
   }
   const processed = db.prepare(`SELECT 1 FROM bot_messages WHERE id=?
@@ -83,15 +88,18 @@ export function createHistory(db: Db, hash: string) {
     db.transaction(() => {
       for (const { id } of places) {
         unanchored(id);
-        db.prepare(`UPDATE bot_history SET pending=1,lower_bound=CASE WHEN pending=0 THEN coalesce(latest,window_start)
-          ELSE coalesce(lower_bound,live_checkpoint) END WHERE token_hash=? AND place=?`).run(hash, id);
+        db.prepare(`UPDATE bot_history SET pending=1,lower_bound=CASE
+          WHEN pending=0 THEN coalesce(latest,window_start)
+          WHEN lower_bound IS NOT NULL THEN lower_bound
+          WHEN enrolled_from IS NOT NULL AND last_fetch=0 AND problem IS NULL THEN live_checkpoint
+          END WHERE token_hash=? AND place=?`).run(hash, id);
       }
     })();
   }
   async function scan(places: HistoryPlace[], http: BotRequestOptions, socket: AbortSignal,
     permissions: (parent: string) => { readable: boolean; guild: string } | undefined,
     admit: (message: DiscordMessage) => void,
-    connection?: { current(place: HistoryPlace): boolean; waitDirectory(parent: string, signal: AbortSignal): Promise<void> }) {
+    connection?: { enrollment?: Promise<void>; current(place: HistoryPlace): boolean; waitDirectory(parent: string, signal: AbortSignal): Promise<void> }) {
     const signal = AbortSignal.any([socket, AbortSignal.timeout(120_000)]);
     const end = performance.now() + 120_000;
     let pages = 0;
@@ -105,8 +113,17 @@ export function createHistory(db: Db, hash: string) {
       const { id, parent } = place;
       if (socket.aborted) return;
       if (connection && !connection.current(place)) continue;
-      const frozen = row(id);
-      if (!frozen?.pending) continue;
+      let checkpoint = row(id);
+      if (!checkpoint?.pending) continue;
+      if (checkpoint.upgrade_baseline && !checkpoint.enrolled_from && connection?.enrollment) {
+        // Fetch after the handshake's clock probe, so the first page can prove this baseline.
+        await bounded(connection.enrollment, signal, end - performance.now()).catch(() => undefined);
+        if (socket.aborted) return;
+        const anchored = row(id);
+        if (!connection.current(place) || !anchored?.pending || anchored.enrollment !== checkpoint.enrollment) continue;
+        checkpoint = anchored;
+      }
+      const frozen = checkpoint;
       // Record only requests that leave the shared limiter, including interrupted GETs.
       const transport: BotRequestOptions = { ...http, fetch: (url, init) => {
         markFetch.run(hash, hash, frozen.enrollment);

@@ -196,7 +196,7 @@ export function createBot(
     return place.channel ? { id, parent: place.channel.discordChannelId } : null;
   }
   const directoryChanges = new EventTarget();
-  type Connection = { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string; checkpoints: ReturnType<typeof createHistory> };
+  type Connection = { enrollment?: Promise<void>; rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string; checkpoints: ReturnType<typeof createHistory> };
   let connection: Connection | null = null;
   const currentConnection = () => connection && !connection.signal.aborted && connection.token === settings.current().token ? connection : null;
 
@@ -522,6 +522,7 @@ export function createBot(
               }
             };
             void checkpoints.scan(frozen, options, socket, permission, admitMessage, {
+              enrollment: currentConnection()?.enrollment,
               current: p => trackedPlace(p.id)?.parent === p.parent,
               async waitDirectory(parent, signal) {
                 while (!signal.aborted) {
@@ -540,7 +541,7 @@ export function createBot(
             if (s.kind === 'ready') {
               self = s.user;
               const active = currentConnection();
-              if (active) void anchorHistory(active, places().map(p => p.id));
+              if (active) active.enrollment = anchorHistory(active, places().map(p => p.id));
             }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
@@ -652,7 +653,7 @@ export function createBot(
       if (!discordChannelId) return null;
       const use = 'Use the id of the text or announcement channel itself.';
       if (store.thread(discordChannelId)) return `Discord id ${discordChannelId} is a thread the bot opened under a message, not a channel. ${use}`;
-      const kind = await kinds.of(discordChannelId, AbortSignal.timeout(15_000)).catch(() => null);
+      const kind = await kinds.of(discordChannelId, AbortSignal.timeout(15_000), 'background').catch(() => null);
       if (kind === 'thread') return `Discord says ${discordChannelId} is a thread, not a channel. ${use}`;
       if (kind === 'other') return `Discord says ${discordChannelId} is not a text or announcement channel, so no thread can be started under a message there. ${use}`;
       return null;

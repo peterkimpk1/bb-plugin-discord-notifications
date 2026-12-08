@@ -1032,7 +1032,8 @@ test('the role schema is one contiguous group before the history migration, keye
   const { default: Database } = await import('better-sqlite3');
   const { MIGRATIONS, migrateLocal } = await import('../src/db.ts');
   const roleStatements = MIGRATIONS.filter(s => /bot_work_roles|bot_role_|role_mentions/.test(s));
-  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length - 1, -1), 'all deployed role statements precede the history step');
+  const historyIndex = MIGRATIONS.findIndex(sql => sql.startsWith('CREATE TABLE bot_history ('));
+  assert.deepEqual(roleStatements, MIGRATIONS.slice(historyIndex - roleStatements.length, historyIndex), 'all deployed role statements precede the history step');
   const db = new Database(':memory:');
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);

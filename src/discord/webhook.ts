@@ -4,7 +4,7 @@ import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { workNamed } from '../bot/role-names.ts';
 import { API, messageSchema as intakeMessageSchema, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
-import { GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE, type Limiter } from './limiter.ts';
+import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
@@ -62,6 +62,7 @@ function requestBody(body: object | null, files: ResolvedFile[]): { body?: BodyI
 
 /** Who is sending: the scope and route the limiter keys on, and the bot's own header and fetch. */
 interface Sender {
+  background?: boolean;
   limiter: Limiter;
   scope: string;
   route: string;
@@ -88,7 +89,7 @@ export const REQUEST_MS = 15_000;
 
 async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
-  const hold = sender.limiter.waitMs(sender.scope, sender.route);
+  const hold = sender.background ? sender.limiter.backgroundWaitMs(sender.scope) : sender.limiter.waitMs(sender.scope, sender.route);
   if (hold > 0) return { ok: false, retryMs: hold, error: 'Waiting for Discord\'s rate limit', code: null, pauseMs: hold, held: true };
   const request = requestBody(body, files);
   // Longer than the runtime's own ten-second connect timeout, so a connection that never opened is
@@ -309,10 +310,10 @@ export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; statu
  * `GET /channels/{id}`: what kind of channel an id is, as Discord has it. A read with no body, on
  * the bot's own limiter scope. It never sleeps and never retries.
  */
-export async function botChannel(options: { token: string; limiter: Limiter; fetch?: typeof fetch }, channelId: string, signal: AbortSignal): Promise<ChannelLookup> {
+export async function botChannel(options: { token: string; limiter: Limiter; fetch?: typeof fetch }, channelId: string, signal: AbortSignal, background = false): Promise<ChannelLookup> {
   if (!SNOWFLAKE.test(channelId)) return { ok: false, status: null, retryMs: null, error: 'The channel id is not a Discord id' };
   const outcome = await discordRequest(new URL(`${API}/channels/${channelId}`), 'GET', null, [], signal, {
-    limiter: options.limiter, scope: botScope(options.token), route: `channel:${channelId}`,
+    limiter: options.limiter, scope: botScope(options.token), route: `channel:${channelId}`, background,
     headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error, held: outcome.held === true };
@@ -329,7 +330,7 @@ export async function botHistory(o: BotRequestOptions, place: string, before: st
   const url = new URL(`${API}/channels/${place}/messages?limit=100`);
   if (before !== null) url.searchParams.set('before', before);
   const r = await discordRequest(url, 'GET', null, [], signal, {
-    limiter: o.limiter, scope: botScope(o.token), route: `messages:${place}`, fetch: o.fetch,
+    limiter: o.limiter, scope: botScope(o.token), route: `messages:${place}`, background: true, fetch: o.fetch,
     headers: { Authorization: `Bot ${o.token}`, 'Cache-Control': 'no-cache' },
   });
   if (!r.ok) return { ok: false as const, reason: r.error, held: r.held === true, retryMs: r.held || r.status === 429 ? r.retryMs : null };
@@ -395,13 +396,13 @@ export async function archiveQuietThread(options: BotRequestOptions, candidate: 
   return updated.success && updated.data.id === id && updated.data.thread_metadata.archived ? 'archived' : null;
 }
 
-/** Verified Discord time for history enrollment from the public gateway endpoint. */
-export async function botEnrollmentTime(o: Pick<BotRequestOptions, 'limiter' | 'fetch'>, signal: AbortSignal): Promise<number | null> {
-  const url = new URL(`${API}/gateway`);
+/** Keep the public clock quota exclusively for start windows. Enrollment uses a background bot read. */
+export async function botEnrollmentTime(o: BotRequestOptions, signal: AbortSignal): Promise<number | null> {
+  const url = new URL(`${API}/users/@me`);
   url.searchParams.set('clock_probe', randomUUID());
   const outcome = await discordRequest(url, 'GET', null, [], signal, {
-    limiter: o.limiter, scope: PUBLIC_DISCORD_SCOPE, route: 'gateway', fetch: o.fetch,
-    headers: { 'Cache-Control': 'no-cache' },
+    limiter: o.limiter, scope: botScope(o.token), route: 'users/@me', background: true, fetch: o.fetch,
+    headers: { Authorization: `Bot ${o.token}`, 'Cache-Control': 'no-cache' },
   });
   return outcome.ok ? outcome.originAt : null;
 }

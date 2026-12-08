@@ -298,3 +298,20 @@ test('waiting for one guild directory leaves time to fetch later places', async 
     assert.deepEqual(requests, ['/api/v10/channels/2/messages']);
   } finally { socket.abort(); f.db.close(); }
 });
+
+test('after a 403 a newer live skip cannot conceal a recoverable request or clear an unknown boundary', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1')!, '4194304');
+  f.history.freeze(f.places);
+  await f.run(async () => new Response(null, { status: 403 }));
+  f.history.skip('33554432');
+  f.history.observe('1', '33554432', 'live');
+  f.history.freeze(f.places);
+  await f.run(async url => Response.json(new URL(String(url)).searchParams.has('before') ? [] : [
+    { id: '8388608', channel_id: '1', author: { id: '2' }, type: 0, content: 'Fix this #chore' },
+  ]));
+  assert.deepEqual(f.admitted, ['8388608']);
+  assert.match(f.history.problems()[0]?.problem ?? '', /no older message to confirm/);
+  f.db.close();
+});

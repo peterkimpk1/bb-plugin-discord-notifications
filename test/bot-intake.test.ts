@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
+import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
+import { botScope } from '../src/discord/webhook.ts';
+import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, factory, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
@@ -798,26 +800,26 @@ test('history includes a thread bound after dial and before the replacement hand
   } finally { await t.stop(); }
 });
 
-test('enrollment respects the public global hold and discards a clock read canceled by token removal', async () => {
+test('enrollment respects the authenticated global hold and discards a clock read canceled by token removal', async () => {
   const t = await setup();
   try {
     const held = '123456789012345670', canceled = '123456789012345671';
     const start = t.http.calls.length;
-    createLimiter(t.database()).block(PUBLIC_DISCORD_SCOPE, GLOBAL_BUCKET, 60_000);
+    createLimiter(t.database()).block(botScope(BOT_TOKEN), GLOBAL_BUCKET, 60_000);
     await t.setChannel({ discordChannelId: held });
-    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/gateway').length, 0);
+    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/users/@me').length, 0);
     t.step(61000);
     const pending = deferred<Response>();
     const clockRequest = deferred<AbortSignal>();
     t.http.control.respond = (call, signal) => {
-      if (call.path !== '/gateway' || !signal ||
+      if (call.path !== '/users/@me' || !signal ||
         !t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(canceled)) return;
       clockRequest.resolve(signal);
       return pending.promise;
     };
     let finished = false;
     const saving = t.saveChannel({ discordChannelId: canceled }).then(r => { finished = true; return r; });
-    await until(() => t.http.calls.at(-1)?.path === '/gateway');
+    await until(() => t.http.calls.at(-1)?.path === '/users/@me');
     const signal = await clockRequest.promise;
     await t.harness.behavior.setSettings({ discordBotToken: '' });
     try {
@@ -841,7 +843,7 @@ test('channel enrollment samples after commit and history excludes a message fro
     const clock = deferred<Response>();
     const configuredAtProbe: boolean[] = [];
     t.http.control.respond = call => {
-      if (call.path !== '/gateway') return;
+      if (call.path !== '/users/@me') return;
       const committed = !!t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
       configuredAtProbe.push(committed);
       if (committed) return clock.promise;
@@ -948,7 +950,7 @@ test('an enrollment clock response from a retired socket cannot write the cutoff
     const pending = deferred<Response>();
     let probe: AbortSignal | undefined;
     t.http.control.respond = (call, signal) => {
-      if (call.path === '/gateway' && t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(place)) {
+      if (call.path === '/users/@me' && t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(place)) {
         probe = signal ?? undefined;
         return pending.promise;
       }
@@ -963,7 +965,7 @@ test('an enrollment clock response from a retired socket cannot write the cutoff
     assert.ok((await saving).ok);
     assert.equal(probe!.aborted, true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.deepEqual(t.rows("SELECT bucket FROM discord_limits WHERE bucket='gateway'"), []);
+    assert.deepEqual(t.rows("SELECT bucket FROM discord_limits WHERE bucket='users/@me'"), []);
     assert.deepEqual(t.rows('SELECT enrolled_from FROM bot_history WHERE place=?', place), [{ enrolled_from: null }]);
   } finally { await t.stop(); }
 });
@@ -977,7 +979,7 @@ test('a missing pre-commit sample counts every ID before the verified upper edge
     const clock = deferred<Response>();
     let probes = 0;
     t.http.control.respond = call => {
-      if (call.path !== '/gateway') return;
+      if (call.path !== '/users/@me') return;
       if (++probes === 1) {
         now += 60_000;
         return Response.json({}); // Missing origin Date.
@@ -1122,7 +1124,7 @@ test('a host three minutes fast cannot certify a lower edge after an unverified 
   try {
     const place = '123456789012345675';
     t.wallStep(180_000);
-    t.http.control.respond = call => call.path === '/gateway' ? Response.json({}) : undefined;
+    t.http.control.respond = call => call.path === '/users/@me' ? Response.json({}) : undefined;
     await t.setChannel({ discordChannelId: place });
     const sent = t.idSentAt(200);
     t.wallStep(-180_000);
@@ -1178,7 +1180,7 @@ test('catch-up keeps live admissions and gate skips inside the enrollment second
 });
 
 for (const seconds of [1, 31]) {
-  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async () => {
+  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async ctx => {
     const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
     try {
       await t.restart();
@@ -1194,7 +1196,14 @@ for (const seconds of [1, 31]) {
       };
       t.gw.current.serverClose(1006);
       await until(() => pages === 2);
-      const received = performance.now();
+      let transient = 0;
+      const historyResponse = t.http.control.respond;
+      t.http.control.respond = call => {
+        if (call.method === 'GET' && call.path === `/channels/${CH}` && transient++ === 0)
+          return new Response(null, { status: 502 });
+        return historyResponse(call);
+      };
+      const advance = seconds === 31 ? lookupClock(ctx) : null;
       const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
       if (seconds === 1) {
         await new Promise(resolve => setTimeout(resolve, 60));
@@ -1202,11 +1211,25 @@ for (const seconds of [1, 31]) {
         // Losing the socket while waiting must not permanently dispose of the request.
         t.gw.replayFrom = t.gw.seq - 1;
         t.gw.current.serverClose(1006);
-        await until(() => messageRow(t, id)?.state === 'started', 4000);
+        await until(() => transient === 1, 5000);
+        assert.equal(pages, 2, 'catch-up yielded the reset slot to the live lookup');
+        const background = t.http.calls.length;
+        const channel = '123456789012345675';
+        await t.rpc('channels.save', {
+          channel: { ...factory, id: 'other', name: 'other', discordChannelId: channel }, expectedUpdatedAt: null,
+        });
+        assert.ok(!t.http.calls.slice(background).some(c => c.path === '/users/@me' || c.path === `/channels/${channel}`));
+        await until(() => messageRow(t, id)?.state === 'started', 6000);
+        assert.ok(transient >= 2);
         assert.equal(t.world.spawns.length, 1);
       } else {
-        await until(() => messageRow(t, id)?.state === 'refused', 32_000);
-        assert.ok(performance.now() - received >= 29_900, 'the request stays unsettled through the lookup budget');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.ok(advance);
+        advance(29_999);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(messageRow(t, id)?.state, 'handling');
+        advance(1);
+        await until(() => messageRow(t, id)?.state === 'refused');
         assert.match(messageRow(t, id)!.detail ?? '', /rate limit.*30 seconds|30 seconds.*rate limit/i);
         assert.equal(t.world.spawns.length, 0);
       }
@@ -1234,5 +1257,72 @@ test('clearing the token interrupts a live channel lookup waiting on its own 429
     assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
     assert.equal(lookups, 1);
     assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
+
+// Simulate PR #15 on disk, then let the SDK apply the upgrade on reload.
+async function stopAtPreviousHistorySchema(t: Host) {
+  await t.stopService('discord-bot');
+  await t.stopService('deliver');
+  const db = t.database();
+  db.exec('ALTER TABLE bot_history DROP COLUMN upgrade_baseline');
+  const upgrade = MIGRATIONS.findIndex(sql => sql.startsWith('ALTER TABLE bot_history ADD COLUMN upgrade_baseline'));
+  db.prepare('DELETE FROM _bb_migrations WHERE id=?').run(upgrade);
+}
+
+test('a pre-history channel keeps its first verified connection baseline across reconnects', async () => {
+  const t = await setup();
+  try {
+    await historyEnd(t, CH);
+    historyGuild(t);
+    await stopAtPreviousHistorySchema(t);
+    const db = t.database();
+    const upper = String(db.prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(CH));
+    const old = String(BigInt(upper) - 1n);
+    // Recreate the persisted PR #15 state of a channel that already existed at migration.
+    db.prepare('UPDATE bot_history SET window_start=NULL, lower_bound=NULL, pending=1 WHERE place=?').run(CH);
+    db.prepare('INSERT OR IGNORE INTO bot_history_uncertain SELECT enrollment,? FROM bot_history WHERE place=?')
+      .run(old.padStart(20, '0'), CH);
+    let returned = String(BigInt(upper));
+    t.http.control.respond = call => call.path === `/channels/${CH}/messages` && call.method === 'GET'
+      ? historyPage(call, [{ id: returned, channel_id: CH, author: { id: PETER }, type: 0, content: '' }]) : undefined;
+    await t.reload();
+    await t.online();
+    await until(() => t.http.calls.some(c => c.path === `/channels/${CH}/messages`));
+    assert.match((await t.status()).intake.bot.reason ?? '', /no older message/);
+    returned = old;
+    t.gw.current.push({ op: 7 });
+    await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
+    assert.equal(messageRow(t, old), undefined);
+    assert.deepEqual(t.rows('SELECT window_start,enrolled_from FROM bot_history WHERE place=?', CH),
+      [{ window_start: upper, enrolled_from: upper }]);
+  } finally { await t.stop(); }
+});
+
+test('when an upgrade row lacks its end, its first connection samples before reading history', async () => {
+  const t = await setup();
+  try {
+    await historyEnd(t, CH);
+    historyGuild(t);
+    await stopAtPreviousHistorySchema(t);
+    const db = t.database();
+    db.prepare('UPDATE bot_history SET window_start=NULL, enrolled_from=NULL, latest=NULL, lower_bound=NULL WHERE place=?').run(CH);
+    const clock = deferred<Response>();
+    const old = t.idSentAt(-10_000);
+    let sampling = false, pages = 0;
+    t.http.control.respond = call => {
+      if (call.path === '/users/@me') { sampling = true; return clock.promise; }
+      if (call.method === 'GET' && call.path === `/channels/${CH}/messages`) {
+        pages++;
+        return historyPage(call, [{ id: old, channel_id: CH, author: { id: PETER }, type: 0, content: 'Old #chore' }]);
+      }
+    };
+    await t.reload();
+    await until(() => sampling);
+    assert.equal(pages, 0);
+    clock.resolve(Response.json({}, { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS' } }));
+    await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
+    assert.equal(pages, 1);
+    assert.equal(messageRow(t, old), undefined);
   } finally { await t.stop(); }
 });
