@@ -793,9 +793,13 @@ code is `src/bot/roles.ts`.
   bot identifies fresh and Discord sends every server whole, names reduced as
   above. That also removes role names an older version kept. A stored
   session is resumed only while the directory holds a current-format server
-  row for its token, or the bot's last READY listed no server; otherwise it
-  is dropped and the bot identifies fresh. A row of the current format
-  resumes as before.
+  row for its token, or the bot's last READY was recorded listing no server.
+  No recorded list is unknown, never none: the session is dropped and the
+  bot identifies fresh. A row of the current format resumes as before.
+- READY's session is saved in the same transaction as what the directory
+  keeps of READY (its session and server list): if the directory cannot keep
+  it, no session is saved and the bot identifies again. Any other event the
+  directory cannot keep holds the gateway's cursor, so a resume replays it.
 - A recorded role renamed in Discord is not a tag, whatever its new name, even
   another work type's. `status` names roles only by work type and id: "Claudia's
   chore role (ID) no longer has the name chore; rename it back". No

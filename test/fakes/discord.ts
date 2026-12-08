@@ -47,6 +47,8 @@ export class FakeGateway {
   heartbeatMs = 60_000;
   /** False: a new connection opens and says nothing. */
   hello = true;
+  /** The servers the bot is in, as Discord's READY lists them: each one sent with GUILD_CREATE, until a GUILD_DELETE. */
+  readonly guilds = new Set<string>();
   /** Every dispatch so far, so a resume can replay the ones after the client's sequence. */
   readonly log: { s: number; t: string; d: unknown }[] = [];
   /** A resume replays events from here on, to model a restart that missed them. */
@@ -64,7 +66,7 @@ export class FakeGateway {
       socket.intents = (p.d as { intents: number }).intents;
       this.sessions.set(id, socket.intents);
       socket.live = true;
-      this.dispatch('READY', { session_id: id, resume_gateway_url: 'wss://resume.test', user: BOT_USER }, socket);
+      this.dispatch('READY', { session_id: id, resume_gateway_url: 'wss://resume.test', user: BOT_USER, guilds: [...this.guilds].map(g => ({ id: g, unavailable: true })) }, socket);
     }
     if (p.op === 6) {
       socket.intents = this.sessions.get((p.d as { session_id: string }).session_id) ?? null;
@@ -83,6 +85,9 @@ export class FakeGateway {
    */
   dispatch(t: string, d: unknown, socket?: FakeSocket) {
     const s = ++this.seq;
+    const g = d as { id?: string; unavailable?: boolean };
+    if (t === 'GUILD_CREATE' && g.id) this.guilds.add(g.id);
+    if (t === 'GUILD_DELETE' && g.id && !g.unavailable) this.guilds.delete(g.id);
     this.log.push({ s, t, d });
     for (const to of socket ? [socket] : this.sockets.filter(x => x.live && x.closedWith === null)) to.push({ op: 0, s, t, d: this.as(to, t, d) });
   }

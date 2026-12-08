@@ -35,6 +35,12 @@ export interface GatewayOptions {
    */
   session: { load(): Session | null; save(session: Session | null): void; saveSeq(seq: number): void };
   onDispatch(type: string, data: unknown): void;
+  /**
+   * Runs `fn` as one write: all of it lands or none (a SQLite transaction). READY's session is saved
+   * in it together with what `onDispatch` keeps of READY (the directory's server list), so a session is
+   * never kept whose servers were not.
+   */
+  atomically?: (fn: () => void) => void;
   onState(state: GatewayState): void;
   random?: () => number;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -87,6 +93,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
   const floor = o.identifyFloor ?? 25;
   const identified = o.identified ?? inMemory();
   let delay = min;
+  const atomically = o.atomically ?? (fn => fn());
   let failedResumes = 0;
 
   const pause = async (ms: number) => {
@@ -215,21 +222,25 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
           case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, ready }); return;
           case OP.dispatch: {
             if (typeof p.s === 'number') seq = p.s;
+            let readied: Session | null = null;
             if (p.t === 'READY') {
               const r = readySchema.safeParse(p.d);
               if (!r.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
-              user = r.data.user;
-              o.session.save({ sessionId: r.data.session_id, resumeUrl: r.data.resume_gateway_url, seq, user });
-              ready = true;
-              o.onState({ kind: 'ready', user });
+              readied = { sessionId: r.data.session_id, resumeUrl: r.data.resume_gateway_url, seq, user: r.data.user };
             } else if (p.t === 'RESUMED') {
               ready = true;
               if (user) o.onState({ kind: 'ready', user });
             }
             // The event is stored before the durable cursor moves past it. If storing fails, the cursor stays
-            // and a resume replays the event.
-            try { if (p.t) o.onDispatch(p.t, p.d); }
-            catch { drop({ kind: 'reconnect', resume: true, ready }); return; }
+            // and a resume replays the event. READY's session is saved with what READY stores, or not at
+            // all: a READY that could not be kept identifies again.
+            try { atomically(() => { if (readied) o.session.save(readied); if (p.t) o.onDispatch(p.t, p.d); }); }
+            catch { drop({ kind: 'reconnect', resume: readied === null, ready }); return; }
+            if (readied) {
+              user = readied.user;
+              ready = true;
+              o.onState({ kind: 'ready', user });
+            }
             if (typeof p.s === 'number') o.session.saveSeq(p.s);
             return;
           }

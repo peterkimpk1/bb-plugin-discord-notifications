@@ -372,6 +372,68 @@ test('a stored session is not resumed onto a directory that holds no current ser
   } finally { await t.stop(); }
 });
 
+/** Stops both services and empties the directory and the stored session: the next start identifies on an empty directory. */
+async function emptied(t: Host) {
+  await t.stopService('discord-bot');
+  await t.stopService('deliver');
+  t.database().prepare('DELETE FROM bot_directory').run();
+  t.database().prepare('DELETE FROM bot_session').run();
+}
+const serverSeen = async (t: Host) => (await rolesStatus(t)).servers.some(s => s.id === GUILD && s.roles.length === WORK.length);
+
+test('the reviewer\'s failed-READY-write sequence: READY\'s directory write fails, so its session is not saved either; the restart identifies fresh, and a later GUILD_CREATE is visible to the keeper (read 11)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    await emptied(t);
+    // The directory's write of READY fails: its session record and its server list.
+    t.database().exec("CREATE TRIGGER fail_ready BEFORE INSERT ON bot_directory WHEN NEW.key IN ('session','member') BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+    const identified = t.gw.sent(2).length;
+    await t.reload();
+    await until(() => t.gw.sent(2).length > identified, 8000);
+    await new Promise(r => setTimeout(r, 100));
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    assert.equal(t.rows('SELECT id FROM bot_session').length, 0, 'no session was saved without its READY');
+    t.database().exec('DROP TRIGGER fail_ready');
+    const [again, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(2).length === again + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'nothing was resumed onto the empty directory');
+    g.snapshot();
+    await until(() => serverSeen(t), 8000);
+  } finally { await t.stop(); }
+});
+
+test('a stored session with no recorded server list is never resumed: an absent list is unknown, not none, and the bot identifies fresh; a recorded empty list still resumes (read 11)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    const hash = (t.database().prepare('SELECT token_hash FROM bot_session').get() as { token_hash: string }).token_hash;
+    // The session kept, and the directory with no server rows and no recorded list.
+    t.database().prepare("DELETE FROM bot_directory WHERE key LIKE 'guild:%' OR key='member'").run();
+    let [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(2).length === identified + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'not resumed');
+    g.snapshot();
+    await until(() => serverSeen(t), 8000);
+    // A recorded empty list is none: that session resumes.
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    t.database().prepare("DELETE FROM bot_directory WHERE key LIKE 'guild:%'").run();
+    t.database().prepare("UPDATE bot_directory SET body=? WHERE token_hash=? AND key='member'").run(JSON.stringify({ guildIds: [] }), hash);
+    [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(6).length === resumed + 1, 8000);
+    assert.equal(t.gw.sent(2).length, identified, 'no fresh identify');
+  } finally { await t.stop(); }
+});
+
 test('a directory row of the current format is kept: a restart resumes the stored session, and the recorded role is a tag at once (read 9)', async () => {
   const t = await setup({}, {}, { rolesTickMs: 20 });
   try {

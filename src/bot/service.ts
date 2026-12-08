@@ -119,7 +119,7 @@ export function createBot(
   intake.db.transaction(() => { if (directory.dropOlder()) store.forgetSession(); })();
   /**
    * The stored gateway session, resumed only while the directory holds a server row of the current
-   * format for this token, or the bot is in no server (`directory.resumable`): a resume sends no
+   * format for this token, or Discord's last READY listed no server (`directory.resumable`): a resume sends no
    * server again, so it would run on an empty directory. Otherwise the session is dropped and the bot
    * identifies, and Discord sends every server.
    */
@@ -370,10 +370,12 @@ export function createBot(
       const ready = readySchema.safeParse(data);
       if (ready.success) self = ready.data.user;
     }
-    // The directory is for the Channels page only: a failure to keep it never holds the gateway's cursor.
+    // The directory decides what the role keeper works on and whether a session may resume
+    // (`directory.resumable`): an event it could not keep holds the gateway's cursor, so it replays, and
+    // a READY it could not keep saves no session.
     if (token) {
       try { directory.apply(tokenHash(token), type, data, self?.id ?? null); }
-      catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); }
+      catch (error) { bb.log.warn(line(`discord directory: ${type} was not kept: ${safeReason(error)}`)); throw error; }
     }
     // A server sent, the bot's own roles changed, or a role was renamed, changed or deleted: the role
     // keeper looks now, not at its next tick, so status says what intake already reads (`notATag`).
@@ -433,6 +435,7 @@ export function createBot(
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: resumable(token), identified: store.identified,
+          atomically: fn => intake.db.transaction(fn)(),
           onDispatch: dispatch,
           onState: s => {
             state = s;

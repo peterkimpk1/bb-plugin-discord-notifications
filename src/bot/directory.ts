@@ -19,7 +19,7 @@
  * A server's row carries the format it was written in (`DIRECTORY_FORMAT`). A row of any other format
  * is never read: at start it is dropped, with the stored gateway session in the same transaction
  * (`dropOlder`), so the bot identifies again and Discord sends every server whole. A stored session is
- * resumed only while a current row is kept for its token, or the bot is in no server (`resumable`).
+ * resumed only while a current row is kept for its token, or READY was recorded listing no server (`resumable`).
  */
 import { z } from 'zod';
 import type { Db } from '../db.ts';
@@ -374,15 +374,16 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
 
     /**
      * Whether a stored session may be resumed for this token. A resume sends no server again, so it
-     * needs what was kept: a server row of the current format. A bot whose last READY listed no
-     * server has none to keep, and may resume. Otherwise the session must be dropped, so the bot
-     * identifies and Discord sends every server whole.
+     * needs what was kept: a server row of the current format. A bot whose last READY was recorded
+     * listing no server has none to keep, and may resume. No recorded list is unknown, never none.
+     * Otherwise the session must be dropped, so the bot identifies and Discord sends every server whole.
      */
     resumable(hash: string): boolean {
       for (const row of db.prepare("SELECT body FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").all(hash) as { body: string }[]) {
         try { if ((JSON.parse(row.body) as { format?: unknown }).format === DIRECTORY_FORMAT) return true; } catch { /* not a current row */ }
       }
-      return (memberOf(hash) ?? []).length === 0;
+      const member = memberOf(hash);
+      return member !== null && member.length === 0;
     },
 
     /** Drops everything kept for any other bot token. */
