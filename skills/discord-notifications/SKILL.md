@@ -745,8 +745,9 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
 - A channel keyword in plain prose (`css`) is only a hint to Jev.
 - A mention of a work-type role (see **Work-type roles**) is a whole token of
   the run of tags at the end, like `#<work>`: there it is that work's tag, and
-  every rule above applies to it as to a typed tag, except that it never says
-  the message is meant for the bot. Two different ones name two work types.
+  every rule above applies to it as to a typed tag, in every channel mode:
+  in a channel that reads every message it marks the message as tagged, as
+  `#chore` does. Two different ones name two work types.
   Anywhere before the run, the start of the message included, it is not read,
   like a tag before the end (`@chore` in the reply's not-read list), and
   nothing is started. That is found by the role's id in the text
@@ -773,16 +774,21 @@ code is `src/bot/roles.ts`.
   permissions (as the gateway last said), and its work type is in the
   registry. It is checked when the message arrives and again when a run is
   started, so a role that gained permissions or was deleted in between names
-  nothing. A message stores only the role ids, in its stored envelope. It
-  never addresses the bot: a mention channel needs a mention of the bot as
-  before. Any other role is never a tag.
+  nothing. A message stores only the role ids, in its stored envelope. It is
+  read exactly as the typed `#tag`, and it is not a mention of the bot: a
+  mention channel needs a mention of the bot as before. Any other role is
+  never a tag.
 - A recorded role missing from the server is named in status. It is made
   again only on a later pass whose role list confirms it is still gone.
-- A create whose outcome is not known (a timeout, a 5xx, an abort, a crash
-  while it was in flight) is recorded as unconfirmed before it is sent, and
-  stays so: `status` lists the work type under `unconfirmed`, and nothing more
-  is created for it in that server until the owner chooses **Create again** on
-  the Intake page (`roles.createAgain`). Check the server's roles in Discord
+- A create is recorded as `sending`, with the next attempt number, before it
+  is sent. One whose outcome is not known (a timeout, a 5xx, an abort, or a
+  process that ended with it outstanding) becomes `unconfirmed`: `status`
+  lists the work type and attempt under `unconfirmed`, and nothing more is
+  created for it in that server until the owner chooses **Create again** on
+  the Intake page (`roles.createAgain`). Create again names the attempt the
+  page showed and opens only that attempt while it is `unconfirmed`: a create
+  still `sending`, a made role and an older attempt from a stale page are
+  refused. Rows are never deleted, so an attempt number is never reused. Check the server's roles in Discord
   first: a role of that name that Claudia did not record, the lost create's
   included, is reported and left alone, and no role is made for that work type
   while it is there.

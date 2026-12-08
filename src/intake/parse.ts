@@ -8,8 +8,8 @@
  * - `#<work>`: a registry work key (`#chore`) or one of the channel's keywords (`#css`);
  * - `seat:`, `model:`, `effort:`, `project:`, `task:` or `work:` with one value in that key's form;
  * - `#dry`, `#dry-run` or `#dryrun`;
- * - a mention of a work-type role that counts now (`<@&id>`, `context.roles`): that work's tag, as
- *   `#<work>`, except that it never says the message is meant for the bot (`tagged`).
+ * - a mention of a work-type role that counts now (`<@&id>`, `context.roles`): that work's tag,
+ *   read exactly as `#<work>` is.
  * Read backwards from the last token, the run ends at the first token that is none of these: a
  * word, a tag with anything written against it (`#chore.`, `#chore[notes](link)`), or a key with a
  * value it cannot have. Everything before the run is the request as typed, and nothing in it is
@@ -56,8 +56,10 @@ export interface Parsed {
   /** Channel keywords found in the request text; hints only. */
   keywordHits: KeywordHit[];
   /**
-   * A `#<work>` or `#<keyword>` hashtag was given, in the run of tags at the end or before it
-   * (`misplaced`). `work:` is not a hashtag.
+   * A `#<work>` or `#<keyword>` hashtag, or a work-type role mention (`@<work>`), was given, in the
+   * run of tags at the end or before it (`misplaced`). `work:` is not a hashtag. Whether the message
+   * is meant for the bot is routing's to say (`route.ts`): a channel that answers only a mention
+   * never reads one that does not mention the bot's own user, whatever it is tagged.
    */
   tagged: boolean;
   /** What the grammar refuses. Any problem refuses the message. */
@@ -146,9 +148,9 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   for (const token of tokens.slice(first)) {
     const tag = tagOf(token[0]);
     if (tag && tag !== 'dry') {
-      // A hashtag that names work, as against `work:`, is how a message says it is meant for the bot (`tagged`).
-      // A work-type role names the work and nothing more: it never says the message is meant for the bot.
-      if (token[0].startsWith('#')) tagged = true;
+      // A hashtag that names work, as against `work:`, is how a message says it is meant for the bot
+      // (`tagged`). A work-type role is that hashtag in every way, here too.
+      if (token[0].startsWith('#') || token[0].startsWith('<@&')) tagged = true;
       set(tag.key, tag.value, tag.from);
     }
   }
@@ -191,7 +193,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     if (re.test(prose)) keywordHits.push({ word: k.word, work: k.work });
   }
   const placed = [...new Set(misplaced)];
-  return { text, spec, keywordHits, tagged: tagged || placed.some(m => m.startsWith('#')), problems: [...new Set(problems)], misplaced: placed };
+  return { text, spec, keywordHits, tagged: tagged || placed.some(m => m.startsWith('#') || m.startsWith('@')), problems: [...new Set(problems)], misplaced: placed };
 }
 
 /**

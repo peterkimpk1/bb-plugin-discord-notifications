@@ -27,7 +27,7 @@ export interface Envelope {
   text: string;
   /** It mentioned the bot's user. In a channel that reads every message, a mention addresses the bot. */
   mentioned?: boolean;
-  /** The work-type roles it mentioned that counted when it arrived (`workRolesOf`). A role mention never addresses the bot. */
+  /** The work-type roles it mentioned that counted when it arrived (`workRolesOf`). A role mention is not a mention of the bot. */
   roles?: RoleMentions;
 }
 
@@ -205,7 +205,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
   if (!content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 
-  // A work-type role names the work at the end of the text, never addresses the bot (`parseMessage`).
+  // A work-type role is read as its #tag at the end of the text (`parseMessage`). It is not a mention of the bot.
   const roles = workRolesOf(m, view);
   return {
     kind: 'admit',

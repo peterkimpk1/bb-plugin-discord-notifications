@@ -166,12 +166,12 @@ function RolesNote({ roles, onChange }: { roles: Overview['bot']['roles']; onCha
   const api = useApi();
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
-  const unconfirmed = roles.servers.flatMap(s => s.unconfirmed.map(work => ({ guildId: s.id, server: s.name, work })));
-  const again = async (u: { guildId: string; server: string; work: string }) => {
+  const unconfirmed = roles.servers.flatMap(s => s.unconfirmed.map(u => ({ guildId: s.id, server: s.name, work: u.work, attempt: u.attempt })));
+  const again = async (u: { guildId: string; server: string; work: string; attempt: number }) => {
     setBusy(`${u.guildId}:${u.work}`);
     try {
-      const r = await api.call('roles.createAgain', { guildId: u.guildId, work: u.work });
-      toast(r.cleared ? `The ${u.work} role in ${u.server} is made on the next pass` : `Nothing was waiting for ${u.work} in ${u.server}`);
+      const r = await api.call('roles.createAgain', { guildId: u.guildId, work: u.work, attempt: u.attempt });
+      toast(r.cleared ? `The ${u.work} role in ${u.server} is made on the next pass` : `The ${u.work} role in ${u.server} changed since this page loaded; nothing was done`);
       onChange();
     } finally { setBusy(null); }
   };

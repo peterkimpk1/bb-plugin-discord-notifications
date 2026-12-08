@@ -48,7 +48,7 @@ const WORK = Object.keys((JSON.parse(readFileSync(registryPath, 'utf8')) as { wo
  * each change. `manage`: whether the bot's role carries Manage Roles. `refuse`: Discord answers every
  * write with Missing Permissions all the same. Any request but a list or a create is recorded and refused.
  */
-function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean; holdList?: Promise<void> } = {}) {
+function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: boolean; holdList?: Promise<void>; create?: { hold: Promise<void> | null; status: number | null } } = {}) {
   const roles: Role[] = [
     { id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: String(CHANNEL_PERMS) },
     { id: DESIGNERS, name: 'designers', position: 1, mentionable: true, managed: false, permissions: '0' },
@@ -64,7 +64,13 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
     if (call.method === 'GET') { reads.push(call.path); return o.holdList ? o.holdList.then(() => json(roles)) : json(roles); }
     writes.push({ method: call.method, path: call.path, body: call.body });
     if (o.refuse || call.method !== 'POST' || !/^\/guilds\/\d+\/roles$/.test(call.path)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
-    const role: Role = { id: nextId(), name: String(call.body!.name), position: 1, mentionable: call.body!.mentionable === true, managed: false, permissions: String(call.body!.permissions ?? '0') };
+    // A create held on its way, then answered with `status` and never carried out.
+    const create = o.create;
+    if (create && (create.hold || create.status)) return (create.hold ?? Promise.resolve()).then(() => create.status ? new Response('gateway timeout', { status: create.status }) : made(call.body!));
+    return made(call.body!);
+  };
+  const made = (body: Record<string, unknown>) => {
+    const role: Role = { id: nextId(), name: String(body.name), position: 1, mentionable: body.mentionable === true, managed: false, permissions: String(body.permissions ?? '0') };
     roles.push(role);
     t.gw.dispatch('GUILD_ROLE_CREATE', { guild_id: GUILD, role: gatewayRole(role) });
     return json(role);
@@ -89,7 +95,7 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
   return { roles, writes, reads, ours, adminEdit, adminDelete, roleOf: (work: string) => ours().find(r => r.name === work)! };
 }
 
-type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; unconfirmed: string[]; orphaned: { work: string; roleId: string }[] };
+type ServerStatus = { id: string; roles: string[]; missing: string[]; problems: string[]; unconfirmed: { work: string; attempt: number }[]; orphaned: { work: string; roleId: string }[] };
 const rolesStatus = async (t: Host) => (await t.status() as unknown as { intake: { bot: { roles: { state: string; servers: ServerStatus[] } } } }).intake.bot.roles;
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const allMade = (t: Host, n = WORK.length) => until(async () => (await rolesStatus(t)).servers[0]?.roles.length === n, 8000);
@@ -186,6 +192,31 @@ test('a role mention names work only while its id is recorded for that server an
   } finally { await t.stop(); }
 });
 
+test('a trailing @chore role mention and a typed #chore get the same outcome in every channel mode, mentioned or not, with no classifier: the role never addresses Claudia in a mention-only channel (read 2, finding 2)', async () => {
+  const t = await setup({}, { keywords: [] }, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    const outcome = async (content: string, mentioned: boolean) => {
+      const m = t.send({ content, guild_id: GUILD, mention_roles: content.includes('<@&') ? [chore] : [], ...(mentioned ? {} : { mentions: [] }) });
+      await t.drain();
+      await new Promise(r => setTimeout(r, 50));
+      return { row: stateOf(t, m) ?? null, replies: t.repliesIn(m) };
+    };
+    for (const trigger of ['mention', 'every'] as const) {
+      assert.equal((await t.saveChannel({ trigger })).ok, true);
+      for (const mentioned of [true, false]) {
+        const typed = await outcome('Fix the dated marketing test #chore', mentioned);
+        const role = await outcome(`Fix the dated marketing test <@&${chore}>`, mentioned);
+        assert.deepEqual(role, typed, `${trigger}, ${mentioned ? 'mentioned' : 'not mentioned'}`);
+        if (trigger === 'mention' && !mentioned) assert.deepEqual(role, { row: null, replies: [] }, 'not read at all: no mention of the bot');
+        else assert.match(role.replies[0] ?? '', /Route: chore → chores-reviews/, `${trigger}, ${mentioned}: routed as #chore`);
+      }
+    }
+  } finally { await t.stop(); }
+});
+
 test('a role that gains permissions while its request waits to start starts nothing (rule 2)', async () => {
   const t = await setup(...STARTS);
   try {
@@ -226,16 +257,21 @@ test('without Manage Roles nothing is asked of Discord and status names the perm
     const g = server(u, { refuse: true });
     await until(async () => (await rolesStatus(u)).servers[0]?.missing.length === 1, 8000);
     assert.equal(g.writes.length, 1, 'the first refusal stops the server\'s work');
-    assert.equal(u.rows('SELECT 1 FROM bot_work_roles').length, 0, 'a refused create records nothing');
+    assert.deepEqual(u.rows('SELECT state, role_id FROM bot_work_roles'), [{ state: 'open', role_id: null }], 'a refused create records no role, only its attempt');
   } finally { await u.stop(); }
 });
 
-test('the grammar reads a work-type role as its tag only in the run of tags at the end, never as meant for the bot, and finds one anywhere before the end by its id (rule 2)', () => {
+test('the grammar reads a work-type role exactly as its typed tag: the tag only in the run at the end, `tagged` as #chore is, and found anywhere before the end by its id (read 2, finding 2)', () => {
   const ctx = { workKeys: ['chore', 'ui'], keywords: [], roles: { '1': 'chore', '2': 'ui', '3': 'gone' } };
   const read = (text: string) => { const r = parseMessage(text, ctx); return { text: r.text, work: r.spec.work, tagged: r.tagged, misplaced: r.misplaced, problems: r.problems }; };
-  assert.deepEqual(read('Fix the login <@&1>'), { text: 'Fix the login', work: 'chore', tagged: false, misplaced: [], problems: [] }, 'the tag, but not a sign the message is meant for the bot');
-  assert.deepEqual(read('Fix the login #dry <@&2>'), { text: 'Fix the login', work: 'ui', tagged: false, misplaced: [], problems: [] });
-  assert.deepEqual(read('<@&1> Fix the login'), { text: '<@&1> Fix the login', work: undefined, tagged: false, misplaced: ['@chore'], problems: [] }, 'at the start: not read');
+  assert.deepEqual(read('Fix the login <@&1>'), { text: 'Fix the login', work: 'chore', tagged: true, misplaced: [], problems: [] }, 'the tag, read as #chore is');
+  assert.deepEqual(read('Fix the login #dry <@&2>'), { text: 'Fix the login', work: 'ui', tagged: true, misplaced: [], problems: [] });
+  assert.deepEqual(read('<@&1> Fix the login'), { text: '<@&1> Fix the login', work: undefined, tagged: true, misplaced: ['@chore'], problems: [] }, 'at the start: not read, and tagged as a #chore there is');
+  // The same message with the typed tag reads the same way.
+  for (const [role, typed] of [['Fix the login <@&1>', 'Fix the login #chore'], ['<@&1> Fix the login', '#chore Fix the login'], ['Fix <@&1> the login #ui', 'Fix #chore the login #ui']] as const) {
+    const [a, b] = [read(role), read(typed)];
+    assert.deepEqual([a.work, a.tagged, a.misplaced.map(m => m.slice(1)), a.problems], [b.work, b.tagged, b.misplaced.map(m => m.slice(1)), b.problems], role);
+  }
   assert.deepEqual(read(`<@${BOT_USER.id}> <@&1> Fix the login #ui`).misplaced, ['@chore'], 'even right after a mention of the bot');
   assert.deepEqual(read('Fix <@&1> the login').misplaced, ['@chore']);
   assert.equal(read('<@&1> Fix the login <@&2>').work, 'ui');
@@ -263,7 +299,7 @@ async function keeperWorld() {
   const clock = { now: Date.now() };
   let seq = 0n;
   const roles: Role[] = [{ id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: '0' }, { id: BOT_ROLE, name: 'factory-bot', position: 10, mentionable: false, managed: true, permissions: String(MANAGE_ROLES) }];
-  const o = { lose: false, later: false, hang: false, list: null as Promise<void> | null };
+  const o = { lose: false, later: false, hang: false, list: null as Promise<void> | null, hold: null as Promise<void> | null };
   const writes: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch = (async (url: string | URL, init?: RequestInit) => {
@@ -271,6 +307,7 @@ async function keeperWorld() {
     const method = init?.method ?? 'GET';
     if (method === 'GET') { const snapshot = JSON.parse(JSON.stringify(roles)) as Role[]; if (o.list) await o.list; return json(snapshot); }
     writes.push(`${method} ${path}`);
+    if (o.hold) await o.hold;
     if (o.hang) return new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
     const body = JSON.parse(String(init!.body)) as { name: string };
     const role = { id: String(720000000000000000n + ++seq), name: body.name, position: 1, mentionable: true, managed: false, permissions: '0' };
@@ -284,7 +321,7 @@ async function keeperWorld() {
     http: { token, limiter, fetch }, work, current,
     servers: [{ id: GUILD, name: 'Acme Studio', permissions: MANAGE_ROLES }],
   });
-  const row = (work: string) => db.prepare('SELECT state, role_id FROM bot_work_roles WHERE guild_id=? AND work=?').get(GUILD, work) as { state: string; role_id: string | null } | undefined;
+  const row = (work: string) => db.prepare('SELECT state, attempt, role_id FROM bot_work_roles WHERE guild_id=? AND work=?').get(GUILD, work) as { state: string; attempt: number; role_id: string | null } | undefined;
   const keeper = () => createRoleKeeper({ db: db as never, now: () => clock.now });
   const posts = () => writes.filter(x => x.startsWith('POST')).length;
   return { db, clock, roles, o, writes, input, row, keeper, posts };
@@ -312,7 +349,7 @@ test('a recorded role missing from the server is reported, and made again only o
   const again = await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 2);
   const remade = w.roles.find(r => r.name === 'chore')!;
-  assert.deepEqual([again.state, again.servers[0]!.roles, w.row('chore')], ['ok', ['chore'], { state: 'made', role_id: remade.id }]);
+  assert.deepEqual([again.state, again.servers[0]!.roles, w.row('chore')], ['ok', ['chore'], { state: 'made', attempt: 2, role_id: remade.id }]);
 });
 
 test('a create whose outcome is not known is never sent again on its own: it is unconfirmed in status with its work type until Create again (rule 4)', async () => {
@@ -320,23 +357,92 @@ test('a create whose outcome is not known is never sent again on its own: it is 
   w.o.later = true;
   const first = await sync(w.keeper(), w.input(['chore', 'ui']));
   w.o.later = false;
-  assert.deepEqual([w.row('chore'), w.row('ui')], [{ state: 'unconfirmed', role_id: null }, { state: 'unconfirmed', role_id: null }]);
-  assert.deepEqual(first.servers[0]!.unconfirmed, ['chore', 'ui']);
-  assert.match(first.servers[0]!.problems.join(' '), /the role for chore may or may not have been made \(Discord HTTP 504\); nothing more is made for it until you choose Create again/);
+  assert.deepEqual([w.row('chore'), w.row('ui')], [{ state: 'unconfirmed', attempt: 1, role_id: null }, { state: 'unconfirmed', attempt: 1, role_id: null }]);
+  assert.deepEqual(first.servers[0]!.unconfirmed, [{ work: 'chore', attempt: 1 }, { work: 'ui', attempt: 1 }]);
+  assert.match(first.servers[0]!.problems.join(' '), /the role for chore \(attempt 1\) may or may not have been made \(Discord HTTP 504\); nothing more is made for it until you choose Create again/);
   // However long it waits, and whichever keeper looks, nothing more is sent for either.
   for (const k of [w.keeper(), w.keeper()]) {
     w.clock.now += 24 * 60 * 60_000;
     const r = await sync(k, w.input(['chore', 'ui']));
-    assert.deepEqual([w.posts(), r.servers[0]!.unconfirmed], [2, ['chore', 'ui']]);
+    assert.deepEqual([w.posts(), r.servers[0]!.unconfirmed.map(u => u.work)], [2, ['chore', 'ui']]);
   }
   // Create again for chore: the next pass makes it, once. ui still waits.
   const k = w.keeper();
-  assert.equal(k.retry(GUILD, 'chore'), true);
-  assert.equal(k.retry(GUILD, 'chore'), false, 'nothing left to clear');
+  assert.equal(k.retry(GUILD, 'chore', 1), true);
+  assert.equal(k.retry(GUILD, 'chore', 1), false, 'nothing left to clear');
   const r = await sync(k, w.input(['chore', 'ui']));
   assert.equal(w.posts(), 3);
-  assert.deepEqual([r.servers[0]!.roles, r.servers[0]!.unconfirmed], [['chore'], ['ui']]);
-  assert.equal(k.retry(GUILD, 'chore'), false, 'Create again never clears a made role');
+  assert.deepEqual([r.servers[0]!.roles, r.servers[0]!.unconfirmed], [['chore'], [{ work: 'ui', attempt: 1 }]]);
+  for (const attempt of [1, 2]) assert.equal(k.retry(GUILD, 'chore', attempt), false, 'Create again never opens a made role');
+});
+
+test('Create again never opens a create still in flight, and names the attempt it was shown: a second Create again during the replacement create, then a 504, sends nothing more without a new click (read 2, finding 1)', async () => {
+  const w = await keeperWorld();
+  w.o.later = true;
+  await sync(w.keeper(), w.input(['chore']));
+  const k = w.keeper();
+  assert.equal(k.retry(GUILD, 'chore', 1), true, 'the owner clicks Create again on attempt 1');
+  // The replacement create goes out and is held; Discord answers it with a 504.
+  let release!: () => void;
+  w.o.hold = new Promise<void>(r => { release = r; });
+  const pass = sync(k, w.input(['chore']));
+  await until(() => w.posts() === 2, 2000);
+  assert.deepEqual(w.row('chore'), { state: 'sending', attempt: 2, role_id: null });
+  assert.equal(k.retry(GUILD, 'chore', 1), false, 'a second click from the page that showed attempt 1');
+  assert.equal(k.retry(GUILD, 'chore', 2), false, 'nor the attempt in flight');
+  release();
+  const ended = await pass;
+  w.o.hold = null;
+  w.o.later = false;
+  assert.deepEqual([w.row('chore'), ended.servers[0]!.unconfirmed], [{ state: 'unconfirmed', attempt: 2, role_id: null }, [{ work: 'chore', attempt: 2 }]]);
+  for (let i = 0; i < 3; i++) await sync(w.keeper(), w.input(['chore']));
+  assert.equal(w.posts(), 2, 'no create without a new click');
+  assert.equal(k.retry(GUILD, 'chore', 1), false, 'a stale page still names attempt 1');
+  assert.equal(k.retry(GUILD, 'chore', 2), true, 'a new click on attempt 2');
+  const made = await sync(w.keeper(), w.input(['chore']));
+  assert.deepEqual([w.posts(), made.servers[0]!.roles, w.row('chore')?.state], [3, ['chore'], 'made']);
+});
+
+test('a create left sending by a process that ended is unconfirmed to the next pass: nothing is sent for it until Create again names its attempt (read 2, finding 1)', async () => {
+  const w = await keeperWorld();
+  w.db.prepare("INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,missing_since,updated_at) VALUES(?,?,'sending',4,NULL,NULL,0)").run(GUILD, 'chore');
+  const k = w.keeper();
+  const r = await sync(k, w.input(['chore']));
+  assert.deepEqual([w.posts(), w.row('chore'), r.servers[0]!.unconfirmed], [0, { state: 'unconfirmed', attempt: 4, role_id: null }, [{ work: 'chore', attempt: 4 }]]);
+  assert.equal(k.retry(GUILD, 'chore', 3), false);
+  assert.equal(k.retry(GUILD, 'chore', 4), true);
+  await sync(k, w.input(['chore']));
+  assert.deepEqual([w.posts(), w.row('chore')?.state, w.row('chore')?.attempt], [1, 'made', 5]);
+});
+
+test('on the Intake page, Create again during the replacement create is refused, and after its 504 nothing more is sent until a click names the new attempt (read 2, finding 1)', async () => {
+  const registry = registryCopy();
+  editWork(registry, w => { w.docs = ['light']; });
+  const t = await setup({ registryPath: registry }, {}, { rolesTickMs: 20 });
+  try {
+    t.database().prepare("INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,missing_since,updated_at) VALUES(?,?,'unconfirmed',1,NULL,NULL,0)").run(GUILD, 'docs');
+    const create = { hold: null as Promise<void> | null, status: null as number | null };
+    const g = server(t, { create });
+    await allMade(t);
+    const posts = () => g.writes.length;
+    const before = posts();
+    let release!: () => void;
+    create.hold = new Promise<void>(r => { release = r; });
+    create.status = 504;
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 1 }), { cleared: true });
+    await until(() => posts() === before + 1, 8000);
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 1 }), { cleared: false }, 'the second click while it is in flight');
+    release();
+    await until(async () => (await rolesStatus(t)).servers[0]?.unconfirmed.some(u => u.work === 'docs' && u.attempt === 2) === true, 8000);
+    create.hold = null;
+    create.status = null;
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(posts(), before + 1, 'no further create without a new click');
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 1 }), { cleared: false }, 'a page still showing attempt 1');
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 2 }), { cleared: true });
+    await allMade(t, WORK.length + 1);
+    assert.equal(posts(), before + 2);
+  } finally { await t.stop(); }
 });
 
 test('a lost create that did make its role is never taken after Create again: the role of that name is reported and nothing more is made (rule 4)', async () => {
@@ -345,10 +451,10 @@ test('a lost create that did make its role is never taken after Create again: th
   await sync(w.keeper(), w.input(['chore']));
   w.o.lose = false;
   const k = w.keeper();
-  k.retry(GUILD, 'chore');
+  k.retry(GUILD, 'chore', 1);
   const r = await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 1);
-  assert.equal(w.row('chore'), undefined);
+  assert.deepEqual(w.row('chore'), { state: 'open', attempt: 1, role_id: null }, 'no role recorded');
   assert.match(r.servers[0]!.problems.join(' '), /a role named chore \(\d+\) that Claudia did not make is in the server/);
 });
 
@@ -361,9 +467,9 @@ test('a create cut off by a stop is unconfirmed too, and is not sent again by th
   stop.abort();
   await pass;
   w.o.hang = false;
-  assert.deepEqual(w.row('chore'), { state: 'unconfirmed', role_id: null });
+  assert.deepEqual(w.row('chore'), { state: 'unconfirmed', attempt: 1, role_id: null });
   const r = await sync(w.keeper(), w.input(['chore']));
-  assert.deepEqual([w.posts(), r.servers[0]!.unconfirmed], [1, ['chore']]);
+  assert.deepEqual([w.posts(), r.servers[0]!.unconfirmed], [1, [{ work: 'chore', attempt: 1 }]]);
 });
 
 test('Create again on the Intake page clears an unconfirmed create, and the keeper makes the role (rule 4)', async () => {
@@ -372,17 +478,17 @@ test('Create again on the Intake page clears an unconfirmed create, and the keep
   const t = await setup({ registryPath: registry }, {}, { rolesTickMs: 20 });
   try {
     // A create for docs that was cut off: recorded as unconfirmed before the server is sent.
-    t.database().prepare("INSERT INTO bot_work_roles(guild_id,work,state,role_id,missing_since,updated_at) VALUES(?,?,'unconfirmed',NULL,NULL,0)").run(GUILD, 'docs');
+    t.database().prepare("INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,missing_since,updated_at) VALUES(?,?,'unconfirmed',1,NULL,NULL,0)").run(GUILD, 'docs');
     const g = server(t);
-    await until(async () => (await rolesStatus(t)).servers[0]?.unconfirmed.includes('docs') === true, 8000);
+    await until(async () => (await rolesStatus(t)).servers[0]?.unconfirmed.some(u => u.work === 'docs') === true, 8000);
     await new Promise(r => setTimeout(r, 200));
     const posts = g.writes.length;
     assert.equal(posts, WORK.length, 'every work type but docs');
     assert.ok(!g.ours().some(r => r.name === 'docs'), 'nothing sent for docs while it is unconfirmed');
-    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs' }), { cleared: true });
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 1 }), { cleared: true });
     await allMade(t, WORK.length + 1);
     assert.deepEqual([g.writes.length, g.roleOf('docs').permissions], [posts + 1, '0']);
-    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs' }), { cleared: false });
+    assert.deepEqual(await t.rpc('roles.createAgain', { guildId: GUILD, work: 'docs', attempt: 1 }), { cleared: false });
   } finally { await t.stop(); }
 });
 
@@ -432,6 +538,6 @@ test('the role schema is one step at the end of the migration list, keyed by ser
   const db = new Database(':memory:');
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);
-  assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['role_id', 0], ['missing_since', 0], ['updated_at', 0]]);
+  assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['attempt', 0], ['role_id', 0], ['missing_since', 0], ['updated_at', 0]]);
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
 });

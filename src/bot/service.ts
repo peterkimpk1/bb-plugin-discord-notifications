@@ -495,11 +495,12 @@ export function createBot(
       return null;
     },
     /**
-     * Create again: the owner clears a work-type role create whose outcome is unknown, and the keeper
-     * looks at once. Clears nothing else: a made role, or a create that is not unconfirmed, stays.
+     * Create again: the owner opens the one unconfirmed work-type role create the page showed, by its
+     * attempt, and the keeper looks at once. A create still sending, a made role and an older attempt
+     * stay as they are (`roles.retry`).
      */
-    createRoleAgain(guildId: string, work: string): { cleared: boolean } {
-      const cleared = roles.retry(guildId, work);
+    createRoleAgain(guildId: string, work: string, attempt: number): { cleared: boolean } {
+      const cleared = roles.retry(guildId, work, attempt);
       if (cleared) lookAtRoles();
       return { cleared };
     },

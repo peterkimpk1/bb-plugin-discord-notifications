@@ -96,14 +96,16 @@ portal (Bot, Privileged Gateway Intents) in every setup.
 With Manage Roles, Claudia creates one mentionable role with no permissions
 per registry work type in each server that holds a configured channel, once,
 and records its id for that server (`src/bot/roles.ts`): typing `@chore`
-autocompletes. In the run of tags at the end of a message such a role names
-the work as `#chore` would, while it is still in the server with no
-permissions; anywhere before the end, found by its id, it is not read and
-nothing starts. It never addresses the bot. After creating a role Claudia
+autocompletes. A mention of such a role is read exactly as `#chore` is, in
+every channel mode, while it is still in the server with no permissions: the
+tag in the run of tags at the end, and anywhere before the end, found by its
+id, not read, so nothing starts. It is not a mention of the bot: a channel
+that answers only a mention still needs one. After creating a role Claudia
 never edits, renames, assigns or deletes one. A recorded role missing from the
 server is made again only after a later list confirms it is gone. A create
 whose outcome is unknown is never retried on its own: status lists it as
-unconfirmed until the owner chooses Create again on the Intake page. Without
+unconfirmed, with its attempt number, until the owner chooses Create again on
+the Intake page for that attempt; a create still in flight cannot be cleared. Without
 Manage Roles nothing is asked of Discord, and status and the Intake page say
 the permission is missing. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed

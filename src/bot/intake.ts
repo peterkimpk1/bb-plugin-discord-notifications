@@ -417,7 +417,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
-    // The work-type roles it mentions that are tags now. They name work; they never address the bot.
+    // The work-type roles it mentions that are tags now, each read as its #tag. None is a mention of the bot.
     const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
