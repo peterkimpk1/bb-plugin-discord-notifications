@@ -330,10 +330,10 @@ export async function botHistory(o: BotRequestOptions, place: string, before: st
     limiter: o.limiter, scope: botScope(o.token), route: `messages:${place}`, fetch: o.fetch,
     headers: { Authorization: `Bot ${o.token}`, 'Cache-Control': 'no-cache' },
   });
-  if (!r.ok) return { ok: false as const, reason: r.error };
+  if (!r.ok) return { ok: false as const, reason: r.error, held: r.held === true, retryMs: r.held || r.status === 429 ? r.retryMs : null };
   const page = z.array(intakeMessageSchema).max(100).safeParse(r.json);
   if (!page.success || page.data.some(m => m.channel_id !== place))
-    return { ok: false as const, reason: 'Invalid message history' };
+    return { ok: false as const, reason: 'Invalid message history', held: false, retryMs: null };
   return { ok: true as const, messages: page.data };
 }
 

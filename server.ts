@@ -11,6 +11,7 @@ import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
 import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
+import { forgetChannelHistory } from './src/bot/history.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
 import { providerLoginSource } from './src/bot/logins.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
@@ -299,12 +300,18 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'channels.save': async ({ channel, expectedUpdatedAt }) => {
       const problem = await bot.channelProblem(channel.discordChannelId ?? '');
       if (problem) return { ok: false as const, problems: [problem] };
-      const enroll = await bot.enrollment(channel.discordChannelId ?? '');
-      return intake.db.transaction(() => {
-        const saved = intake.saveChannel(channel, expectedUpdatedAt);
-        if (saved.ok) enroll?.();
-        return saved;
+      const place = channel.discordChannelId ?? '';
+      const previous = intake.channels.get(channel.id)?.discordChannelId ?? '';
+      const saved = intake.db.transaction(() => {
+        const result = intake.saveChannel(channel, expectedUpdatedAt);
+        if (result.ok && previous !== place) {
+          if (previous) forgetChannelHistory(intake.db, previous);
+          if (place) forgetChannelHistory(intake.db, place);
+        }
+        return result;
       })();
+      if (saved.ok && place && place !== previous) await bot.channelEnrolled(place);
+      return saved;
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'discord.channels': () => bot.directory(),

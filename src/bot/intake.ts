@@ -93,6 +93,8 @@ export interface BotIntakeDeps {
   download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
+  /** Called after the transaction that first binds a Discord thread commits. */
+  threadBound?: (id: string) => void;
   /**
    * Read on every decision, never cached: a setting changed mid-request applies to that request.
    * `bot` is the bot's own Discord user, from the gateway: whom a mention must name.
@@ -798,7 +800,8 @@ export function createBotIntake(d: BotIntakeDeps) {
    * to no other place; and there is no case in which a reply is posted in the channel itself.
    */
   function commit(e: Envelope, claim: string, plan: Plan, place: { channel: Channel; bound: BoundThread | null } | null = null): Handled {
-    return d.store.transaction(() => {
+    let boundNow = false;
+    const result = d.store.transaction(() => {
       const revoked = plan.start ? null : allowed(askedOf(e), view());
       const started = plan.start ? applyStart(plan.start) : null;
       const reply = started ? started.reply : plan.reply;
@@ -818,13 +821,15 @@ export function createBotIntake(d: BotIntakeDeps) {
         ? { threadId: place.bound.discordThreadId, under: null }
         : { threadId: e.id, under: { channelId: e.channelId, label: { ...plan.label, messageId: e.id } } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
-      if (!place.bound) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
+      if (!place.bound) boundNow = d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
       enqueue(e.id, reply, target);
       // After the reply, in its lane: the reaction changes only once the reply went out.
       end(e, lane, ENDS[done.action]);
       return done;
     });
+    if (boundNow) d.threadBound?.(e.id);
+    return result;
   }
 
   /**

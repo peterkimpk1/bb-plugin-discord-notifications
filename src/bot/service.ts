@@ -155,6 +155,7 @@ export function createBot(
     return r.status !== null && r.status >= 400 && r.status < 500 && r.status !== 429 ? 'unseen' : null;
   });
   const handler = createBotIntake({
+    threadBound: id => { void anchorHistory([id]); },
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
@@ -201,6 +202,31 @@ export function createBot(
   }
   const directoryChanges = new EventTarget();
   let enrollmentRun: { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string } | null = null;
+  /** Call only after the channel save or thread binding has committed. An origin Date
+   * identifies a whole second. Its upper edge excludes every message that could predate the commit. */
+  async function anchorHistory(candidates: string[]) {
+    const active = enrollmentRun;
+    const checkpoints = history;
+    if (!active || !checkpoints || active.signal.aborted) return;
+    try {
+      const registrations = candidates.flatMap(id => {
+        if (!trackedPlace(id)) return [];
+        const registration = checkpoints.unanchored(id);
+        return registration === null ? [] : [{ id, registration }];
+      });
+      if (!registrations.length) return;
+      const at = await active.rest.enrollmentTime(active.signal);
+      if (at === null || active !== enrollmentRun || active.signal.aborted || active.token !== settings.current().token) return;
+      const floor = firstIdAt(at + 1000);
+      intake.db.transaction(() => {
+        for (const { id, registration } of registrations) {
+          if (trackedPlace(id)) checkpoints.anchor(registration, floor);
+        }
+      })();
+    } catch (error) {
+      if (!active.signal.aborted) bb.log.warn(line(`discord history enrollment: ${safeReason(error)}`));
+    }
+  }
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
@@ -405,7 +431,13 @@ export function createBot(
     if (!parsed.success) return;
     const place = trackedPlace(parsed.data.channel_id);
     // The replay itself can deliver a newer message in a thread bound since dial.
-    if (place && replaying) history?.freeze([place]);
+    if (place && replaying && history) {
+      history.freeze([place]);
+      if (!history.canReplay(place.id, parsed.data.id)) {
+        history.skip(parsed.data.id);
+        return;
+      }
+    }
     admitMessage(parsed.data, place);
     if (place) history?.observe(place.id, parsed.data.id);
   }
@@ -464,19 +496,7 @@ export function createBot(
         const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: async signal => {
-            const gateway = await rest.gatewayBot(signal);
-            // Channels can be enrolled while the bot is off. Anchor those at its first connection.
-            if (store.identified.last() === null) {
-              const untracked = () => places().filter(p => p.id === p.parent && !checkpoints.enrolled(p.id));
-              if (untracked().length) {
-                const at = await rest.enrollmentTime(signal);
-                signal.throwIfAborted();
-                if (at !== null) for (const p of untracked()) checkpoints.enroll(p.id, firstIdAt(at));
-              }
-            }
-            return gateway;
-          },
+          gatewayBot: signal => rest.gatewayBot(signal),
           session: resumable(token), identified: store.identified,
           atomically: fn => intake.db.transaction(fn)(),
           catchUp: socket => {
@@ -512,7 +532,10 @@ export function createBot(
           onDispatch: dispatch,
           onState: s => {
             state = s;
-            if (s.kind === 'ready') self = s.user;
+            if (s.kind === 'ready') {
+              self = s.user;
+              void anchorHistory(places().map(p => p.id));
+            }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
@@ -610,15 +633,8 @@ export function createBot(
     threadChannels(threadIds: readonly string[]): Record<string, string> {
       return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
     },
-    /** Capture Discord time before enrolling a new channel. A failed/conflicting save never installs the boundary. */
-    async enrollment(id: string) {
-      const active = enrollmentRun;
-      if (!id || !active || active.signal.aborted || intake.channels.byDiscordId(id)) return null;
-      const at = await active.rest.enrollmentTime(active.signal);
-      return () => {
-        if (active !== enrollmentRun || active.signal.aborted || active.token !== settings.current().token) return;
-        createHistory(intake.db, tokenHash(active.token)).resetEnrollment(id, at === null ? null : firstIdAt(at));
-      };
+    async channelEnrolled(id: string) {
+      await anchorHistory(places().filter(p => p.parent === id).map(p => p.id));
     },
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a

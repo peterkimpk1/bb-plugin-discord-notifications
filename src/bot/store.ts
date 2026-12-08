@@ -241,8 +241,8 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
 
     bind(t: { discordThreadId: string; originMessageId: string; channel: string; parentChannelId: string; authorId: string; request: string }, now = Date.now()) {
-      db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,parent_channel_id,author_id,request,created_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.parentChannelId, t.authorId, seal.text(t.request), now);
+      return db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,parent_channel_id,author_id,request,created_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(discord_thread_id) DO NOTHING`).run(t.discordThreadId, t.originMessageId, t.channel, t.parentChannelId, t.authorId, seal.text(t.request), now).changes === 1;
     },
     thread(discordThreadId: string): BoundThread | null {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);

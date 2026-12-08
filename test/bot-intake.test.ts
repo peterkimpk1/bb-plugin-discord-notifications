@@ -677,6 +677,7 @@ test('routine resumes and fresh sessions catch up channel and bound thread histo
     historyGuild(t);
     const root = t.send({ content: 'Fix the original #chore' });
     await until(() => t.repliesIn(root).length === 1);
+    t.step(2000);
     const channelGap = nextId(), threadGap = nextId();
     const history = (id: string, channel_id: string) => ({
       id, channel_id, content: 'Fix the gap #chore', mentions: [{ id: BOT_USER.id }], author: { id: PETER }, type: 0,
@@ -713,6 +714,7 @@ test('five full history pages or denied access report the place and possible gap
     const first = t.send({ content: 'Initial #chore' });
     await until(() => t.repliesIn(first).length === 1);
     let pages = 0;
+    t.step(2000);
     const base = BigInt(nextId()) + 10000n;
     t.http.control.respond = call => {
       if (call.method !== 'GET') return;
@@ -742,6 +744,7 @@ test('a skipped live message remains skipped after a trigger change, including a
   const t = await setup();
   try {
     historyGuild(t);
+    t.step(2000);
     const content = 'Fix the dated fixture #chore';
     const skipped = t.send({ content, mentions: [] });
     const overlap = nextId();
@@ -777,6 +780,7 @@ test('history includes a thread bound after dial and before the replacement hand
     await until(() => t.gw.sockets.length === 2);
     classifier.resolve(jevDown());
     await until(() => t.repliesIn(thread).length === 1);
+    t.step(2000);
     const reply = nextId();
     t.http.control.respond = call => {
       if (call.method === 'GET' && call.path === `/channels/${thread}/messages`) return Response.json([{
@@ -815,6 +819,79 @@ test('enrollment respects the shared global hold and discards a clock read cance
       await until(() => finished, 1000);
     } finally { pending.resolve(Response.json({})); }
     await saving;
-    assert.deepEqual(t.rows('SELECT place FROM bot_history WHERE place=?', canceled), []);
+    assert.deepEqual(t.rows('SELECT latest FROM bot_history WHERE place=?', canceled), [{ latest: null }]);
+  } finally { await t.stop(); }
+});
+
+test('channel enrollment samples after commit and history excludes a message from the enrollment second', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    const channel = '123456789012345675';
+    t.step(1000 - Date.now() % 1000);
+    const old = t.idSentAt(0);
+    const record = (id: string) => ({ id, channel_id: channel, type: 0, author: { id: PETER }, mentions: [], content: 'Fix the dated fixture #chore' });
+    t.gw.dispatch('MESSAGE_CREATE', record(old));
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: channel, type: 0 }] });
+    const clock = deferred<Response>();
+    let configuredAtProbe: boolean | null = null;
+    t.http.control.respond = call => {
+      if (call.path !== '/gateway') return;
+      configuredAtProbe = !!t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
+      return clock.promise;
+    };
+    const saving = t.saveChannel({ discordChannelId: channel });
+    await until(() => configuredAtProbe !== null);
+    clock.resolve(new Response('{}', { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS' } }));
+    assert.ok((await saving).ok);
+    t.step(2000);
+    const fresh = t.idSentAt(0);
+    t.http.control.respond = call => call.path === `/channels/${channel}/messages` && call.method === 'GET'
+      ? Response.json([record(fresh), record(old)]) : undefined;
+    t.gw.current.push({ op: 7 });
+    await until(() => t.repliesIn(fresh).length === 1);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', old), []);
+    assert.equal(configuredAtProbe, true);
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('thread history starts after binding even when the root message was sent earlier', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    historyGuild(t);
+    const classifier = deferred<Response>();
+    t.http.control.respond = call => call.path === '/v1/systemone' ? classifier.promise : undefined;
+    const thread = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.jevCalls() > 0);
+    t.step(3000);
+    const beforeBind = t.idSentAt(0);
+    const reply = (id: string) => ({ id, channel_id: thread, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], type: 0, content: 'Actually #chore' });
+    t.gw.dispatch('MESSAGE_CREATE', reply(beforeBind));
+    classifier.resolve(jevDown());
+    await until(() => t.repliesIn(thread).length === 1);
+    t.step(2000);
+    const afterBind = t.idSentAt(0);
+    t.http.control.respond = call => call.path === `/channels/${thread}/messages` && call.method === 'GET'
+      ? Response.json([reply(afterBind), reply(beforeBind)]) : undefined;
+    t.gw.current.push({ op: 7 });
+    await until(() => !!t.rows('SELECT id FROM bot_messages WHERE id=?', afterBind).length);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', beforeBind), []);
+  } finally { await t.stop(); }
+});
+
+test('a resume replay after enrollment excludes messages sent to the channel before it was configured', async () => {
+  const t = await setup();
+  try {
+    const channel = '123456789012345675';
+    t.gw.hello = false;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sockets.length === 2);
+    const before = t.send({ channel_id: channel, content: 'Fix the dated fixture #chore' });
+    await t.setChannel({ discordChannelId: channel });
+    t.step(2000);
+    const after = t.send({ channel_id: channel, content: 'Fix the other fixture #chore' });
+    t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+    await until(() => t.repliesIn(after).length === 1);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', before), []);
   } finally { await t.stop(); }
 });

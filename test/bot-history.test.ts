@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
 import { migrateLocal } from '../src/db.ts';
-import { createHistory } from '../src/bot/history.ts';
+import { createHistory, forgetChannelHistory } from '../src/bot/history.ts';
 import { freshLimiter } from './fakes/limiter.ts';
 
 function fixture(count = 1) {
@@ -10,7 +10,7 @@ function fixture(count = 1) {
   migrateLocal(db);
   const history = createHistory(db, 'bot');
   const places = Array.from({ length: count }, (_, i) => ({ id: String(i + 1), parent: String(i + 1) }));
-  for (const p of places) history.enroll(p.id, '4194304');
+  for (const p of places) history.anchor(history.unanchored(p.id)!, '4194304');
   history.freeze(places);
   const admitted: string[] = [];
   const run = (fetch: typeof globalThis.fetch, signal = new AbortController().signal) =>
@@ -70,7 +70,8 @@ test('a restart during the second page keeps the frozen boundary despite a newer
 test('a channel re-enrolled during an outstanding history read uses its new boundary', async () => {
   const f = fixture();
   await f.run(async () => {
-    f.history.resetEnrollment('1', '16000000');
+    forgetChannelHistory(f.db, '1');
+    f.history.anchor(f.history.unanchored('1')!, '16000000');
     return Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: '' }]);
   });
   assert.deepEqual(f.admitted, []);
@@ -80,10 +81,70 @@ test('a channel re-enrolled during an outstanding history read uses its new boun
 
 test('an unknown enrollment boundary cannot admit pre-enrollment messages', async () => {
   const f = fixture();
-  f.history.resetEnrollment('1', null);
+  forgetChannelHistory(f.db, '1');
   f.history.freeze(f.places);
   await f.run(async () => Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: 'old' }]));
   assert.deepEqual(f.admitted, []);
   assert.match(f.history.problems()[0]?.problem ?? '', /unknown/i);
+  f.db.close();
+});
+
+test('a short route hold between history pages retries the same cursor inside one scan', async () => {
+  const f = fixture();
+  const ids = Array.from({ length: 100 }, (_, i) => String(8_500_000 - i));
+  const cursors: (string | null)[] = [];
+  await f.run(async url => {
+    const before = new URL(String(url)).searchParams.get('before');
+    cursors.push(before);
+    const messages = (before ? ['8000000'] : ids).map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' }));
+    return Response.json(messages, { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '0.25' } });
+  });
+  assert.deepEqual(cursors, [null, ids.at(-1)]);
+  assert.equal(f.admitted[0], '8000000');
+  assert.deepEqual(f.history.problems(), []);
+  f.db.close();
+});
+
+test('a global history 429 retries inside budget and a longer hold reports the place', async () => {
+  const f = fixture(2);
+  let calls = 0;
+  await f.run(async url => {
+    calls++;
+    if (calls === 1) return Response.json({ global: true, retry_after: 1 }, { status: 429 });
+    if (String(url).includes('/channels/2/')) return Response.json({ retry_after: 121 }, { status: 429 });
+    return Response.json([]);
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(f.history.problems().map(p => p.place), ['2']);
+  f.db.close();
+});
+
+test('retiring the connection during a rate-limit wait leaves its checkpoint pending', { timeout: 3000 }, async () => {
+  const f = fixture();
+  const retired = new AbortController();
+  let calls = 0;
+  await f.run(async () => {
+    calls++;
+    setTimeout(() => retired.abort(), 30);
+    return Response.json({ retry_after: 60 }, { status: 429 });
+  }, retired.signal);
+  assert.equal(calls, 1);
+  assert.equal(retired.signal.aborted, true);
+  assert.deepEqual(f.db.prepare('SELECT pending,problem FROM bot_history').get(), { pending: 1, problem: null });
+  f.db.close();
+});
+
+test('a 429 on the fifth history request leaves the gap without issuing a sixth request', async () => {
+  const f = fixture();
+  let calls = 0;
+  await f.run(async () => {
+    if (++calls >= 5) return Response.json({ retry_after: 1 }, { status: 429 });
+    const page = Array.from({ length: 100 }, (_, i) => ({
+      id: String(8_500_000 - 100 * calls - i), channel_id: '1', type: 0, author: { id: '2' }, content: '',
+    }));
+    return Response.json(page);
+  });
+  assert.equal(calls, 5);
+  assert.deepEqual(f.history.problems().map(p => p.place), ['1']);
   f.db.close();
 });
