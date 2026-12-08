@@ -96,7 +96,7 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
-  const sweep = live && createArchiveSweep(intake.db, live.threads);
+  const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
   const directory = createDirectory(intake.db, intake.seal);
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
