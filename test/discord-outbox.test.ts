@@ -11,7 +11,7 @@ import { webhookCapabilities } from '../src/discord/format.ts';
 import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
 import { LIMITS } from '../src/discord/limits.ts';
 import type { DeliveryCapabilities, DiscordPayload, DiscordTransport, TransportResult } from '../src/discord/types.ts';
-import { botScope, botTransport, webhookTransport } from '../src/discord/webhook.ts';
+import { botChannel, botScope, botTransport, webhookTransport } from '../src/discord/webhook.ts';
 import { runSample } from '../src/discord/cli.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { createSealer, open } from '../src/egress.ts';
@@ -77,6 +77,28 @@ test('a reply under a message starts the thread, then posts in it; an existing t
     assert.deepEqual(t.status('bot:1002'), ['sent']);
     // The same event id queues nothing more, so a message handled twice still gets one reply.
     assert.equal(t.queue('bot:1001', '1001'), false);
+  } finally { await t.dispose(); }
+});
+
+test('successful channel reads with one route slot left allow both queued follow-ups in order', async ctx => {
+  const t = await setup();
+  let now = Date.now();
+  ctx.mock.method(Date, 'now', () => now);
+  try {
+    t.queue('first', '7001', 'first follow-up', false);
+    t.queue('second', '7001', 'second follow-up', false);
+    for (const [id, channel] of [['first', '123456789012345675'], ['second', '123456789012345676']] as const) {
+      now += 700;
+      const fetch = async () => Response.json({ id: channel, type: 0 }, { headers: {
+        'x-ratelimit-remaining': '1', 'x-ratelimit-reset-after': '2',
+      } });
+      assert.ok((await botChannel({ token: TOKEN, limiter: t.limiter, fetch }, channel, t.signal)).ok);
+      await t.delivery.deliverNext(t.signal);
+      assert.deepEqual(t.status(id), ['sent']);
+    }
+    assert.deepEqual(t.calls.map(c => [c.path, c.body.content]), [
+      ['/channels/7001/messages', 'first follow-up'], ['/channels/7001/messages', 'second follow-up'],
+    ]);
   } finally { await t.dispose(); }
 });
 

@@ -67,18 +67,30 @@ test('a public clock probe with a 60 s global 429 leaves a live start in another
   } finally { await t.stop(); }
 });
 
-test('saving a channel with one public clock slot left cannot starve a newly opened start window', async () => {
+test('a late public enrollment 429 leaves the reopened server slot available to the live clock', async () => {
   const t = await setup({}, { trigger: 'every' }, { live: true });
+  let release!: (r: Response) => void;
+  const delayed = new Promise<Response>(resolve => { release = resolve; });
   try {
     let reset = 0;
+    let rejected = false;
+    let clocks = 0;
     t.http.control.respond = call => {
+      if (call.path === '/users/@me') return new Response(null, { status: 502 });
       if (call.path !== '/gateway' || call.auth !== null) return;
-      if (Date.now() < reset) return Response.json({ global: true, retry_after: 1 }, { status: 429 });
+      if (Date.now() < reset) { rejected = true; return delayed; }
       reset = Date.now() + 1000;
+      clocks++;
     };
     assert.ok((await t.rpc<{ ok: boolean }>('channels.save', {
       channel: { ...factory, id: 'other', name: 'other', discordChannelId: '123456789012345675' }, expectedUpdatedAt: null,
     })).ok);
+    await until(() => rejected);
+    t.step(1100);
+    release(Response.json({ global: true, retry_after: 1 }, {
+      status: 429, headers: { 'x-ratelimit-global': 'true', 'retry-after': '1' },
+    }));
+    await until(() => !!t.database().prepare("SELECT 1 FROM discord_limits WHERE scope='discord:public' AND bucket='*' AND blocked_until>?").get(Date.now()));
     await t.harness.behavior.setSettings({ discordStarts: true });
     await new Promise<void>(resolve => setImmediate(resolve));
     t.step(62_000);
@@ -87,7 +99,54 @@ test('saving a channel with one public clock slot left cannot starve a newly ope
     await until(() => ['started', 'refused'].includes(String(state())));
     assert.equal(state(), 'started');
     assert.equal(t.world.spawns.length, 1);
+    assert.ok(clocks >= 2);
+  } finally { release(new Response(null, { status: 429 })); await t.stop(); }
+});
+
+test('the live clock anchors from origin headers while its response body is stalled', async () => {
+  const t = await setup({}, { trigger: 'every' }, { live: true });
+  try {
+    let cancellations = 0;
+    t.http.control.respond = call => {
+      if (call.path !== '/gateway') return;
+      const body = new ReadableStream({ cancel() { cancellations++; } });
+      return new Response(body, { headers: {
+        date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS', 'content-type': 'application/json',
+      } });
+    };
+    await t.harness.behavior.setSettings({ discordStarts: true });
+    await until(() => cancellations > 0);
+    await t.pastSlack();
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id) === 'started');
+    assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
+});
+
+test('channel edits still reject a thread while a live channel lookup is outstanding', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  let release!: (r: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  try {
+    await t.restart();
+    await t.online();
+    await t.pastSlack();
+    const other = '123456789012345675';
+    t.http.control.types.set(other, 11);
+    let checking = false;
+    t.http.control.respond = call => {
+      if (call.method === 'GET' && call.path === `/channels/${CH}`) { checking = true; return pending; }
+    };
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => checking);
+    const edit = await t.saveChannel({ discordChannelId: other });
+    assert.equal(edit.ok, false);
+    assert.match(edit.problems?.join(' ') ?? '', /thread/);
+    assert.ok(t.http.calls.some(c => c.method === 'GET' && c.path === `/channels/${other}`));
+    release(Response.json({ id: CH, type: 0 }));
+    await until(() => t.database().prepare('SELECT state FROM bot_messages WHERE id=?').pluck().get(id) === 'started');
+    assert.equal(t.world.spawns.length, 1);
+  } finally { release(Response.json({ id: CH, type: 0 })); await t.stop(); }
 });
 
 test('a channel save leaves the second unadvertised bot slot for a live channel lookup', async () => {

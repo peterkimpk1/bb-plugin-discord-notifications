@@ -13,29 +13,15 @@ export const LIMITER_MIGRATIONS = [
   `CREATE TABLE discord_limits (scope TEXT NOT NULL, bucket TEXT NOT NULL, blocked_until INTEGER NOT NULL, PRIMARY KEY(scope, bucket))`,
 ];
 
-/** Appended separately to preserve the installed migration order. */
-export const BOT_QUOTA_MIGRATION = `CREATE TABLE discord_bot_requests (scope TEXT NOT NULL, sent_at INTEGER NOT NULL);
-  CREATE INDEX discord_bot_request_time ON discord_bot_requests(scope,sent_at)`;
-
 /** The bucket that holds every route of its scope. */
 export const GLOBAL_BUCKET = '*';
 
 /** Discord limits unauthenticated API traffic by IP, independently of the configured bot. */
 export const PUBLIC_DISCORD_SCOPE = 'discord:public';
 
-// Of the standard 50 authenticated requests per second, leave five for live intake.
-// Count dispatches, including outstanding requests whose headers have not arrived.
-const BACKGROUND_CEILING = 45;
-const requestTime = () => Math.floor(performance.timeOrigin + performance.now());
-
-export type RequestPriority = 'live' | 'background' | 'normal';
 export interface Limiter {
-  admit(scope: string, route: string, priority: RequestPriority): number;
   /** How long `scope` must hold a request on `route`: the later of its global bucket and that route's. Zero means go. */
   waitMs(scope: string, route: string | null, now?: number): number;
-  /** Reserve the scope for a live lookup, including its retry waits. */
-  live(scope: string): () => void;
-  backgroundWaitMs(scope: string, route?: string | null): number;
   block(scope: string, bucket: string, ms: number, now?: number): void;
   /**
    * Reads a response's rate-limit headers and, for a 429, its body. Returns how long a 429 asks to
@@ -45,42 +31,7 @@ export interface Limiter {
 }
 
 export function createLimiter(db: Db): Limiter {
-  const active = new Map<string, number>();
-  const record = db.prepare('INSERT INTO discord_bot_requests(scope,sent_at) VALUES(?,?)');
-  const prune = db.prepare('DELETE FROM discord_bot_requests WHERE sent_at<=? OR sent_at>?');
-  const reserve = db.prepare(`SELECT sent_at FROM discord_bot_requests WHERE scope=? AND sent_at>? AND sent_at<=?
-    ORDER BY sent_at DESC LIMIT 1 OFFSET ?`).pluck();
-  const takeBotSlot = db.transaction((scope: string, route: string, priority: RequestPriority) => {
-    const now = requestTime();
-    // Take the write lock before checking capacity so concurrent senders see each other's admissions.
-    prune.run(now - 1000, now + 1000);
-    const hold = priority === 'live' ? limiter.waitMs(scope, route)
-      : limiter.backgroundWaitMs(scope, priority === 'normal' ? route : undefined);
-    if (!hold) record.run(scope, now);
-    return hold;
-  });
   const limiter: Limiter = {
-    admit(scope, route, priority) {
-      if (scope.startsWith('bot:')) return takeBotSlot(scope, route, priority);
-      return priority === 'live' ? limiter.waitMs(scope, route) : limiter.backgroundWaitMs(scope);
-    },
-    live(scope) {
-      active.set(scope, (active.get(scope) ?? 0) + 1);
-      return () => {
-        const remaining = (active.get(scope) ?? 1) - 1;
-        if (remaining) active.set(scope, remaining);
-        else active.delete(scope);
-      };
-    },
-    backgroundWaitMs(scope, route) {
-      // One delivery route's 429 must still allow queued replies in other channels.
-      const until = db.prepare(`SELECT max(blocked_until) FROM discord_limits WHERE scope=?
-        AND (? OR bucket IN (?,?,'background-reserve'))`).pluck().get(scope, Number(route === undefined), GLOBAL_BUCKET, route ?? GLOBAL_BUCKET);
-      const now = requestTime();
-      const sent = scope.startsWith('bot:') ? reserve.get(scope, now - 1000, now + 1000, BACKGROUND_CEILING - 1) : undefined;
-      const quota = typeof sent === 'number' ? sent + 1000 - now : 0;
-      return Math.max(active.has(scope) ? 250 : 0, Number(until) - Date.now(), quota);
-    },
     waitMs(scope, route, now = Date.now()) {
       const row = db.prepare('SELECT max(blocked_until) AS until FROM discord_limits WHERE scope=? AND bucket IN (?,?)')
         .get(scope, GLOBAL_BUCKET, route ?? GLOBAL_BUCKET) as { until: number | null };
@@ -95,8 +46,6 @@ export function createLimiter(db: Db): Limiter {
     note(scope, route, response, json, now = Date.now()) {
       const headers = response.headers;
       const resetAfter = Number(headers.get('x-ratelimit-reset-after'));
-      if (headers.get('x-ratelimit-remaining') === '1' && Number.isFinite(resetAfter))
-        limiter.block(scope, 'background-reserve', resetAfter * 1000, now);
       if (headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(resetAfter) && resetAfter > 0) limiter.block(scope, route, resetAfter * 1000, now);
       if (response.status !== 429) return null;
       const body = (json ?? {}) as { retry_after?: unknown; global?: unknown };

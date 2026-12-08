@@ -176,10 +176,7 @@ export function createBot(
     },
     ...(live ? { starts: {
       store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
-      discordTime: signal => {
-        const token = settings.current().token;
-        return token ? discordTime({ token, limiter: outbox.limiter, fetch: deps.fetch }, AbortSignal.any([signal, kindLifetime.signal])) : Promise.resolve(null);
-      },
+      discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
     } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.
     download: (source, maxBytes, signal, timeoutMs) => fetchImage(source, { fetch: deps.fetch ?? globalThis.fetch, maxBytes, signal, timeoutMs: Math.min(timeoutMs, DOWNLOAD_MS) }),
@@ -595,8 +592,7 @@ export function createBot(
       };
       if (sender?.token !== s.token) {
         const transport = botTransport({
-          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, isChannel,
-          kinds: { known: kinds.known, of: (id, signal) => kinds.of(id, signal, 'normal') },
+          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
           opened: id => store.thread(id) !== null,
           onCreated: id => recordCreatedRunThread(intake.db, id),
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
@@ -609,14 +605,13 @@ export function createBot(
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       // A token removed ends the start window; a token replaced ends it and opens another.
-      if (next.token !== prev.token) {
-        kindLifetime.abort();
-        kindLifetime = new AbortController();
-        openWindow(next);
-      } else { store.windows.sync(startsOpen(next)); anchorWindow(); }
+      if (next.token !== prev.token) openWindow(next);
+      else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
+      kindLifetime.abort();
+      kindLifetime = new AbortController();
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();
@@ -658,7 +653,7 @@ export function createBot(
       if (!discordChannelId) return null;
       const use = 'Use the id of the text or announcement channel itself.';
       if (store.thread(discordChannelId)) return `Discord id ${discordChannelId} is a thread the bot opened under a message, not a channel. ${use}`;
-      const kind = await kinds.of(discordChannelId, AbortSignal.timeout(15_000), 'background').catch(() => null);
+      const kind = await kinds.of(discordChannelId, AbortSignal.timeout(15_000)).catch(() => null);
       if (kind === 'thread') return `Discord says ${discordChannelId} is a thread, not a channel. ${use}`;
       if (kind === 'other') return `Discord says ${discordChannelId} is not a text or announcement channel, so no thread can be started under a message there. ${use}`;
       return null;

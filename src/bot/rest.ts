@@ -2,8 +2,10 @@
  * What is left of the bot's own HTTP: the one lookup the gateway needs. Everything the bot says goes
  * through the outbox and `botTransport` (`src/discord/webhook.ts`), like every other Discord send.
  */
-import { PUBLIC_DISCORD_SCOPE, type Limiter } from '../discord/limiter.ts';
-import { clockProbe, botScope, botGateway, type BotRequestOptions } from '../discord/webhook.ts';
+import { randomUUID } from 'node:crypto';
+import type { Limiter } from '../discord/limiter.ts';
+import { originDate } from './discord.ts';
+import { botEnrollmentTime, botGateway } from '../discord/webhook.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 
 /**
@@ -40,21 +42,20 @@ export function safeReason(error: unknown): string {
  * Request a new cache key for each window reading. Require a CDN-confirmed origin response
  * with no Age header before using Date. Its whole second must overlap the local request.
  */
-export async function discordTime(o: BotRequestOptions, signal: AbortSignal): Promise<number | null> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const release = o.limiter.live(PUBLIC_DISCORD_SCOPE);
+export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): Promise<number | null> {
   try {
-    let result = await bounded(clockProbe(o, deadline, 'live'), deadline, 10_000);
-    if (!result.ok && (result.held || result.status === 429) && !deadline.aborted) {
-      const releaseBot = o.limiter.live(botScope(o.token));
-      try { result = await bounded(clockProbe(o, deadline, 'live-bot'), deadline, 10_000); }
-      finally { releaseBot(); }
-    }
-    return result.ok && result.originAt !== null ? result.originAt + 1000 : null;
+    const requested = Date.now();
+    const response = await fetcher(`https://discord.com/api/v10/gateway?clock_probe=${randomUUID()}`, {
+      method: 'GET', redirect: 'error', cache: 'no-store', headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    const at = originDate(response, requested, Date.now());
+    return at === null ? null : at + 1000;
   } catch (error) {
     if (signal.aborted) throw error;
     return null;
-  } finally { release(); }
+  }
 }
 
 export interface DiscordRest {
@@ -62,13 +63,12 @@ export interface DiscordRest {
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }
 
-/** Enrollment clock traffic stays on the public IP quota, independent of the bot's gateway lookup. */
+/** The public clock read and authenticated gateway lookup each use their own limiter scope. */
 export function createRest(o: { token: string; limiter: Limiter; fetch?: typeof fetch }): DiscordRest {
   return {
     async enrollmentTime(signal) {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-      const result = await bounded(clockProbe(o, deadline, 'enrollment'), deadline, 10_000).catch(() => null);
-      return result?.ok ? result.originAt : null;
+      return bounded(botEnrollmentTime(o, deadline), deadline, 10_000).catch(() => null);
     },
     async gatewayBot(signal) {
       const r = await botGateway(o, signal);

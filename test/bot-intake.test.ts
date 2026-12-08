@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
-import { bounded } from '../src/lifecycle.ts';
 import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, factory, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
@@ -1200,16 +1199,11 @@ for (const seconds of [1, 31]) {
       t.gw.current.serverClose(1006);
       await until(() => pages === 2);
       let lookups = 0;
-      const firstLookup = deferred<number>();
-      const validType = deferred<Response>();
       const historyResponse = t.http.control.respond;
       t.http.control.respond = call => {
         if (call.method === 'GET' && call.path === `/channels/${CH}`) {
-          if (++lookups === 1) {
-            firstLookup.resolve(pages);
-            return new Response(null, { status: 502 });
-          }
-          return validType.promise;
+          if (++lookups === 1) return new Response(null, { status: 502 });
+          return Response.json({ id: CH, type: 0 });
         }
         return historyResponse(call);
       };
@@ -1221,14 +1215,6 @@ for (const seconds of [1, 31]) {
         // Losing the socket while waiting must not permanently dispose of the request.
         t.gw.replayFrom = t.gw.seq - 1;
         t.gw.current.serverClose(1006);
-        assert.equal(await bounded(firstLookup.promise, undefined, 30_000), 2, 'catch-up yielded the reset slot to the live lookup');
-        const background = t.http.calls.length;
-        const channel = '123456789012345675';
-        await t.rpc('channels.save', {
-          channel: { ...factory, id: 'other', name: 'other', discordChannelId: channel }, expectedUpdatedAt: null,
-        });
-        assert.ok(!t.http.calls.slice(background).some(c => c.auth !== null && (c.path === '/users/@me' || c.path === `/channels/${channel}`)));
-        validType.resolve(Response.json({ id: CH, type: 0 }));
         await until(() => messageRow(t, id)?.state === 'started', 6000);
         assert.equal(lookups, 2);
         assert.equal(t.world.spawns.length, 1);

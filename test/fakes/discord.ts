@@ -185,9 +185,6 @@ export function fakeDiscordHttp() {
       return typeof served === 'function' ? served(calls.at(-1)!) : new Response(served.slice(), { status: 200, headers: { 'content-length': String(served.length) } });
     }
     // The public gateway read: no token, and Discord's time in the `Date` header, in whole seconds.
-    if (path === '/users/@me' && headers.Authorization) return Response.json(BOT_USER, { headers: {
-      'cf-cache-status': 'MISS', date: new Date(control.clock()).toUTCString(),
-    } });
     if (path === '/gateway') return new Response(JSON.stringify({ url: 'wss://gateway.test' }), { status: 200, headers: { 'content-type': 'application/json', 'cf-cache-status': 'MISS', date: new Date(control.clock()).toUTCString() } });
     if (path === '/gateway/bot') return json({ url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 990, reset_after: 1000, max_concurrency: 1 } });
     const thread = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/);

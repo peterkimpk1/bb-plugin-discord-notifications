@@ -25,8 +25,8 @@ export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmo
     busy = true;
     try {
       const scope = botScope(options.token);
-      const backgroundHeld = () => options.limiter.backgroundWaitMs(scope) > 0;
-      if (backgroundHeld()) return;
+      const globallyHeld = () => options.limiter.waitMs(scope, null) > 0;
+      if (globallyHeld()) return;
       const parentGuilds = new Map<string, string | null>();
       const rows = db.prepare(`SELECT a.discord_id, a.run_id, t.channel, t.parent_channel_id
         FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
@@ -38,7 +38,7 @@ export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmo
       const record = db.prepare(`UPDATE bot_run_archives SET
         rowid=(SELECT MAX(rowid) + 1 FROM bot_run_archives), outcome=? WHERE discord_id=?`);
       for (const row of rows) {
-        if (signal.aborted || backgroundHeld()) return;
+        if (signal.aborted || globallyHeld()) return;
         const atRest = async () => (await workingAmong(threads, [row.run_id], signal))?.length === 0;
         const inScope = () => channels.get(row.channel)?.discordChannelId === row.parent_channel_id;
         const outcome = inScope()
@@ -47,7 +47,7 @@ export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmo
         if (signal.aborted) return;
         // Resume an interrupted check first. If even the first candidate exhausts the bucket,
         // rotate that attempt behind the others so a persistent 429 cannot monopolize the queue.
-        if (!outcome && backgroundHeld() && row !== rows[0]) return;
+        if (!outcome && globallyHeld() && row !== rows[0]) return;
         record.run(outcome && inScope() ? outcome : null, row.discord_id);
       }
     } finally { busy = false; }
