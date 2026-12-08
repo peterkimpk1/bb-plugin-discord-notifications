@@ -148,7 +148,8 @@ test('no table keyed by a word from a message, a setting or another system is re
     assert.ok(validateRegistry({ ...reg, seats: { claude: { ...reg.seats.claude, pool: word } } }).some(p => p.includes(`unknown pool ${word}`)), word);
     assert.ok(validateRegistry({ ...reg, work: { chore: [word] } }).some(p => p.includes(`seat ${word} does not exist`)), word);
     assert.ok(validateRegistry({ ...reg, effortByWork: { [word]: 'high' } }).some(p => p.includes('work does not exist')), word);
-    assert.match(loginProblem(null, { provider: word, seat: 'claude', work: 'chore' }) ?? '', /which uses its provider/, word);
+    // Not a name the plugin knows: the registry's id for it, as code (NM-3681), never what an object inherits.
+    assert.match(loginProblem(null, { provider: word, seat: 'claude', work: 'chore' }) ?? '', new RegExp(`which uses \`${word}\`\\.$`), word);
   }
   // And nothing in the plugin's source asks a table with `in`, where the answer includes what the table inherits.
   const sources = ['src/intake/parse.ts', 'src/intake/registry.ts', 'src/intake/route.ts', 'src/intake/classify.ts', 'src/bot/intake.ts', 'src/bot/starts.ts', 'src/bot/logins.ts', 'src/bot/workspace.ts'];

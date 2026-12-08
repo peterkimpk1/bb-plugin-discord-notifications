@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { own, recordOf } from '../own.ts';
+import { RESERVED_NAMES } from './seat-rules.ts';
 
 /**
  * The routing registry (NM-3411) is the only source for seat, model and effort.
@@ -61,19 +62,23 @@ const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortO
 /** The lowest effort the registry allows for a kind of work, or null when it sets none. */
 export const floorFor = (reg: Registry, work?: string): string | null =>
   (work ? own(reg.effortFloorByWork, work) : undefined) ?? reg.effortFloor ?? null;
+/**
+ * Whether an effort is below the floor. The floor ranks only names the registry orders (NM-3681): a
+ * name it does not order is one BB reports for a model whose names the registry leaves out, so it is
+ * not below anything. A missing effort is below any floor.
+ */
 export const belowFloor = (reg: Registry, effort: string | undefined, work?: string) => {
   const floor = floorFor(reg, work);
-  return floor !== null && rank(reg, effort) < rank(reg, floor);
+  if (floor === null) return false;
+  return !effort || (isEffort(reg, effort) && rank(reg, effort) < rank(reg, floor));
 };
 export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.includes(effort);
-
-/** Names every JavaScript object already has a meaning for. A seat or work type may not take one. */
-export const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
 /**
  * Same checks as `validate_registry` in check_routing.py, plus per-work floors when the registry has
  * them, and reserved names: this reader is the one gate, so no seat or work type named `__proto__`,
- * `constructor` or `prototype` reaches the page, the RPC or the ledger.
+ * `constructor` or `prototype` reaches the page, the RPC or the ledger. Unlike check_routing.py, an
+ * effort the registry does not order is not below the floor (`belowFloor`).
  */
 export function validateRegistry(reg: Registry): string[] {
   const reserved = [

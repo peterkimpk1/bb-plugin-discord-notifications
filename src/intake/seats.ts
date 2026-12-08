@@ -1,8 +1,10 @@
 /**
- * Switching a seat's model and effort in the routing registry (NM-3670). The page offers only models
- * BB reports for a provider BB has, efforts at or above the seat's floor, and on a provider change
- * the registry's pools; this module checks the same again. Service tiers are not edited: a saved seat
- * is on the standard tier Discord starts pin (`SERVICE_TIER`), or has none where BB reports no tiers.
+ * Switching a seat's model and effort in the routing registry (NM-3670), on any provider BB has
+ * (NM-3681). The page offers only models BB reports for a provider BB has, the efforts BB reports for
+ * the model (at or above the seat's floor where the registry orders them), and on a provider change
+ * the registry's pools, or a new pool the owner picks for a provider no seat uses yet; this module
+ * checks the same again. Service tiers are not edited: a saved seat is on the standard tier Discord
+ * starts pin (`SERVICE_TIER`), or has none where BB reports no tiers.
  * A save rewrites the file the page read, and only that file with those bytes, through a rename, with
  * the old file kept beside it as a hard link, then reads the result back with the starts path's reader.
  */
@@ -15,14 +17,18 @@ import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
 import { SERVICE_TIER } from './brief.ts';
 import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { allowedEfforts, type CatalogModel } from './seat-rules.ts';
+import { allowedEfforts, FIRST_PROVIDERS, poolNameProblem, type CatalogModel } from './seat-rules.ts';
 
 /** A provider BB has, with its models and service tiers, or why it is unavailable. */
 export type ProviderEntry = { label: string; models: CatalogModel[]; tiers: string[] } | { label: string; error: string };
 /** Every provider BB has, by id. A provider not in it is one BB does not have. */
 export type Catalog = Record<string, ProviderEntry>;
-/** Exactly what the person picked: the provider and its model, the effort, and the registry pool. */
-export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string }
+/**
+ * Exactly what the person picked: the provider and its model, the effort, and the registry pool.
+ * `newPool` is the owner asking for `pool` to be added to the registry; without it, a pool the
+ * registry does not have is refused.
+ */
+export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string; newPool?: true }
 /** What the page read: the file's real path and its content hash. A save writes only that file with those bytes. */
 export interface SeatsToken { path: string; hash: string }
 
@@ -102,10 +108,26 @@ export function unsafeNumbers(text: string): string[] {
 }
 
 /**
+ * Why a change cannot add its pool, or null. A new pool is only for a seat moving to a provider no
+ * registry seat uses yet, other than Claude Code and Codex, under a pool name no table refuses that
+ * the registry, with this batch's other changes, does not have.
+ */
+function newPoolProblem(reg: Registry, next: Record<string, any>, from: string, c: SeatChange): string | null {
+  if (c.provider === from) return `seat ${c.seat}: a new pool is only for a seat moving to another provider`;
+  if (FIRST_PROVIDERS.has(c.provider)) return `seat ${c.seat}: ${c.provider} takes one of the registry's pools, never a new one`;
+  const user = Object.entries(reg.seats).find(([, s]) => s.provider === c.provider);
+  if (user) return `seat ${c.seat}: ${c.provider} already has a seat in pool ${user[1].pool}; pick a registry pool`;
+  const bad = poolNameProblem(c.pool);
+  if (bad) return `seat ${c.seat}: ${bad}`;
+  if (Object.hasOwn(next.pools, c.pool)) return `pool ${c.pool} is already in the registry; pick it instead of a new one`;
+  return null;
+}
+
+/**
  * Applies the changes to the registry's own JSON, keeping every key the reader does not know, and
  * re-reads the result with the starts path's reader. Each seat gets exactly the provider and model
  * picked, when BB lists that model for that provider, an effort its floor and the model allow, and a
- * pool the registry has.
+ * pool the registry has, or a new one the change asks for (`newPoolProblem`).
  */
 export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], catalog: Catalog):
   { ok: true; raw: Record<string, any>; registry: Registry } | { ok: false; problems: string[] } {
@@ -129,11 +151,20 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     const listed = entry.models.find(m => m.model === c.model);
     // Only a model BB lists now, even the seat's own: its efforts are what BB reports for it.
     if (!listed) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
-    if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
     const floor = seatFloor(reg, c.seat);
-    if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
-    if (!allowedEfforts(reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
-    if (own(reg.pools, c.pool) === undefined) { problems.push(`pool ${c.pool} is not in the registry (${Object.keys(reg.pools).join(', ')})`); continue; }
+    const efforts = allowedEfforts(reg.effortOrder, floor, listed.efforts);
+    // A name the registry does not order is taken only where BB reports it and the registry orders none of the model's.
+    if (rank(c.effort) < 0 && !efforts.includes(c.effort)) {
+      problems.push(efforts.some(e => rank(e) < 0) ? `${c.model} does not take effort ${c.effort}` : `${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`);
+      continue;
+    }
+    if (floor && rank(c.effort) >= 0 && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
+    if (!efforts.includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+    if (c.newPool) {
+      const why = newPoolProblem(reg, next, seat.provider, c);
+      if (why) { problems.push(why); continue; }
+      next.pools[c.pool] = `${c.provider} usage, added on the Seats page`;
+    } else if (own(reg.pools, c.pool) === undefined) { problems.push(`pool ${c.pool} is not in the registry (${Object.keys(reg.pools).join(', ')})`); continue; }
     const out = next.seats[c.seat] as Record<string, unknown>;
     out.provider = c.provider;
     out.model = c.model;

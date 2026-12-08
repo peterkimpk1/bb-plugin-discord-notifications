@@ -202,9 +202,13 @@ that seat; it names the provider and model picked and saves exactly that pair. A
 whose answer is not its own is unavailable: it offers no models and no seat is
 saved to it. On a provider change the tab asks for the registry pool, preset to
 the one that provider's other seats use; a pool picked stays through model
-changes on that provider. Save stays off until the seat's edit is valid in
-full: a model BB lists for its provider now, an effort BB reports for that
-model at or above the floor, and a pool; the server refuses the same. While a
+changes on that provider. A move to a provider no seat uses yet, other than
+Claude Code and Codex, also offers a new pool named for the provider; the
+registry gets it only when the owner picks it and saves (`newPool` in the
+request), and a pool the registry lacks is refused otherwise. Save stays off
+until the seat's edit is valid in full: a model BB lists for its provider now,
+an effort BB reports for that model at or above the floor, and a pool; the
+server refuses the same. While a
 save is in flight the tab is read-only. A committed save ends the edit and the
 tab reads the file again. The edit is kept with the token of the file it was
 started on, above the tab and any error view, so leaving the tab or a failed
@@ -214,8 +218,14 @@ seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
 Service tiers are not edited: a saved seat on a provider BB
 reports tiers for is on `default`, the tier Discord starts pin, and one
-without tiers has no field. Efforts stop at the registry's floor, or a higher
-one a work type the seat serves sets.
+without tiers has no field. A start names `default` for a seat that names a
+tier, and for every Claude Code and Codex seat as before; any other seat is
+sent no tier. Efforts are the ones BB reports for the model. Those the
+registry's `effortOrder` names stop at its floor, or a higher one a work type
+the seat serves sets; a model none of whose efforts the registry orders offers
+BB's names as they are, and the floor does not rank them. A sign-in problem
+names Claude Code and Codex in the plugin's own words, any other provider by
+BB's display name when it is plain words, else by its id.
 
 The tab's token is the file's real path and content hash. A save reads the
 active `registryPath` again after its last wait on BB and is refused when it

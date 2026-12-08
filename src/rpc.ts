@@ -177,8 +177,13 @@ export const seatsViewSchema = z.object({
   providers: z.array(z.object({ id: z.string(), label: z.string(), seatPool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema) })),
 });
 export type SeatsView = z.infer<typeof seatsViewSchema>;
-/** Exactly what the person picked. No service tier: a saved seat is on its provider's standard tier. */
-export const seatChangeSchema = z.object({ seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), pool: z.string().min(1) }).strict();
+/**
+ * Exactly what the person picked. No service tier: a saved seat is on its provider's standard tier.
+ * `newPool` is present only when the owner picked a new pool for a provider no seat uses yet.
+ */
+export const seatChangeSchema = z.object({
+  seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), pool: z.string().min(1), newPool: z.literal(true).optional(),
+}).strict();
 /**
  * A committed save is a success with the token of the bytes written. `view` is the seats read again
  * after it, null when that failed; `refreshProblem` says why, and the save still stands.

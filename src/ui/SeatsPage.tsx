@@ -2,12 +2,13 @@ import { useEffect, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { draftOf, edited, effortOptions, listed, modelKey, modelOptions, otherFile, poolOptions, providerLabel, retarget, seatChange, type SeatDraft, type SeatsState } from './seats.ts';
+import { draftOf, edited, effortOptions, listed, modelKey, modelOptions, otherFile, poolChoices, providerLabel, retarget, seatChange, type SeatDraft, type SeatsState } from './seats.ts';
 
 /**
- * Each routing registry seat's model and effort (NM-3670). Models are what BB lists for each
- * provider; efforts stop at the seat's floor; a provider change asks for the registry pool. Service
- * tiers are not edited here.
+ * Each routing registry seat's model and effort (NM-3670), on any provider BB has (NM-3681). Models
+ * are what BB lists for each provider; efforts are what BB reports for the model, stopping at the
+ * seat's floor where the registry orders them; a provider change asks for the registry pool, or the
+ * owner picks a new one for a provider no seat uses yet. Service tiers are not edited here.
  *
  * One seat is edited at a time, and its draft belongs to the file it was started on. While a save is
  * in flight the tab is read-only. A committed save ends the draft and the tab reads its view from
@@ -84,6 +85,8 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
           const locked = saving || (!!edit && !mine);
           const moves = d.provider !== seat.provider;
           const efforts = effortOptions(view, seat, d.provider, d.model);
+          // BB's own effort names for a model the registry's order leaves out: the floor does not rank them.
+          const unranked = efforts.length > 0 && efforts.every(e => !view.effortOrder.includes(e));
           const changed = mine && edited(seat, d);
           const set = (next: SeatDraft) => setState(s => {
             // A draft of another file is no draft here: its discard is on its way.
@@ -112,7 +115,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                 <Field label="Model" hint={moves ? `Moves to ${providerLabel(view, d.provider)}` : undefined}>
                   <Listbox label={`${seat.name} model`} disabled={locked} value={modelKey(d.provider, d.model)} options={modelOptions(view, seat, d)} onChange={key => set(retarget(view, seat, d, key))} />
                 </Field>
-                <Field label="Effort" hint={seat.floor ? `Not below ${seat.floor}` : undefined} error={!listed(view, d.provider, d.model) ? 'BB does not list this model now. Pick another model' : efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
+                <Field label="Effort" hint={unranked ? 'As BB names them for this model' : seat.floor ? `Not below ${seat.floor}` : undefined} error={!listed(view, d.provider, d.model) ? 'BB does not list this model now. Pick another model' : efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
                   <Listbox
                     label={`${seat.name} effort`} disabled={locked} value={efforts.includes(d.effort) ? d.effort : ''} invalid={!efforts.includes(d.effort)}
                     options={efforts.map(e => ({ value: e, label: e }))}
@@ -121,7 +124,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                 </Field>
                 {moves ? (
                   <Field label="Pool" hint="The usage pool its runs count against" error={d.pool ? undefined : 'Pick a pool'}>
-                    <Listbox label={`${seat.name} pool`} disabled={locked} value={d.pool} invalid={!d.pool} options={poolOptions(view).map(p => ({ value: p, label: p }))} onChange={pool => set({ ...d, pool })} />
+                    <Listbox label={`${seat.name} pool`} disabled={locked} value={d.pool} invalid={!d.pool} options={poolChoices(view, seat, d.provider)} onChange={pool => set({ ...d, pool })} />
                   </Field>
                 ) : (
                   <div className="min-w-0">
@@ -142,7 +145,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
         })}
       </ul>
       <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
-        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. Models are the ones BB lists for each provider; efforts never go below the registry's floor ({view.effortFloor ?? 'none'}). A saved seat runs on its provider's standard service tier.
+        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A saved seat runs on its provider's standard service tier, where it has tiers.
       </p>
     </Card>
   );

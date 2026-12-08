@@ -1,5 +1,6 @@
 import type { Channel } from './channels.ts';
 import type { SeatRoute } from './route.ts';
+import { FIRST_PROVIDERS } from './seat-rules.ts';
 import { TASK_KEY } from './tasks.ts';
 
 export const REQUEST_LIMIT = 4000;
@@ -9,8 +10,16 @@ const NEVER = 'Never merge, never deploy, never touch production or production d
  * an instruction to the run; nothing in BB or the plugin enforces it or checks the run's output.
  */
 export const DISCORD_DATA = 'Data: this run was started from Discord. Do not open, copy, quote or summarize customer data, consultation records or Cultivera data, and do not use production access: work against seeded preview data only. This is an instruction for you to follow, and nothing enforces it: if the work needs that data, stop and ask Peter on the task.';
-/** Every spawn pins the service tier; it never follows a client preference. */
+/** Every spawn that names a service tier pins this one; it never follows a client preference. */
 export const SERVICE_TIER = 'default';
+/**
+ * The service tier a start names for a seat: the standard one when the seat names a tier, which the
+ * Seats page writes only for a provider BB reports tiers for, or when its provider is Claude Code or
+ * Codex, as every start did before NM-3681 (`FIRST_PROVIDERS`). Null otherwise: a provider with no
+ * tiers is sent none.
+ */
+export const startTier = (seat: { provider: string; serviceTier?: string | undefined }): typeof SERVICE_TIER | null =>
+  seat.serviceTier !== undefined || FIRST_PROVIDERS.has(seat.provider) ? SERVICE_TIER : null;
 const PR_WORDS = { none: 'commit on the branch; open no pull request', draft: 'open a draft pull request at most', ready: 'a ready pull request at most' } as const;
 
 /** Remove what could break out of the quote or ping people. The text stays readable. */
@@ -110,7 +119,7 @@ export function spawnArgs(seat: SeatRoute, options: { projectId: string; permiss
     '--provider', seat.provider,
     '--model', seat.model,
     '--reasoning-level', seat.effort,
-    '--service-tier', SERVICE_TIER,
+    ...(startTier(seat) ? ['--service-tier', SERVICE_TIER] : []),
     '--permission-mode', options.permissionMode,
     '--title', options.title,
     '--prompt-file', '-',

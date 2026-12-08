@@ -137,6 +137,10 @@ test('a new pool is made only when the owner asks for it, for a provider no seat
     /a new pool is only for a seat moving to another provider/);
   assert.match(problemsOf(applySeatChanges(fixture(), [move({ newPool: true }), move({ seat: 'ui-author', newPool: true })], catalog)), /pool google-neon is already in the registry/,
     'one batch cannot make a pool twice');
+  const noCodex = fixture();
+  for (const name of ['hard-backend', 'chores-reviews']) Object.assign(noCodex.seats[name], { provider: 'claude-code', model: 'claude-sonnet-5-5', pool: 'claude' });
+  assert.match(problemsOf(applySeatChanges(noCodex, [{ seat: 'light', provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', pool: 'openai', newPool: true }], catalog)),
+    /codex takes one of the registry's pools, never a new one/, 'Claude Code and Codex keep main\'s pools, even with no seat on them');
 });
 
 test('a save with a new pool writes through the same checked write: a hard-linked backup, and refused on a changed file', async () => {
@@ -222,6 +226,7 @@ test('on the Seats page, moving a seat to a provider no seat uses offers a new p
   try {
     await page.pick('light model', 'Gemini Neon 2');
     assert.deepEqual(await page.options('light effort'), ['none', 'ultra']);
+    assert.match(page.text(), /As BB names them for this model/, 'no floor is claimed for names the registry does not order');
     assert.equal(page.shown('light pool'), 'Choose…', 'no pool is preset, and none made, without the owner');
     assert.equal(page.byLabel('Save light').hasAttribute('disabled'), true);
     assert.deepEqual(await page.options('light pool'), ['claude', 'codex', 'New pool: google-neon']);

@@ -5,31 +5,49 @@
  * route whose provider is not `ready` there starts nothing, and no other seat or provider is tried.
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { redact } from '../discord/safety.ts';
 import { bounded } from '../lifecycle.ts';
 
 export const LOGIN_STATUSES = ['ready', 'unauthenticated', 'expired', 'not_installed', 'unsupported_version', 'unknown'] as const;
 export type LoginStatus = typeof LOGIN_STATUSES[number];
-/** One machine's providers' sign-in states, by provider id. Nothing else BB says about a provider is kept. */
-export type Logins = ReadonlyMap<string, { status: LoginStatus }>;
+/**
+ * One machine's providers' sign-in states, by provider id, and BB's display name for each. Nothing
+ * else BB says about a provider is kept.
+ */
+export type Logins = ReadonlyMap<string, { status: LoginStatus; name?: string }>;
 /** The machine's providers, or null when BB could not say. Never cached. */
 export type LoginSource = (hostId: string, signal: AbortSignal) => Promise<Logins | null>;
 
 /** The longest one read may take. The host's calls take no signal. */
 const HOST_MS = 10_000;
 /**
- * The providers this plugin can name and how each is signed in: fixed words of its own. BB's display
- * name and login command for a provider are text BB supplies, and no reply repeats them.
+ * The providers this plugin names, and how each is signed in, in fixed words of its own. Any other
+ * provider (NM-3681) is named as BB names it, when that name is plain (`plainName`), and otherwise by
+ * its id. BB's login command is text BB supplies, and no reply repeats it.
  */
 const KNOWN = new Map<string, { name: string; signIn: string }>([
   ['codex', { name: 'Codex', signIn: 'codex login' }],
   ['claude-code', { name: 'Claude Code', signIn: 'claude /login' }],
 ]);
+/**
+ * BB's display name for a provider, when it is plain words a reply can carry: letters, digits,
+ * spaces, dots, pluses and dashes, at most 32 of them. A name with a link, a mention or markup is not.
+ */
+const PLAIN_NAME = /^[\p{L}\p{N}](?:[\p{L}\p{N} .+-]{0,30}[\p{L}\p{N}+.])?$/u;
+const plainName = (name: string | undefined) => (name && PLAIN_NAME.test(name) && redact(name) === name ? name : null);
+/** A provider's name in a reply: the plugin's own words, BB's plain name, or the registry's id for it as code. */
+function providerName(provider: string, login: { name?: string } | undefined): string {
+  const id = provider.replace(/[^\w.+-]/g, '');
+  return KNOWN.get(provider)?.name ?? plainName(login?.name) ?? (id ? `\`${id}\`` : 'its provider');
+}
 
 export function providerLoginSource(bb: Pick<BbPluginApi, 'sdk'>): LoginSource {
   return async (hostId, signal) => {
     try {
       const { providers } = await bounded(bb.sdk.system.providerStates({ hostId, signal }), signal, HOST_MS);
-      return new Map(providers.map(p => [p.providerId, { status: (LOGIN_STATUSES as readonly string[]).includes(p.status) ? p.status as LoginStatus : 'unknown' }]));
+      return new Map(providers.map(p => [p.providerId, {
+        status: (LOGIN_STATUSES as readonly string[]).includes(p.status) ? p.status as LoginStatus : 'unknown', name: p.displayName,
+      }]));
     } catch (error) {
       if (signal.aborted) throw error;
       return null;
@@ -39,14 +57,14 @@ export function providerLoginSource(bb: Pick<BbPluginApi, 'sdk'>): LoginSource {
 
 /**
  * What stops this seat on the sender's machine, in words the owner can act on: the seat, the work
- * and the login it needs. Null when its provider is signed in there. Fixed words over registry keys:
- * the machine is named by whoever calls this, by its id.
+ * and the login it needs. Null when its provider is signed in there. Fixed words over registry keys,
+ * and the provider as `providerName` names it: the machine is named by whoever calls this, by its id.
  */
 export function loginProblem(logins: Logins | null, at: { provider: string; seat: string; work: string }): string | null {
   const login = logins?.get(at.provider);
   if (login?.status === 'ready') return null;
   const known = KNOWN.get(at.provider);
-  const name = known?.name ?? 'its provider';
+  const name = providerName(at.provider, login);
   const why = `${at.work} work runs on the ${at.seat} seat, which uses ${name}`;
   const signIn = known ? ` Sign in there with \`${known.signIn}\`.` : '';
   if (!logins) return `BB could not say whether ${name} is signed in on your BB machine, and ${why}.`;

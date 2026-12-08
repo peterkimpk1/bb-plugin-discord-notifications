@@ -1,13 +1,14 @@
 /**
  * What the Seats page offers for one seat, from the Seats view: each provider's models as their own
  * choices, the efforts the seat's floor and the chosen model allow, and on a provider change the
- * registry pool. Plain data, so the page and its tests read the same answer.
+ * registry pool, or a new one for a provider no seat uses yet (NM-3681). Plain data, so the page and
+ * its tests read the same answer.
  */
-import { allowedEfforts } from '../intake/seat-rules.ts';
+import { allowedEfforts, FIRST_PROVIDERS, newPoolName } from '../intake/seat-rules.ts';
 import type { SeatsView } from '../rpc.ts';
 
 type Seat = SeatsView['seats'][number];
-/** `pool` is empty until one is picked for a provider no other seat uses. */
+/** `pool` is empty until one is picked for a provider no other seat uses. A pool the registry does not have is the new one `newPool` offers. */
 export interface SeatDraft { provider: string; model: string; effort: string; pool: string }
 export interface ModelOption { value: string; label: string; group: string; detail: string }
 
@@ -66,6 +67,27 @@ export function fitEffort(view: SeatsView, seat: Seat, provider: string, model: 
 export const poolOptions = (view: SeatsView) => view.pools;
 
 /**
+ * The new pool the page offers a seat moving to a provider no registry seat uses yet: named for the
+ * provider, when that is a pool name the registry does not have. Null otherwise, and for Claude Code
+ * and Codex, which are offered the registry's pools only, as before NM-3681. The registry gets it
+ * only when the owner picks it and saves.
+ */
+export function newPool(view: SeatsView, seat: Seat, provider: string): string | null {
+  if (FIRST_PROVIDERS.has(provider) || provider === seat.provider || view.seats.some(s => s.provider === provider)) return null;
+  const name = newPoolName(provider);
+  return name && !view.pools.includes(name) ? name : null;
+}
+
+/** The pools a seat moving to `provider` can pick: the registry's, then the new one `newPool` offers. */
+export function poolChoices(view: SeatsView, seat: Seat, provider: string): { value: string; label: string; detail?: string }[] {
+  const fresh = newPool(view, seat, provider);
+  return [
+    ...poolOptions(view).map(p => ({ value: p, label: p })),
+    ...(fresh ? [{ value: fresh, label: `New pool: ${fresh}`, detail: 'Added to the routing registry when you save' }] : []),
+  ];
+}
+
+/**
  * A draft after picking another model: the effort fitted. The pool stays while the provider does;
  * a provider change presets it: the seat's own pool back on its own provider, else the pool that
  * provider's other seats use, else none until the person picks.
@@ -81,12 +103,14 @@ export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
 
 /**
  * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
- * full: a model BB lists for its provider now, an effort BB reports for that model at or above the
- * seat's floor, and a registry pool.
+ * full: a model BB lists for its provider now, an effort the seat may take with that model, and a
+ * registry pool or the new one the page offered, which the change then asks for.
  */
 export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
-  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && view.pools.includes(d.pool);
-  return valid && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
+  const fresh = !view.pools.includes(d.pool) && d.pool === newPool(view, seat, d.provider);
+  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (view.pools.includes(d.pool) || fresh);
+  if (!valid || !edited(seat, d)) return null;
+  return { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}) };
 }
 
 type Token = NonNullable<SeatsView['token']>;

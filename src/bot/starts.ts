@@ -59,10 +59,10 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
-import { buildBrief, requestLabel, SERVICE_TIER } from '../intake/brief.ts';
+import { buildBrief, requestLabel, startTier, type SERVICE_TIER } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
-import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
+import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
 import type { Outcome } from '../intake/route.ts';
@@ -140,6 +140,8 @@ export interface StartPlan {
   provider: string;
   model: string;
   effort: Reasoning;
+  /** The standard tier, or null for a seat whose provider has none (`startTier`). */
+  serviceTier: typeof SERVICE_TIER | null;
   permissionMode: PermissionMode;
   /** What the brief asks about pull requests. Only asked: nothing enforces it. */
   pullRequest: PullRequestLimit;
@@ -152,7 +154,7 @@ export interface StartPlan {
   brief: string;
 }
 
-export interface StartRecord extends Omit<StartPlan, 'brief' | 'effort'> {
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'effort' | 'serviceTier'> {
   effort: string;
   state: StartState;
   runThreadId: string | null;
@@ -401,7 +403,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
-  if (!isEffort(reg, route.effort)) return no(`effort ${route.effort} is no longer in the registry`);
+  // An effort the registry orders, or the one it names for this seat and work: a model's own name the order leaves out (NM-3681).
+  if (!isEffort(reg, route.effort) && route.effort !== defaultEffort(reg, route.seat, o.work)) return no(`effort ${route.effort} is no longer in the registry`);
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
   if (dispatch.length) return no(dispatch.join('; '));
   const effort = (REASONING as readonly string[]).includes(route.effort) ? route.effort as Reasoning : null;
@@ -433,7 +436,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
-      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
+      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort, serviceTier: startTier(seat),
       permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
@@ -459,7 +462,8 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
  * The spawn call's arguments, built at the moment of the call. The brief is the one text input. It
  * goes to the owner's own BB thread with the owner's words as they typed them: a run starts only
  * from a message the seal changed nothing in, so the stored text is the typed one. The title is made of trusted fields. The model, effort,
- * permission mode and service tier are marked explicit, so BB keeps them instead of a default.
+ * permission mode and service tier are marked explicit, so BB keeps them instead of a default; a
+ * seat with no tier (`startTier`) is sent none, and none is marked.
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
 export function spawnRequest(plan: StartPlan): SpawnArgs {
@@ -470,8 +474,10 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
     environment: plan.workspace === 'project-command'
       ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
       : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
-    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort, serviceTier: SERVICE_TIER, permissionMode: plan.permissionMode,
-    executionInputSources: { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' } as const,
+    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort, ...(plan.serviceTier ? { serviceTier: plan.serviceTier } : {}), permissionMode: plan.permissionMode,
+    executionInputSources: {
+      providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
+    } as const,
     visibility: 'visible' as const,
     // Seeding metadata attributes the thread to this plugin. It is how `findRun` finds it again, and
     // how a working thread is placed in its channel and on its task without this plugin's own record.
