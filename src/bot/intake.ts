@@ -51,6 +51,7 @@ import type { RegisterEnrollment } from './history.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Channel, Level } from '../intake/channels.ts';
+import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import { classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
 import { JevError, type JevClient } from '../intake/jev.ts';
@@ -728,7 +729,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // `task:` tag's value is the message's until BB Tasks has given the task, which only a start
     // asks for (`startFor`), and nothing of a message is written into a name the bot posts.
     const placed = (reply: say.Reply) => say.withNotRead(reply, c.parsed.misplaced);
-    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on, live.reach)), label: { work: null, task: null }, row };
+    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on, live.reach, o.route)), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: null }, row };
@@ -786,7 +787,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
-    return { state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}`, reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId }) };
+    // A seat on another provider than Claude Code and Codex had its tier and effort checked when it was saved, not now: name it.
+    const check = FIRST_PROVIDERS.has(r.provider) ? null : { seat: r.seat, provider: r.provider };
+    return {
+      state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}${check ? `; check seat ${check.seat} on ${check.provider} on the Seats page` : ''}`,
+      reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId, check }),
+    };
   }
 
   /**

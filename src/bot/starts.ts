@@ -59,12 +59,13 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
-import { buildBrief, requestLabel, SERVICE_TIER } from '../intake/brief.ts';
+import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
-import { checkDispatch, isEffort, type Registry } from '../intake/registry.ts';
+import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
+import { effortShown, FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
@@ -123,9 +124,13 @@ export type Workspace = typeof WORKSPACES[number];
 /** BB's states for a thread with no work going. Any other state, one this plugin has never seen included, counts as working. */
 export const AT_REST: ReadonlySet<string> = new Set(['idle', 'error']);
 
-/** BB's reasoning levels. A registry effort outside them is not started. */
-const REASONING = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'] as const;
-type Reasoning = typeof REASONING[number];
+/**
+ * BB's reasoning levels. A Claude Code or Codex seat's effort outside them is not started, as on
+ * main. Any other provider's seat is judged by the rule its Seats save used, never by this list.
+ */
+const REASONING: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode'];
+type Reasoning = SpawnArgs['reasoningLevel'];
+type Tier = NonNullable<SpawnArgs['serviceTier']>;
 
 /** Everything a start runs with, decided by the gate from trusted fields only. */
 export interface StartPlan {
@@ -139,7 +144,10 @@ export interface StartPlan {
   work: string;
   provider: string;
   model: string;
-  effort: Reasoning;
+  /** The effort it is sent, or null for a seat at its model default: no effort is sent (`effortMode`). */
+  effort: string | null;
+  /** The tier the seat starts on, or null for one that names none (`startTier`). */
+  serviceTier: string | null;
   permissionMode: PermissionMode;
   /** What the brief asks about pull requests. Only asked: nothing enforces it. */
   pullRequest: PullRequestLimit;
@@ -152,7 +160,11 @@ export interface StartPlan {
   brief: string;
 }
 
-export interface StartRecord extends Omit<StartPlan, 'brief' | 'effort'> {
+/**
+ * `effort` is the effort as replies show it (`effortShown`): written for the started reply, never
+ * sent, compared or read back as an effort.
+ */
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | 'effort'> {
   effort: string;
   state: StartState;
   runThreadId: string | null;
@@ -401,11 +413,16 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
-  if (!isEffort(reg, route.effort)) return no(`effort ${route.effort} is no longer in the registry`);
+  // An effort the registry orders. On a provider other than Claude Code and Codex, also the one the
+  // registry names for this seat and work: a model's own name the order leaves out, which the Seats
+  // save took from BB's names for the model (NM-3681). `checkDispatch` applies the floor to ranked names only.
+  const ordered = route.effort !== null && isEffort(reg, route.effort);
+  if (!ordered && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
+    return no(`effort ${effortShown(route.effort)} is no longer in the registry`);
+  }
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
   if (dispatch.length) return no(dispatch.join('; '));
-  const effort = (REASONING as readonly string[]).includes(route.effort) ? route.effort as Reasoning : null;
-  if (!effort) return no(`effort ${route.effort} is not a BB reasoning level`);
+  if (FIRST_PROVIDERS.has(seat.provider) && (route.effort === null || !REASONING.includes(route.effort))) return no(`effort ${effortShown(route.effort)} is not a BB reasoning level`);
   const seen = channelFor(channel, person);
   if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
   // The seat's provider, signed in on that machine as of this read. No other seat or provider is tried.
@@ -433,7 +450,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
-      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
+      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort: route.effort,
+      serviceTier: startTier(seat),
       permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
@@ -459,10 +477,12 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
  * The spawn call's arguments, built at the moment of the call. The brief is the one text input. It
  * goes to the owner's own BB thread with the owner's words as they typed them: a run starts only
  * from a message the seal changed nothing in, so the stored text is the typed one. The title is made of trusted fields. The model, effort,
- * permission mode and service tier are marked explicit, so BB keeps them instead of a default.
+ * permission mode and service tier are marked explicit, so BB keeps them instead of a default; a
+ * seat that gets no tier (`startTier`) is sent none, and none is marked.
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
 export function spawnRequest(plan: StartPlan): SpawnArgs {
+  const effort = plan.effort;
   return {
     projectId: plan.projectId,
     title: plan.title,
@@ -470,8 +490,12 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
     environment: plan.workspace === 'project-command'
       ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
       : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
-    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort, serviceTier: SERVICE_TIER, permissionMode: plan.permissionMode,
-    executionInputSources: { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' } as const,
+    // Another provider's own effort and tier names are BB's to judge: the SDK's types list only the first providers' names.
+    // A seat at its model default is sent no reasoning level, so BB uses the model's default (`effortMode`).
+    providerId: plan.provider, model: plan.model, ...(effort !== null ? { reasoningLevel: effort as Reasoning } : {}), ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
+    executionInputSources: {
+      providerId: 'explicit', model: 'explicit', ...(effort !== null ? { reasoningLevel: 'explicit' } : {}), ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
+    } as const,
     visibility: 'visible' as const,
     // Seeding metadata attributes the thread to this plugin. It is how `findRun` finds it again, and
     // how a working thread is placed in its channel and on its task without this plugin's own record.
@@ -514,7 +538,7 @@ export function createStartStore(db: Db, seal: Sealer) {
         const added = db.prepare(`INSERT INTO bot_starts(request_id,channel,author_id,state,project_id,host_id,seat,work,provider,model,effort,
             permission_mode,pull_request,workspace,task,task_id,title,sent_at) VALUES(?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.channel, plan.authorId, plan.projectId, plan.hostId, plan.seat, plan.work,
-          plan.provider, plan.model, plan.effort, plan.permissionMode, plan.pullRequest, plan.workspace, plan.task, plan.taskId, plan.title, sentAt(plan.requestId)).changes === 1;
+          plan.provider, plan.model, effortShown(plan.effort), plan.permissionMode, plan.pullRequest, plan.workspace, plan.task, plan.taskId, plan.title, sentAt(plan.requestId)).changes === 1;
         return added ? 'reserved' : 'exists';
       })();
     },

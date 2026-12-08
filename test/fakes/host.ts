@@ -15,6 +15,8 @@ import plugin from '../../server.ts';
 import { FakeGateway, fakeDiscordHttp } from './discord.ts';
 import { fakeProviders } from './models.ts';
 
+type Providers = ReturnType<typeof fakeProviders>;
+
 export const registryPath = new URL('../fixtures/registry.json', import.meta.url).pathname;
 export const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
 export const JEV_KEY = 'tsk-jev-key-for-tests-0123456789abcdef';
@@ -105,6 +107,10 @@ export interface FakeBb {
   loginsDown: boolean;
   /** Each machine whose provider states were read, in order. */
   loginReads: string[];
+  /** BB's installed providers and their models (`providers.list`, `providers.models`). A test adds a provider to `infos` and `catalog`. */
+  providers: Providers;
+  /** The providers each machine's provider states list: id, display name and login command. A test adds one. */
+  providerStates: [string, string, string][];
   /** What the host entry's `runCommand` answers. */
   runCommand: (input: { command: string; cwd: string; env: Record<string, string> }) => { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
 }
@@ -169,6 +175,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
+    providers: fakeProviders(), providerStates: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']],
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
   };
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false }, bb: bbWorld };
@@ -207,13 +214,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
     },
     // The models BB reports per provider, for the Seats page (NM-3670).
-    providers: fakeProviders().area,
+    providers: bbWorld.providers.area,
     system: {
       providerStates: async ({ hostId }: { hostId: string }) => {
         bbWorld.loginReads.push(hostId);
         if (bbWorld.loginsHold) await bbWorld.loginsHold;
         if (bbWorld.loginsDown) throw new Error('provider states are not answering');
-        return { providers: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']].map(([providerId, displayName, loginCommand]) => ({
+        return { providers: bbWorld.providerStates.map(([providerId, displayName, loginCommand]) => ({
           providerId, displayName: `${displayName}${planted()}`, loginCommand: `${loginCommand}${planted()}`, status: bbWorld.logins[hostId]?.[providerId!] ?? 'ready',
           accountEmail: null, canInstall: false, canUpdate: false, installedVersion: '1.0.0', minimumSupportedVersion: null, planLabel: null, statusMessage: null,
         })) };

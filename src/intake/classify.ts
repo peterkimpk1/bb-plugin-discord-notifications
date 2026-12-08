@@ -11,6 +11,7 @@ import { channelFor, type Person } from './people.ts';
 import { matchRule, route, type Outcome, type SeatRoute } from './route.ts';
 import { own } from '../own.ts';
 import type { Registry } from './registry.ts';
+import { effortShown } from './seat-rules.ts';
 
 export interface IntakeContext {
   registry: Registry;
@@ -223,7 +224,7 @@ export function formatClassification(c: Classification, registry: Registry): str
     row('', `needs a decision ${pct(c.jev.needsDecision ?? 0)} · production ${pct(c.jev.production ?? 0)}`);
   } else row('Jev', c.jevError ? `not asked: ${c.jevError}` : 'not asked');
   const o = c.outcome;
-  const seat = (r: SeatRoute) => `${r.seat}, ${r.provider}/${r.model} at ${r.effort}${r.shape === 'one-thread' ? '' : `, ${r.shape.replace(/-/g, ' ')}`}`;
+  const seat = (r: SeatRoute) => `${r.seat}, ${r.provider}/${r.model} at ${effortShown(r.effort)}${r.shape === 'one-thread' ? '' : `, ${r.shape.replace(/-/g, ' ')}`}`;
   if (o.kind === 'route') row('Route', `${o.work} → ${o.seats.map(seat).join(' + ')} (${o.source}, ${pct(o.confidence)})${o.dry ? ', dry run' : ''}`);
   if (o.kind === 'choose') row('Route', `ask the person to pick: ${o.options.map((opt, i) => `${i + 1}) ${opt.work} → ${opt.seats.map(seat).join(' + ')} (${pct(opt.p)})`).join('  ')}`);
   if (o.kind === 'ignore') row('Route', 'none: not addressed to the factory');

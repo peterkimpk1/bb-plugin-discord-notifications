@@ -202,9 +202,17 @@ that seat; it names the provider and model picked and saves exactly that pair. A
 whose answer is not its own is unavailable: it offers no models and no seat is
 saved to it. On a provider change the tab asks for the registry pool, preset to
 the one that provider's other seats use; a pool picked stays through model
-changes on that provider. Save stays off until the seat's edit is valid in
-full: a model BB lists for its provider now, an effort BB reports for that
-model at or above the floor, and a pool; the server refuses the same. While a
+changes on that provider. A move to a provider no seat uses yet, other than
+Claude Code and Codex, also offers a new pool, named for the provider when
+that name is free; the owner can type another name, checked as the writer
+checks it (lower-case letters, digits and dashes, not `__proto__`,
+`constructor` or `prototype`, not a pool the registry has), with the reason
+shown under the box. The registry gets it only when the owner picks it and
+saves (`newPool` in the request), and a pool the registry lacks is refused
+otherwise. Save stays off
+until the seat's edit is valid in full: a model BB lists for its provider now,
+an effort BB reports for that model at or above the floor, and a pool; the
+server refuses the same. While a
 save is in flight the tab is read-only. A committed save ends the edit and the
 tab reads the file again. The edit is kept with the token of the file it was
 started on, above the tab and any error view, so leaving the tab or a failed
@@ -212,10 +220,38 @@ load never loses it; a view with another token (a reload, a refresh, a
 changed path) discards it, and the tab says which seat lost it. The registry reader refuses a
 seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
-Service tiers are not edited: a saved seat on a provider BB
-reports tiers for is on `default`, the tier Discord starts pin, and one
-without tiers has no field. Efforts stop at the registry's floor, or a higher
-one a work type the seat serves sets.
+Claude Code and Codex seats are saved as before: on `default`, the tier
+Discord starts pin, where BB reports tiers for the provider, and with no field
+otherwise; every Claude Code and Codex start names `default`. A seat on any
+other provider gets a **Tier** picker with the tiers BB reports for its
+provider, or none; the save refuses a tier BB does not report (`serviceTier`
+in the request), and a stored tier BB stopped reporting must be picked again
+before the seat saves. A start or dry run of such a seat sends its stored tier
+exactly as stored, or none, and asks BB nothing about providers: starts, dry
+commands, classification and history import make no `providers.list` call.
+If BB no longer takes the seat's tier or effort and does not confirm the
+start, the reply names the seat to change on the Seats page. Claude Code and
+Codex keep main's effort rule everywhere (reader, Seats page, save, start): an
+effort must be in the registry's `effortOrder`, at or above the floor. On any
+other provider the efforts are the names BB reports for the model; a name the
+registry orders must meet the floor, or a higher one a work type the seat
+serves sets, and a name it does not order always passes. A model BB lists
+with no effort names, only a default, is offered at "model default" and saved
+with `"effortMode": "model-default"` on the seat, its `effort` keeping BB's
+name for that default for tools that read every seat's effort; the plugin
+reads such a seat as having no effort and starts it with no reasoning level,
+so BB uses its default, and the floor does not refuse it. A real effort with
+any name, `model-default` included, is an effort like any other. A start on
+such a provider sends only the effort the seat runs at for the work: a typed
+`effort:` that differs is refused, naming the seat and that effort, as the
+save checked only that one against the model, and a summary reply names the
+route as well. The Seats page's lists use values no pool or effort name can
+take, so a pool or effort named like a page action is only itself. A move to such a
+provider is refused, naming them, when an `effortByWork` effort for a work
+type the seat serves, or its subagents, would not run on the new model; the
+page never rewrites them. A sign-in problem
+names Claude Code and Codex in the plugin's own words, any other provider by
+BB's display name when it is plain words, else by its id.
 
 The tab's token is the file's real path and content hash. A save reads the
 active `registryPath` again after its last wait on BB and is refused when it

@@ -45,12 +45,12 @@ const overlapping = (): Record<string, FakeEntry> => {
 };
 
 test('efforts offered never go below the floor and only name efforts the model takes', () => {
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max'],
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max'],
     'BB efforts outside the registry order are not offered');
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high']), ['high']);
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium']), []);
-  assert.deepEqual(allowedEfforts(ORDER, 'high', null), ['high', 'xhigh', 'max'], 'with no word from BB, the registry order above the floor');
-  assert.deepEqual(allowedEfforts(ORDER, null, ['medium', 'high']), ['medium', 'high']);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium', 'high']), ['high']);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium']), []);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', null), ['high', 'xhigh', 'max'], 'with no word from BB, the registry order above the floor');
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, null, ['medium', 'high']), ['medium', 'high']);
 
   const reg = parseRegistry(fixture());
   assert.equal(seatFloor(reg, 'ui-author'), 'high');
@@ -273,15 +273,17 @@ test('the Seats view lists each seat, the work types using it, the registry pool
     assert.equal(v.effortFloor, 'high');
     assert.deepEqual(v.pools, ['claude', 'codex']);
     const ui = v.seats.find(s => s.name === 'ui-author')!;
-    assert.deepEqual({ ...ui }, { name: 'ui-author', provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude', subagents: null, floor: 'high', work: ['ui', 'ui-small', 'ui-revamp-pair'] },
-      'no service tier is shown');
+    assert.deepEqual({ ...ui }, { name: 'ui-author', provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude', subagents: null, floor: 'high', work: ['ui', 'ui-small', 'ui-revamp-pair'],
+      overrides: [{ work: 'ui-small', effort: 'high', floor: 'high' }], serviceTier: null },
+      'a seat naming no service tier shows none');
+    assert.equal(v.seats.find(s => s.name === 'hard-backend')!.serviceTier, 'default', 'the stored tier, as stored');
     assert.deepEqual(v.seats.find(s => s.name === 'lead')!.subagents, { model: 'claude-opus-5-5', effort: 'high' });
     assert.deepEqual(v.providers.map(p => [p.id, p.label, p.seatPool, p.error, p.models.map(m => m.model)]), [
       ['claude-code', 'Claude Code', 'claude', null, ['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']],
       ['codex', 'Codex', 'codex', null, ['gpt-6.2-astra', 'gpt-6.2-sol']],
       ['custom-acp', 'custom-acp', 'claude', 'BB does not have provider custom-acp; the seat keeps it until you move it', []],
     ]);
-    assert.ok(!('tiers' in v.providers[1]!));
+    assert.deepEqual(v.providers.map(p => p.tiers), [[], ['default', 'fast'], []], 'the tiers BB reports for each provider, for a seat on one Claude Code and Codex do not cover');
     assert.deepEqual(v.providers[0]!.models[0], { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max'] });
     assert.deepEqual(providers.reads.sort(), ['claude-code', 'codex'], 'models are asked of BB for each provider BB has');
   } finally { await harness.lifecycle.dispose(); }
@@ -305,8 +307,9 @@ test('saving from the page writes the file and answers with the new token and vi
 
     const free = await rpc<Refused>('seats.save', { token: saved.token, changes: [change('light', 'claude-sonnet-9', 'high')] });
     assert.match(free.problems.join(), /claude-sonnet-9 is not a model BB lists for claude-code/);
-    await assert.rejects(rpc('seats.save', { token: saved.token, changes: [{ ...change('hard-backend', 'gpt-6.2-astra', 'high'), serviceTier: 'fast' }] }),
-      'a change cannot name a service tier');
+    const tiered = await rpc<Refused>('seats.save', { token: saved.token, changes: [{ ...change('hard-backend', 'gpt-6.2-astra', 'high'), serviceTier: 'fast' }] });
+    assert.deepEqual([tiered.ok, tiered.problems], [false, ['seat hard-backend: codex runs on its standard tier; a save names no tier for it']], 'a Codex change cannot name a service tier');
+    await assert.rejects(rpc('seats.save', { token: saved.token, changes: [{ ...change('hard-backend', 'gpt-6.2-astra', 'high'), serviceTier: '' }] }), 'nor an empty one');
 
     // The setting now names a byte-identical copy: the page's token is for the other file.
     const copy = registryCopy(readFileSync(path, 'utf8'));
@@ -442,10 +445,10 @@ test('the page offers each provider\'s models as their own choices, the efforts 
     assert.deepEqual(poolOptions(v), ['claude', 'codex']);
 
     const draft = draftOf(seat('ui-author'));
-    assert.deepEqual(draft, { provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude' });
-    assert.deepEqual(retarget(v, seat('ui-author'), draft, modelKey('codex', 'gpt-6.2-sol')), { provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', pool: 'codex' },
+    assert.deepEqual(draft, { provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude', serviceTier: null });
+    assert.deepEqual(retarget(v, seat('ui-author'), draft, modelKey('codex', 'gpt-6.2-sol')), { provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', pool: 'codex', serviceTier: null },
       'a provider change presets the pool its other seats use');
-    assert.deepEqual(retarget(v, seat('ui-author'), draft, modelKey('claude-code', 'claude-sonnet-5-5')), { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'max', pool: 'claude' },
+    assert.deepEqual(retarget(v, seat('ui-author'), draft, modelKey('claude-code', 'claude-sonnet-5-5')), { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'max', pool: 'claude', serviceTier: null },
       'the same provider keeps the seat\'s pool');
 
     const picked = { ...retarget(v, seat('ui-author'), draft, modelKey('codex', 'gpt-6.2-sol')), pool: 'claude' };

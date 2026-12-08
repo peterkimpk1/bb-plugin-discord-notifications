@@ -182,7 +182,7 @@ const asChannel = (c: ChannelView): Channel => {
   return rest;
 };
 function headline(o: Outcome): string {
-  const seat = (s: { seat: string; model: string; effort: string }) => `${s.seat} · ${s.model} · ${s.effort}`;
+  const seat = (s: { seat: string; model: string; effort: string | null }) => `${s.seat} · ${s.model} · ${s.effort ?? 'model default'}`;
   if (o.kind === 'route') return `${o.work} → ${o.seats.map(seat).join(' + ')}`;
   if (o.kind === 'choose') return `Asks the person to pick: ${o.options.map(x => x.work).join(' or ')}`;
   if (o.kind === 'ignore') return 'No route: Jev reads it as chatter';
@@ -226,15 +226,18 @@ let seatsView: SeatsView = {
   seats: Object.entries(REG.seats).map(([name, s]) => ({
     name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool,
     subagents: s.subagents || null, floor: REG.effortFloor ?? null, work: Object.entries(REG.work).filter(([, x]) => x.includes(name)).map(([w]) => w),
+    overrides: Object.entries(REG.work).filter(([w, x]) => x.includes(name) && REG.effortByWork?.[w] !== undefined)
+      .map(([w]) => ({ work: w, effort: REG.effortByWork![w]!, floor: REG.effortFloor ?? null })),
+    serviceTier: s.serviceTier ?? null,
   })),
   providers: [
     { id: 'claude-code', label: 'Claude Code', seatPool: 'claude', error: null, models: [
       { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts }, { model: 'claude-fable-5-2', label: 'Fable 5.2', efforts },
       { model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts }, { model: 'claude-haiku-5-5', label: 'Haiku 5.5', efforts: ['low', 'medium', 'high'] },
-    ] },
+    ], tiers: [] },
     { id: 'codex', label: 'Codex', seatPool: 'codex', error: null, models: [
       { model: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', efforts: efforts.slice(0, 4) }, { model: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: efforts.slice(0, 4) },
-    ] },
+    ], tiers: ['default', 'fast'] },
   ],
 };
 

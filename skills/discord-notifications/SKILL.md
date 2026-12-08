@@ -208,9 +208,23 @@ Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
 table into a message, a channel or code. The intake page's **Seats** tab is the
 one place the plugin changes it: a seat's provider and model, from the models
-BB lists for a provider BB has; its effort, never below the floor; and on a
-provider change its pool, from the registry's pools. It never edits a service
-tier: a saved seat is on `default` where its provider has tiers. A save
+BB lists for a provider BB has; its effort, from those BB reports for the
+model and never below the floor where the registry orders them (Claude Code
+and Codex take only efforts the registry orders, as before); and on a
+provider change its pool, from the registry's pools, or a new pool the owner
+picks for a provider other than Claude Code and Codex that no seat uses yet.
+Claude Code and Codex seats are saved on `default` where the provider has
+tiers, and their starts always get `default`, as before. A seat on any other
+provider picks its tier from those BB reports for the provider, or none; the
+save refuses one BB does not report, and its start sends the stored tier as
+stored without asking BB. If BB does not confirm such a start, the reply names
+the seat to fix on the Seats page. On such a provider a typed `effort:` other
+than the one the seat runs at is refused, naming both; a model with no effort
+control is saved at "model default" (`"effortMode": "model-default"`, never an
+effort name) and started without a reasoning level; and a new pool's name can be typed, checked as the writer
+checks it.
+A move that would leave an `effortByWork` effort or subagents the new model
+cannot run is refused, naming them. A save
 rewrites only the file the tab read, with those bytes, through a rename, with
 the old file hard-linked beside it as `.bak-<UTC time>`. It is refused when the
 path names another file, the file changed, or a number in it would not survive

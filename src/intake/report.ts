@@ -3,6 +3,7 @@ import type { Ledger } from './ledger.ts';
 import type { Outcome } from './route.ts';
 import { own, table } from '../own.ts';
 import { seatsForModel, type Registry } from './registry.ts';
+import { effortShown } from './seat-rules.ts';
 
 /** TypeSafe bills input tokens only: $0.042 per million for Jev 1.13 and 1.14 (docs.typesafe.ai/models). */
 export const JEV_USD_PER_MTOK = 0.042;
@@ -46,7 +47,7 @@ export async function accuracyReport(ledger: Ledger, registry: Registry, options
       jevTop: r[0] ? { work: r[0].option, p: r[0].p } : null, jevSecond: r[1] ? { work: r[1].option, p: r[1].p } : null,
       intent: intent ? { option: intent.option, p: intent.p } : null,
       outcome: outcome.kind, routedWork: routed?.work ?? null, routedSeat: routed?.seats.map(s => s.seat).join(' + ') ?? null,
-      routedEffort: routed?.seats.map(s => s.effort).join(' + ') ?? null,
+      routedEffort: routed?.seats.map(s => effortShown(s.effort)).join(' + ') ?? null,
       options: outcome.kind === 'choose' ? outcome.options.map(o => o.work) : [],
     };
   });
