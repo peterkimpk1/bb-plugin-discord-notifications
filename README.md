@@ -177,23 +177,29 @@ answers cached in the plugin database. Routing reads the routing skill's
 `registry.json` from the `registryPath` setting.
 
 The intake page's **Seats** tab lists each registry seat with its provider,
-model, effort, service tier and the work types that use it, and switches a
-seat's model, effort and tier (`src/intake/seats.ts`). Providers are the ones
-BB has (`providers.list`), never the registry's rows, and models are the ones
-BB lists for each (`providers.models`). A provider whose answer is not its own
-is unavailable: it offers no models and no seat is saved to it. A model from
-another provider moves the seat to that provider and the registry pool named
-for it. A provider BB reports service tiers for needs an explicit tier, preset
-to `default` when the model changes; for one without tiers the field is
-removed. Efforts stop at the registry's floor, or a higher one a work type the
-seat serves sets. The page's token is the file's real path and content hash.
-A save is refused when the path names another file, the content changed, or
-the file holds a number a parse and stringify would change; it may normalise
-formatting, never values. It writes a temporary file, reads it back with the
-starts path's reader, hard-links the old file as `registry.json.bak-<UTC
-time>`, checks the link still has the token's hash and the path still names
-that file, and renames. The next start reads the new file; a run already
-started keeps its model.
+model, effort, pool and the work types that use it, and switches a seat's
+model and effort (`src/intake/seats.ts`). Providers are the ones BB has
+(`providers.list`), never the registry's rows, and each provider's models are
+the ones BB lists for it (`providers.models`), offered as their own choices
+even when two providers share a model id. A save names the provider and model
+picked and saves exactly that pair. A provider whose answer is not its own is
+unavailable: it offers no models and no seat is saved to it. On a provider
+change the tab asks for the registry pool, preset to the one that provider's
+other seats use. Service tiers are not edited: a saved seat on a provider BB
+reports tiers for is on `default`, the tier Discord starts pin, and one
+without tiers has no field. Efforts stop at the registry's floor, or a higher
+one a work type the seat serves sets.
+
+The tab's token is the file's real path and content hash. A save reads the
+active `registryPath` again after its last wait on BB and is refused when it
+names another file, the content changed, or the file holds a number a parse
+and stringify would change; it may normalise formatting, never values. It
+writes a temporary file, reads it back with the starts path's reader,
+hard-links the old file as `registry.json.bak-<UTC time>`, checks the link
+still has the token's hash and the path still names that file, and renames. A
+committed save always answers with the token of the bytes written; reading the
+seats again afterwards can fail on its own without undoing it. The next start
+reads the new file; a run already started keeps its model.
 
 `scripts/intake.ts` runs the same code outside BB against a local ledger in
 `.intake/` to seed from history and measure accuracy:

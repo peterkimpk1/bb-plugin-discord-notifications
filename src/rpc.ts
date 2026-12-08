@@ -149,8 +149,10 @@ export const seatsTokenSchema = z.object({ path: z.string(), hash: z.string() })
 export const seatsViewSchema = z.object({
   ok: z.boolean(), error: z.string().nullable(), path: z.string(), token: seatsTokenSchema.nullable(),
   effortOrder: z.array(z.string()), effortFloor: z.string().nullable(),
+  /** The registry's pools, for a seat moving to another provider. */
+  pools: z.array(z.string()),
   seats: z.array(z.object({
-    name: z.string(), provider: z.string(), model: z.string(), effort: z.string(), pool: z.string(), serviceTier: z.string().nullable(),
+    name: z.string(), provider: z.string(), model: z.string(), effort: z.string(), pool: z.string(),
     subagents: z.object({ model: z.string(), effort: z.string() }).nullable(),
     /** The lowest effort this seat may take: the registry's floor, or a higher one a work type it serves sets. */
     floor: z.string().nullable(),
@@ -158,15 +160,20 @@ export const seatsViewSchema = z.object({
   })),
   /**
    * BB's providers, and any a seat names that BB does not have. `error` when a provider is
-   * unavailable: it offers no models and no seat can be saved to it. `pool` is the registry pool named
-   * for it, null when there is none. `tiers` are the service tiers BB reports for it, empty when none.
+   * unavailable: it offers no models and no seat can be saved to it. `seatPool` is the pool its seats
+   * in the registry share, to preset on a move; null when none uses it or they differ.
    */
-  providers: z.array(z.object({ id: z.string(), label: z.string(), pool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema), tiers: z.array(z.string()) })),
+  providers: z.array(z.object({ id: z.string(), label: z.string(), seatPool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema) })),
 });
 export type SeatsView = z.infer<typeof seatsViewSchema>;
-export const seatChangeSchema = z.object({ seat: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), serviceTier: z.string().min(1).nullable() }).strict();
+/** Exactly what the person picked. No service tier: a saved seat is on its provider's standard tier. */
+export const seatChangeSchema = z.object({ seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), pool: z.string().min(1) }).strict();
+/**
+ * A committed save is a success with the token of the bytes written. `view` is the seats read again
+ * after it, null when that failed; `refreshProblem` says why, and the save still stands.
+ */
 const seatsSaveResult = z.discriminatedUnion('ok', [
-  z.object({ ok: z.literal(true), view: seatsViewSchema }),
+  z.object({ ok: z.literal(true), token: seatsTokenSchema, view: seatsViewSchema.nullable(), refreshProblem: z.string().nullable() }),
   z.object({ ok: z.literal(false), stale: z.boolean(), problems: z.array(z.string()) }),
 ]);
 

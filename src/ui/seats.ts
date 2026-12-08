@@ -1,74 +1,75 @@
 /**
- * What the Seats page offers for one seat, from the Seats view: the models BB lists, grouped by
- * provider, the efforts the seat's floor and the chosen model allow, and the provider's service
- * tiers. Plain data, so the page and its tests read the same answer.
+ * What the Seats page offers for one seat, from the Seats view: each provider's models as their own
+ * choices, the efforts the seat's floor and the chosen model allow, and on a provider change the
+ * registry pool. Plain data, so the page and its tests read the same answer.
  */
 import { allowedEfforts } from '../intake/seat-rules.ts';
 import type { SeatsView } from '../rpc.ts';
 
 type Seat = SeatsView['seats'][number];
-/** `serviceTier` is null for a provider BB reports no tiers for. */
-export interface SeatDraft { model: string; effort: string; serviceTier: string | null }
+/** `pool` is empty until one is picked for a provider no other seat uses. */
+export interface SeatDraft { provider: string; model: string; effort: string; pool: string }
 export interface ModelOption { value: string; label: string; group: string; detail: string }
 
 const providerIn = (view: SeatsView, id: string) => view.providers.find(p => p.id === id);
 export const providerLabel = (view: SeatsView, id: string) => providerIn(view, id)?.label ?? id;
 
-/** The provider that lists a model, the seat's own first; the seat's own when no provider lists it. */
-export function providerOf(view: SeatsView, seat: Seat, model: string): string {
-  const order = [seat.provider, ...view.providers.map(p => p.id).filter(id => id !== seat.provider)];
-  return order.find(id => providerIn(view, id)?.models.some(m => m.model === model)) ?? seat.provider;
-}
+/** A model choice's value: its provider and model, so one model id under two providers is two choices. */
+export const modelKey = (provider: string, model: string) => JSON.stringify([provider, model]);
+export const fromModelKey = (key: string) => {
+  const [provider, model] = JSON.parse(key) as [string, string];
+  return { provider, model };
+};
 
-/**
- * The models a seat can take: every model BB lists for an available provider with a registry pool.
- * Its current model stays on the list while BB does not list it, so the page can show it.
- */
+export const draftOf = (seat: Seat): SeatDraft => ({ provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool });
+
+/** Every model BB lists for an available provider. The seat's current model stays on the list while BB does not list it. */
 export function modelOptions(view: SeatsView, seat: Seat): ModelOption[] {
-  const out: ModelOption[] = [];
-  for (const p of view.providers) {
-    if (p.pool === null && p.id !== seat.provider) continue;
-    const moves = p.id !== seat.provider;
-    for (const m of p.models) {
-      out.push({ value: m.model, label: m.label, group: p.label, detail: moves ? `${m.model} · moves the seat to ${p.label}, pool ${p.pool}` : m.model });
-    }
-  }
-  if (!out.some(o => o.value === seat.model)) {
-    out.unshift({ value: seat.model, label: seat.model, group: providerLabel(view, seat.provider), detail: 'Current model. BB does not list it now' });
+  const out: ModelOption[] = view.providers.flatMap(p => p.models.map(m => ({
+    value: modelKey(p.id, m.model), label: m.label, group: p.label,
+    detail: p.id === seat.provider ? m.model : `${m.model} · moves the seat to ${p.label}`,
+  })));
+  if (!out.some(o => o.value === modelKey(seat.provider, seat.model))) {
+    out.unshift({ value: modelKey(seat.provider, seat.model), label: seat.model, group: providerLabel(view, seat.provider), detail: 'Current model. BB does not list it now' });
   }
   return out;
 }
 
-/** The efforts a seat can take with a model: at or above its floor, and only those BB says the model takes. */
-export function effortOptions(view: SeatsView, seat: Seat, model: string): string[] {
-  const listed = providerIn(view, providerOf(view, seat, model))?.models.find(m => m.model === model);
+/** The efforts a seat can take with a provider's model: at or above its floor, and only those BB says the model takes. */
+export function effortOptions(view: SeatsView, seat: Seat, provider: string, model: string): string[] {
+  const listed = providerIn(view, provider)?.models.find(m => m.model === model);
   return allowedEfforts(view.effortOrder, seat.floor, listed ? listed.efforts : null);
 }
-
-/** The service tiers BB reports for the provider a model runs on; empty when it reports none. */
-export const tierOptions = (view: SeatsView, seat: Seat, model: string): string[] => providerIn(view, providerOf(view, seat, model))?.tiers ?? [];
 
 /**
  * The effort kept when the model changes: the same one when the new model takes it, else the
  * nearest one above it, else the highest the model takes. Empty when it takes none.
  */
-export function fitEffort(view: SeatsView, seat: Seat, model: string, effort: string): string {
-  const options = effortOptions(view, seat, model);
+export function fitEffort(view: SeatsView, seat: Seat, provider: string, model: string, effort: string): string {
+  const options = effortOptions(view, seat, provider, model);
   if (options.includes(effort)) return effort;
   const rank = (e: string) => view.effortOrder.indexOf(e);
   return options.find(e => rank(e) > rank(effort)) ?? options.at(-1) ?? '';
 }
 
-/** A draft after picking another model: the effort fitted, the tier back to `default`, or none where the provider has no tiers. */
-export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, model: string): SeatDraft {
-  return { model, effort: fitEffort(view, seat, model, draft.effort), serviceTier: tierOptions(view, seat, model).length ? 'default' : null };
+export const poolOptions = (view: SeatsView) => view.pools;
+
+/**
+ * A draft after picking another model: the effort fitted, and the pool the seat's own when the
+ * provider stays, else the one the provider's other seats use, else none until the person picks.
+ */
+export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, key: string): SeatDraft {
+  const { provider, model } = fromModelKey(key);
+  const pool = provider === seat.provider ? seat.pool : providerIn(view, provider)?.seatPool ?? '';
+  return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool };
 }
 
-/** The changes to send: only seats whose model, effort or tier differs from the file. */
+/** The changes to send: seats whose provider, model, effort or pool differs from the file, with a pool picked. */
 export function seatChanges(view: SeatsView, drafts: Record<string, SeatDraft>) {
   return view.seats.flatMap(s => {
     const d = drafts[s.name];
-    return d && (d.model !== s.model || d.effort !== s.effort || d.serviceTier !== s.serviceTier)
-      ? [{ seat: s.name, model: d.model, effort: d.effort, serviceTier: d.serviceTier }] : [];
+    if (!d || !d.pool) return [];
+    return d.provider !== s.provider || d.model !== s.model || d.effort !== s.effort || d.pool !== s.pool
+      ? [{ seat: s.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool }] : [];
   });
 }

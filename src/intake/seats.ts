@@ -1,9 +1,10 @@
 /**
  * Switching a seat's model and effort in the routing registry (NM-3670). The page offers only models
- * BB reports for a provider BB has, efforts at or above the seat's floor, and the service tiers BB
- * reports for the provider; this module checks the same again. A save rewrites the file the page read,
- * and only that file with those bytes, through a rename, with the old file kept beside it as a hard
- * link, then reads the result back with the reader the starts path uses.
+ * BB reports for a provider BB has, efforts at or above the seat's floor, and on a provider change
+ * the registry's pools; this module checks the same again. Service tiers are not edited: a saved seat
+ * is on the standard tier Discord starts pin (`SERVICE_TIER`), or has none where BB reports no tiers.
+ * A save rewrites the file the page read, and only that file with those bytes, through a rename, with
+ * the old file kept beside it as a hard link, then reads the result back with the starts path's reader.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -12,6 +13,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { bounded } from '../lifecycle.ts';
 import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
+import { SERVICE_TIER } from './brief.ts';
 import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
 import { allowedEfforts, type CatalogModel } from './seat-rules.ts';
 
@@ -19,8 +21,8 @@ import { allowedEfforts, type CatalogModel } from './seat-rules.ts';
 export type ProviderEntry = { label: string; models: CatalogModel[]; tiers: string[] } | { label: string; error: string };
 /** Every provider BB has, by id. A provider not in it is one BB does not have. */
 export type Catalog = Record<string, ProviderEntry>;
-/** `serviceTier` is explicit: one BB reports for the provider, or null when it reports none. */
-export interface SeatChange { seat: string; model: string; effort: string; serviceTier: string | null }
+/** Exactly what the person picked: the provider and its model, the effort, and the registry pool. */
+export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string }
 /** What the page read: the file's real path and its content hash. A save writes only that file with those bytes. */
 export interface SeatsToken { path: string; hash: string }
 
@@ -58,10 +60,10 @@ export async function catalogFrom(providers: Pick<BbPluginApi['sdk']['providers'
   return Object.fromEntries(entries);
 }
 
-/** The registry pool a provider's seats go in: the one named for it (`codex`, or `claude` for `claude-code`). Never read from seat rows. */
-export function poolFor(reg: Registry, provider: string): string | null {
-  const named = Object.keys(reg.pools).filter(k => provider === k || provider.startsWith(`${k}-`));
-  return named.length === 1 ? named[0]! : null;
+/** The pool a provider's seats in the registry share, to preset on a provider change; null when none uses it or they differ. */
+export function seatPool(reg: Registry, provider: string): string | null {
+  const pools = new Set(Object.values(reg.seats).filter(x => x.provider === provider).map(x => x.pool));
+  return pools.size === 1 ? [...pools][0]! : null;
 }
 
 /** The lowest effort a seat may take: the highest floor among the registry's and those of the work types it serves. */
@@ -101,15 +103,15 @@ export function unsafeNumbers(text: string): string[] {
 
 /**
  * Applies the changes to the registry's own JSON, keeping every key the reader does not know, and
- * re-reads the result with the starts path's reader. A seat ends on a provider BB has, with a model
- * BB lists for it, an effort its floor and the model allow, and exactly the tier the change names.
+ * re-reads the result with the starts path's reader. Each seat gets exactly the provider and model
+ * picked, when BB lists that model for that provider, an effort its floor and the model allow, and a
+ * pool the registry has.
  */
 export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], catalog: Catalog):
   { ok: true; raw: Record<string, any>; registry: Registry } | { ok: false; problems: string[] } {
   let reg: Registry;
   try { reg = parseRegistry(raw); } catch (e) { return { ok: false, problems: [e instanceof Error ? e.message : String(e)] }; }
   const next = structuredClone(raw) as Record<string, any>;
-  const providers = Object.keys(catalog).filter(id => available(catalog, id));
   const rank = (effort: string) => reg.effortOrder.indexOf(effort);
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -118,33 +120,27 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     seen.add(c.seat);
     const seat = own(reg.seats, c.seat);
     if (!seat) { problems.push(`seat ${c.seat} is not in the registry`); continue; }
-    // The seat's own provider first: a model two providers list stays where it is.
-    const provider = [seat.provider, ...providers].find(p => available(catalog, p)?.models.some(m => m.model === c.model))
-      ?? (c.model === seat.model ? seat.provider : null);
-    if (!provider) { problems.push(`${c.model} is not a model BB lists for ${providers.join(' or ') || 'any provider'}`); continue; }
-    const entry = available(catalog, provider);
+    const entry = available(catalog, c.provider);
     if (!entry) {
-      const known = own(catalog, provider);
-      problems.push(known && 'error' in known ? `seat ${c.seat}: ${known.error}` : `seat ${c.seat}: ${unavailable(provider, 'BB does not have it')}`);
+      const known = own(catalog, c.provider);
+      problems.push(`seat ${c.seat}: ${known && 'error' in known ? known.error : unavailable(c.provider, 'BB does not have it')}`);
       continue;
     }
     const listed = entry.models.find(m => m.model === c.model);
+    // A seat's own model may stay while BB does not list it, so its effort can still change.
+    if (!listed && !(c.provider === seat.provider && c.model === seat.model)) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
     if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
     const floor = seatFloor(reg, c.seat);
     if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
     if (listed && !allowedEfforts(reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
-    if (entry.tiers.length && c.serviceTier === null) { problems.push(`seat ${c.seat}: ${provider} needs a service tier (${entry.tiers.join(', ')})`); continue; }
-    if (entry.tiers.length && !entry.tiers.includes(c.serviceTier!)) { problems.push(`${c.serviceTier} is not a service tier BB reports for ${provider}`); continue; }
-    if (!entry.tiers.length && c.serviceTier !== null) { problems.push(`seat ${c.seat}: ${provider} reports no service tiers`); continue; }
-    const pool = provider === seat.provider ? seat.pool : poolFor(reg, provider);
-    if (pool === null) { problems.push(`seat ${c.seat}: the registry has no pool named for ${provider}`); continue; }
+    if (own(reg.pools, c.pool) === undefined) { problems.push(`pool ${c.pool} is not in the registry (${Object.keys(reg.pools).join(', ')})`); continue; }
     const out = next.seats[c.seat] as Record<string, unknown>;
-    out.provider = provider;
+    out.provider = c.provider;
     out.model = c.model;
     out.effort = c.effort;
-    out.pool = pool;
-    if (c.serviceTier === null) delete out.serviceTier;
-    else out.serviceTier = c.serviceTier;
+    out.pool = c.pool;
+    if (entry.tiers.length) out.serviceTier = SERVICE_TIER;
+    else delete out.serviceTier;
   }
   if (problems.length) return { ok: false, problems };
   try { return { ok: true, raw: next, registry: parseRegistry(next) }; }
@@ -217,23 +213,25 @@ export function writeSeats(path: string, request: { token: SeatsToken; changes: 
   return { ok: true, token: { path: target, hash: registryHash(text) }, backup };
 }
 
-/** What the Seats page shows: each seat, the work types that use it, and BB's providers with their models and tiers. */
+/** What the Seats page shows: each seat, the work types that use it, the registry's pools, and BB's providers with their models. */
 export function seatsView(path: string, read: (ReturnType<typeof readRegistryFile> & { real: string }) | RegistryError, catalog: Catalog): SeatsView {
-  if (read instanceof RegistryError) return { ok: false, error: read.message, path, token: null, effortOrder: [], effortFloor: null, seats: [], providers: [] };
+  if (read instanceof RegistryError) return { ok: false, error: read.message, path, token: null, effortOrder: [], effortFloor: null, pools: [], seats: [], providers: [] };
   const reg = read.registry;
   const ids = [...new Set([...Object.keys(catalog), ...Object.values(reg.seats).map(s => s.provider)])];
   return {
     ok: true, error: null, path, token: { path: read.real, hash: registryHash(read.text) }, effortOrder: reg.effortOrder, effortFloor: reg.effortFloor ?? null,
+    pools: Object.keys(reg.pools),
     seats: Object.entries(reg.seats).map(([name, s]) => ({
-      name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool, serviceTier: s.serviceTier ?? null,
+      name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool,
       subagents: s.subagents ? { model: s.subagents.model, effort: s.subagents.effort } : null,
       floor: seatFloor(reg, name), work: Object.entries(reg.work).filter(([, seats]) => seats.includes(name)).map(([work]) => work),
     })),
     providers: ids.map(id => {
       const entry = own(catalog, id);
-      if (!entry) return { id, label: id, pool: null, error: `BB does not have provider ${id}; the seat keeps it until you move it`, models: [], tiers: [] };
-      if ('error' in entry) return { id, label: entry.label, pool: null, error: entry.error, models: [], tiers: [] };
-      return { id, label: entry.label, pool: poolFor(reg, id), error: null, models: entry.models, tiers: entry.tiers };
+      const base = { id, seatPool: seatPool(reg, id) };
+      if (!entry) return { ...base, label: id, error: `BB does not have provider ${id}; the seat keeps it until you move it`, models: [] };
+      if ('error' in entry) return { ...base, label: entry.label, error: entry.error, models: [] };
+      return { ...base, label: entry.label, error: null, models: entry.models };
     }),
   };
 }

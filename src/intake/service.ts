@@ -235,18 +235,23 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
      * next start reads the new file; a run already started keeps what it started with.
      */
     async saveSeats(token: SeatsToken, changes: SeatChange[], signal?: AbortSignal) {
-      const path = settings.current().registryPath;
       let catalog: Catalog;
       try { catalog = await catalogFrom(bb.sdk.providers, signal); }
       catch (e) {
         if (signal?.aborted) throw e;
         return { ok: false as const, stale: false, problems: ['BB did not list its providers, so no model can be checked. Try again.'] };
       }
-      const result = writeSeats(path, { token, changes }, catalog);
+      // The active path, read after the last await: the write below is synchronous, so nothing changes it in between.
+      const result = writeSeats(settings.current().registryPath, { token, changes }, catalog);
       if (!result.ok) return { ok: false as const, stale: result.stale, problems: result.problems };
       registryNow();
-      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.model} ${c.effort}${c.serviceTier ? ` ${c.serviceTier}` : ''}`).join('; ')}); the file as it was is at ${result.backup}`);
-      return { ok: true as const, view: await seats(signal) };
+      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${c.effort} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
+      // Committed: whatever happens reading the seats again, the save stands and its token is the one written.
+      try { return { ok: true as const, token: result.token, view: await seats(signal), refreshProblem: null }; }
+      catch (e) {
+        if (signal?.aborted) throw e;
+        return { ok: true as const, token: result.token, view: null, refreshProblem: 'Saved, but the seats could not be read again. Reload the Seats tab.' };
+      }
     },
 
     listChannels() { return { channels: channels.list().map(view) }; },

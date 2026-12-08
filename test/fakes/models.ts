@@ -38,14 +38,24 @@ export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog()
   const all = () => Object.entries(INFOS).map(([id, info]) => ({ id, available: true, ...info }));
   // A provider answered with another's models is one BB no longer has by the time it answers: its answer's list leaves it out.
   const answering = () => all().filter(p => !(catalog[p.id] && 'fallbackTo' in (catalog[p.id] as object)));
-  return {
+  const fake = {
     reads,
     catalog,
+    /** While set, each models answer waits for it. */
+    gate: null as Promise<void> | null,
+    /** Which provider-list reads fail, by their 1-based number. */
+    listFails: (_n: number) => false,
+    listCalls: 0,
     area: {
-      list: async () => all(),
+      list: async () => {
+        fake.listCalls++;
+        if (fake.listFails(fake.listCalls)) throw new Error('BB did not answer');
+        return all();
+      },
       models: async ({ providerId }: { providerId?: string } = {}) => {
         const asked = providerId ?? '';
         reads.push(asked);
+        if (fake.gate) await fake.gate;
         let entry = catalog[asked];
         if (entry instanceof Error) throw entry;
         if (entry && 'fallbackTo' in entry) entry = catalog[entry.fallbackTo];
@@ -53,4 +63,5 @@ export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog()
       },
     } as unknown as Pick<BbPluginApi['sdk']['providers'], 'models' | 'list'>,
   };
+  return fake;
 }
