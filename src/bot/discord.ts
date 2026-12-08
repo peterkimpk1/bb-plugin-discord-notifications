@@ -14,6 +14,9 @@ const DISCORD_EPOCH_MS = 1_420_070_400_000;
 /** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
 export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
 
+/** First snowflake in a millisecond, including messages from every Discord worker. */
+export const firstIdAt = (at: number) => String(BigInt(at - DISCORD_EPOCH_MS) << 22n);
+
 // These CF-Cache-Status values identify a response served from the origin for this request.
 const ORIGIN_RESPONSE = new Set(['MISS', 'BYPASS', 'DYNAMIC', 'EXPIRED']);
 

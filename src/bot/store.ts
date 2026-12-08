@@ -99,6 +99,7 @@ const threadRow = z.object({
   choice: z.string().nullable(),
 });
 const sessionSchema = z.object({
+  retry: z.object({ since: z.number(), attempts: z.number().int().nonnegative() }).optional(),
   sessionId: z.string(), resumeUrl: z.string(), seq: z.number().nullable(),
   user: z.object({ id: z.string(), username: z.string() }),
   /** What the session identified with. A session saved before this was recorded had `INTENTS`. */

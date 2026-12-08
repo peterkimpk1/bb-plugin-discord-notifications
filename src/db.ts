@@ -44,6 +44,8 @@ export const MIGRATIONS: string[] = [
   ...RUN_CHANNEL_MIGRATIONS,
   ...ARCHIVE_MIGRATIONS,
   ...ROLE_MIGRATIONS,
+  `CREATE TABLE bot_history (token_hash TEXT NOT NULL, place TEXT NOT NULL, latest TEXT,
+    pending INTEGER NOT NULL DEFAULT 0, lower_bound TEXT, problem TEXT, PRIMARY KEY(token_hash,place))`,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

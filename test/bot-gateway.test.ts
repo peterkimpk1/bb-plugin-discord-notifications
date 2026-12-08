@@ -228,3 +228,176 @@ test('Identify is spaced 5 seconds apart across reconnects and restarts, and the
   assert.deepEqual(await restart(IDENTIFY_INTERVAL_MS), []);
   assert.equal(marks.length, 4);
 });
+
+test('duplicate replay and ACKs without RESUMED exhaust four dials at the committed cursor', async () => {
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (s, p) => {
+    if (p.op !== 6) return received(s, p);
+    s.push({ op: 0, t: 'EVENT', s: 18 });
+    s.push({ op: 11 });
+    s.push({ op: 9, d: true });
+  };
+  const { o } = options(gw);
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1);
+    gw.current.push({ op: 0, t: 'EVENT', s: 19 });
+    gw.current.push({ op: 7 });
+    await gw.until(() => gw.sent(2).length === 2);
+    assert.deepEqual(gw.sent(6).map(p => (p.d as {seq: number}).seq), [19,19,19,19]);
+  } finally { ac.abort(); await run; }
+});
+
+test('dispatch traffic keeps a quiet heartbeat alive and a dropped socket revokes ready immediately', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const gw = new FakeGateway();
+  gw.heartbeatMs = 30;
+  gw.ack = false;
+  let mono = 0;
+  const { o, states } = options(gw, { mono: () => mono });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (let i = 0; i < 9; i++) {
+      mono += 10;
+      t.mock.timers.tick(10);
+      gw.dispatch('EVENT', {});
+    }
+    assert.ok(gw.sent(1).length >= 2);
+    assert.equal(gw.sockets[0]!.closedWith, null);
+    gw.current.serverClose(1006);
+    assert.notEqual(states.at(-1), 'ready');
+  } finally { ac.abort(); await run; }
+});
+
+test('an unexpected READY after an empty RESUMED discards the session', async () => {
+  const gw = new FakeGateway();
+  const { o } = options(gw);
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1);
+    gw.current.push({ op: 7 });
+    await gw.until(() => gw.sent(6).length === 1);
+    gw.current.push({ op: 0, t: 'READY', s: 20, d: gw.log[0]!.d });
+    await gw.until(() => gw.sent(2).length === 2);
+  } finally { ac.abort(); await run; }
+});
+
+test('three advancing replay stalls keep progress, the fourth resume admits the missing dispatch', async () => {
+  const gw = new FakeGateway();
+  const cursors: number[] = [], handled: number[] = [];
+  const received = gw.received.bind(gw);
+  gw.received = (s,p) => {
+    if (p.op !== 6) return received(s,p);
+    const seq = (p.d as {seq: number}).seq;
+    cursors.push(seq);
+    if (cursors.length === 4) s.push({ op: 0, t: 'RESUMED', d: {}, s: null });
+    const end = cursors.length === 4 ? 14 : seq + 4;
+    for (let n = seq + 1; n <= end; n++) s.push({ op: 0, t: 'MESSAGE_CREATE', s: n, d: n });
+    s.push({ op: 11 });
+  };
+  const { o } = options(gw, { handshakeMs: 20, onDispatch: (type,d) => { if (type === 'MESSAGE_CREATE') handled.push(Number(d)); } });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1);
+    gw.current.push({ op: 7 });
+    await gw.until(() => handled.includes(14));
+    assert.deepEqual(cursors, [1,5,9,13]);
+    assert.equal(handled.filter(n => n === 14).length, 1);
+  } finally { ac.abort(); await run; }
+});
+
+test('the ten-minute episode includes backoff and silent dials', async () => {
+  const gw = new FakeGateway();
+  let mono = 0;
+  const { o } = options(gw, { mono: () => mono, helloMs: 10,
+    wait: async () => { mono += 300_000; if (mono >= 600_000) gw.hello = true; } });
+  const ac = new AbortController();
+  const run = runGateway(o, ac.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1);
+    gw.hello = false;
+    gw.current.serverClose(1006);
+    await gw.until(() => gw.sent(2).length === 2);
+    assert.equal(gw.sockets.length, 3);
+  } finally { ac.abort(); await run; }
+});
+
+test('proof expires on read at 120 seconds, even before the timer runs', async () => {
+  const gw = new FakeGateway();
+  gw.heartbeatMs = 90_000;
+  let mono = 0;
+  let alive = () => false;
+  const { o } = options(gw, { mono: () => mono, onState: state => {
+    if (state.kind === 'ready') alive = state.alive;
+  } });
+  const stop = new AbortController();
+  const run = runGateway(o, stop.signal);
+  try {
+    await gw.until(() => alive());
+    mono = 119_999;
+    assert.ok(alive());
+    gw.current.push({ op: 1 });
+    gw.ack = false;
+    mono += 119_999;
+    assert.ok(alive(), 'an ACK for a requested heartbeat refreshes proof');
+    mono++;
+    assert.equal(alive(), false);
+    gw.current.push({ op: 11 });
+    assert.equal(alive(), false, 'a late callback cannot revive the expired socket');
+  } finally { stop.abort(); await run; }
+});
+
+test('empty RESUMED followed immediately by disconnect cannot refill the four-dial budget', async () => {
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (socket,p) => {
+    if (p.op !== 6) return received(socket,p);
+    socket.push({ op: 0, t: 'RESUMED', s: null });
+    socket.push({ op: 0, t: 'RESUMED', s: 1 });
+    socket.serverClose(1006);
+  };
+  const { o } = options(gw);
+  const stop = new AbortController();
+  const run = runGateway(o, stop.signal);
+  try {
+    await gw.until(() => gw.sent(2).length === 1);
+    gw.current.push({ op: 7 });
+    await gw.until(() => gw.sent(2).length === 2);
+    assert.equal(gw.sent(6).length, 4);
+  } finally { stop.abort(); await run; }
+});
+
+test('ACKs and old sequences cannot extend the 30-second replay idle deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const gw = new FakeGateway();
+  const received = gw.received.bind(gw);
+  gw.received = (s, p) => { if (p.op !== 6) received(s, p); };
+  let mono = 0;
+  const { o } = options(gw, { mono: () => mono, wait: async () => {} });
+  const stop = new AbortController();
+  const run = runGateway(o, stop.signal);
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    await flush();
+    gw.current.push({ op: 0, t: 'EVENT', s: 19 });
+    gw.current.push({ op: 7 });
+    await flush();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      mono += 25_000;
+      t.mock.timers.tick(25_000);
+      gw.current.push({ op: 11 });
+      gw.current.push({ op: 0, t: 'EVENT', s: attempt % 2 ? 18 : 19 });
+      mono += 5000;
+      t.mock.timers.tick(5000);
+      await flush();
+    }
+    assert.deepEqual(gw.sent(6).map(p => (p.d as { seq: number }).seq), [19, 19, 19, 19]);
+    assert.equal(gw.sent(2).length, 2);
+  } finally { stop.abort(); await run; }
+});

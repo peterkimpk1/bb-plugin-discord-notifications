@@ -160,10 +160,12 @@ function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => voi
   if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>The bot reads nothing and replies to nothing until you turn the pause off in plugin settings.</span></>;
   if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped: {bot.reason}</Badge>;
   if (bot.state === 'waiting') return <Badge tone="warn">Bot waiting: {bot.reason}</Badge>;
-  if (bot.state === 'connecting') return <Badge tone="info">Bot connecting</Badge>;
+  if (bot.state === 'stale') return <Badge tone="warn">Gateway proof of life expired</Badge>;
+  if (bot.state !== 'ready') return <Badge tone="info">Bot {bot.state}</Badge>;
   return (
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
+      {bot.reason && <span>{bot.reason}</span>}
       <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
         ? `The owner's own messages can start runs; everyone else gets a dry run. Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
         : 'Every reply is a dry run: the bot starts nothing.'}</span>

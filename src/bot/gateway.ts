@@ -17,11 +17,11 @@ export interface SocketLike {
 }
 export type SocketFactory = (url: string) => SocketLike;
 
-export interface Session { sessionId: string; resumeUrl: string; seq: number | null; user: BotUser }
+export interface Session { sessionId: string; resumeUrl: string; seq: number | null; user: BotUser; retry?: { since: number; attempts: number } }
 
 export type GatewayState =
-  | { kind: 'connecting' }
-  | { kind: 'ready'; user: BotUser }
+  | { kind: 'connecting' | 'identifying' | 'resuming' }
+  | { kind: 'ready'; user: BotUser; alive(): boolean }
   | { kind: 'waiting'; reason: string; until: number };
 
 export interface GatewayOptions {
@@ -42,6 +42,11 @@ export interface GatewayOptions {
    */
   atomically?: (fn: () => void) => void;
   onState(state: GatewayState): void;
+  /** Freeze history bounds before replay and start the scan once the handshake commits. */
+  beforeReconnect?(): void;
+  catchUp?(signal: AbortSignal): void;
+  mono?: () => number;
+  handshakeMs?: number;
   random?: () => number;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number;
@@ -64,10 +69,11 @@ export interface GatewayOptions {
 type Outcome =
   | { kind: 'abort' }
   | { kind: 'fatal'; reason: string }
-  | { kind: 'reconnect'; resume: boolean; ready: boolean };
+  | { kind: 'reconnect'; resume: boolean; confirmed: boolean };
 
-/** After this many resumes in a row that never reach RESUMED, the next connection identifies. */
-const MAX_FAILED_RESUMES = 3;
+/** Consecutive resume dials without traffic after RESUMED. */
+const MAX_FAILED_RESUMES = 4;
+const RESUME_WINDOW = 600_000;
 
 /**
  * Discord allows one Identify per rate-limit key every 5 seconds, and the key is
@@ -87,14 +93,22 @@ export const HELLO_MS = 30_000;
  */
 export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promise<string | null> {
   const random = o.random ?? Math.random;
-  const now = o.now ?? Date.now;
+  const now = o.now ?? (() => Date.now());
   const wait = o.wait ?? ((ms: number, s: AbortSignal) => sleep(ms, undefined, { signal: s }));
   const { min, max } = o.backoff ?? { min: 1000, max: 60_000 };
   const floor = o.identifyFloor ?? 25;
   const identified = o.identified ?? inMemory();
   let delay = min;
   const atomically = o.atomically ?? (fn => fn());
-  let failedResumes = 0;
+  const mono = o.mono ?? (() => performance.now());
+  let deadline: number | null = null;
+  let reconnect = identified.last() !== null;
+  function beginEpisode(session: Session) {
+    const retry = session.retry ?? { since: now(), attempts: 0 };
+    const elapsed = now() - retry.since;
+    deadline ??= mono() + (elapsed < 0 ? 0 : RESUME_WINDOW - elapsed);
+    return retry;
+  }
 
   const pause = async (ms: number) => {
     try { await wait(ms, signal); return true; } catch { return false; }
@@ -102,7 +116,18 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
 
   while (!signal.aborted) {
     let session = o.session.load();
-    if (session && failedResumes >= MAX_FAILED_RESUMES) { o.session.save(null); session = null; failedResumes = 0; }
+    if (session) {
+      reconnect = true;
+      const retry = beginEpisode(session);
+      if (retry.attempts >= MAX_FAILED_RESUMES || mono() >= deadline!) {
+        o.session.save(null);
+        session = null;
+      } else {
+        session = { ...session, retry: { ...retry, attempts: retry.attempts + 1 } };
+        o.session.save(session);
+      }
+    }
+    if (!session) deadline = null;
     o.onState({ kind: 'connecting' });
     let url: string;
     if (session) url = session.resumeUrl;
@@ -133,35 +158,78 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       }
     }
 
+    if (signal.aborted) return null;
+    if (reconnect) o.beforeReconnect?.();
     const out = await connect(url, session);
-    if (out.kind === 'abort') return null;
+    if (out.kind === 'abort') {
+      const kept = o.session.load();
+      if (kept && !kept.retry) o.session.save({ ...kept, retry: beginEpisode(kept) });
+      return null;
+    }
     if (out.kind === 'fatal') return out.reason;
     if (!out.resume) o.session.save(null);
-    if (out.ready) { delay = min; failedResumes = 0; }
-    else if (session) failedResumes += 1;
+    reconnect = true;
+    if (out.confirmed) delay = min;
+    const kept = o.session.load();
+    if (kept && !kept.retry) o.session.save({ ...kept, retry: beginEpisode(kept) });
     // Discord asks for a random 1 to 5 second wait after an invalid session; the backoff covers it.
-    if (!await pause(Math.round(delay * (0.5 + random() / 2)))) return null;
-    if (!out.ready) delay = Math.min(delay * 2, max);
+    const hold = Math.min(Math.round(delay * (0.5 + random() / 2)), Math.max(0, (deadline ?? Infinity) - mono()));
+    o.onState({ kind: 'waiting', reason: 'Reconnecting to Discord', until: now() + hold });
+    if (!await pause(hold)) return null;
+    if (!out.confirmed) delay = Math.min(delay * 2, max);
   }
   return null;
 
   function connect(base: string, session: Session | null): Promise<Outcome> {
     return new Promise(resolve => {
-      const ws = o.socket(`${base.replace(/\/?(\?.*)?$/, '')}/?${GATEWAY_QUERY}`);
+      let ws: SocketLike;
+      try { ws = o.socket(`${base.replace(/\/?(\?.*)?$/, '')}/?${GATEWAY_QUERY}`); }
+      catch { resolve({ kind: 'reconnect', resume: !!session, confirmed: false }); return; }
       let seq = session?.seq ?? null;
       let user = session?.user ?? null;
-      let acked = true;
-      let ready = false;
+      const lifetime = new AbortController();
+      let handshakeComplete = false;
+      let proofUntil = -Infinity;
+      let proofWindow = 0;
+      let proofTimer: ReturnType<typeof setTimeout>;
+      let idle: ReturnType<typeof setTimeout>;
+      const retry = () => drop({ kind: 'reconnect', resume: true, confirmed });
+      const handshakeUntil = Math.min(mono() + (o.handshakeMs ?? 120_000), deadline ?? Infinity);
+      const handshake = setTimeout(retry, Math.max(0, handshakeUntil - mono()));
+      function confirm() {
+        if (confirmed) return;
+        if (session) {
+          const saved = o.session.load();
+          if (saved) {
+            const { retry: _retry, ...confirmed } = saved;
+            o.session.save(confirmed);
+          }
+        }
+        deadline = null;
+        confirmed = true;
+        clearTimeout(handshake);
+      }
+      function proof() {
+        proofUntil = mono() + proofWindow;
+        clearTimeout(proofTimer);
+        proofTimer = setTimeout(retry, proofWindow);
+      }
+      let confirmed = false;
       let first: ReturnType<typeof setTimeout> | undefined;
       let beats: ReturnType<typeof setInterval> | undefined;
       let settled = false;
       let greeted = false;
       // A connection that never opens, or opens and says nothing, would otherwise sit in `connecting` for good.
-      const silent = setTimeout(() => drop({ kind: 'reconnect', resume: !!session, ready }), o.helloMs ?? HELLO_MS);
+      const silent = setTimeout(() => drop({ kind: 'reconnect', resume: !!session, confirmed }), o.helloMs ?? HELLO_MS);
 
       const finish = (out: Outcome) => {
         if (settled) return;
         settled = true;
+        lifetime.abort();
+        clearTimeout(handshake);
+        clearTimeout(proofTimer);
+        clearTimeout(idle);
+        o.onState({ kind: 'connecting' });
         clearTimeout(silent);
         clearTimeout(first);
         clearInterval(beats);
@@ -177,27 +245,26 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       // Close with a resumable code even on shutdown, so a restart can resume and replay what it missed.
       const onAbort = () => drop({ kind: 'abort' });
       signal.addEventListener('abort', onAbort, { once: true });
-      const send = (payload: unknown) => { try { ws.send(JSON.stringify(payload)); } catch { /* close follows */ } };
-      const beat = () => {
-        // No ACK since the last heartbeat: the connection is a zombie. Reconnect and resume.
-        if (!acked) { drop({ kind: 'reconnect', resume: true, ready }); return; }
-        acked = false;
-        send({ op: OP.heartbeat, d: seq });
-      };
+      const send = (payload: unknown) => { try { ws.send(JSON.stringify(payload)); } catch { retry(); } };
+      const beat = () => send({ op: OP.heartbeat, d: seq });
 
-      ws.onerror = () => { /* the close event that follows decides */ };
+      ws.onerror = retry;
       ws.onclose = event => {
         const fatal = FATAL_CLOSE[event.code];
         if (fatal) finish({ kind: 'fatal', reason: `${fatal} (close ${event.code})` });
-        else finish({ kind: 'reconnect', resume: !NEW_SESSION_CLOSE.has(event.code), ready });
+        else finish({ kind: 'reconnect', resume: !NEW_SESSION_CLOSE.has(event.code), confirmed });
       };
       ws.onmessage = event => {
+        if (settled) return;
+        if ((!confirmed && mono() >= handshakeUntil) || (greeted && mono() >= proofUntil)) { retry(); return; }
         let p;
         try { p = gatewayPayloadSchema.parse(JSON.parse(String(event.data))); } catch { return; }
         switch (p.op) {
           case OP.hello: {
             const hello = helloSchema.safeParse(p.d);
-            if (!hello.success) { drop({ kind: 'reconnect', resume: !!session, ready }); return; }
+            if (!hello.success) { drop({ kind: 'reconnect', resume: !!session, confirmed }); return; }
+            if (greeted) return;
+            greeted = true;
             const interval = hello.data.heartbeat_interval;
             clearTimeout(silent);
             clearTimeout(first);
@@ -206,42 +273,60 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
               beat();
               if (!settled) beats = setInterval(beat, interval);
             }, Math.floor(interval * random()));
-            // A repeated Hello only resets the heartbeat; the session is opened once per connection.
-            if (greeted) return;
-            greeted = true;
-            if (session) send({ op: OP.resume, d: { token: o.token, session_id: session.sessionId, seq } });
-            else {
+            proofWindow = Math.min(interval * 2, 120_000);
+            proofUntil = mono() + proofWindow;
+            proofTimer = setTimeout(retry, proofWindow);
+            o.onState({ kind: session ? 'resuming' : 'identifying' });
+            if (session) {
+              idle = setTimeout(retry, 30_000);
+              send({ op: OP.resume, d: { token: o.token, session_id: session.sessionId, seq } });
+            } else {
               identified.mark(now());
               send({ op: OP.identify, d: { token: o.token, intents: o.intents, properties: { os: process.platform, browser: 'bb-discord-notifications', device: 'bb-discord-notifications' } } });
             }
             return;
           }
-          case OP.heartbeatAck: acked = true; return;
+          case OP.heartbeatAck:
+            if (greeted) {
+              proof();
+              try { if (handshakeComplete) confirm(); } catch { retry(); }
+            }
+            return;
           case OP.heartbeat: send({ op: OP.heartbeat, d: seq }); return;
-          case OP.reconnect: drop({ kind: 'reconnect', resume: true, ready }); return;
-          case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, ready }); return;
+          case OP.reconnect: drop({ kind: 'reconnect', resume: true, confirmed }); return;
+          case OP.invalidSession: drop({ kind: 'reconnect', resume: p.d === true, confirmed }); return;
           case OP.dispatch: {
-            if (typeof p.s === 'number') seq = p.s;
+            if (!greeted) return;
+            proof();
             let readied: Session | null = null;
             if (p.t === 'READY') {
               const r = readySchema.safeParse(p.d);
-              if (!r.success) { drop({ kind: 'reconnect', resume: false, ready }); return; }
-              readied = { sessionId: r.data.session_id, resumeUrl: r.data.resume_gateway_url, seq, user: r.data.user };
-            } else if (p.t === 'RESUMED') {
-              ready = true;
-              if (user) o.onState({ kind: 'ready', user });
+              if (session || !r.success || typeof p.s !== 'number') {
+                drop({ kind: 'reconnect', resume: false, confirmed }); return;
+              }
+              readied = { sessionId: r.data.session_id, resumeUrl: r.data.resume_gateway_url, seq: p.s, user: r.data.user };
             }
-            // The event is stored before the durable cursor moves past it. If storing fails, the cursor stays
-            // and a resume replays the event. READY's session is saved with what READY stores, or not at
-            // all: a READY that could not be kept identifies again.
-            try { atomically(() => { if (readied) o.session.save(readied); if (p.t) o.onDispatch(p.t, p.d); }); }
-            catch { drop({ kind: 'reconnect', resume: readied === null, ready }); return; }
-            if (readied) {
-              user = readied.user;
-              ready = true;
-              o.onState({ kind: 'ready', user });
-            }
-            if (typeof p.s === 'number') o.session.saveSeq(p.s);
+            const advanced = typeof p.s === 'number' && (seq === null || p.s > seq);
+            try {
+              atomically(() => {
+                if (readied) o.session.save(readied);
+                if (p.t) o.onDispatch(p.t, p.d);
+                if (advanced && typeof p.s === 'number') o.session.saveSeq(p.s);
+              });
+              if (advanced) seq = p.s ?? seq;
+              if (session && !handshakeComplete && advanced) {
+                clearTimeout(idle);
+                idle = setTimeout(retry, 30_000);
+              }
+              if (readied || (!handshakeComplete && session && p.t === 'RESUMED')) {
+                const firstHandshake = !handshakeComplete;
+                handshakeComplete = true;
+                clearTimeout(idle);
+                if (readied) { user = readied.user; confirm(); }
+                if (user) o.onState({ kind: 'ready', user, alive: () => !settled && mono() < proofUntil });
+                if (reconnect && firstHandshake) o.catchUp?.(lifetime.signal);
+              } else if (handshakeComplete && p.t !== 'RESUMED') confirm();
+            } catch { drop({ kind: 'reconnect', resume: readied === null, confirmed }); }
             return;
           }
         }

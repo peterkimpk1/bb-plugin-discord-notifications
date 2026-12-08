@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { workNamed } from '../bot/role-names.ts';
-import { API, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
+import { API, messageSchema as intakeMessageSchema, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
@@ -320,6 +320,22 @@ export async function botChannel(options: { token: string; limiter: Limiter; fet
 }
 
 export interface BotRequestOptions { token: string; limiter: Limiter; fetch?: typeof fetch }
+
+/** One backward history page, on the same rate-limit route as the archive read. */
+export async function botHistory(o: BotRequestOptions, place: string, before: string | null, signal: AbortSignal) {
+  if (!SNOWFLAKE.test(place) || (before !== null && !SNOWFLAKE.test(before))) throw new Error('Invalid history cursor');
+  const url = new URL(`${API}/channels/${place}/messages?limit=100`);
+  if (before !== null) url.searchParams.set('before', before);
+  const r = await discordRequest(url, 'GET', null, [], signal, {
+    limiter: o.limiter, scope: botScope(o.token), route: `messages:${place}`, fetch: o.fetch,
+    headers: { Authorization: `Bot ${o.token}`, 'Cache-Control': 'no-cache' },
+  });
+  if (!r.ok) return { ok: false as const, reason: r.error };
+  const page = z.array(intakeMessageSchema).max(100).safeParse(r.json);
+  if (!page.success || page.data.some(m => m.channel_id !== place))
+    return { ok: false as const, reason: 'Invalid message history' };
+  return { ok: true as const, messages: page.data };
+}
 
 const archiveThreadSchema = channelSchema.extend({ thread_metadata: z.object({ archived: z.boolean() }) });
 const guildChannelSchema = channelSchema.extend({ guild_id: z.string().regex(SNOWFLAKE) });

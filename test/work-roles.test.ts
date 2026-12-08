@@ -1028,11 +1028,11 @@ test('a token cleared in settings while a pass waits on Discord stops the pass: 
   } finally { release?.(); await t.stop(); }
 });
 
-test('the role schema is one step at the end of the migration list, keyed by server', async () => {
+test('the role schema is one contiguous group before the history migration, keyed by server', async () => {
   const { default: Database } = await import('better-sqlite3');
   const { MIGRATIONS, migrateLocal } = await import('../src/db.ts');
   const roleStatements = MIGRATIONS.filter(s => /bot_work_roles|bot_role_|role_mentions/.test(s));
-  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length), 'one contiguous step, appended last');
+  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length - 1, -1), 'all deployed role statements precede the history step');
   const db = new Database(':memory:');
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);

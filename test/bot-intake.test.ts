@@ -471,7 +471,7 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     await t.drain();
     assert.deepEqual([t.repliesIn(a).length, t.repliesIn(b).length], [2, 1]);
     assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'skipped', 'sent', 'skipped']);
-    assert.ok(t.http.calls.every(c => c.path === '/gateway/bot' || c.auth === `Bot ${BOT_TOKEN}`));
+    assert.ok(t.http.calls.every(c => c.path === '/gateway' ? c.auth === null : c.auth === `Bot ${BOT_TOKEN}`));
   } finally { await t.stop(); }
 });
 
@@ -668,5 +668,63 @@ test('a reply is checked again before every request it makes: a pause or a remov
       await t.drain();
       assert.deepEqual(t.repliesIn(m), [], `${change.name}: nothing was posted into the thread, then or later`);
     }
+  } finally { await t.stop(); }
+});
+
+test('routine resumes and fresh sessions catch up channel and bound thread history once, across reload', async () => {
+  const t = await setup();
+  try {
+    const root = t.send({ content: 'Fix the original #chore' });
+    await until(() => t.repliesIn(root).length === 1);
+    const channelGap = nextId(), threadGap = nextId();
+    const history = (id: string, channel_id: string) => ({
+      id, channel_id, content: 'Fix the gap #chore', mentions: [{ id: BOT_USER.id }], author: { id: PETER }, type: 0,
+    });
+    const pages = new Map([[CH, [history(channelGap, CH), history(root, CH)]], [root, [history(threadGap, root)]]]);
+    t.http.control.respond = call => {
+      const place = /^\/channels\/(\d+)\/messages$/.exec(call.path)?.[1];
+      if (place && call.method === 'GET') return Response.json(pages.get(place) ?? []);
+    };
+    for (let i = 1; i <= 6; i++) {
+      t.gw.current.push({ op: 7 });
+      await until(() => t.gw.sent(6).length === i);
+      t.gw.current.push({ op: 11 });
+    }
+    await until(() => t.repliesIn(channelGap).length === 1 && t.repliesIn(root).length === 2);
+    assert.equal(t.gw.sent(2).length, 1);
+    const freshGap = nextId();
+    pages.get(CH)!.unshift(history(freshGap, CH));
+    t.gw.current.push({ op: 0, t: 'READY', s: 200, d: {} });
+    await until(() => t.gw.sent(2).length === 2 && t.repliesIn(freshGap).length === 1, 8000);
+    t.gw.dispatch('MESSAGE_CREATE', history(freshGap, CH));
+    await t.restart();
+    await t.drain();
+    assert.equal(t.repliesIn(freshGap).length, 1);
+    assert.equal(t.repliesIn(root).length, 2);
+  } finally { await t.stop(); }
+});
+
+test('five full history pages or denied access report the place and possible gap', async () => {
+  const t = await setup();
+  try {
+    const first = t.send({ content: 'Initial #chore' });
+    await until(() => t.repliesIn(first).length === 1);
+    let pages = 0;
+    const base = BigInt(nextId()) + 10000n;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET') return;
+      if (call.path === `/channels/${first}/messages`) return Response.json({}, { status: 403 });
+      if (call.path !== `/channels/${CH}/messages`) return;
+      const top = base - BigInt(pages++ * 100);
+      return Response.json(Array.from({ length: 100 }, (_, i) => ({
+        id: String(top - BigInt(i)), channel_id: CH, author: { id: PETER, bot: true }, content: '', type: 0,
+      })));
+    };
+    t.gw.current.serverClose(1006);
+    await until(async () => {
+      const reason = (await t.status()).intake.bot.reason ?? '';
+      return reason.includes(first) && reason.includes(CH) && /gap/i.test(reason);
+    });
+    assert.equal(pages, 5);
   } finally { await t.stop(); }
 });

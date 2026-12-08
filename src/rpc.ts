@@ -8,7 +8,7 @@ import { personInputSchema } from './intake/people.ts';
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
 const seatSchema = z.object({ name: z.string(), provider: z.string(), model: z.string(), effort: z.string() });
 export const botStatusSchema = z.object({
-  state: z.enum(['off', 'connecting', 'ready', 'waiting', 'stopped']),
+  state: z.enum(['off', 'connecting', 'identifying', 'resuming', 'stale', 'ready', 'waiting', 'stopped']),
   reason: z.string().nullable(),
   user: z.string().nullable(),
   paused: z.boolean(),
@@ -52,7 +52,7 @@ export const startViewSchema = z.object({
  * it lacks in each. Read-only, and it carries no token: the invite link names the application only.
  */
 export const directorySchema = z.object({
-  state: z.enum(['off', 'connecting', 'ready', 'waiting', 'stopped']),
+  state: z.enum(['off', 'connecting', 'identifying', 'resuming', 'stale', 'ready', 'waiting', 'stopped']),
   user: z.string().nullable(),
   inviteUrl: z.string().nullable(),
   guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), label: z.string(), missing: z.array(z.string()) })) })),

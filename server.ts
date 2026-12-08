@@ -298,7 +298,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Saving a channel connects nothing again: what a channel answers is a rule the gate applies.
     'channels.save': async ({ channel, expectedUpdatedAt }) => {
       const problem = await bot.channelProblem(channel.discordChannelId ?? '');
-      return problem ? { ok: false as const, problems: [problem] } : intake.saveChannel(channel, expectedUpdatedAt);
+      if (problem) return { ok: false as const, problems: [problem] };
+      const enroll = await bot.enrollment(channel.discordChannelId ?? '');
+      return intake.db.transaction(() => {
+        const saved = intake.saveChannel(channel, expectedUpdatedAt);
+        if (saved.ok) enroll?.();
+        return saved;
+      })();
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'discord.channels': () => bot.directory(),

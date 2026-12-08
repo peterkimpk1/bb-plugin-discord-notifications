@@ -21,10 +21,10 @@ import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
 import { botChannel, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
-import { INTENTS, isBotToken, messageSchema, readySchema, type BotUser } from './discord.ts';
+import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
 import { createDirectory, NEEDED } from './directory.ts';
-import { runGateway, type SocketFactory, type SocketLike } from './gateway.ts';
+import { runGateway, type GatewayState, type SocketFactory, type SocketLike } from './gateway.ts';
 import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource } from './logins.ts';
@@ -32,6 +32,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
+import { createHistory, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
@@ -84,9 +85,8 @@ const ROLES_RETRY_MS = 60_000;
 
 export type BotState =
   | { kind: 'off' }
-  | { kind: 'connecting' }
-  | { kind: 'ready'; user: BotUser }
-  | { kind: 'waiting'; reason: string; until: number }
+  | GatewayState
+  | { kind: 'stale' }
   | { kind: 'stopped'; reason: string };
 
 const runtimeSocket: SocketFactory = url => {
@@ -184,6 +184,15 @@ export function createBot(
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
   let state: BotState = { kind: 'off' };
+  const shownState = (): BotState => state.kind === 'ready' && !state.alive() ? { kind: 'stale' } : state;
+  let history: ReturnType<typeof createHistory> | null = null;
+  let scanning = false;
+  let historyFailure: string | null = null;
+  function places(): HistoryPlace[] {
+    const channels = new Map(intake.channels.list().filter(c => c.discordChannelId).map(c => [c.id, c.discordChannelId]));
+    const threads = intake.db.prepare('SELECT channel,discord_thread_id AS id,parent_channel_id AS parent FROM bot_threads').all() as (HistoryPlace & { channel: string })[];
+    return [...Array.from(channels.values(), id => ({ id, parent: id })), ...threads.filter(t => channels.get(t.channel) === t.parent)];
+  }
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
 
@@ -385,9 +394,15 @@ export function createBot(
     if (type !== 'MESSAGE_CREATE') return;
     const parsed = messageSchema.safeParse(data);
     if (!parsed.success) return;
-    const result = handler.admit(parsed.data);
+    admitMessage(parsed.data);
+    if (intake.channels.byDiscordId(parsed.data.channel_id) || store.thread(parsed.data.channel_id)) {
+      history?.observe(parsed.data.channel_id, parsed.data.id);
+    }
+  }
+  function admitMessage(message: DiscordMessage) {
+    const result = handler.admit(message);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
-    else if (result.kind === 'settled') bb.log.info(line(`discord message ${parsed.data.id}: ${result.state} (${result.why})`));
+    else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
   }
 
   bb.background.service('discord-bot', {
@@ -417,6 +432,9 @@ export function createBot(
         }
         const options = { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
         const rest = createRest(options);
+        const checkpoints = createHistory(intake.db, tokenHash(token));
+        history = checkpoints;
+        let frozen: HistoryPlace[] = [];
         directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
         const stop = () => run.abort();
@@ -434,8 +452,43 @@ export function createBot(
         const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: s => rest.gatewayBot(s), session: resumable(token), identified: store.identified,
+          gatewayBot: async signal => {
+            const gateway = await rest.gatewayBot(signal);
+            // Channels can be enrolled while the bot is off. Anchor those at its first connection.
+            if (store.identified.last() === null) {
+              const untracked = places().filter(p => p.id === p.parent && !checkpoints.enrolled(p.id));
+              if (untracked.length) {
+                const at = await discordTime(deps.fetch ?? globalThis.fetch, signal);
+                signal.throwIfAborted();
+                if (at !== null) for (const p of untracked) checkpoints.enroll(p.id, firstIdAt(at - 1000));
+              }
+            }
+            return gateway;
+          },
+          session: resumable(token), identified: store.identified,
           atomically: fn => intake.db.transaction(fn)(),
+          beforeReconnect: () => {
+            frozen = places();
+            checkpoints.freeze(frozen);
+          },
+          catchUp: socket => {
+            scanning = true;
+            historyFailure = null;
+            const clear = () => { scanning = false; };
+            socket.addEventListener('abort', clear, { once: true });
+            const permission = (parent: string) => {
+              for (const guild of directory.view(tokenHash(token), self?.id ?? null).guilds) {
+                const channel = guild.channels.find(c => c.id === parent);
+                if (channel) return { guild: guild.id, readable: !channel.missing.some(p => p === 'Read Message History' || p === 'View Channel') };
+              }
+            };
+            void checkpoints.scan(frozen, options, socket, permission, admitMessage)
+              .catch(() => { if (!socket.aborted) historyFailure = 'Possible history gap in ' + frozen.map(p => p.id).join(', '); })
+              .finally(() => {
+                socket.removeEventListener('abort', clear);
+                if (!socket.aborted) clear();
+              });
+          },
           onDispatch: dispatch,
           onState: s => {
             state = s;
@@ -444,6 +497,7 @@ export function createBot(
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
+        history = null;
         run.abort();
         signal.removeEventListener('abort', stop);
         roles.off();
@@ -515,7 +569,7 @@ export function createBot(
      */
     directory() {
       const s = settings.current();
-      const shown: BotState = s.token ? state : { kind: 'off' };
+      const shown: BotState = s.token ? shownState() : { kind: 'off' };
       // What the bot can see is known only while it has a running session: stopped (a rejected token, a
       // refused intent, any fatal close), connecting or waiting to reconnect, what was kept is what an
       // earlier session saw, and no server or channel of it is given out as current.
@@ -534,6 +588,13 @@ export function createBot(
     /** The channel record each listed BB thread was started from, for threads this plugin started. */
     threadChannels(threadIds: readonly string[]): Record<string, string> {
       return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
+    },
+    /** Capture Discord time before enrolling a new channel. A failed/conflicting save never installs the boundary. */
+    async enrollment(id: string) {
+      const token = settings.current().token;
+      if (!id || !token || !isBotToken(token) || intake.channels.byDiscordId(id)) return null;
+      const at = await discordTime(deps.fetch ?? globalThis.fetch, AbortSignal.timeout(10_000)).catch(() => null);
+      return () => createHistory(intake.db, tokenHash(token)).resetEnrollment(id, at === null ? null : firstIdAt(at - 1000));
     },
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a
@@ -566,10 +627,15 @@ export function createBot(
     },
     status() {
       const s = settings.current();
-      const shown: BotState = s.token ? state : { kind: 'off' };
+      const shown: BotState = s.token ? shownState() : { kind: 'off' };
+      const recorded = history?.problems() ?? [];
+      const currentPlaces = recorded.length ? new Set(places().map(p => p.id)) : null;
+      const gaps = recorded.filter(p => currentPlaces?.has(p.place));
+      const coverage = historyFailure ?? (gaps.length ? 'Possible history gap: ' + gaps.map(p => `${p.place} (${p.problem})`).join(', ')
+        : scanning ? 'Checking recent Discord history' : null);
       return {
         state: shown.kind,
-        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null,
+        reason: shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : coverage,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
