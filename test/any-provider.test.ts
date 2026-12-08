@@ -61,39 +61,107 @@ const installGoogle = (t: Host, status = 'ready') => {
   t.world.bb.logins.host_peter = { [GOOGLE]: status };
 };
 
-test('a start on a seat whose provider has no tiers sends no tier, and one whose seat names a tier sends the standard one', async () => {
-  for (const [seat, tier] of [[{}, undefined], [{ serviceTier: 'default' }, 'default'], [{ serviceTier: 'fast' }, 'default']] as const) {
-    const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle(seat)) }, {}, { live: true });
+const TIERS = [{ id: 'default', label: 'Default' }, { id: 'fast', label: 'Fast' }];
+/** Each case: the tier the seat names, the tiers BB reports for Google Neon now, and the tier a start sends. */
+const TIER_CASES = [
+  [undefined, ['default', 'fast'], undefined],
+  ['default', ['default', 'fast'], 'default'],
+  ['fast', ['default', 'fast'], 'default'],
+  ['default', [], undefined],
+  ['fast', ['default'], undefined],
+] as const;
+
+test('a start on a provider BB added sends a tier only while BB reports tiers for it and the seat\'s tier is one of them (read 1, finding 4)', async () => {
+  for (const [stored, reported, sent] of TIER_CASES) {
+    const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle(stored ? { serviceTier: stored } : {})) }, {}, { live: true });
     try {
       installGoogle(t);
+      t.world.bb.providers.infos[GOOGLE] = { ...googleInfo(), serviceTiers: TIERS.filter(x => (reported as readonly string[]).includes(x.id)) };
       const s = await startOne(t, 'Fix the dated marketing test #chore');
+      const label = `${stored ?? 'no tier'} with BB reporting [${reported.join(', ')}]`;
       assert.deepEqual([s.providerId, s.model, s.reasoningLevel], [GOOGLE, 'gemini-neon-2', 'ultra'], 'an effort the registry does not order starts as the seat names it');
-      assert.equal(s.serviceTier, tier, JSON.stringify(seat));
-      assert.equal('serviceTier' in s, tier !== undefined, 'no tier field at all without one');
-      assert.equal(s.executionInputSources.serviceTier, tier && 'explicit');
-      assert.equal('serviceTier' in s.executionInputSources, tier !== undefined);
+      assert.equal(s.serviceTier, sent, label);
+      assert.equal('serviceTier' in s, sent !== undefined, `${label}: no tier field at all without one`);
+      assert.equal(s.executionInputSources.serviceTier, sent && 'explicit', label);
+      assert.equal('serviceTier' in s.executionInputSources, sent !== undefined, label);
+
+      const [command] = (await t.rpc<{ commands: string[] }>('channels.try', { id: 'factory', text: 'Fix the dated marketing test #chore', user: '' })).commands;
+      assert.ok(command, label);
+      assert.equal(command.includes('--service-tier default'), sent !== undefined, `the dry command, ${label}: ${command}`);
+      assert.ok(!command.includes('--service-tier fast'), label);
     } finally { await t.stop(); }
   }
 });
 
-test('the dry run\'s command names a tier only for a seat that has one, or one on Claude Code or Codex', () => {
+test('the dry run\'s command for a seat on a provider BB added names a tier only from BB\'s tiers for it (read 1, finding 4)', () => {
   const options = { projectId: 'proj_npi', permissionMode: 'accept-edits', title: 't', machine: null };
-  const google = spawnArgs({ seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', shape: 'one-thread' }, options);
-  assert.ok(!google.includes('--service-tier'), google.join(' '));
-  const tiered = spawnArgs({ seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', serviceTier: 'fast', shape: 'one-thread' }, options);
-  assert.deepEqual(tiered.slice(tiered.indexOf('--service-tier'), tiered.indexOf('--service-tier') + 2), ['--service-tier', 'default']);
+  const seat = { seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', shape: 'one-thread' as const };
+  const tier = (s: Parameters<typeof spawnArgs>[0], tiers: readonly string[] | null) => {
+    const args = spawnArgs(s, { ...options, tiers });
+    return args.includes('--service-tier') ? args[args.indexOf('--service-tier') + 1] : null;
+  };
+  for (const [stored, reported, sent] of TIER_CASES) assert.equal(tier({ ...seat, ...(stored ? { serviceTier: stored } : {}) }, reported), sent ?? null, `${stored} [${reported.join(', ')}]`);
+  assert.equal(tier({ ...seat, serviceTier: 'default' }, null), null, 'BB could not say: no tier');
+  assert.equal(tier({ ...seat, provider: 'claude-code' }, null), 'default', 'Claude Code as on main');
+  assert.equal(tier({ ...seat, provider: 'codex' }, []), 'default', 'Codex as on main');
 });
 
-test('efforts come from what BB reports for the model: the floor applies only to names the registry orders', () => {
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['none', 'ultra']), ['none', 'ultra'], 'a model none of whose efforts the registry orders offers them all');
-  assert.deepEqual(allowedEfforts(ORDER, null, ['ultra']), ['ultra']);
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high']), ['high'], 'names the registry orders keep the floor');
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max'], 'as on main for Claude Code models');
+test('one effort rule for a provider BB added: the names BB reports, the floor ranking only names the registry orders (read 1, finding 2)', () => {
+  assert.deepEqual(allowedEfforts(GOOGLE, ORDER, 'high', ['none', 'ultra']), ['none', 'ultra']);
+  assert.deepEqual(allowedEfforts(GOOGLE, ORDER, 'high', ['medium', 'ultra']), ['ultra'], 'a ranked name below the floor never drops an unranked one');
+  assert.deepEqual(allowedEfforts(GOOGLE, ORDER, 'high', ['low', 'none', 'high', 'max', 'ultra']), ['none', 'high', 'max', 'ultra'], 'in BB\'s order');
+  assert.deepEqual(allowedEfforts(GOOGLE, ORDER, null, ['low', 'ultra']), ['low', 'ultra']);
+  assert.deepEqual(allowedEfforts(GOOGLE, ORDER, 'high', ['low', 'medium']), []);
+  // Claude Code and Codex keep main's rule: only names the registry orders.
+  assert.deepEqual(allowedEfforts('codex', ORDER, 'high', ['none', 'ultra']), []);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max']);
+  assert.deepEqual(allowedEfforts('codex', ORDER, 'high', ['medium', 'ultra', 'xhigh']), ['xhigh']);
 
   const reg = parseRegistry(onGoogle());
-  assert.equal(reg.seats['chores-reviews']!.effort, 'ultra', 'the reader takes an effort the registry does not order');
+  assert.equal(reg.seats['chores-reviews']!.effort, 'ultra', 'the reader takes an effort the registry does not order on a provider BB added');
   assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gemini-neon-2', 'ultra'), [], 'and the floor does not refuse it');
   assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gemini-neon-2', 'medium'), ['effort medium is below high'], 'an ordered name still meets the floor');
+  assert.throws(() => parseRegistry(onGoogle({ effort: 'medium' })), /seat chores-reviews: effort medium is below high/);
+  const byWork = onGoogle();
+  byWork.effortByWork = { ...byWork.effortByWork, chore: 'none' };
+  assert.equal(parseRegistry(byWork).effortByWork!.chore, 'none', 'a per-work effort for a work only a provider BB added serves follows the same rule');
+});
+
+test('a model reporting a ranked name below the floor and an unranked one is offered and saved with the unranked one (read 1, finding 2)', async () => {
+  const catalog = await googleCatalog();
+  const path = registryAt(fixture());
+  const view = seatsView(path, { ...readRegistryFile(path), real: path }, catalog);
+  const light = view.seats.find(s => s.name === 'light')!;
+  assert.deepEqual(effortOptions(view, light, GOOGLE, 'gemini-neon-2-mix'), ['ultra']);
+  const change = { seat: 'light', provider: GOOGLE, model: 'gemini-neon-2-mix', effort: 'ultra', pool: 'claude' };
+  assert.ok(seatChange(view, light, { provider: GOOGLE, model: 'gemini-neon-2-mix', effort: 'ultra', pool: 'claude' }), 'the page sends it');
+  const saved = writeSeats(path, { token: readToken(path), changes: [change] }, catalog);
+  assert.ok(saved.ok, problemsOf(saved as never));
+  assert.equal(loadRegistry(path).seats.light!.effort, 'ultra');
+  assert.match(problemsOf(applySeatChanges(fixture(), [{ ...change, effort: 'medium' }], catalog)), /seat light: effort medium is below its floor high/);
+});
+
+test('a seat save keeps every route to the seat valid: a per-work effort or subagent its new model cannot take refuses it, naming them (read 1, finding 3)', async () => {
+  const catalog = await googleCatalog();
+  const move = (seat: string, model: string, effort: string): SeatChange => ({ seat, provider: GOOGLE, model, effort, pool: 'claude' });
+  // The fixture routes ui-small to ui-author at effort high.
+  const one = applySeatChanges(fixture(), [move('ui-author', 'gemini-neon-2', 'ultra')], catalog);
+  assert.equal(problemsOf(one), 'seat ui-author: gemini-neon-2 does not take effort high, which effortByWork sets for ui-small. Change effortByWork in the registry first; the page never rewrites it');
+  const two = fixture();
+  two.effortByWork.ui = 'max';
+  assert.match(problemsOf(applySeatChanges(two, [move('ui-author', 'gemini-neon-2-mix', 'ultra')], catalog)), /does not take effort max, which effortByWork sets for ui; .* does not take effort high, which effortByWork sets for ui-small/);
+  assert.ok(applySeatChanges(fixture(), [move('ui-author', 'gemini-neon-2-lite', 'high')], catalog).ok, 'a model that takes the per-work effort saves');
+  const unset = fixture();
+  delete unset.effortByWork;
+  assert.ok(applySeatChanges(unset, [move('ui-author', 'gemini-neon-2', 'ultra')], catalog).ok);
+  // A seat that runs subagents keeps them only on a provider whose models BB lists for them.
+  assert.equal(problemsOf(applySeatChanges(fixture(), [move('lead', 'gemini-neon-2', 'ultra')], catalog)),
+    'seat lead: it runs subagents on claude-opus-5-5 at effort high, which BB does not list for google-neon. Change its subagents in the registry first; the page never rewrites them');
+  // Nothing is written when refused.
+  const path = registryAt(fixture());
+  const before = readFileSync(path, 'utf8');
+  assert.equal(writeSeats(path, { token: readToken(path), changes: [move('ui-author', 'gemini-neon-2', 'ultra')] }, catalog).ok, false);
+  assert.equal(readFileSync(path, 'utf8'), before);
 });
 
 test('the Seats page and its save take the efforts BB reports for a new provider\'s model', async () => {
@@ -226,7 +294,7 @@ test('on the Seats page, moving a seat to a provider no seat uses offers a new p
   try {
     await page.pick('light model', 'Gemini Neon 2');
     assert.deepEqual(await page.options('light effort'), ['none', 'ultra']);
-    assert.match(page.text(), /As BB names them for this model/, 'no floor is claimed for names the registry does not order');
+    assert.match(page.text(), /BB's names for this model; ranked ones not below high/, 'no floor is claimed for names the registry does not order');
     assert.equal(page.shown('light pool'), 'Choose…', 'no pool is preset, and none made, without the owner');
     assert.equal(page.byLabel('Save light').hasAttribute('disabled'), true);
     assert.deepEqual(await page.options('light pool'), ['claude', 'codex', 'New pool: google-neon']);

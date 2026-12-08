@@ -45,12 +45,12 @@ const overlapping = (): Record<string, FakeEntry> => {
 };
 
 test('efforts offered never go below the floor and only name efforts the model takes', () => {
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max'],
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max']), ['high', 'xhigh', 'max'],
     'BB efforts outside the registry order are not offered');
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium', 'high']), ['high']);
-  assert.deepEqual(allowedEfforts(ORDER, 'high', ['low', 'medium']), []);
-  assert.deepEqual(allowedEfforts(ORDER, 'high', null), ['high', 'xhigh', 'max'], 'with no word from BB, the registry order above the floor');
-  assert.deepEqual(allowedEfforts(ORDER, null, ['medium', 'high']), ['medium', 'high']);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium', 'high']), ['high']);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', ['low', 'medium']), []);
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, 'high', null), ['high', 'xhigh', 'max'], 'with no word from BB, the registry order above the floor');
+  assert.deepEqual(allowedEfforts('claude-code', ORDER, null, ['medium', 'high']), ['medium', 'high']);
 
   const reg = parseRegistry(fixture());
   assert.equal(seatFloor(reg, 'ui-author'), 'high');

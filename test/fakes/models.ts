@@ -43,6 +43,7 @@ export const googleInfo = (): FakeInfo => ({ displayName: 'Google Neon' });
 export const googleModels = () => [
   model('gemini-neon-2', 'Gemini Neon 2', ['none', 'ultra']),
   model('gemini-neon-2-lite', 'Gemini Neon 2 Lite', ['low', 'medium', 'high']),
+  model('gemini-neon-2-mix', 'Gemini Neon 2 Mix', ['medium', 'ultra']),
 ];
 /** The fake catalog and providers with Google Neon added. */
 export const withGoogle = () => ({ catalog: { ...fakeCatalog(), [GOOGLE]: googleModels() }, infos: { ...fakeInfos(), [GOOGLE]: googleInfo() } });

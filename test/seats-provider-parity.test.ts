@@ -12,11 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { installDom, type FakeElement } from './fakes/dom.ts';
-import { readRegistryFile } from '../src/intake/registry.ts';
+import { checkDispatch, parseRegistry, readRegistryFile, RegistryError } from '../src/intake/registry.ts';
 import { spawnArgs } from '../src/intake/brief.ts';
 import { catalogFrom, readToken, seatsView, writeSeats, type SeatChange } from '../src/intake/seats.ts';
 import { loginProblem } from '../src/bot/logins.ts';
-import { fakeProviders } from './fakes/models.ts';
+import { fakeCatalog, fakeProviders } from './fakes/models.ts';
 import { hostSetup, registryPath, until, type Host } from './fakes/host.ts';
 
 const document = installDom();
@@ -24,7 +24,7 @@ const { act, createElement, useState } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { ApiContext } = await import('../src/ui/api.ts');
 const { SeatsPage } = await import('../src/ui/SeatsPage.tsx');
-const { SEATS_START } = await import('../src/ui/seats.ts');
+const { SEATS_START, effortOptions } = await import('../src/ui/seats.ts');
 
 const setup = hostSetup(createFakePluginHost as never);
 const fixtureText = () => readFileSync(registryPath, 'utf8');
@@ -249,4 +249,47 @@ test('writing Claude Code and Codex seats refuses what main refuses, in main\'s 
   assert.deepEqual(refused({ ...base, provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', pool: 'codex', seat: 'lead' }),
     ['Registry refused: seat lead: a Codex seat cannot run subagents']);
   assert.equal(readFileSync(path, 'utf8'), fixtureText(), 'nothing was written');
+});
+
+// Review read 1 of PR #18, finding 1: on Claude Code and Codex, an effort the registry does not order
+// is refused wherever main refuses it, and taken only where main takes it.
+
+test('the reader refuses an effort the registry does not order on a Claude Code or Codex seat, as main does', () => {
+  const refused = (edit: (r: Record<string, any>) => void) => {
+    const r = fixture();
+    edit(r);
+    try { parseRegistry(r); } catch (e) { assert.ok(e instanceof RegistryError); return e.message; }
+    assert.fail('the registry was taken');
+  };
+  assert.match(refused(r => { r.seats['chores-reviews'].effort = 'ultra'; }), /seat chores-reviews: effort ultra is below high/);
+  assert.match(refused(r => { r.seats['ui-author'].effort = 'none'; }), /seat ui-author: effort none is below high/);
+  assert.match(refused(r => { r.seats.lead.subagents.effort = 'ultracode'; }), /seat lead: subagent effort ultracode is below high/);
+  assert.match(refused(r => { r.effortByWork.chore = 'ultra'; }), /effortByWork chore: effort ultra is below high/);
+  const reg = parseRegistry(fixture());
+  assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gpt-6.2-sol', 'ultra'), ['effort ultra is below high']);
+  assert.deepEqual(checkDispatch(reg, 'ui-author', 'ui', 'claude-opus-5-5', 'ultracode'), ['effort ultracode is below high']);
+});
+
+test('a Codex model BB reports only an effort the registry does not order for is offered no effort, and its save is refused in main\'s words', async () => {
+  const codex = fakeCatalog().codex as { model: string; supportedReasoningEfforts: unknown[] }[];
+  const nano = { ...codex[0]!, id: 'gpt-6.2-nano', model: 'gpt-6.2-nano', displayName: 'GPT-6.2 Nano', supportedReasoningEfforts: [{ reasoningEffort: 'none', description: '' }] };
+  const catalog = await catalogFrom(fakeProviders({ ...fakeCatalog(), codex: [...codex, nano] as never }).area);
+  const path = registryAt(fixtureText());
+  const view = seatsView(path, { ...readRegistryFile(path), real: path }, catalog);
+  for (const name of ['hard-backend', 'ui-author']) assert.deepEqual(effortOptions(view, view.seats.find(s => s.name === name)!, 'codex', 'gpt-6.2-nano'), [], name);
+  const r = writeSeats(path, { token: readToken(path), changes: [{ seat: 'hard-backend', provider: 'codex', model: 'gpt-6.2-nano', effort: 'none', pool: 'codex' }] }, catalog);
+  assert.deepEqual(r.ok ? [] : r.problems, ['none is not an effort in the registry (low, medium, high, xhigh, max)']);
+});
+
+test('with no floor, a Codex seat on an effort the registry does not order starts nothing, as on main', async () => {
+  const reg = fixture();
+  delete reg.effortFloor;
+  reg.seats['chores-reviews'].effort = 'ultra';
+  const t = await setup({ discordStarts: true, registryPath: registryAt(reg) }, {}, { live: true });
+  try {
+    const m = t.send({ content: 'Fix the dated marketing test #chore' });
+    await until(() => t.repliesIn(m).length === 1);
+    assert.equal(t.world.spawns.length, 0);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* Effort ultra is no longer in the registry\./);
+  } finally { await t.stop(); }
 });
