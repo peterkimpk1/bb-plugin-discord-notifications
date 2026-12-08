@@ -315,6 +315,63 @@ test('a directory row an older format wrote (2e3fc94: role names, no format) wit
   } finally { await t.stop(); }
 });
 
+/**
+ * Stops the bot and rewrites its server row as 2e3fc94's writer kept it (every role's name, no format,
+ * no work keys), with the server list Discord's READY gave in production. The stored session stays.
+ */
+async function olderRow(t: Host, g: ReturnType<typeof server>) {
+  await t.stopService('discord-bot');
+  await t.stopService('deliver');
+  const db = t.database();
+  const row = db.prepare('SELECT token_hash, key, body FROM bot_directory WHERE key=?').get(`guild:${GUILD}`) as { token_hash: string; key: string; body: string };
+  const { format: _f, roleWork: _w, ...older } = JSON.parse(row.body) as Record<string, unknown>;
+  db.prepare('UPDATE bot_directory SET body=? WHERE token_hash=? AND key=?').run(JSON.stringify({ ...older, roleNames: Object.fromEntries(g.roles.map(r => [r.id, r.name])) }), row.token_hash, row.key);
+  db.prepare("INSERT INTO bot_directory(token_hash,key,body,updated_at) VALUES(?,'member',?,0) ON CONFLICT(token_hash,key) DO UPDATE SET body=excluded.body").run(row.token_hash, JSON.stringify({ guildIds: [GUILD] }));
+  assert.equal(t.rows('SELECT id FROM bot_session').length, 1, 'a stored session to resume');
+  return row.token_hash;
+}
+
+test('the reviewer\'s interrupted upgrade: the session delete fails after the older rows were dropped; both go or neither, and the restart identifies fresh and the role tag routes after the snapshot (read 10)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    await olderRow(t, g);
+    const db = t.database();
+    // The delete of the stored session fails, as a stop or a disk error between the two would leave it.
+    db.exec("CREATE TRIGGER fail_session_delete BEFORE DELETE ON bot_session BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await assert.rejects(t.reload(), /disk I\/O error/);
+    assert.equal(t.rows("SELECT key FROM bot_directory WHERE key LIKE 'guild:%'").length, 1, 'the older row was not dropped without the session');
+    db.exec('DROP TRIGGER fail_session_delete');
+    await t.reload();
+    await until(() => t.gw.sent(2).length === identified + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'the stored session was not resumed');
+    assert.ok(!everything(t).includes('designers'), 'no role name is left');
+    g.snapshot();
+    assert.equal(await routesAs(t, chore, 'chore'), true);
+  } finally { await t.stop(); }
+});
+
+test('a stored session is not resumed onto a directory that holds no current server row while Discord listed servers: the bot identifies fresh, and the role tag routes after the snapshot (read 10)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    const hash = await olderRow(t, g);
+    // What an upgrade stopped between its two deletes left: the rows gone, the session kept.
+    t.database().prepare("DELETE FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").run(hash);
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(2).length === identified + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'the stored session was not resumed');
+    g.snapshot();
+    assert.equal(await routesAs(t, chore, 'chore'), true);
+  } finally { await t.stop(); }
+});
+
 test('a directory row of the current format is kept: a restart resumes the stored session, and the recorded role is a tag at once (read 9)', async () => {
   const t = await setup({}, {}, { rolesTickMs: 20 });
   try {

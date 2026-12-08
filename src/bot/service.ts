@@ -113,9 +113,27 @@ export function createBot(
     const reg = intake.registry();
     return knownWork(intake.db, reg && !(reg instanceof RegistryError) ? Object.keys(reg.work) : []);
   });
-  // A server row of an older format is never used: it is dropped with the stored session, so the bot
-  // identifies and Discord sends every server whole (`DIRECTORY_FORMAT`).
-  if (directory.dropOlder()) store.forgetSession();
+  // A server row of an older format is never used: it is dropped with the stored session, in one
+  // transaction, so the bot identifies and Discord sends every server whole (`DIRECTORY_FORMAT`).
+  // Both go or neither: a stop between them can leave no session that resumes onto rows that are gone.
+  intake.db.transaction(() => { if (directory.dropOlder()) store.forgetSession(); })();
+  /**
+   * The stored gateway session, resumed only while the directory holds a server row of the current
+   * format for this token, or the bot is in no server (`directory.resumable`): a resume sends no
+   * server again, so it would run on an empty directory. Otherwise the session is dropped and the bot
+   * identifies, and Discord sends every server.
+   */
+  const resumable = (token: string) => {
+    const session = store.session(token);
+    return {
+      ...session,
+      load() {
+        if (directory.resumable(tokenHash(token))) return session.load();
+        session.save(null);
+        return null;
+      },
+    };
+  };
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
   /** Only goes forward: when the role keeper looks next. */
   const mono = deps.mono ?? (() => performance.now());
@@ -414,7 +432,7 @@ export function createBot(
         const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
-          gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
+          gatewayBot: s => rest.gatewayBot(s), session: resumable(token), identified: store.identified,
           onDispatch: dispatch,
           onState: s => {
             state = s;

@@ -789,9 +789,13 @@ code is `src/bot/roles.ts`.
   `[redacted]`, gets the same answer in intake and `status`.
 - Each server row in the directory carries its format (`DIRECTORY_FORMAT`).
   A row of any older format is never used: at start it is dropped with the
-  stored gateway session, so the bot identifies fresh and Discord sends every
-  server whole, names reduced as above. That also removes role names an
-  older version kept. A row of the current format resumes as before.
+  stored gateway session, in one transaction (both go or neither), so the
+  bot identifies fresh and Discord sends every server whole, names reduced as
+  above. That also removes role names an older version kept. A stored
+  session is resumed only while the directory holds a current-format server
+  row for its token, or the bot's last READY listed no server; otherwise it
+  is dropped and the bot identifies fresh. A row of the current format
+  resumes as before.
 - A recorded role renamed in Discord is not a tag, whatever its new name, even
   another work type's. `status` names roles only by work type and id: "Claudia's
   chore role (ID) no longer has the name chore; rename it back". No
