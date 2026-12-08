@@ -34,7 +34,7 @@ import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { placeOf } from './gate.ts';
-import { createHistory, type HistoryPlace } from './history.ts';
+import { createHistory, recordMembership, type RegisterEnrollment, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
@@ -155,7 +155,7 @@ export function createBot(
     return r.status !== null && r.status >= 400 && r.status < 500 && r.status !== 429 ? 'unseen' : null;
   });
   const handler = createBotIntake({
-    threadBound: id => { void anchorHistory([id]); },
+    prepareEnrollment,
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
@@ -201,31 +201,47 @@ export function createBot(
     return place.channel ? { id, parent: place.channel.discordChannelId } : null;
   }
   const directoryChanges = new EventTarget();
-  let enrollmentRun: { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string } | null = null;
-  /** Call only after the channel save or thread binding has committed. An origin Date
-   * identifies a whole second. Its upper edge excludes every message that could predate the commit. */
-  async function anchorHistory(candidates: string[]) {
-    const active = enrollmentRun;
-    const checkpoints = history;
-    if (!active || !checkpoints || active.signal.aborted) return;
+  type Connection = { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string; checkpoints: ReturnType<typeof createHistory> };
+  let connection: Connection | null = null;
+  const currentConnection = () => connection && !connection.signal.aborted && connection.token === settings.current().token ? connection : null;
+
+  async function anchorHistory(active: Connection, ids: string[]) {
+    if (active !== currentConnection()) return;
     try {
-      const registrations = candidates.flatMap(id => {
+      const registrations = ids.flatMap(id => {
         if (!trackedPlace(id)) return [];
-        const registration = checkpoints.unanchored(id);
-        return registration === null ? [] : [{ id, registration }];
+        const enrollment = active.checkpoints.unanchored(id);
+        return enrollment === null ? [] : [{ id, enrollment }];
       });
       if (!registrations.length) return;
-      const at = await active.rest.enrollmentTime(active.signal);
-      if (at === null || active !== enrollmentRun || active.signal.aborted || active.token !== settings.current().token) return;
-      const floor = firstIdAt(at + 1000);
+      const after = await active.rest.enrollmentTime(active.signal);
+      if (after === null || active !== currentConnection()) return;
+      const upper = firstIdAt(after + 1000); // Discord's origin Date identifies a whole second.
       intake.db.transaction(() => {
-        for (const { id, registration } of registrations) {
-          if (trackedPlace(id)) checkpoints.anchor(registration, floor);
+        for (const { id, enrollment } of registrations) {
+          if (trackedPlace(id)) active.checkpoints.anchor(enrollment, upper);
         }
       })();
     } catch (error) {
       if (!active.signal.aborted) bb.log.warn(line(`discord history enrollment: ${safeReason(error)}`));
     }
+  }
+
+  async function prepareEnrollment(): Promise<RegisterEnrollment> {
+    const source = currentConnection();
+    const before = source ? await source.rest.enrollmentTime(source.signal) : null;
+    return ids => {
+      const committedAt = Date.now();
+      const active = currentConnection();
+      const preCommitId = before !== null && active === source ? firstIdAt(before) : undefined;
+      for (const id of ids) {
+        recordMembership(intake.db, id, committedAt);
+        // Persist the lower edge with the membership itself. A crash or socket retirement can
+        // postpone the upper sample, but cannot replace the lower edge with a later time.
+        active?.checkpoints.unanchored(id, preCommitId);
+      }
+      return async () => { if (active) await anchorHistory(active, ids); };
+    };
   }
   let restart: AbortController | null = null;
   const waiters = new Set<() => void>();
@@ -433,10 +449,7 @@ export function createBot(
     // The replay itself can deliver a newer message in a thread bound since dial.
     if (place && replaying && history) {
       history.freeze([place]);
-      if (!history.canReplay(place.id, parsed.data.id)) {
-        history.skip(parsed.data.id);
-        return;
-      }
+      if (!history.canReplay(place.id, parsed.data.id)) return;
     }
     admitMessage(parsed.data, place);
     if (place) history?.observe(place.id, parsed.data.id);
@@ -483,7 +496,6 @@ export function createBot(
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
-        enrollmentRun = { token, rest, signal: run.signal };
         // The roles are kept for this run's token only, on the run's own controller: a token removed
         // or replaced in settings aborts it (`settingsChanged`), and no write goes out after.
         void keepRoles(token, run.signal).catch(() => undefined);
@@ -497,6 +509,7 @@ export function createBot(
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: signal => rest.gatewayBot(signal),
+          onSocket: signal => { connection = { token, rest, signal, checkpoints }; },
           session: resumable(token), identified: store.identified,
           atomically: fn => intake.db.transaction(fn)(),
           catchUp: socket => {
@@ -534,13 +547,14 @@ export function createBot(
             state = s;
             if (s.kind === 'ready') {
               self = s.user;
-              void anchorHistory(places().map(p => p.id));
+              const active = currentConnection();
+              if (active) void anchorHistory(active, places().map(p => p.id));
             }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
-        enrollmentRun = null;
+        connection = null;
         history = null;
         run.abort();
         signal.removeEventListener('abort', stop);
@@ -633,9 +647,8 @@ export function createBot(
     threadChannels(threadIds: readonly string[]): Record<string, string> {
       return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
     },
-    async channelEnrolled(id: string) {
-      await anchorHistory(places().filter(p => p.parent === id).map(p => p.id));
-    },
+    prepareEnrollment,
+    channelPlaces: (id: string) => places().filter(p => p.parent === id).map(p => p.id),
     /**
      * Why a channel record may not point at this Discord id, or null. A thread is not a channel: a
      * thread the bot opened is known here, and any other id is asked of Discord. When Discord does

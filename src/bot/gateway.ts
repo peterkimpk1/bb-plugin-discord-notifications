@@ -42,6 +42,7 @@ export interface GatewayOptions {
    */
   atomically?: (fn: () => void) => void;
   onState(state: GatewayState): void;
+  onSocket?(signal: AbortSignal): void;
   /** Start history intake once the replacement handshake commits. */
   catchUp?(signal: AbortSignal): void;
   mono?: () => number;
@@ -187,6 +188,7 @@ export async function runGateway(o: GatewayOptions, signal: AbortSignal): Promis
       let seq = session?.seq ?? null;
       let user = session?.user ?? null;
       const lifetime = new AbortController();
+      o.onSocket?.(lifetime.signal);
       let handshakeComplete = false;
       let proofUntil = -Infinity;
       let proofWindow = 0;

@@ -10,7 +10,7 @@ function fixture(count = 1) {
   migrateLocal(db);
   const history = createHistory(db, 'bot');
   const places = Array.from({ length: count }, (_, i) => ({ id: String(i + 1), parent: String(i + 1) }));
-  for (const p of places) history.anchor(history.unanchored(p.id)!, '4194304');
+  for (const p of places) history.anchor(history.unanchored(p.id, '4194304')!, '4194304');
   history.freeze(places);
   const admitted: string[] = [];
   const run = (fetch: typeof globalThis.fetch, signal = new AbortController().signal) =>
@@ -71,7 +71,7 @@ test('a channel re-enrolled during an outstanding history read uses its new boun
   const f = fixture();
   await f.run(async () => {
     forgetChannelHistory(f.db, '1');
-    f.history.anchor(f.history.unanchored('1')!, '16000000');
+    f.history.anchor(f.history.unanchored('1', '16000000')!, '16000000');
     return Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: '' }]);
   });
   assert.deepEqual(f.admitted, []);
@@ -83,7 +83,7 @@ test('an unknown enrollment boundary cannot admit pre-enrollment messages', asyn
   const f = fixture();
   forgetChannelHistory(f.db, '1');
   f.history.freeze(f.places);
-  await f.run(async () => Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: 'old' }]));
+  await f.run(async url => Response.json(new URL(String(url)).searchParams.has('before') ? [] : [{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: 'old' }]));
   assert.deepEqual(f.admitted, []);
   assert.match(f.history.problems()[0]?.problem ?? '', /unknown/i);
   f.db.close();
@@ -96,7 +96,7 @@ test('a short route hold between history pages retries the same cursor inside on
   await f.run(async url => {
     const before = new URL(String(url)).searchParams.get('before');
     cursors.push(before);
-    const messages = (before ? ['8000000'] : ids).map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' }));
+    const messages = (before ? ['8000000', '1'] : ids).map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' }));
     return Response.json(messages, { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '0.25' } });
   });
   assert.deepEqual(cursors, [null, ids.at(-1)]);
@@ -146,5 +146,61 @@ test('a 429 on the fifth history request leaves the gap without issuing a sixth 
   });
   assert.equal(calls, 5);
   assert.deepEqual(f.history.problems().map(p => p.place), ['1']);
+  f.db.close();
+});
+
+test('a live checkpoint and a full page inside the enrollment window cannot prove its lower boundary', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  const enrollment = f.history.unanchored('1', '4194304')!;
+  f.history.anchor(enrollment, '16777216');
+  f.history.observe('1', '33554432');
+  f.history.freeze(f.places);
+  const ids = Array.from({ length: 100 }, (_, i) => String(10_000_000 - i));
+  const seen: (string | null)[] = [];
+  const pages: typeof globalThis.fetch = async url => {
+    const cursor = new URL(String(url)).searchParams.get('before');
+    seen.push(cursor);
+    const page = cursor === null ? ids : ['4194304', '1'];
+    return Response.json(page.map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' })));
+  };
+  assert.equal(f.history.canReplay('1', ids[0]!), false);
+  await f.run(pages);
+  assert.deepEqual(seen, [null, ids.at(-1)]);
+  assert.deepEqual(f.admitted, []);
+  assert.match(f.history.problems()[0]!.problem, /101 messages/);
+  assert.equal(f.db.prepare('SELECT pending FROM bot_history').pluck().get(), 0);
+  f.history.freeze(f.places);
+  await f.run(pages);
+  assert.match(createHistory(f.db, 'bot').problems()[0]!.problem, /101 messages/);
+  f.db.close();
+});
+
+test('window IDs seen on a validated page are counted even if directory verification then fails', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1', '4194304')!, '16777216');
+  await f.history.scan(f.places, { token: 'test', limiter: freshLimiter(), fetch: async url =>
+    Response.json(new URL(String(url)).searchParams.has('before') ? [] : [{ id: '8000000', channel_id: '1', type: 0, author: { id: '2' }, content: '' }]) },
+    new AbortController().signal, () => undefined, m => f.admitted.push(m.id));
+  assert.match(f.history.problems()[0]!.problem, /1 message/);
+  assert.deepEqual(f.admitted, []);
+  f.db.close();
+});
+
+test('a short nonempty page above the lower edge still follows before to prove the start', async () => {
+  const f = fixture();
+  forgetChannelHistory(f.db, '1');
+  f.history.anchor(f.history.unanchored('1', '4194304')!, '16777216');
+  const cursors: (string | null)[] = [];
+  await f.run(async url => {
+    const cursor = new URL(String(url)).searchParams.get('before');
+    cursors.push(cursor);
+    const page = cursor === null ? ['8000000'] : cursor === '8000000' ? ['4194304'] : [];
+    return Response.json(page.map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' })));
+  });
+  assert.deepEqual(cursors, [null, '8000000', '4194304']);
+  assert.match(f.history.problems()[0]!.problem, /2 messages/);
+  assert.deepEqual(f.admitted, []);
   f.db.close();
 });

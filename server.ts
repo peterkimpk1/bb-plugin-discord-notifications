@@ -301,16 +301,21 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       const problem = await bot.channelProblem(channel.discordChannelId ?? '');
       if (problem) return { ok: false as const, problems: [problem] };
       const place = channel.discordChannelId ?? '';
-      const previous = intake.channels.get(channel.id)?.discordChannelId ?? '';
+      const enrollment = place && place !== intake.channels.get(channel.id)?.discordChannelId ? await bot.prepareEnrollment() : null;
+      let afterCommit: (() => Promise<void>) | undefined;
       const saved = intake.db.transaction(() => {
+        const previous = intake.channels.get(channel.id)?.discordChannelId ?? '';
         const result = intake.saveChannel(channel, expectedUpdatedAt);
         if (result.ok && previous !== place) {
           if (previous) forgetChannelHistory(intake.db, previous);
-          if (place) forgetChannelHistory(intake.db, place);
+          if (place) {
+            forgetChannelHistory(intake.db, place);
+            afterCommit = enrollment?.(bot.channelPlaces(place));
+          }
         }
         return result;
       })();
-      if (saved.ok && place && place !== previous) await bot.channelEnrolled(place);
+      await afterCommit?.();
       return saved;
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),

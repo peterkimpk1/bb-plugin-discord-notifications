@@ -106,6 +106,8 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
     try { json = (response.headers.get('content-type') ?? '').includes('json') || response.status === 429 || response.ok ? await response.json() : null; }
     catch { json = null; }
     finally { await response.body?.cancel().catch(() => undefined); }
+    // A canceled read may still finish in its transport after the owning connection retired.
+    if (method === 'GET') signal.throwIfAborted();
     const retryMs = sender.limiter.note(sender.scope, sender.route, response, json);
     if (response.ok) return { ok: true, json, pauseMs, originAt };
     const code = z.object({ code: z.number().int() }).safeParse(json);

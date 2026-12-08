@@ -1,30 +1,50 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Db } from '../db.ts';
-import type { DiscordMessage } from './discord.ts';
+import { firstIdAt, type DiscordMessage } from './discord.ts';
 import { botHistory, type BotRequestOptions } from '../discord/webhook.ts';
 import { bounded } from '../lifecycle.ts';
 
+/** Register inside the membership transaction, then run the returned clock probe after commit. */
+export type RegisterEnrollment = (places: string[]) => () => Promise<void>;
 export interface HistoryPlace { id: string; parent: string }
-type Row = { enrollment: number; latest: string | null; pending: number; lower_bound: string | null };
+type Row = { enrollment: number; window_start: string; enrolled_from: string | null; pending: number; lower_bound: string | null };
 const key = (id: string) => id.padStart(20, '0');
 
 /** The frozen lower bound survives newer live writes, partial scans and process restarts. */
 export function createHistory(db: Db, hash: string) {
-  const row = (id: string) => db.prepare('SELECT enrollment,latest,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
-  function ensureRow(place: string) {
-    db.prepare('INSERT OR IGNORE INTO bot_history(token_hash,place) VALUES(?,?)').run(hash, place);
+  const row = (id: string) => db.prepare('SELECT enrollment,window_start,enrolled_from,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
+  function unanchored(place: string, preCommitId?: string) {
+    // Reserve the first scan down to the start of membership, even if live intake advances
+    // latest before the first reconnect. Legacy places without a commit time start at channel creation.
+    const known = row(place);
+    if (known) return known.enrolled_from === null ? known.enrollment : null;
+    const membership = db.prepare('SELECT local_floor FROM bot_history_memberships WHERE place=?').get(place) as { local_floor: string } | undefined;
+    const start = preCommitId === undefined ? membership?.local_floor ?? key('0') : key(preCommitId);
+    const inserted = db.prepare(`INSERT INTO bot_history(token_hash,place,window_start,lower_bound,pending,prior_unknown)
+      VALUES(?,?,?,?,1,?)`).run(hash, place, start, start, Number(!membership && preCommitId === undefined));
+    return Number(inserted.lastInsertRowid);
   }
-  function unanchored(place: string) {
-    ensureRow(place);
-    const current = row(place)!;
-    return current.latest === null ? current.enrollment : null;
+  function anchor(enrollment: number, upperId: string) {
+    const upper = key(upperId);
+    const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=? WHERE token_hash=? AND enrollment=?
+      AND enrolled_from IS NULL AND window_start<=?`).run(upper, upper, hash, enrollment, upper);
+    if (anchored.changes) {
+      // While the upper sample was outstanding the window was open-ended.
+      db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND message_id>=?').run(enrollment, upper);
+    }
   }
-  function anchor(enrollment: number, floor: string) {
-    db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=?
-      WHERE token_hash=? AND enrollment=? AND latest IS NULL`).run(key(floor), key(floor), hash, enrollment);
+  // Count each uncertain ID once across Gateway replay, REST, page limits and restarts.
+  // The return value tells replay whether this ID can go through the normal gate.
+  function recordRecoveryId(window: Row, id: string) {
+    const value = key(id);
+    if (value < window.window_start) return false;
+    if (window.enrolled_from !== null && value >= window.enrolled_from) return true;
+    db.prepare('INSERT OR IGNORE INTO bot_history_uncertain(enrollment,message_id) VALUES(?,?)').run(window.enrollment, value);
+    return false;
   }
   function canReplay(place: string, id: string) {
-    return !!db.prepare('SELECT 1 FROM bot_history WHERE token_hash=? AND place=? AND enrolled_from<=?').get(hash, place, key(id));
+    const window = row(place);
+    return !!window && recordRecoveryId(window, id);
   }
   function observe(place: string, id: string) {
     // An old replay or a live message arriving during the clock request cannot establish membership.
@@ -37,14 +57,21 @@ export function createHistory(db: Db, hash: string) {
   function freeze(places: HistoryPlace[]) {
     db.transaction(() => {
       for (const { id } of places) {
-        ensureRow(id);
-        db.prepare('UPDATE bot_history SET pending=1,lower_bound=latest WHERE token_hash=? AND place=? AND pending=0').run(hash, id);
+        unanchored(id);
+        db.prepare('UPDATE bot_history SET pending=1,lower_bound=coalesce(latest,window_start) WHERE token_hash=? AND place=? AND pending=0').run(hash, id);
       }
     })();
   }
   function problems() {
-    return db.prepare(`SELECT place, CASE WHEN prior_unknown=1 THEN 'Prior coverage unknown' || coalesce('; ' || problem,'')
-      ELSE problem END AS problem FROM bot_history WHERE token_hash=? AND (prior_unknown=1 OR problem IS NOT NULL) ORDER BY place`).all(hash) as { place: string; problem: string }[];
+    const rows = db.prepare(`SELECT h.place,h.prior_unknown,h.problem,count(u.message_id) AS uncertain
+      FROM bot_history h LEFT JOIN bot_history_uncertain u ON h.enrollment=u.enrollment
+      WHERE h.token_hash=? GROUP BY h.enrollment HAVING prior_unknown=1 OR problem IS NOT NULL OR uncertain>0
+      ORDER BY h.place`).all(hash) as { place: string; prior_unknown: number; problem: string | null; uncertain: number }[];
+    return rows.map(r => ({
+      place: r.place,
+      problem: [r.prior_unknown && 'Prior coverage unknown', r.problem,
+        r.uncertain && `${r.uncertain} message${r.uncertain === 1 ? '' : 's'} in the enrollment window`].filter(Boolean).join('; '),
+    }));
   }
   async function scan(places: HistoryPlace[], http: BotRequestOptions, socket: AbortSignal,
     permissions: (parent: string) => { readable: boolean; guild: string } | undefined,
@@ -60,18 +87,12 @@ export function createHistory(db: Db, hash: string) {
       const frozen = row(id);
       if (!frozen?.pending) continue;
       const current = () => (!connection || connection.current(place)) && row(id)?.enrollment === frozen.enrollment;
-      const boundary = frozen.lower_bound;
-      if (boundary === null) {
-        // There is no way to identify which messages predate enrollment. A verified enrollment
-        // checkpoint can cover the next gap, but cannot resolve this earlier uncertainty.
-        db.prepare('UPDATE bot_history SET prior_unknown=1,pending=0,problem=NULL WHERE token_hash=? AND place=?').run(hash, id);
-        continue;
-      }
-      // Snowflakes from different workers within one millisecond need not be in arrival order.
-      const floor = (BigInt(boundary) >> 22n) << 22n;
+      // Include the whole checkpoint millisecond. Only an older ID or the end of history
+      // proves coverage. The first frozen checkpoint is the lower edge, never the admission cutoff.
+      const floor = (BigInt(frozen.lower_bound ?? frozen.window_start) >> 22n) << 22n;
       let before: string | null = null;
       const batch: DiscordMessage[] = [];
-      let empty = false;
+      let readPage = false;
       let problem: string | null = 'Five-page limit';
       try {
         let requests = 0;
@@ -91,36 +112,44 @@ export function createHistory(db: Db, hash: string) {
             continue;
           }
           problem = 'Five-page limit';
+          if (!current()) break;
+          readPage = true;
           let crossed = false;
-          for (const m of page.messages) {
-            if (before && BigInt(m.id) >= BigInt(before)) throw new Error('Unordered history');
-            before = m.id;
-            if (BigInt(m.id) < floor) { crossed = true; break; }
-            batch.push(m);
-          }
-          if (crossed || page.messages.length < 100) {
-            empty = page.messages.length === 0;
+          const window = row(id)!;
+          db.transaction(() => {
+            for (const m of page.messages) {
+              if (before && BigInt(m.id) >= BigInt(before)) throw new Error('Unordered history');
+              before = m.id;
+              recordRecoveryId(window, m.id);
+              if (BigInt(m.id) < floor) crossed = true;
+              else batch.push(m);
+            }
+          })();
+          if (crossed || page.messages.length === 0) {
             problem = null;
             break;
           }
         }
         if (socket.aborted) return;
         // A new enrollment while HTTP was outstanding replaced the frozen checkpoint.
-        if (connection && (batch.length || empty) && !signal.aborted && current()) {
+        if (connection && readPage && !signal.aborted && current()) {
           await connection.waitDirectory(parent, signal);
         }
         if (socket.aborted) return;
         if (!current() || !row(id)?.pending) continue;
-        const context = empty || batch.length ? permissions(parent) : undefined;
+        const context = readPage ? permissions(parent) : undefined;
         if (signal.aborted || performance.now() >= end) {
           problem = 'Time limit';
-        } else if ((empty || batch.length) && !context?.readable) {
+        } else if (readPage && !context?.readable) {
           problem = 'Current guild or Read Message History unverified';
         } else if (batch.some(m => m.guild_id && m.guild_id !== context?.guild)) {
           problem = 'History guild does not match the channel';
         } else if (context) {
+          const window = row(id)!;
+          if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
           for (const m of batch.reverse()) {
             if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; break; }
+            if (window.enrolled_from === null || key(m.id) < window.enrolled_from) continue;
             admit({ ...m, guild_id: context.guild });
             observe(id, m.id);
           }
@@ -132,6 +161,14 @@ export function createHistory(db: Db, hash: string) {
     }
   }
   return { unanchored, anchor, canReplay, skipped, skip, observe, freeze, scan, problems };
+}
+
+export const ENROLLMENT_CLOCK_MARGIN_MS = 120_000;
+
+/** Keep the commit-time fallback even while the bot is off or its socket is retiring. */
+export function recordMembership(db: Db, place: string, committedAt: number) {
+  db.prepare('INSERT OR REPLACE INTO bot_history_memberships(place,local_floor) VALUES(?,?)')
+    .run(place, key(firstIdAt(committedAt - ENROLLMENT_CLOCK_MARGIN_MS)));
 }
 
 /** A new channel mapping invalidates any earlier enrollment, including its bound threads, for every token. */

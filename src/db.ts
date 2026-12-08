@@ -44,8 +44,11 @@ export const MIGRATIONS: string[] = [
   ...RUN_CHANNEL_MIGRATIONS,
   ...ARCHIVE_MIGRATIONS,
   ...ROLE_MIGRATIONS,
-  `CREATE TABLE bot_history (enrollment INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL, place TEXT NOT NULL, enrolled_from TEXT, latest TEXT,
+  `CREATE TABLE bot_history (enrollment INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL, place TEXT NOT NULL, window_start TEXT NOT NULL, enrolled_from TEXT, latest TEXT,
     pending INTEGER NOT NULL DEFAULT 0, prior_unknown INTEGER NOT NULL DEFAULT 0, lower_bound TEXT, problem TEXT, UNIQUE(token_hash,place));
+   CREATE TABLE bot_history_memberships (place TEXT PRIMARY KEY, local_floor TEXT NOT NULL);
+   CREATE TABLE bot_history_uncertain (enrollment INTEGER NOT NULL REFERENCES bot_history(enrollment) ON DELETE CASCADE,
+     message_id TEXT NOT NULL, PRIMARY KEY(enrollment,message_id));
    CREATE TABLE bot_history_skips (token_hash TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(token_hash,message_id))`,
 ];
 

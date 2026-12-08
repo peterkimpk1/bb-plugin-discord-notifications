@@ -126,6 +126,12 @@ export interface DiscordCall {
   at: number;
 }
 
+/** Serve a scripted history in Discord's exclusive before-ID order. */
+export function historyPage<T extends { id: string }>(call: DiscordCall, messages: T[]) {
+  const before = new URL(call.url).searchParams.get('before');
+  return Response.json(messages.filter(m => before === null || BigInt(m.id) < BigInt(before)).slice(0, 100));
+}
+
 /** Discord's attachment hosts. The fake serves what a test put in `cdn`, by path, and 404 for the rest. */
 const CDN = /^(?:cdn\.discordapp\.com|media\.discordapp\.net)$/;
 

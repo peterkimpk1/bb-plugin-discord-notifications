@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { parseMessage } from '../src/intake/parse.ts';
-import { BOT_USER } from './fakes/discord.ts';
+import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { AK, CH, hostSetup, nextId, PETER, registryPath, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -1060,7 +1060,7 @@ test('fresh history waits for the guild snapshot before admitting a misplaced ro
     t.http.control.respond = call => {
       if (call.method !== 'GET' || call.path !== `/channels/${CH}/messages`) return other?.(call);
       fetched = true;
-      return Response.json([history]);
+      return historyPage(call, [history]);
     };
     t.step(6000);
     t.gw.current.serverClose(4007);
