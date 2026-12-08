@@ -4,7 +4,7 @@
  * registry pool, or a new one for a provider no seat uses yet (NM-3681). Plain data, so the page and
  * its tests read the same answer.
  */
-import { allowedEfforts, FIRST_PROVIDERS, newPoolName } from '../intake/seat-rules.ts';
+import { allowedEfforts, FIRST_PROVIDERS, newPoolName, routeProblems } from '../intake/seat-rules.ts';
 import type { SeatsView } from '../rpc.ts';
 
 type Seat = SeatsView['seats'][number];
@@ -50,7 +50,14 @@ export function modelOptions(view: SeatsView, seat: Seat, draft: SeatDraft = dra
  */
 export function effortOptions(view: SeatsView, seat: Seat, provider: string, model: string): string[] {
   const m = listedModel(view, provider, model);
-  return m ? allowedEfforts(view.effortOrder, seat.floor, m.efforts) : [];
+  return m ? allowedEfforts(provider, view.effortOrder, seat.floor, m.efforts) : [];
+}
+
+/** Why the draft would leave a route to the seat its model cannot run (`routeProblems`); the server refuses the same. */
+export function routeBlockers(view: SeatsView, seat: Seat, d: SeatDraft): string[] {
+  const m = listedModel(view, d.provider, d.model);
+  if (!m) return [];
+  return routeProblems({ name: seat.name, overrides: seat.overrides, subagents: seat.subagents }, d.provider, m, providerIn(view, d.provider)?.models ?? [], view.effortOrder);
 }
 
 /**
@@ -103,12 +110,14 @@ export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
 
 /**
  * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
- * full: a model BB lists for its provider now, an effort the seat may take with that model, and a
- * registry pool or the new one the page offered, which the change then asks for.
+ * full: a model BB lists for its provider now, an effort the seat may take with that model, a
+ * registry pool or the new one the page offered, which the change then asks for, and no route to the
+ * seat its model cannot run (`routeBlockers`).
  */
 export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
   const fresh = !view.pools.includes(d.pool) && d.pool === newPool(view, seat, d.provider);
-  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (view.pools.includes(d.pool) || fresh);
+  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (view.pools.includes(d.pool) || fresh)
+    && routeBlockers(view, seat, d).length === 0;
   if (!valid || !edited(seat, d)) return null;
   return { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}) };
 }

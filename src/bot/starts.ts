@@ -65,6 +65,7 @@ import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
+import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
@@ -140,7 +141,7 @@ export interface StartPlan {
   provider: string;
   model: string;
   effort: Reasoning;
-  /** The standard tier, or null for a seat whose provider has none (`startTier`). */
+  /** The standard tier, or null for a seat that gets none (`startTier`). */
   serviceTier: typeof SERVICE_TIER | null;
   permissionMode: PermissionMode;
   /** What the brief asks about pull requests. Only asked: nothing enforces it. */
@@ -223,6 +224,12 @@ export interface StartFacts {
   logins: { hostId: string; logins: Logins | null } | null;
   /** The threads this plugin started that BB shows working now, or null when BB could not be read to the end. */
   working: readonly Working[] | null;
+  /**
+   * The service tiers BB reports now for the provider of the routed seat, when it needs them
+   * (`needsTiers`); `tiers` null when BB could not say. Absent or null otherwise: Claude Code and
+   * Codex are never asked.
+   */
+  tiers?: { provider: string; tiers: readonly string[] | null } | null;
   /** These facts are not the ones read just before them: something changed while BB was being read. */
   changed: boolean;
   /** BB took longer than a start allows to answer this read. */
@@ -404,7 +411,11 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
   // An effort the registry orders, or the one it names for this seat and work: a model's own name the order leaves out (NM-3681).
-  if (!isEffort(reg, route.effort) && route.effort !== defaultEffort(reg, route.seat, o.work)) return no(`effort ${route.effort} is no longer in the registry`);
+  // An effort the registry orders. On a provider other than Claude Code and Codex, also the one the
+  // registry names for this seat and work: a model's own name the order leaves out (NM-3681).
+  if (!isEffort(reg, route.effort) && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
+    return no(`effort ${route.effort} is no longer in the registry`);
+  }
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
   if (dispatch.length) return no(dispatch.join('; '));
   const effort = (REASONING as readonly string[]).includes(route.effort) ? route.effort as Reasoning : null;
@@ -436,7 +447,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
-      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort, serviceTier: startTier(seat),
+      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort,
+      serviceTier: startTier(seat, facts.tiers?.provider === seat.provider ? facts.tiers.tiers : null),
       permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
@@ -463,7 +475,7 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
  * goes to the owner's own BB thread with the owner's words as they typed them: a run starts only
  * from a message the seal changed nothing in, so the stored text is the typed one. The title is made of trusted fields. The model, effort,
  * permission mode and service tier are marked explicit, so BB keeps them instead of a default; a
- * seat with no tier (`startTier`) is sent none, and none is marked.
+ * seat that gets no tier (`startTier`) is sent none, and none is marked.
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
 export function spawnRequest(plan: StartPlan): SpawnArgs {

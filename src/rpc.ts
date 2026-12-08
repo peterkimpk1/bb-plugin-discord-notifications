@@ -168,6 +168,8 @@ export const seatsViewSchema = z.object({
     /** The lowest effort this seat may take: the registry's floor, or a higher one a work type it serves sets. */
     floor: z.string().nullable(),
     work: z.array(z.string()),
+    /** The efforts `effortByWork` sets for work types this seat serves, with each work's floor: a move must keep them runnable. */
+    overrides: z.array(z.object({ work: z.string(), effort: z.string(), floor: z.string().nullable() })),
   })),
   /**
    * BB's providers, and any a seat names that BB does not have. `error` when a provider is

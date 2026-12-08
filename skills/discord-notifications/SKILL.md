@@ -209,12 +209,15 @@ Seat, model and effort come only from the routing registry named in the
 table into a message, a channel or code. The intake page's **Seats** tab is the
 one place the plugin changes it: a seat's provider and model, from the models
 BB lists for a provider BB has; its effort, from those BB reports for the
-model and never below the floor where the registry orders them; and on a
+model and never below the floor where the registry orders them (Claude Code
+and Codex take only efforts the registry orders, as before); and on a
 provider change its pool, from the registry's pools, or a new pool the owner
 picks for a provider other than Claude Code and Codex that no seat uses yet. It
 never edits a service tier: a saved seat is on `default` where its provider has
-tiers, and a start sends no tier for a seat without one, except on Claude Code
-and Codex, which always get `default`. A save
+tiers. Claude Code and Codex starts always get `default`; any other start gets
+it only while the seat names a tier BB reports for its provider at that start.
+A move that would leave an `effortByWork` effort or subagents the new model
+cannot run is refused, naming them. A save
 rewrites only the file the tab read, with those bytes, through a rename, with
 the old file hard-linked beside it as `.bak-<UTC time>`. It is refused when the
 path names another file, the file changed, or a number in it would not survive

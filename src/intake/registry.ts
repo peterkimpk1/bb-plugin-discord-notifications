@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { own, recordOf } from '../own.ts';
-import { RESERVED_NAMES } from './seat-rules.ts';
+import { FIRST_PROVIDERS, passesFloor, RESERVED_NAMES } from './seat-rules.ts';
 
 /**
  * The routing registry (NM-3411) is the only source for seat, model and effort.
@@ -63,14 +63,20 @@ const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortO
 export const floorFor = (reg: Registry, work?: string): string | null =>
   (work ? own(reg.effortFloorByWork, work) : undefined) ?? reg.effortFloor ?? null;
 /**
- * Whether an effort is below the floor. The floor ranks only names the registry orders (NM-3681): a
- * name it does not order is one BB reports for a model whose names the registry leaves out, so it is
- * not below anything. A missing effort is below any floor.
+ * Whether an effort a seat on `provider` takes is below the floor for a kind of work: main's rule on
+ * Claude Code and Codex, and on any other provider only names the registry orders are ranked
+ * (`passesFloor`, NM-3681).
  */
-export const belowFloor = (reg: Registry, effort: string | undefined, work?: string) => {
-  const floor = floorFor(reg, work);
-  if (floor === null) return false;
-  return !effort || (isEffort(reg, effort) && rank(reg, effort) < rank(reg, floor));
+export const belowFloor = (reg: Registry, provider: string, effort: string | undefined, work?: string) =>
+  !passesFloor(provider, reg.effortOrder, floorFor(reg, work), effort ?? '');
+/**
+ * The provider whose effort rule a work type's per-work effort follows: Claude Code's or Codex's
+ * (main's rule) when any seat of the work is on one, or the work has none; else its seats' provider,
+ * every other provider sharing one rule.
+ */
+const workProvider = (reg: Registry, work: string): string => {
+  const providers = (own(reg.work, work) ?? []).map(n => own(reg.seats, n)?.provider ?? '');
+  return providers.find(p => FIRST_PROVIDERS.has(p)) ?? providers[0] ?? [...FIRST_PROVIDERS][0]!;
 };
 export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.includes(effort);
 
@@ -78,7 +84,8 @@ export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.inclu
  * Same checks as `validate_registry` in check_routing.py, plus per-work floors when the registry has
  * them, and reserved names: this reader is the one gate, so no seat or work type named `__proto__`,
  * `constructor` or `prototype` reaches the page, the RPC or the ledger. Unlike check_routing.py, an
- * effort the registry does not order is not below the floor (`belowFloor`).
+ * effort the registry does not order is not below the floor on a provider other than Claude Code and
+ * Codex (`belowFloor`).
  */
 export function validateRegistry(reg: Registry): string[] {
   const reserved = [
@@ -91,10 +98,10 @@ export function validateRegistry(reg: Registry): string[] {
   if (badFloor) return [`effort floor ${badFloor} is not in effortOrder`];
   const out: string[] = [];
   for (const [name, seat] of Object.entries(reg.seats)) {
-    if (belowFloor(reg, seat.effort)) out.push(`seat ${name}: effort ${seat.effort} is below ${reg.effortFloor}`);
+    if (belowFloor(reg, seat.provider, seat.effort)) out.push(`seat ${name}: effort ${seat.effort} is below ${reg.effortFloor}`);
     if (own(reg.pools, seat.pool) === undefined) out.push(`seat ${name}: unknown pool ${seat.pool}`);
     if (seat.subagents && seat.provider === 'codex') out.push(`seat ${name}: a Codex seat cannot run subagents`);
-    if (seat.subagents && belowFloor(reg, seat.subagents.effort)) out.push(`seat ${name}: subagent effort ${seat.subagents.effort} is below ${reg.effortFloor}`);
+    if (seat.subagents && belowFloor(reg, seat.provider, seat.subagents.effort)) out.push(`seat ${name}: subagent effort ${seat.subagents.effort} is below ${reg.effortFloor}`);
     if (seat.coverWhenPoolLow && !own(reg.seats, seat.coverWhenPoolLow)) out.push(`seat ${name}: cover seat ${seat.coverWhenPoolLow} does not exist`);
   }
   for (const [work, names] of Object.entries(reg.work)) {
@@ -102,7 +109,7 @@ export function validateRegistry(reg: Registry): string[] {
   }
   for (const [work, effort] of Object.entries(reg.effortByWork ?? {})) {
     if (!own(reg.work, work)) out.push(`effortByWork ${work}: work does not exist`);
-    if (belowFloor(reg, effort, work)) out.push(`effortByWork ${work}: effort ${effort} is below ${floorFor(reg, work)}`);
+    if (belowFloor(reg, workProvider(reg, work), effort, work)) out.push(`effortByWork ${work}: effort ${effort} is below ${floorFor(reg, work)}`);
   }
   for (const work of Object.keys(reg.effortFloorByWork ?? {})) {
     if (!own(reg.work, work)) out.push(`effortFloorByWork ${work}: work does not exist`);
@@ -119,7 +126,7 @@ export function checkDispatch(reg: Registry, seat: string, work: string, model: 
   const out: string[] = [];
   if (!owners.includes(seat)) out.push(`seat ${seat} does not take ${work} work; it goes to ${owners.join(', ')}`);
   if (model !== entry.model) out.push(`model ${model} is not the ${seat} model (${entry.model})`);
-  if (belowFloor(reg, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
+  if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
   return out;
 }
 

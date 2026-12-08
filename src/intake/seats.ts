@@ -17,7 +17,7 @@ import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
 import { SERVICE_TIER } from './brief.ts';
 import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { allowedEfforts, FIRST_PROVIDERS, poolNameProblem, type CatalogModel } from './seat-rules.ts';
+import { allowedEfforts, FIRST_PROVIDERS, passesFloor, poolNameProblem, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
 
 /** A provider BB has, with its models and service tiers, or why it is unavailable. */
 export type ProviderEntry = { label: string; models: CatalogModel[]; tiers: string[] } | { label: string; error: string };
@@ -66,6 +66,21 @@ export async function catalogFrom(providers: Pick<BbPluginApi['sdk']['providers'
   return Object.fromEntries(entries);
 }
 
+/**
+ * The service tiers BB reports for a provider now, or null when BB could not say or does not have
+ * it turned on. Read on every start and dry run that needs it (`needsTiers`), never kept.
+ */
+export async function providerTiers(providers: Pick<BbPluginApi['sdk']['providers'], 'list'>, id: string, signal?: AbortSignal): Promise<string[] | null> {
+  try {
+    const listed = await bounded(providers.list(signal ? { signal } : {}), signal, BB_MS);
+    const p = listed.find(x => x.id === id);
+    return p?.available ? (p.serviceTiers ?? []).map(t => t.id) : null;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return null;
+  }
+}
+
 /** The pool a provider's seats in the registry share, to preset on a provider change; null when none uses it or they differ. */
 export function seatPool(reg: Registry, provider: string): string | null {
   const pools = new Set(Object.values(reg.seats).filter(x => x.provider === provider).map(x => x.pool));
@@ -78,6 +93,16 @@ export function seatFloor(reg: Registry, seat: string): string | null {
     .filter((f): f is string => f !== null);
   if (!floors.length) return null;
   return floors.reduce((a, b) => (reg.effortOrder.indexOf(b) > reg.effortOrder.indexOf(a) ? b : a));
+}
+
+/** What routes to a seat besides its own effort and depends on its model: per-work efforts for its work types, and its subagents. */
+export function seatRoutes(reg: Registry, seat: string): SeatRoutes {
+  const overrides = Object.entries(reg.work).filter(([, seats]) => seats.includes(seat)).flatMap(([work]) => {
+    const effort = own(reg.effortByWork, work);
+    return effort === undefined ? [] : [{ work, effort, floor: floorFor(reg, work) }];
+  });
+  const sub = own(reg.seats, seat)?.subagents;
+  return { name: seat, overrides, subagents: sub ? { model: sub.model, effort: sub.effort } : null };
 }
 
 const available = (catalog: Catalog, provider: string) => {
@@ -152,19 +177,22 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     // Only a model BB lists now, even the seat's own: its efforts are what BB reports for it.
     if (!listed) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
     const floor = seatFloor(reg, c.seat);
-    const efforts = allowedEfforts(reg.effortOrder, floor, listed.efforts);
-    // A name the registry does not order is taken only where BB reports it and the registry orders none of the model's.
-    if (rank(c.effort) < 0 && !efforts.includes(c.effort)) {
-      problems.push(efforts.some(e => rank(e) < 0) ? `${c.model} does not take effort ${c.effort}` : `${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`);
-      continue;
+    if (FIRST_PROVIDERS.has(c.provider)) {
+      // Main's checks, in main's words.
+      if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
+      if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
+    } else {
+      if (!listed.efforts.includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+      if (!passesFloor(c.provider, reg.effortOrder, floor, c.effort)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
     }
-    if (floor && rank(c.effort) >= 0 && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
-    if (!efforts.includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+    if (!allowedEfforts(c.provider, reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
     if (c.newPool) {
       const why = newPoolProblem(reg, next, seat.provider, c);
       if (why) { problems.push(why); continue; }
       next.pools[c.pool] = `${c.provider} usage, added on the Seats page`;
     } else if (own(reg.pools, c.pool) === undefined) { problems.push(`pool ${c.pool} is not in the registry (${Object.keys(reg.pools).join(', ')})`); continue; }
+    const blocked = routeProblems(seatRoutes(reg, c.seat), c.provider, listed, entry.models, reg.effortOrder);
+    if (blocked.length) { problems.push(...blocked); continue; }
     const out = next.seats[c.seat] as Record<string, unknown>;
     out.provider = c.provider;
     out.model = c.model;
@@ -256,6 +284,7 @@ export function seatsView(path: string, read: (ReturnType<typeof readRegistryFil
       name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool,
       subagents: s.subagents ? { model: s.subagents.model, effort: s.subagents.effort } : null,
       floor: seatFloor(reg, name), work: Object.entries(reg.work).filter(([, seats]) => seats.includes(name)).map(([work]) => work),
+      overrides: seatRoutes(reg, name).overrides,
     })),
     providers: ids.map(id => {
       const entry = own(catalog, id);

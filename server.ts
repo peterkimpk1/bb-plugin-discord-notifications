@@ -17,6 +17,7 @@ import { providerLoginSource } from './src/bot/logins.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
 import { bbTaskSource } from './src/intake/tasks.ts';
+import { providerTiers } from './src/intake/seats.ts';
 import { BOT } from './src/bot/seam.ts';
 import { bounded, untilStopped } from './src/lifecycle.ts';
 import { isBotToken } from './src/bot/discord.ts';
@@ -165,6 +166,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     },
     logins: providerLoginSource(bb),
     tasks: bbTaskSource(bb),
+    tiers: (provider, signal) => providerTiers(bb.sdk.providers, provider, signal),
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
   // A project with an environment command gets its worktree from that command, on the run's machine (`workspace.ts`).

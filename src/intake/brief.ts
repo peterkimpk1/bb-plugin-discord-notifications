@@ -13,13 +13,18 @@ export const DISCORD_DATA = 'Data: this run was started from Discord. Do not ope
 /** Every spawn that names a service tier pins this one; it never follows a client preference. */
 export const SERVICE_TIER = 'default';
 /**
- * The service tier a start names for a seat: the standard one when the seat names a tier, which the
- * Seats page writes only for a provider BB reports tiers for, or when its provider is Claude Code or
- * Codex, as every start did before NM-3681 (`FIRST_PROVIDERS`). Null otherwise: a provider with no
- * tiers is sent none.
+ * The service tier a start names for a seat, `tiers` being the tiers BB reports for the seat's
+ * provider now (null when BB could not say). On Claude Code and Codex the standard one, always, as
+ * on main (`FIRST_PROVIDERS`). On any other provider the standard one only while the seat names a
+ * tier and BB reports both that tier and the standard one now (review read 1 of PR #18, finding 4);
+ * otherwise none, so a provider with no tiers is never sent one.
  */
-export const startTier = (seat: { provider: string; serviceTier?: string | undefined }): typeof SERVICE_TIER | null =>
-  seat.serviceTier !== undefined || FIRST_PROVIDERS.has(seat.provider) ? SERVICE_TIER : null;
+export function startTier(seat: { provider: string; serviceTier?: string | undefined }, tiers: readonly string[] | null | undefined): typeof SERVICE_TIER | null {
+  if (FIRST_PROVIDERS.has(seat.provider)) return SERVICE_TIER;
+  return seat.serviceTier !== undefined && !!tiers?.includes(seat.serviceTier) && tiers.includes(SERVICE_TIER) ? SERVICE_TIER : null;
+}
+/** Whether a start for this seat needs BB's tiers for its provider: only a seat on another provider than Claude Code and Codex that names a tier. */
+export const needsTiers = (seat: { provider: string; serviceTier?: string | undefined }) => !FIRST_PROVIDERS.has(seat.provider) && seat.serviceTier !== undefined;
 const PR_WORDS = { none: 'commit on the branch; open no pull request', draft: 'open a draft pull request at most', ready: 'a ready pull request at most' } as const;
 
 /** Remove what could break out of the quote or ping people. The text stays readable. */
@@ -108,9 +113,10 @@ export function requestLabel(r: { channel: string; work: string | null; task: st
 
 /**
  * The command a dry run prints; nothing in this plugin runs it. The brief goes on stdin, never in
- * argv. `machine` is the sender's own machine from their People record.
+ * argv. `machine` is the sender's own machine from their People record. `tiers` are the tiers BB
+ * reports for the seat's provider now (`startTier`).
  */
-export function spawnArgs(seat: SeatRoute, options: { projectId: string; permissionMode: string; title: string; machine: string | null }): string[] {
+export function spawnArgs(seat: SeatRoute, options: { projectId: string; permissionMode: string; title: string; machine: string | null; tiers?: readonly string[] | null }): string[] {
   const place = options.machine ? ['--machine', options.machine, '--new-environment', 'worktree'] : ['--new-environment', 'worktree'];
   return [
     'bb', 'thread', 'spawn',
@@ -119,7 +125,7 @@ export function spawnArgs(seat: SeatRoute, options: { projectId: string; permiss
     '--provider', seat.provider,
     '--model', seat.model,
     '--reasoning-level', seat.effort,
-    ...(startTier(seat) ? ['--service-tier', SERVICE_TIER] : []),
+    ...(startTier(seat, options.tiers) ? ['--service-tier', SERVICE_TIER] : []),
     '--permission-mode', options.permissionMode,
     '--title', options.title,
     '--prompt-file', '-',

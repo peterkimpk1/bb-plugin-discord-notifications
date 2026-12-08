@@ -218,12 +218,18 @@ seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
 Service tiers are not edited: a saved seat on a provider BB
 reports tiers for is on `default`, the tier Discord starts pin, and one
-without tiers has no field. A start names `default` for a seat that names a
-tier, and for every Claude Code and Codex seat as before; any other seat is
-sent no tier. Efforts are the ones BB reports for the model. Those the
-registry's `effortOrder` names stop at its floor, or a higher one a work type
-the seat serves sets; a model none of whose efforts the registry orders offers
-BB's names as they are, and the floor does not rank them. A sign-in problem
+without tiers has no field. Every Claude Code and Codex start names
+`default`, as before. Any other seat is sent `default` only while it names a
+tier and BB, asked at that start or dry run, reports both that tier and
+`default` for its provider; otherwise it is sent no tier. Claude Code and
+Codex keep main's effort rule everywhere (reader, Seats page, save, start): an
+effort must be in the registry's `effortOrder`, at or above the floor. On any
+other provider the efforts are the names BB reports for the model; a name the
+registry orders must meet the floor, or a higher one a work type the seat
+serves sets, and a name it does not order always passes. A move to such a
+provider is refused, naming them, when an `effortByWork` effort for a work
+type the seat serves, or its subagents, would not run on the new model; the
+page never rewrites them. A sign-in problem
 names Claude Code and Codex in the plugin's own words, any other provider by
 BB's display name when it is plain words, else by its id.
 
