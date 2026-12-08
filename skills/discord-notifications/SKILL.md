@@ -773,14 +773,14 @@ it.
   otherwise.
 - It records each role it made by id (`bot_work_roles`), under the bot's
   Discord user and the server, never its token: a new token for the same bot
-  keeps its roles and any create still settling, and another bot starts clean.
-  It never edits or
+  keeps its roles, and another bot account owns none of them. It never edits or
   gives any role it did not make. It never takes a role as its own by its name
   or the time it was made. A role named like a work type that someone else made
   is left alone and named in status, and no role is made for that work type
-  while it is there. A create whose answer was lost is recorded as unknown and
-  named in status. No create for that work type is sent again for ten minutes
-  from when the lost one ended, whichever process looks: a create is in flight
+  while it is there. A create whose answer was lost is held in the server
+  (`bot_role_creates`, by server and work type) and named in status. No create
+  for that work type is sent again in that server for ten minutes from when the
+  lost one ended, whichever process or bot account looks: a create is in flight
   for at most its 15-second deadline, so by then Discord has made the role or
   never will. After that it is made again only while the server has no role of
   that name at all; one that exists is reported and never taken.
@@ -797,8 +797,9 @@ it.
   not given to the bot and is named in status. Discord refusing one role is
   that role's problem; the server's other roles are still kept.
 - One pass at a time keeps a server's roles: it claims the server in the
-  database first (`bot_role_claims`), so two processes never make the same
-  role. Every write checks that the claim and the token the pass began with
+  database first (`bot_role_claims`, by the server alone), so two processes or
+  two bot accounts never make the same role: Discord's role names are one list
+  per server. Every write checks that the claim and the token the pass began with
   are still current; removing or replacing the token in settings stops the
   pass before its next write.
 - A mention counts only while the role counts by that rule and its work type

@@ -43,28 +43,11 @@ export const MENTION_MIGRATIONS: string[] = [
   `ALTER TABLE bot_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0`,
 ];
 
-/**
- * Appended after `ROLE_MIGRATIONS` (`src/db.ts`). The work-type roles a message mentioned
- * (`gate.ts`, `RoleMentions`), as JSON, kept on its row like `mentioned`: every later check asks
- * again whether the bot still holds each one. Null: it mentioned none.
- */
-export const ROLE_MENTION_MIGRATIONS: string[] = [
-  `ALTER TABLE bot_messages ADD COLUMN role_mentions TEXT`,
-];
 /** Ids only: Discord's snowflakes. No name is stored, so no work key's length can make a stored message unreadable. */
 const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
-/**
- * The one reader of stored role mentions, for the envelope and for the row: the current shape, or
- * undefined for anything else, an older shape included (a map of ids to names). It never rejects the
- * message: an unreadable value is read as no role mentions.
- */
-export const readRoleMentions = (value: unknown): RoleMentions | undefined => {
-  const r = roleMentionsSchema.safeParse(value);
-  return r.success ? r.data : undefined;
-};
 const rolesOf = (json: string | null): RoleMentions | undefined => {
   if (!json) return undefined;
-  try { return readRoleMentions(JSON.parse(json)); } catch { return undefined; }
+  try { const r = roleMentionsSchema.safeParse(JSON.parse(json)); return r.success ? r.data : undefined; } catch { return undefined; }
 };
 
 /**
@@ -115,8 +98,7 @@ const toChoice = (stored: string | null): OpenChoice | null => {
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };
 
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: z.unknown().optional() })
-  .transform(({ roles, ...e }): Envelope => { const r = readRoleMentions(roles); return r ? { ...e, roles: r } : e; });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),

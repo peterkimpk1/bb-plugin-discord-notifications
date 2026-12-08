@@ -11,10 +11,11 @@
  * orphaned. It never takes a role as its own by its name or the time it was made:
  * - a role of someone else's with a work type's name is left alone, named in status, and no role is
  *   made for that work type while it is there;
- * - a create whose answer was lost is recorded as unknown and named in status. No create for that
- *   work type is sent again until `SETTLE_MS` has passed since the lost one ended, claim or no
- *   claim; after that it is made again only while the server has no role of that name at all. A
- *   role the lost create did make is never made twice, and never claimed.
+ * - a create whose answer was lost is held in the server (`bot_role_creates`) and named in status. No
+ *   create for that work type is sent again in that server, by any bot account, until `SETTLE_MS`
+ *   has passed since the lost one ended, claim or no claim; after that it is made again only while
+ *   the server has no role of that name at all. A role the lost create did make is never made twice,
+ *   and never claimed.
  * Whether a role counts is one rule (`countedWork`), read by the keeper for its status and by the
  * bot for every message: a role counts, as addressing the bot or as a tag, only when the plugin
  * recorded it by id for that work type, the bot holds it now, it is named after the work type, has
@@ -22,9 +23,11 @@
  * server, and status says so. Discord refusing one role (the hierarchy, a permission on that role)
  * is that role's problem: the server's other roles are still kept.
  *
- * One pass per server at a time across every process on the database: a pass claims the server in
- * one statement (`bot_role_claims`) and checks the claim, and that the token it began with is still
- * the bot's, before every write.
+ * One pass per server at a time across every process on the database and every bot account: a pass
+ * claims the server in one statement (`bot_role_claims`, keyed by the server alone) and checks the
+ * claim, and that the token it began with is still the bot's, before every write. Discord's role
+ * names are one list per server, so the claim and the create hold are the server's; which roles are
+ * a bot's own is kept per bot user and server (`bot_work_roles`), never per token.
  *
  * An unreadable registry changes nothing: no work type is taken to have left it.
  */
@@ -35,24 +38,19 @@ import { MANAGE_ROLES } from './directory.ts';
 import { safeReason } from './rest.ts';
 
 /**
- * Appended to the plugin's one migration list. `role_id` is null while a create's outcome is
- * unknown. `bot_role_claims` holds the one pass working in each server, until `expires_at`.
+ * The work-type roles' whole schema, one step appended to the plugin's one migration list. No
+ * database held any of it before, so there is no earlier shape to upgrade from.
+ * - `bot_work_roles`: the roles a bot user made, by server and work type, by id.
+ * - `bot_role_creates`: a create in a server whose outcome is not known yet, from when its call ended.
+ * - `bot_role_claims`: the one pass working in a server, until `expires_at`.
+ * - `bot_messages.role_mentions`: the role ids a message mentioned that counted when it arrived
+ *   (`gate.ts`, `RoleMentions`), as JSON; null when none.
  */
 export const ROLE_MIGRATIONS = [
-  `CREATE TABLE bot_work_roles (token_hash TEXT NOT NULL, guild_id TEXT NOT NULL, work TEXT NOT NULL, role_id TEXT, asked_at INTEGER NOT NULL, PRIMARY KEY(token_hash, guild_id, work))`,
+  `CREATE TABLE bot_work_roles (bot_id TEXT NOT NULL, guild_id TEXT NOT NULL, work TEXT NOT NULL, role_id TEXT NOT NULL, PRIMARY KEY(bot_id, guild_id, work))`,
+  `CREATE TABLE bot_role_creates (guild_id TEXT NOT NULL, work TEXT NOT NULL, asked_at INTEGER NOT NULL, PRIMARY KEY(guild_id, work))`,
   `CREATE TABLE bot_role_claims (guild_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
-];
-
-/**
- * Appended after `ROLE_MENTION_MIGRATIONS` (`src/db.ts`). The plugin's roles, and the one pass
- * working in each server, belong to the bot's Discord user, not to its token: a new token for the
- * same bot keeps its roles and any create still settling, and another bot starts clean. A row kept
- * under a token hash matches no user id and is never read.
- */
-export const ROLE_KEY_MIGRATIONS = [
-  `ALTER TABLE bot_work_roles RENAME COLUMN token_hash TO bot_id`,
-  `DROP TABLE bot_role_claims`,
-  `CREATE TABLE bot_role_claims (bot_id TEXT NOT NULL, guild_id TEXT NOT NULL, owner TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(bot_id, guild_id))`,
+  `ALTER TABLE bot_messages ADD COLUMN role_mentions TEXT`,
 ];
 
 /** Discord: Missing Permissions. */
@@ -114,7 +112,7 @@ export interface RoleStatus {
   servers: RoleServerStatus[];
 }
 
-interface Row { work: string; role_id: string | null; asked_at: number }
+interface Row { work: string; role_id: string }
 
 export interface RoleKeeperDeps {
   db: Db;
@@ -139,27 +137,33 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
   const now = d.now ?? (() => Date.now());
   let last: RoleStatus = { state: 'off', checkedAt: null, servers: [] };
 
-  // Every record and claim is the bot user's (`bot`), in one server (`guild`).
-  const rows = (bot: string, guild: string) => d.db.prepare('SELECT work, role_id, asked_at FROM bot_work_roles WHERE bot_id=? AND guild_id=?').all(bot, guild) as Row[];
-  const record = (bot: string, guild: string, work: string, roleId: string | null) => d.db.prepare(
-    'INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?) ON CONFLICT(bot_id,guild_id,work) DO UPDATE SET role_id=excluded.role_id, asked_at=excluded.asked_at',
-  ).run(bot, guild, work, roleId, now());
+  // A bot user's own roles, in one server.
+  const rows = (bot: string, guild: string) => d.db.prepare('SELECT work, role_id FROM bot_work_roles WHERE bot_id=? AND guild_id=?').all(bot, guild) as Row[];
   const forget = (bot: string, guild: string, work: string) => d.db.prepare('DELETE FROM bot_work_roles WHERE bot_id=? AND guild_id=? AND work=?').run(bot, guild, work);
+  // The server's creates whose outcome is not known, whichever bot sent them.
+  const holds = (guild: string) => new Map((d.db.prepare('SELECT work, asked_at FROM bot_role_creates WHERE guild_id=?').all(guild) as { work: string; asked_at: number }[]).map(r => [r.work, r.asked_at]));
+  const hold = (guild: string, work: string) => d.db.prepare('INSERT INTO bot_role_creates(guild_id,work,asked_at) VALUES(?,?,?) ON CONFLICT(guild_id,work) DO UPDATE SET asked_at=excluded.asked_at').run(guild, work, now());
+  const unhold = (guild: string, work: string) => d.db.prepare('DELETE FROM bot_role_creates WHERE guild_id=? AND work=?').run(guild, work);
+  /** The create came back: the role is the bot's, and nothing about it is unknown any more. */
+  const made = d.db.transaction((bot: string, guild: string, work: string, roleId: string) => {
+    d.db.prepare('INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id) VALUES(?,?,?,?) ON CONFLICT(bot_id,guild_id,work) DO UPDATE SET role_id=excluded.role_id').run(bot, guild, work, roleId);
+    unhold(guild, work);
+  });
 
   /** Claims the server for `owner` in one statement: a new claim, or one whose time ran out. */
-  const claim = (bot: string, guild: string, owner: string) => d.db.prepare(
-    'INSERT INTO bot_role_claims(bot_id,guild_id,owner,expires_at) VALUES(?,?,?,?) ON CONFLICT(bot_id,guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
-  ).run(bot, guild, owner, now() + CLAIM_MS, now()).changes === 1;
+  const claim = (guild: string, owner: string) => d.db.prepare(
+    'INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
+  ).run(guild, owner, now() + CLAIM_MS, now()).changes === 1;
   /** Renews `owner`'s claim; false when it is no longer `owner`'s. */
-  const renew = (bot: string, guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE bot_id=? AND guild_id=? AND owner=?').run(now() + CLAIM_MS, bot, guild, owner).changes === 1;
-  const release = (bot: string, guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE bot_id=? AND guild_id=? AND owner=?').run(bot, guild, owner);
+  const renew = (guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE guild_id=? AND owner=?').run(now() + CLAIM_MS, guild, owner).changes === 1;
+  const release = (guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
 
   async function server(input: RoleSyncInput, s: RoleServer, owner: string, signal: AbortSignal): Promise<RoleServerStatus> {
     const out: RoleServerStatus = { id: s.id, name: s.name, roles: [], missing: [], problems: [], orphaned: [] };
     if (s.permissions === null) { out.problems.push('Discord has not sent the bot\'s own roles in this server yet'); return out; }
     if ((s.permissions & MANAGE_ROLES) !== MANAGE_ROLES) { out.missing.push('Manage Roles'); return out; }
     /** Before every write: the pass is not stopped, its token is still the bot's, and the server is still its own. */
-    const mayWrite = () => { if (signal.aborted || !input.current() || !renew(input.self, s.id, owner)) throw new Halt(); };
+    const mayWrite = () => { if (signal.aborted || !input.current() || !renew(s.id, owner)) throw new Halt(); };
     /** A refusal of the server's own: Discord says the bot cannot manage roles here at all. */
     const refused = (call: RoleCall<unknown>) => !call.ok && (call.code === MISSING_PERMISSIONS || call.status === 403);
 
@@ -175,31 +179,31 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
     const top = Math.max(0, ...[...s.held.keys()].map(id => byId.get(id)?.position ?? 0));
     const counts = (r: GuildRole, work: string, held: boolean) => countedWork({ role: r, held, top }, work) !== null;
 
-    const kept = new Map<string, string | null>();
-    const askedAt = new Map<string, number>();
+    const kept = new Map<string, string>();
     for (const row of rows(input.self, s.id)) {
       // Someone deleted it: it is made again below, if no role has its name.
-      if (row.role_id !== null && !byId.has(row.role_id)) { forget(input.self, s.id, row.work); continue; }
+      if (!byId.has(row.role_id)) { forget(input.self, s.id, row.work); continue; }
       kept.set(row.work, row.role_id);
-      askedAt.set(row.work, row.asked_at);
     }
+    const held = holds(s.id);
 
     if (input.work === null) {
       out.problems.push('the routing registry could not be read, so no role was changed');
-      for (const [work, id] of kept) if (id !== null && counts(byId.get(id)!, work, s.held.has(id))) out.roles.push(work);
+      for (const [work, id] of kept) if (counts(byId.get(id)!, work, s.held.has(id))) out.roles.push(work);
       return out;
     }
     const wanted = new Set(input.work);
     // A work type the registry no longer has: its role stays, and is listed.
-    for (const [work, id] of kept) if (!wanted.has(work) && id !== null) out.orphaned.push({ work, roleId: id });
+    for (const [work, id] of kept) if (!wanted.has(work)) out.orphaned.push({ work, roleId: id });
 
     for (const work of input.work) {
       let id = kept.get(work) ?? null;
       if (id === null) {
         const same = named(work);
-        if (kept.has(work)) {
-          // A create whose outcome is unknown. Nothing more is sent for it until it has settled.
-          const waited = now() - askedAt.get(work)!;
+        const askedAt = held.get(work);
+        if (askedAt !== undefined) {
+          // A create in this server whose outcome is unknown, by this bot or another. Nothing more is sent for it until it has settled.
+          const waited = now() - askedAt;
           if (waited < SETTLE_MS) { out.problems.push(`the role for ${work} may have been made; no create is sent for it until ${Math.ceil((SETTLE_MS - waited) / 60_000)} more minutes have passed`); continue; }
           // Settled. A role of that name may be the one it made, or may not: it is never taken.
           if (same.length) { out.problems.push(`the role for ${work} may have been made, and a role of that name exists (${same.map(r => r.id).join(', ')}); the plugin does not take it as its own, so it was left alone`); continue; }
@@ -208,20 +212,20 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
           continue;
         }
         mayWrite();
-        // Recorded before the call, as unknown: an answer lost on the way back leaves it so.
-        record(input.self, s.id, work, null);
-        const made = await botCreateRole(input.http, s.id, work, signal);
-        if (!made.ok) {
-          if (refused(made)) { if (!made.ambiguous) forget(input.self, s.id, work); out.missing.push('Manage Roles'); return out; }
+        // Held before the call, for the whole server: an answer lost on the way back leaves it so.
+        hold(s.id, work);
+        const call = await botCreateRole(input.http, s.id, work, signal);
+        if (!call.ok) {
           // Unknown from the moment the call ended: the settle period counts from there.
-          if (made.ambiguous) record(input.self, s.id, work, null);
-          else forget(input.self, s.id, work);
-          out.problems.push(made.ambiguous ? `the role for ${work} may or may not have been made: ${made.error}` : `the role for ${work} was not made: ${made.error}`);
+          if (call.ambiguous) hold(s.id, work);
+          else unhold(s.id, work);
+          if (refused(call)) { out.missing.push('Manage Roles'); return out; }
+          out.problems.push(call.ambiguous ? `the role for ${work} may or may not have been made: ${call.error}` : `the role for ${work} was not made: ${call.error}`);
           continue;
         }
-        record(input.self, s.id, work, made.value.id);
-        id = made.value.id;
-        byId.set(id, made.value);
+        made(input.self, s.id, work, call.value.id);
+        id = call.value.id;
+        byId.set(id, call.value);
       }
       let role = byId.get(id)!;
       // Its name is set back below; anything else the rule asks of it the plugin does not change.
@@ -252,12 +256,12 @@ export function createRoleKeeper(d: RoleKeeperDeps) {
       const servers: RoleServerStatus[] = [];
       for (const s of input.servers) {
         if (signal.aborted || !input.current()) break;
-        if (!claim(input.self, s.id, owner)) { servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: ['another pass is keeping this server\'s roles'], orphaned: [] }); continue; }
+        if (!claim(s.id, owner)) { servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: ['another pass is keeping this server\'s roles'], orphaned: [] }); continue; }
         try { servers.push(await server(input, s, owner, signal)); }
         catch (error) {
           if (error instanceof Halt || signal.aborted || !input.current()) break;
           servers.push({ id: s.id, name: s.name, roles: [], missing: [], problems: [`the roles were not kept: ${safeReason(error)}`], orphaned: [] });
-        } finally { release(input.self, s.id, owner); }
+        } finally { release(s.id, owner); }
       }
       // A pass cut off leaves the status as the last whole one had it.
       if (signal.aborted || !input.current()) return last;

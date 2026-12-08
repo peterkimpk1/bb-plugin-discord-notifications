@@ -338,10 +338,12 @@ async function keeperWorld() {
     http: { token, limiter, fetch }, tokenHash: `hash-of-${token}`, self, work, current,
     servers: [{ id: GUILD, name: 'Acme Studio', permissions: MANAGE_ROLES, held: new Map([[BOT_ROLE, 'factory-bot']]) }],
   });
-  const row = (work: string) => db.prepare('SELECT role_id FROM bot_work_roles WHERE work=?').get(work) as { role_id: string | null } | undefined;
+  /** The role a bot recorded as its own for `work`; a create whose outcome is not known is a server's hold (`held`), never a role. */
+  const row = (work: string) => db.prepare('SELECT role_id FROM bot_work_roles WHERE work=?').get(work) as { role_id: string } | undefined;
+  const held = (work: string) => db.prepare('SELECT 1 FROM bot_role_creates WHERE guild_id=? AND work=?').get(GUILD, work) !== undefined;
   const keeper = () => createRoleKeeper({ db: db as never, now: () => clock.now });
   const land = () => { roles.push(...pending.splice(0)); };
-  return { db, clock, idAt, roles, o, writes, input, row, keeper, land };
+  return { db, clock, idAt, roles, o, writes, input, row, held, keeper, land };
 }
 const sync = (k: { sync: (i: never, s: AbortSignal) => Promise<{ state: string; servers: ServerStatus[] }> }, input: unknown) => k.sync(input as never, AbortSignal.timeout(5000));
 
@@ -352,12 +354,12 @@ test('a create whose answer was lost is recorded as unknown and never claimed by
   const first = await sync(k, w.input(['chore']));
   assert.equal(first.state, 'problem');
   assert.match(first.servers[0]!.problems.join(' '), /the role for chore may or may not have been made/);
-  assert.deepEqual(w.row('chore'), { role_id: null }, 'recorded as unknown');
+  assert.deepEqual([w.row('chore'), w.held('chore')], [undefined, true], 'held as unknown, and no role recorded');
   w.o.lose = false;
   w.clock.now += SETTLE_MS;
   // The lost create did make it: a role named chore made ten minutes ago. It is not taken, and nothing more is made.
   const again = await sync(k, w.input(['chore']));
-  assert.deepEqual(w.row('chore'), { role_id: null });
+  assert.deepEqual([w.row('chore'), w.held('chore')], [undefined, true]);
   assert.equal(w.roles.filter(r => r.name === 'chore').length, 1, 'not made twice');
   assert.match(again.servers[0]!.problems.join(' '), /the role for chore may have been made, and a role of that name exists \(\d+\); the plugin does not take it as its own/);
   assert.deepEqual(again.servers[0]!.roles, []);
@@ -368,13 +370,14 @@ test('a create whose answer was lost is recorded as unknown and never claimed by
   w.roles.splice(w.roles.indexOf(made), 1);
   w.roles.push({ id: w.idAt(w.clock.now - 1000), name: 'chore', position: 1, mentionable: false, managed: false, permissions: '0' });
   await sync(k, w.input(['chore']));
-  assert.deepEqual(w.row('chore'), { role_id: null });
+  assert.deepEqual([w.row('chore'), w.held('chore')], [undefined, true]);
   assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 1, 'the one lost create, and no other');
 
   // With no role of that name left, it is made again, and this answer comes back.
   w.roles.splice(w.roles.findIndex(r => r.name === 'chore'), 1);
   const last = await sync(k, w.input(['chore']));
   assert.equal(w.row('chore')?.role_id, w.roles.find(r => r.name === 'chore')!.id);
+  assert.equal(w.held('chore'), false, 'the hold goes once the role is made');
   assert.deepEqual([last.state, last.servers[0]!.roles], ['ok', ['chore']]);
 });
 
@@ -412,7 +415,7 @@ test('two keepers on one database never both make a server\'s roles: a pass clai
   const next = await sync(w.keeper(), w.input(['chore', 'ui']));
   assert.deepEqual([next.state, next.servers[0]!.roles], ['ok', ['chore', 'ui']]);
   // And a claim left by a pass that died lapses.
-  w.db.prepare('INSERT INTO bot_role_claims(bot_id,guild_id,owner,expires_at) VALUES(?,?,?,?)').run(BOT_USER.id, GUILD, 'dead', w.clock.now + 1000);
+  w.db.prepare('INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?)').run(GUILD, 'dead', w.clock.now + 1000);
   assert.match((await sync(w.keeper(), w.input(['chore']))).servers[0]!.problems.join(), /another pass/);
   w.clock.now += 2000;
   assert.equal((await sync(w.keeper(), w.input(['chore']))).state, 'ok');
@@ -424,7 +427,7 @@ test('a role of the plugin\'s that gained permissions or sits at or above the bo
   const add = (work: string, position: number, permissions: string) => {
     const id = w.idAt(w.clock.now);
     w.roles.push({ id, name: work, position, mentionable: true, managed: false, permissions });
-    w.db.prepare('INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id,asked_at) VALUES(?,?,?,?,?)').run(BOT_USER.id, GUILD, work, id, w.clock.now);
+    w.db.prepare('INSERT INTO bot_work_roles(bot_id,guild_id,work,role_id) VALUES(?,?,?,?)').run(BOT_USER.id, GUILD, work, id);
     return id;
   };
   const admin = add('chore', 2, '8');
@@ -474,7 +477,7 @@ test('after a create whose outcome is unknown, no create for that work type is s
   w.clock.now += SETTLE_MS;
   const settled = await sync(w.keeper(), w.input(['chore']));
   assert.equal(posts(), 1);
-  assert.deepEqual([w.roles.filter(r => r.name === 'chore').length, w.row('chore')], [1, { role_id: null }]);
+  assert.deepEqual([w.roles.filter(r => r.name === 'chore').length, w.row('chore'), w.held('chore')], [1, undefined, true]);
   assert.match(settled.servers[0]!.problems.join(' '), /a role of that name exists/);
 });
 
@@ -678,22 +681,56 @@ test('a new token for the same bot keeps its roles: mentions still count, and no
   } finally { await t.stop(); }
 });
 
-test('role mentions stored in an older shape are read as none: the message is neither failed nor emptied (read 3, finding 3)', async () => {
+test('the role schema is one step at the end of the migration list, keyed the final way, with no earlier shape to upgrade from (read 4, finding 1)', async () => {
   const { default: Database } = await import('better-sqlite3');
-  const { migrateLocal } = await import('../src/db.ts');
-  const { createBotStore } = await import('../src/bot/store.ts');
-  const db = new Database(':memory:') as never as import('../src/db.ts').Db;
+  const { MIGRATIONS, migrateLocal } = await import('../src/db.ts');
+  const roleStatements = MIGRATIONS.filter(s => /bot_work_roles|bot_role_|role_mentions/.test(s));
+  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length), 'one contiguous step, appended last');
+  for (const s of roleStatements) assert.doesNotMatch(s, /RENAME|DROP|token_hash/, s);
+  const db = new Database(':memory:');
   migrateLocal(db as never);
-  const store = createBotStore(db, sealer([], []));
-  const env = (id: string) => ({ id, channelId: CH, authorId: BOT_USER.id, where: 'channel' as const, text: 'Fix the login', roles: { guildId: GUILD, ids: ['710000000000000005'] } });
-  assert.ok(store.admit(env('1')));
-  assert.ok(store.admit(env('2')));
-  // As b647a0a and c16fe0f wrote them: ids as a map of role id to work type.
-  const old = JSON.stringify({ guildId: GUILD, ids: { '710000000000000005': 'chore' } });
-  db.prepare("UPDATE bot_messages SET body=json_set(body,'$.roles',json(?)), role_mentions=? WHERE id='1'").run(old, old);
-  const queued = store.queued();
-  assert.deepEqual(queued.map(e => [e.id, e.text, e.roles]), [['1', 'Fix the login', undefined], ['2', 'Fix the login', { guildId: GUILD, ids: ['710000000000000005'] }]]);
-  assert.deepEqual(db.prepare('SELECT id, state FROM bot_messages ORDER BY id').all(), [{ id: '1', state: 'queued' }, { id: '2', state: 'queued' }]);
-  assert.deepEqual(store.origin('1'), { id: '1', channelId: CH, authorId: BOT_USER.id, mentioned: false });
-  assert.deepEqual(store.origin('2')?.roles, { guildId: GUILD, ids: ['710000000000000005'] });
+  const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);
+  assert.deepEqual(columns('bot_work_roles'), [['bot_id', 1], ['guild_id', 2], ['work', 3], ['role_id', 0]], 'ownership: per bot user and server');
+  assert.deepEqual(columns('bot_role_creates'), [['guild_id', 1], ['work', 2], ['asked_at', 0]], 'the create hold: per server');
+  assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]], 'the claim: per server');
+});
+
+test('two bot accounts on one database never both make a server\'s roles: one pass per server, whatever the account (read 4, finding 2)', async () => {
+  const w = await keeperWorld();
+  let release!: () => void;
+  w.o.list = new Promise<void>(r => { release = r; });
+  const OTHER = '888888888888888888';
+  const a = sync(w.keeper(), w.input(['chore', 'ui'], () => true, 'token-a'));
+  const b = sync(w.keeper(), w.input(['chore', 'ui'], () => true, 'token-b', OTHER));
+  await new Promise(r => setTimeout(r, 50));
+  w.o.list = null;
+  release();
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 2, w.writes.join('\n'));
+  assert.deepEqual(w.roles.filter(r => r.name === 'chore' || r.name === 'ui').map(r => r.name).sort(), ['chore', 'ui']);
+  assert.deepEqual([ra.servers[0]!.problems, rb.servers[0]!.problems], [[], ['another pass is keeping this server\'s roles']]);
+  // Next time the other account looks, the roles are someone else's to it: left alone, never made again.
+  const again = await sync(w.keeper(), w.input(['chore', 'ui'], () => true, 'token-b', OTHER));
+  assert.match(again.servers[0]!.problems.join(' '), /a role named chore \(\d+\) exists that the plugin did not make/);
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 2);
+});
+
+test('a create still settling holds the work type in the server for every bot account (read 4, finding 2)', async () => {
+  const w = await keeperWorld();
+  const OTHER = '888888888888888888';
+  w.o.later = true;
+  await sync(w.keeper(), w.input(['chore'], () => true, 'token-a'));
+  w.o.later = false;
+  w.clock.now += 60_000;
+  const other = await sync(w.keeper(), w.input(['chore'], () => true, 'token-b', OTHER));
+  assert.equal(w.writes.filter(x => x.startsWith('POST')).length, 1, 'no second create from another account while the first may land');
+  assert.match(other.servers[0]!.problems.join(' '), /the role for chore may have been made; no create is sent for it until/);
+  // It lands, and settles: to either account a role of that name exists, and none takes it or makes another.
+  w.land();
+  w.clock.now += SETTLE_MS;
+  for (const self of [BOT_USER.id, OTHER]) {
+    const r = await sync(w.keeper(), w.input(['chore'], () => true, 'token-c', self));
+    assert.match(r.servers[0]!.problems.join(' '), /a role of that name exists/);
+  }
+  assert.deepEqual([w.writes.filter(x => x.startsWith('POST')).length, w.roles.filter(r => r.name === 'chore').length, w.row('chore')], [1, 1, undefined]);
 });
