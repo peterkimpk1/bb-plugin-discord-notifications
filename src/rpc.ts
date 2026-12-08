@@ -172,7 +172,8 @@ export const rpcContract = defineRpcContract({
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },
   /**
    * Create again: opens the work-type role create whose outcome is unknown, for the attempt the page
-   * showed, so the next pass may make it (`roles.ts`). Refused for any other attempt or state.
+   * showed, so the next pass may make it (`roles.ts`). Refused for any other attempt or state, and
+   * while any pass may still be waiting on that attempt's create.
    */
   'roles.createAgain': { input: z.object({ guildId: z.string().regex(/^\d{1,20}$/), work: z.string().min(1).max(100), attempt: z.number().int().min(1) }).strict(), output: z.object({ cleared: z.boolean() }) },
   'learning.get': { input: z.null(), output: learningSchema },

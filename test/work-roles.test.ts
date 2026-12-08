@@ -415,6 +415,71 @@ test('a create left sending by a process that ended is unconfirmed to the next p
   assert.deepEqual([w.posts(), w.row('chore')?.state, w.row('chore')?.attempt], [1, 'made', 5]);
 });
 
+test('a forward clock step lets a second keeper take the claim while the first waits on its create: the create is left to it, Create again is refused from either keeper, and the late 200 records the role (read 3)', async () => {
+  const { CLAIM_MS } = await import('../src/bot/roles.ts');
+  const w = await keeperWorld();
+  const [k1, k2] = [w.keeper(), w.keeper()];
+  let release!: () => void;
+  w.o.hold = new Promise<void>(r => { release = r; });
+  const first = sync(k1, w.input(['chore']));
+  await until(() => w.posts() === 1, 2000);
+  // The wall clock steps forward past the claim; the second keeper takes the server.
+  w.clock.now += CLAIM_MS + 1;
+  const second = await sync(k2, w.input(['chore']));
+  assert.deepEqual(w.row('chore'), { state: 'sending', attempt: 1, role_id: null }, 'not turned unconfirmed under the keeper still waiting');
+  assert.deepEqual(second.servers[0]!.unconfirmed, [], 'nothing offered for Create again');
+  assert.match(second.servers[0]!.problems.join(' '), /the create for chore \(attempt 1\) is still waiting on Discord in another pass/);
+  for (const k of [k1, k2]) assert.equal(k.retry(GUILD, 'chore', 1), false, 'Create again during that window');
+  // Discord answers 200: the role is recorded for its own attempt.
+  release();
+  await first;
+  w.o.hold = null;
+  const made = w.roles.find(r => r.name === 'chore')!;
+  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 1, role_id: made.id });
+  const after = await sync(k2, w.input(['chore']));
+  assert.deepEqual([after.state, after.servers[0]!.roles, w.posts()], ['ok', ['chore'], 1], 'no second create');
+});
+
+test('a late success is recorded for its own attempt even after another keeper marked it unconfirmed, and the keeper still waiting refuses Create again (read 3)', async () => {
+  const { SEND_WAIT_MS } = await import('../src/bot/roles.ts');
+  const w = await keeperWorld();
+  const [k1, k2] = [w.keeper(), w.keeper()];
+  let release!: () => void;
+  w.o.hold = new Promise<void>(r => { release = r; });
+  const first = sync(k1, w.input(['chore']));
+  await until(() => w.posts() === 1, 2000);
+  // A step past the fixed wait too: the other keeper can no longer tell the create is in flight.
+  w.clock.now += SEND_WAIT_MS + 1;
+  const second = await sync(k2, w.input(['chore']));
+  assert.deepEqual([w.row('chore')?.state, second.servers[0]!.unconfirmed], ['unconfirmed', [{ work: 'chore', attempt: 1 }]]);
+  assert.equal(k1.retry(GUILD, 'chore', 1), false, 'the keeper waiting on it knows, whatever the clock says');
+  release();
+  await first;
+  w.o.hold = null;
+  assert.deepEqual(w.row('chore'), { state: 'made', attempt: 1, role_id: w.roles.find(r => r.name === 'chore')!.id }, 'the late 200 records the role');
+  assert.equal(k2.retry(GUILD, 'chore', 1), false);
+  await sync(k2, w.input(['chore']));
+  assert.equal(w.posts(), 1);
+});
+
+test('a create a process left sending is not unconfirmed, nor open to Create again, until the fixed wait from its own start has passed (read 3)', async () => {
+  const { SEND_WAIT_MS } = await import('../src/bot/roles.ts');
+  const w = await keeperWorld();
+  w.db.prepare("INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,sent_by,sent_at,missing_since,updated_at) VALUES(?,?,'sending',1,NULL,'gone',?,NULL,0)").run(GUILD, 'chore', w.clock.now);
+  const k = w.keeper();
+  await sync(k, w.input(['chore']));
+  assert.deepEqual([w.row('chore')?.state, k.retry(GUILD, 'chore', 1), w.posts()], ['sending', false, 0]);
+  w.clock.now += SEND_WAIT_MS - 1;
+  await sync(k, w.input(['chore']));
+  assert.equal(w.row('chore')?.state, 'sending');
+  w.clock.now += 1;
+  const r = await sync(k, w.input(['chore']));
+  assert.deepEqual([w.row('chore')?.state, r.servers[0]!.unconfirmed], ['unconfirmed', [{ work: 'chore', attempt: 1 }]]);
+  assert.equal(k.retry(GUILD, 'chore', 1), true);
+  await sync(k, w.input(['chore']));
+  assert.deepEqual([w.posts(), w.row('chore')?.state, w.row('chore')?.attempt], [1, 'made', 2]);
+});
+
 test('on the Intake page, Create again during the replacement create is refused, and after its 504 nothing more is sent until a click names the new attempt (read 2, finding 1)', async () => {
   const registry = registryCopy();
   editWork(registry, w => { w.docs = ['light']; });
@@ -538,6 +603,6 @@ test('the role schema is one step at the end of the migration list, keyed by ser
   const db = new Database(':memory:');
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);
-  assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['attempt', 0], ['role_id', 0], ['missing_since', 0], ['updated_at', 0]]);
+  assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['attempt', 0], ['role_id', 0], ['sent_by', 0], ['sent_at', 0], ['missing_since', 0], ['updated_at', 0]]);
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
 });

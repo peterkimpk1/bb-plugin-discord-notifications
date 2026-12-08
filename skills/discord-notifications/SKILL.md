@@ -788,7 +788,17 @@ code is `src/bot/roles.ts`.
   the Intake page (`roles.createAgain`). Create again names the attempt the
   page showed and opens only that attempt while it is `unconfirmed`: a create
   still `sending`, a made role and an older attempt from a stale page are
-  refused. Rows are never deleted, so an attempt number is never reused. Check the server's roles in Discord
+  refused. Rows are never deleted, so an attempt number is never reused.
+- A create's answer is recorded for its own attempt while no later attempt
+  exists, whether the row is `sending` or another pass marked it
+  `unconfirmed`; a late success always records the role. No pass turns a
+  `sending` create into `unconfirmed`, and Create again opens none, while the
+  pass that sent it may still be waiting on Discord: until that pass records
+  the answer or lets go of its claim, or ten minutes have passed since the
+  attempt was sent (`SEND_WAIT_MS`, far past the request's deadline). A claim
+  taken over after a clock step is not a claim let go. In the process that
+  sent it, Create again is refused while the request is out, whatever the
+  clock says. Check the server's roles in Discord
   first: a role of that name that Claudia did not record, the lost create's
   included, is reported and left alone, and no role is made for that work type
   while it is there.
