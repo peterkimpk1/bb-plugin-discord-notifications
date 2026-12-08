@@ -33,6 +33,7 @@ import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
+import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
 
 export interface BotSettings {
@@ -56,6 +57,7 @@ export interface LiveDeps {
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
+  sweepMs?: number;
   socket?: SocketFactory;
   fetch?: typeof fetch;
   random?: () => number;
@@ -94,6 +96,7 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
+  const sweep = live && createArchiveSweep(intake.db, live.threads);
   const directory = createDirectory(intake.db, intake.seal);
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
@@ -304,12 +307,20 @@ export function createBot(
           await tokenChanged(signal);
           continue;
         }
-        const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+        const options = { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
+        const rest = createRest(options);
         directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
         const stop = () => run.abort();
         signal.addEventListener('abort', stop, { once: true });
         restart = run;
+        const checkArchives = () => {
+          void sweep?.(options, run.signal).catch(error => {
+            if (!run.signal.aborted) bb.log.warn(line(`discord archive sweep: ${safeReason(error)}`));
+          });
+        };
+        checkArchives();
+        const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
@@ -320,6 +331,8 @@ export function createBot(
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
+        clearInterval(archiveTimer);
+        run.abort();
         signal.removeEventListener('abort', stop);
         restart = null;
         if (signal.aborted) break;
@@ -359,7 +372,15 @@ export function createBot(
         if (kind) return kind !== 'thread';
         return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
       };
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, opened: id => store.thread(id) !== null, isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      if (sender?.token !== s.token) {
+        const transport = botTransport({
+          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
+          opened: id => store.thread(id) !== null,
+          onCreated: id => recordCreatedRunThread(intake.db, id),
+          ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        });
+        sender = { token: s.token, transport };
+      }
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */

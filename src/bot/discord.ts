@@ -49,8 +49,8 @@ export const RESUMABLE_CLOSE = 4000;
 export const PERSON_MESSAGE_TYPES: ReadonlySet<number> = new Set([0, 19]);
 /** "A thread has already been created for this message". That thread's id is the message id. */
 export const THREAD_ALREADY_EXISTS = 160004;
-/** One week; a thread stays open while a run is likely to report into it. */
-export const THREAD_ARCHIVE_MINUTES = 10080;
+/** Three quiet days before Discord's own auto-archive. */
+export const THREAD_ARCHIVE_MINUTES = 4320;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
 
