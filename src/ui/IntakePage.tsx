@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import type { ChannelView, Overview, PersonView } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
 import { ChannelsPage } from './ChannelsPage.tsx';
 import { LearningPage } from './LearningPage.tsx';
 import { PeoplePage } from './PeoplePage.tsx';
 import { SeatsPage } from './SeatsPage.tsx';
+import type { SeatEdits } from './seats.ts';
 import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
 
 /** Routes inside the panel: "" or "channels/<id>", "channels/new", "people", "people/<id>", "people/new", "seats", "learning". */
@@ -28,6 +29,8 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
   const people = useLoad(a => a.call('people.list', null).then(r => r.people));
   const [running, setRunning] = useState(false);
   const [learnProblems, setLearnProblems] = useState<string[]>([]);
+  // Unsaved seat edits live here, above every error view and tab, so a failed load never loses them.
+  const seatEdits = useState<SeatEdits>(() => new Map());
 
   const error = overview.error ?? channels.error ?? learning.error ?? people.error;
   if (error) {
@@ -104,7 +107,7 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
           onCancelCreate={() => navigate('people', true)}
         />
       ) : route.tab === 'seats' ? (
-        <SeatsTab onSaved={() => { void overview.reload(); }} />
+        <SeatsTab edits={seatEdits} onSaved={() => { void overview.reload(); }} />
       ) : (
         <LearningPage view={learning.data} onChange={learning.reload} running={running} onRun={runLearning} problems={learnProblems} />
       )}
@@ -113,11 +116,11 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
 }
 
 /** Read only while the tab is open: it asks BB for each provider's models. */
-function SeatsTab({ onSaved }: { onSaved: () => void }) {
+function SeatsTab({ edits, onSaved }: { edits: [SeatEdits, Dispatch<SetStateAction<SeatEdits>>]; onSaved: () => void }) {
   const seats = useLoad(a => a.call('seats.get', null));
   if (seats.error) return <><Problems problems={[`Could not load the seats: ${seats.error}`]} /><Button onClick={() => { void seats.reload(); }}>Try again</Button></>;
   if (!seats.data) return <div aria-busy="true" aria-label="Loading" className="h-64 animate-pulse rounded-lg bg-muted/60" />;
-  return <SeatsPage view={seats.data} onSaved={v => { seats.set(v); onSaved(); }} onReload={seats.reload} />;
+  return <SeatsPage view={seats.data} edits={edits} onSaved={v => { seats.set(v); onSaved(); }} onReload={seats.reload} />;
 }
 
 function Shell({ children }: { children: React.ReactNode }) {

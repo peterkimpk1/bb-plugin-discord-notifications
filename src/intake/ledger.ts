@@ -1,6 +1,7 @@
 import { open, type Sealer } from '../egress.ts';
 import type { Db } from '../db.ts';
 import { z } from 'zod';
+import { recordOf } from '../own.ts';
 import type { JevAnswers, JevCache } from './jev.ts';
 import type { Parsed } from './parse.ts';
 import type { Outcome, Rule } from './route.ts';
@@ -38,7 +39,7 @@ export type LabelSource = 'test-set' | 'hand' | 'signal';
 export interface Learned { examples: Record<string, { id: string; text: string }[]>; rules: Rule[] }
 export const EMPTY_LEARNED: Learned = { examples: {}, rules: [] };
 const learnedSchema = z.object({
-  examples: z.record(z.string(), z.array(z.object({ id: z.string(), text: z.string() }))),
+  examples: recordOf(z.array(z.object({ id: z.string(), text: z.string() }))),
   rules: z.array(z.object({ phrase: z.string(), work: z.string(), support: z.number(), precision: z.number() })),
 });
 

@@ -447,8 +447,8 @@ test('the page offers each provider\'s models as their own choices, the efforts 
     assert.equal(retarget(v, seat('ui-author'), picked, modelKey('codex', 'gpt-6.2-astra')).pool, 'claude', 'a model change on the same provider keeps the picked pool');
     assert.equal(retarget(v, seat('ui-author'), picked, modelKey('claude-code', 'claude-sonnet-5-5')).pool, 'claude', 'back on its own provider, the seat\'s pool');
 
-    assert.deepEqual(seatChange(seat('ui-author'), { ...draft, effort: 'high' }), change('ui-author', 'claude-opus-5-5', 'high'));
-    assert.equal(seatChange(seat('light'), draftOf(seat('light'))), null, 'an unchanged seat has nothing to send');
+    assert.deepEqual(seatChange(v, seat('ui-author'), { ...draft, effort: 'high' }), change('ui-author', 'claude-opus-5-5', 'high'));
+    assert.equal(seatChange(v, seat('light'), draftOf(seat('light'))), null, 'an unchanged seat has nothing to send');
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -465,7 +465,7 @@ test('with no other seat on a provider the pool is not preset, and the page send
     const seat = v.seats.find(s => s.name === 'hard-backend')!;
     const moved = retarget(v, seat, draftOf(seat), modelKey('codex', 'gpt-6.2-astra'));
     assert.equal(moved.pool, '');
-    assert.equal(seatChange(seat, moved), null, 'a seat with no pool picked is not sent');
-    assert.deepEqual(seatChange(seat, { ...moved, pool: 'codex' }), change('hard-backend', 'gpt-6.2-astra', 'high'));
+    assert.equal(seatChange(v, seat, moved), null, 'a seat with no pool picked is not sent');
+    assert.deepEqual(seatChange(v, seat, { ...moved, pool: 'codex' }), change('hard-backend', 'gpt-6.2-astra', 'high'));
   } finally { await harness.lifecycle.dispose(); }
 });

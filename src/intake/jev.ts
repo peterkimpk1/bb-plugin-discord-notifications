@@ -2,7 +2,7 @@ import { open, type Sealed, type Sealer } from '../egress.ts';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { own } from '../own.ts';
+import { own, recordOf, table } from '../own.ts';
 import { secretValue } from './secrets.ts';
 import baseCriteria from '../../routing/work-criteria.json' with { type: 'json' };
 
@@ -25,7 +25,7 @@ export const INTENTS = ['request', 'question', 'chatter'] as const;
 export type Intent = typeof INTENTS[number];
 
 const probability = z.number().finite().min(0).max(1);
-const choiceSchema = z.object({ type: z.literal('choice'), choice: z.string(), confidence: probability, probabilities: z.record(z.string(), probability) });
+const choiceSchema = z.object({ type: z.literal('choice'), choice: z.string(), confidence: probability, probabilities: recordOf(probability) });
 const noulSchema = z.object({ type: z.literal('noul'), noul: probability });
 const responseSchema = z.object({
   model: z.string(),
@@ -68,7 +68,7 @@ export function buildState(text: string, channel: { name: string; area: string }
 
 /** Criteria for the work question: one option per registry work type, plus learned examples. */
 export function workCriteria(workKeys: string[], criteria: WorkCriteria, learnedExamples: Record<string, string[]> = {}) {
-  const out: Record<string, { what: string; not_for?: string; examples: string[] } | null> = {};
+  const out = table<{ what: string; not_for?: string; examples: string[] } | null>();
   for (const key of workKeys) {
     const base = own(criteria.work, key);
     const learned = (own(learnedExamples, key) ?? []).map(e => e.slice(0, EXAMPLE_LIMIT));

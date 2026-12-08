@@ -187,7 +187,13 @@ names the provider and model picked and saves exactly that pair. A provider
 whose answer is not its own is unavailable: it offers no models and no seat is
 saved to it. On a provider change the tab asks for the registry pool, preset to
 the one that provider's other seats use; a pool picked stays through model
-changes on that provider, and the seat cannot be saved until it has one.
+changes on that provider. Save stays off until the seat's edit is valid in
+full: a model, an effort that model takes at or above the floor, and a pool.
+Unsaved edits are kept above any error view, so a failed load never loses
+them; an edit whose seat changed in the file since the edit began is
+discarded, and the tab says so, never carried onto the newer file. Seat, work
+and pool names are read into tables with no prototype, so any name works,
+`__proto__` and `constructor` included.
 Service tiers are not edited: a saved seat on a provider BB
 reports tiers for is on `default`, the tier Discord starts pin, and one
 without tiers has no field. Efforts stop at the registry's floor, or a higher

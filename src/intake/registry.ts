@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
-import { own } from '../own.ts';
+import { own, recordOf } from '../own.ts';
 
 /**
  * The routing registry (NM-3411) is the only source for seat, model and effort.
@@ -21,11 +21,12 @@ const registrySchema = z.object({
   effortOrder: z.array(z.string()).min(1),
   /** The floor for every work type unless `effortFloorByWork` names one. Optional: the registry decides. */
   effortFloor: z.string().optional(),
-  effortFloorByWork: z.record(z.string(), z.string()).optional(),
-  pools: z.record(z.string(), z.string()),
-  seats: z.record(z.string(), seatSchema),
-  work: z.record(z.string(), z.array(z.string()).min(1)),
-  effortByWork: z.record(z.string(), z.string()).optional(),
+  // Tables keyed by names from the file: any name, `__proto__` and `constructor` included, is its own entry.
+  effortFloorByWork: recordOf(z.string()).optional(),
+  pools: recordOf(z.string()),
+  seats: recordOf(seatSchema),
+  work: recordOf(z.array(z.string()).min(1)),
+  effortByWork: recordOf(z.string()).optional(),
 });
 export type Registry = z.infer<typeof registrySchema>;
 export type Seat = z.infer<typeof seatSchema>;

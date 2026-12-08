@@ -1,27 +1,43 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { draftOf, edited, effortOptions, modelKey, modelOptions, poolOptions, providerLabel, retarget, seatChange, type SeatDraft } from './seats.ts';
+import { carryEdits, draftOf, edited, effortOptions, modelKey, modelOptions, poolOptions, providerLabel, retarget, seatChange, type SeatDraft, type SeatEdits } from './seats.ts';
 
 type Seat = SeatsView['seats'][number];
-const without = <T,>(record: Record<string, T>, key: string) => Object.fromEntries(Object.entries(record).filter(([k]) => k !== key));
+const withEntry = <V,>(map: ReadonlyMap<string, V>, key: string, value: V) => new Map(map).set(key, value);
+const without = <V,>(map: ReadonlyMap<string, V>, key: string) => {
+  const next = new Map(map);
+  next.delete(key);
+  return next;
+};
 
 /**
  * Each routing registry seat's model and effort (NM-3670). Models are what BB lists for each
  * provider; efforts stop at the seat's floor; a provider change asks for the registry pool. Each
  * seat saves on its own, and saving one leaves the others' unsaved edits as they are. Service tiers
  * are not edited here.
+ *
+ * The edits are kept by the page's owner, above any error view, so a failed load never loses them.
+ * An edit applies only while its seat is in the file as the edit began: a newer file drops it, and
+ * the page says so.
  */
-export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSaved: (v: SeatsView) => void; onReload: () => Promise<void> }) {
+export function SeatsPage({ view, edits: [stored, setEdits], onSaved, onReload }: {
+  view: SeatsView; edits: [SeatEdits, Dispatch<SetStateAction<SeatEdits>>]; onSaved: (v: SeatsView) => void; onReload: () => Promise<void>;
+}) {
   const api = useApi();
   const toast = useToast();
-  /** Only the seats being edited; every other seat shows the file. */
-  const [drafts, setDrafts] = useState<Record<string, SeatDraft>>({});
-  const [problems, setProblems] = useState<Record<string, string[]>>({});
+  const [problems, setProblems] = useState<ReadonlyMap<string, string[]>>(new Map());
+  const [discarded, setDiscarded] = useState<string[]>([]);
   const [stale, setStale] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
+  const { kept: edits, dropped } = view.ok ? carryEdits(view, stored) : { kept: stored, dropped: [] };
   useEffect(() => { setStale(false); }, [view]);
+  useEffect(() => {
+    if (!dropped.length) return;
+    setEdits(e => carryEdits(view, e).kept);
+    setDiscarded(d => [...new Set([...d, ...dropped])]);
+  }, [view, dropped.join('\n')]);
 
   if (!view.ok) {
     return (
@@ -32,14 +48,14 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
     );
   }
 
-  const discard = (seat: string) => { setDrafts(d => without(d, seat)); setProblems(p => without(p, seat)); };
+  const discard = (seat: string) => { setEdits(e => without(e, seat)); setProblems(p => without(p, seat)); };
   const save = async (seat: Seat, draft: SeatDraft) => {
-    const change = seatChange(seat, draft);
+    const change = seatChange(view, seat, draft);
     if (!view.token || !change) return;
     setSaving(seat.name);
     try {
       const r = await api.call('seats.save', { token: view.token, changes: [change] });
-      if (!r.ok) { setProblems(p => ({ ...p, [seat.name]: r.problems })); setStale(r.stale); return; }
+      if (!r.ok) { setProblems(p => withEntry(p, seat.name, r.problems)); setStale(r.stale); return; }
       discard(seat.name);
       const what = `Saved ${seat.name}. The next start uses it.`;
       if (r.view) { onSaved(r.view); toast(what); }
@@ -57,16 +73,26 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
           <Button size="sm" onClick={() => { void onReload(); }}><Icon name="undo" className="size-3.5" />Reload the registry</Button>
         </div>
       )}
+      {discarded.length > 0 && (
+        <p role="status" className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground">
+          {discarded.join(', ')} changed in the routing file since you edited {discarded.length === 1 ? 'it' : 'them'}, so {discarded.length === 1 ? 'that unsaved edit was' : 'those unsaved edits were'} discarded. The seats show the file as it is now.
+        </p>
+      )}
       {listErrors.length > 0 && (
         <p className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground">{listErrors.join(' ')}</p>
       )}
       <ul className="divide-y divide-border">
         {view.seats.map(seat => {
-          const d = drafts[seat.name] ?? draftOf(seat);
+          const d = edits.get(seat.name)?.draft ?? draftOf(seat);
           const moves = d.provider !== seat.provider;
           const efforts = effortOptions(view, seat, d.provider, d.model);
           const changed = edited(seat, d);
-          const set = (next: SeatDraft) => { setDrafts(x => ({ ...x, [seat.name]: next })); setProblems(p => without(p, seat.name)); };
+          const set = (next: SeatDraft) => {
+            setEdits(e => edited(seat, next) ? withEntry(e, seat.name, { base: e.get(seat.name)?.base ?? draftOf(seat), draft: next }) : without(e, seat.name));
+            setProblems(p => without(p, seat.name));
+            setDiscarded([]);
+          };
+          const problem = problems.get(seat.name);
           return (
             <li key={seat.name} className="py-3 first:pt-0 last:pb-0">
               <div className="grid gap-3 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_minmax(0,8rem)_minmax(0,8rem)_8rem] sm:items-start">
@@ -105,12 +131,12 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
                 )}
                 <div className="flex items-center justify-end gap-1.5 sm:pt-5">
                   {changed && <Button size="sm" variant="ghost" aria-label={`Discard ${seat.name}`} disabled={saving !== null} onClick={() => discard(seat.name)}>Discard</Button>}
-                  <Button size="sm" variant={changed ? 'primary' : 'outline'} aria-label={`Save ${seat.name}`} disabled={saving !== null || !seatChange(seat, d)} onClick={() => { void save(seat, d); }}>
+                  <Button size="sm" variant={changed ? 'primary' : 'outline'} aria-label={`Save ${seat.name}`} disabled={saving !== null || !seatChange(view, seat, d)} onClick={() => { void save(seat, d); }}>
                     {saving === seat.name ? 'Saving…' : 'Save'}
                   </Button>
                 </div>
               </div>
-              {problems[seat.name] && <div className="mt-3"><Problems problems={problems[seat.name]!} /></div>}
+              {problem && <div className="mt-3"><Problems problems={problem} /></div>}
             </li>
           );
         })}

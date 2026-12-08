@@ -65,9 +65,34 @@ export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, key: str
   return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool };
 }
 
-export const edited = (seat: Seat, d: SeatDraft) => d.provider !== seat.provider || d.model !== seat.model || d.effort !== seat.effort || d.pool !== seat.pool;
+const same = (a: SeatDraft, b: SeatDraft) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.pool === b.pool;
+export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
 
-/** The change one seat's Save sends: null while the draft matches the file or has no pool picked. */
-export function seatChange(seat: Seat, d: SeatDraft) {
-  return d.pool && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
+/**
+ * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
+ * full: a model, an effort that model takes at or above the seat's floor, and a registry pool.
+ */
+export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
+  const valid = d.model !== '' && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && view.pools.includes(d.pool);
+  return valid && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
+}
+
+/** An unsaved edit to one seat: the seat as the file had it when the edit began, and the edit. */
+export interface SeatEdit { base: SeatDraft; draft: SeatDraft }
+/** Unsaved edits by seat name. A Map, so any seat name is only ever its own key. */
+export type SeatEdits = ReadonlyMap<string, SeatEdit>;
+
+/**
+ * The edits that still apply to this view. An edit is kept only while its seat is in the file as it
+ * was when the edit began; any other is dropped and named, never carried onto a newer file.
+ */
+export function carryEdits(view: SeatsView, edits: SeatEdits): { kept: SeatEdits; dropped: string[] } {
+  const kept = new Map<string, SeatEdit>();
+  const dropped: string[] = [];
+  for (const [name, edit] of edits) {
+    const seat = view.seats.find(s => s.name === name);
+    if (seat && same(draftOf(seat), edit.base)) kept.set(name, edit);
+    else dropped.push(name);
+  }
+  return { kept, dropped };
 }

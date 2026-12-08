@@ -1,5 +1,6 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { recordOf } from './own.ts';
 import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS } from './intake/channels.ts';
 import { GENERATED_NAME, IMAGE_MIMES } from './intake/images.ts';
 import { personInputSchema } from './intake/people.ts';
@@ -85,7 +86,7 @@ const personResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
 ]);
 
-const scoreSchema = z.object({ total: z.number(), correct: z.number(), wrong: z.number(), asked: z.number(), byWork: z.record(z.string(), z.object({ total: z.number(), correct: z.number() })) });
+const scoreSchema = z.object({ total: z.number(), correct: z.number(), wrong: z.number(), asked: z.number(), byWork: recordOf(z.object({ total: z.number(), correct: z.number() })) });
 const replaySchema = z.object({ before: z.object({ discord: scoreSchema, seed: scoreSchema }), after: z.object({ discord: scoreSchema, seed: scoreSchema }), gate: z.enum(['discord', 'seed-only']), reason: z.string() });
 export const versionViewSchema = z.object({
   id: z.number(), parent: z.number().nullable(), createdAt: z.number(), kind: z.enum(['base', 'rules', 'examples', 'revert']),
