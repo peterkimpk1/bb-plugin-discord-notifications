@@ -10,7 +10,7 @@ import type { Channel } from '../intake/channels.ts';
 import type { NewImage } from '../intake/images.ts';
 import type { Person } from '../intake/people.ts';
 import { admitFiles, carriesFile } from './attachments.ts';
-import { PERSON_MESSAGE_TYPES, type DiscordMessage } from './discord.ts';
+import { PERSON_MESSAGE_TYPES, sentAt, type DiscordMessage } from './discord.ts';
 import type { BoundThread } from './store.ts';
 
 /**
@@ -72,9 +72,7 @@ const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').re
 const DEFAULT_TYPE = 0;
 const FORWARD = 1;
 
-const DISCORD_EPOCH_MS = 1_420_070_400_000;
-/** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
-export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
+export { sentAt } from './discord.ts';
 
 /**
  * The channel record a Discord channel or bot thread is in right now, found the one way every check

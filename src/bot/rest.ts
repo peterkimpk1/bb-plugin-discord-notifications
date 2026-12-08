@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Limiter } from '../discord/limiter.ts';
+import { originDate } from './discord.ts';
 import { botGateway } from '../discord/webhook.ts';
 import { Stopped } from '../lifecycle.ts';
 
@@ -37,9 +38,6 @@ export function safeReason(error: unknown): string {
   return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? `${error.name} (${code})` : error.name;
 }
 
-// These CF-Cache-Status values identify a response served from the origin for this request.
-const ORIGIN_RESPONSE = new Set(['MISS', 'BYPASS', 'DYNAMIC', 'EXPIRED']);
-
 /**
  * Request a new cache key for each window reading. Require a CDN-confirmed origin response
  * with no Age header before using Date. Its whole second must overlap the local request.
@@ -52,9 +50,8 @@ export async function discordTime(fetcher: typeof fetch, signal: AbortSignal): P
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
     await response.body?.cancel().catch(() => undefined);
-    if (!response.ok || response.headers.has('age') || !ORIGIN_RESPONSE.has(response.headers.get('cf-cache-status') ?? '')) return null;
-    const at = Date.parse(response.headers.get('date') ?? '');
-    return at + 1000 > requested && at <= Date.now() ? at + 1000 : null;
+    const at = originDate(response, requested, Date.now());
+    return at === null ? null : at + 1000;
   } catch (error) {
     if (signal.aborted) throw error;
     return null;
