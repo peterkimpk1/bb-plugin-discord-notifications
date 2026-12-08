@@ -303,13 +303,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     // record is. In a thread, or anything else that holds no thread under a message, it is not a new
     // request and gets no thread. While Discord has not said, nothing starts (`startGate`), and the
     // reply waits in the outbox until it has (`botTransport`).
+    let rateLimited = false;
     if (!bound) {
-      const kind = await d.kinds.of(e.channelId, signal);
+      const kind = await d.kinds.of(e.channelId, signal, live() && e.authorId === d.current().owner);
+      rateLimited = kind === 'rate-limited';
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
     const enrollment = !bound ? d.prepareEnrollment?.() : undefined;
-    const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id), channel);
+    const plan = withSkipped(await planFor(e, claim, channel, bound, signal, rateLimited), d.intake.images.of(e.id), channel);
     if (signal.aborted) throw new Stopped('stopped');
     const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
     d.queued?.();
@@ -417,7 +419,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords, roles }).misplaced);
   }
 
-  async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
+  async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
     // The work-type roles it mentions that are tags now, each read as its #tag. None is a mention of the bot.
@@ -528,7 +530,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: e.mentioned === true },
       ...(e.roles ? { roles: e.roles } : {}),
     };
-    return startFor(claim, ask, plan, signal);
+    return startFor(claim, ask, plan, signal, rateLimited);
   }
 
   /**
@@ -545,7 +547,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /** Reads what the start gate needs from outside, then decides and makes the spawn call in one turn. */
-  async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal): Promise<Plan> {
+  async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
     const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel))) });
@@ -565,7 +567,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
-      running: d.current().running, kind: d.kinds.known(ask.message.channelId),
+      running: d.current().running, kind: d.kinds.known(ask.message.channelId) ?? (rateLimited ? 'rate-limited' : null),
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);

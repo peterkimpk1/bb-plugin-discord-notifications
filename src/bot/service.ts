@@ -20,7 +20,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botChannel, botTransport } from '../discord/webhook.ts';
+import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
@@ -145,14 +145,11 @@ export function createBot(
   /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
   const usable = (s: BotSettings) => !!s.token && isBotToken(s.token);
   /** What kind of channel a Discord id is, asked of Discord with the bot's token (`kinds.ts`). */
-  const kinds = createKinds(async (id, signal) => {
-    const s = settings.current();
-    if (!s.token || !isBotToken(s.token)) return null;
-    const r = await botChannel({ token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, id, signal).catch(() => null);
-    if (!r) return null;
-    if (r.ok) return r.kind;
-    // Discord's own refusal (no such channel, or no access) is an answer; a limit or a failure is none.
-    return r.status !== null && r.status >= 400 && r.status < 500 && r.status !== 429 ? 'unseen' : null;
+  let kindLifetime = new AbortController();
+  const kinds = createKinds(() => {
+    const { token } = settings.current();
+    if (!token || !isBotToken(token)) return null;
+    return { token, limiter: outbox.limiter, lifetime: kindLifetime.signal, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
   });
   const handler = createBotIntake({
     prepareEnrollment,
@@ -612,6 +609,8 @@ export function createBot(
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
+      kindLifetime.abort();
+      kindLifetime = new AbortController();
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();

@@ -303,7 +303,7 @@ export const channelKind = (type: number): ChannelKind => (type === 0 || type ==
 /** How long a reply waits, at least, before Discord is asked again what kind of channel its message is in. */
 const KIND_RETRY_MS = 15_000;
 const channelSchema = z.object({ id: z.string(), type: z.number().int() }).passthrough();
-export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; status: number | null; retryMs: number | null; error: string };
+export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; status: number | null; retryMs: number | null; error: string; held?: boolean };
 
 /**
  * `GET /channels/{id}`: what kind of channel an id is, as Discord has it. A read with no body, on
@@ -315,7 +315,7 @@ export async function botChannel(options: { token: string; limiter: Limiter; fet
     limiter: options.limiter, scope: botScope(options.token), route: `channel:${channelId}`,
     headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
   });
-  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error };
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error, held: outcome.held === true };
   const parsed = channelSchema.safeParse(outcome.json);
   if (!parsed.success || parsed.data.id !== channelId) return { ok: false, status: null, retryMs: null, error: 'Discord returned no channel' };
   return { ok: true, kind: channelKind(parsed.data.type) };

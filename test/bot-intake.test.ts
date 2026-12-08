@@ -1176,3 +1176,63 @@ test('catch-up keeps live admissions and gate skips inside the enrollment second
     assert.equal(messageRow(t, skipped.id), undefined);
   } finally { await t.stop(); }
 });
+
+for (const seconds of [1, 31]) {
+  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    try {
+      await t.restart();
+      await t.online();
+      await t.pastSlack();
+      historyGuild(t);
+      let pages = 0;
+      t.http.control.respond = call => {
+        if (call.method !== 'GET' || call.path !== `/channels/${CH}/messages`) return;
+        if (++pages === 1) return Response.json([{ id: t.idSentAt(0), channel_id: CH, type: 0, author: { id: PETER }, content: '' }]);
+        if (pages === 2) return Response.json({ global: true, retry_after: seconds }, { status: 429 });
+        return Response.json([]);
+      };
+      t.gw.current.serverClose(1006);
+      await until(() => pages === 2);
+      const received = performance.now();
+      const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
+      if (seconds === 1) {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(messageRow(t, id)?.state, 'handling');
+        // Losing the socket while waiting must not permanently dispose of the request.
+        t.gw.replayFrom = t.gw.seq - 1;
+        t.gw.current.serverClose(1006);
+        await until(() => messageRow(t, id)?.state === 'started', 4000);
+        assert.equal(t.world.spawns.length, 1);
+      } else {
+        await until(() => messageRow(t, id)?.state === 'refused', 32_000);
+        assert.ok(performance.now() - received >= 29_900, 'the request stays unsettled through the lookup budget');
+        assert.match(messageRow(t, id)!.detail ?? '', /rate limit.*30 seconds|30 seconds.*rate limit/i);
+        assert.equal(t.world.spawns.length, 0);
+      }
+    } finally { await t.stop(); }
+  });
+}
+
+test('clearing the token interrupts a live channel lookup waiting on its own 429', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    await t.restart();
+    await t.online();
+    await t.pastSlack();
+    let lookups = 0;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET' || call.path !== `/channels/${CH}`) return;
+      lookups++;
+      return Response.json({ retry_after: 15 }, { status: 429 });
+    };
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => !!t.database().prepare('SELECT 1 FROM discord_limits WHERE bucket=?').get(`channel:${CH}`));
+    assert.equal(messageRow(t, id)?.state, 'handling');
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    await until(() => messageRow(t, id)?.state === 'refused', 1000);
+    assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
+    assert.equal(lookups, 1);
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
+});
