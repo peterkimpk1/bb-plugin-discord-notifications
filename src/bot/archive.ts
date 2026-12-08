@@ -28,15 +28,15 @@ export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmo
       const globallyHeld = () => options.limiter.waitMs(scope, null) > 0;
       if (globallyHeld()) return;
       const parentGuilds = new Map<string, string | null>();
-      const rows = db.prepare(`SELECT a.discord_id, a.run_id, t.channel, t.parent_channel_id,
-        COALESCE(a.last_checked_at, t.created_at) AS waiting_since
+      const rows = db.prepare(`SELECT a.discord_id, a.run_id, t.channel, t.parent_channel_id
         FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
         WHERE a.outcome IS NULL AND a.run_id IS NOT NULL
-        ORDER BY waiting_since, a.discord_id`)
-        .all() as { discord_id: string; run_id: string; waiting_since: number; channel: string; parent_channel_id: string }[];
-      // Keep a completed pass behind the previous one even if the wall clock moved backwards.
-      const checkedAt = Math.max(Date.now(), (rows.at(-1)?.waiting_since ?? 0) + 1);
-      const record = db.prepare('UPDATE bot_run_archives SET last_checked_at=?, outcome=? WHERE discord_id=?');
+        ORDER BY a.rowid`)
+        .all() as { discord_id: string; run_id: string; channel: string; parent_channel_id: string }[];
+      // SQLite appends each new candidate at the next rowid. A completed check joins the
+      // same end of the queue atomically. The thread's stable identity is its discord_id.
+      const record = db.prepare(`UPDATE bot_run_archives SET
+        rowid=(SELECT MAX(rowid) + 1 FROM bot_run_archives), outcome=? WHERE discord_id=?`);
       for (const row of rows) {
         if (signal.aborted || globallyHeld()) return;
         const atRest = async () => (await workingAmong(threads, [row.run_id], signal))?.length === 0;
@@ -48,7 +48,7 @@ export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmo
         // Resume an interrupted check first. If even the first candidate exhausts the bucket,
         // rotate that attempt behind the others so a persistent 429 cannot monopolize the queue.
         if (!outcome && globallyHeld() && row !== rows[0]) return;
-        record.run(checkedAt, outcome && inScope() ? outcome : null, row.discord_id);
+        record.run(outcome && inScope() ? outcome : null, row.discord_id);
       }
     } finally { busy = false; }
   };

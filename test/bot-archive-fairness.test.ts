@@ -13,7 +13,7 @@ const ids = Array.from({ length: 6 }, (_, i) => String(200000000000000001n + Big
 const quiet = ids[5]!;
 const snowflake = (at: number) => String(BigInt(at - 1_420_070_400_000) << 22n);
 
-function fixture() {
+function fixture(initialIds = ids) {
   const db = new Database(':memory:');
   migrateLocal(db);
   const channels = createChannelStore(db);
@@ -23,19 +23,21 @@ function fixture() {
       VALUES(?,?,?,?,?,?,?)`).run(id, id, factory.id, CH, 'owner', 'test', Date.now());
     db.prepare('INSERT INTO bot_run_archives(discord_id,run_id) VALUES(?,?)').run(id, 'run_' + id);
   }
-  for (const id of ids) addCandidate(id);
+  for (const id of initialIds) addCandidate(id);
   const runReads: string[] = [];
   const threads = {
     async get({ threadId }: { threadId: string }) {
       runReads.push(threadId);
-      return { id: threadId, status: 'idle' };
+      return { id: threadId, status: threadId === control.workingRun ? 'active' : 'idle' };
     },
   };
   const parents: number[] = [];
   const lookups: string[] = [];
   const archived: string[] = [];
-  const control = { globalHoldOn: '', denyParent: false };
+  const control = { globalHoldOn: '', denyParent: false, workingRun: '', requestsPerSweep: Infinity };
+  let requests = 0;
   const fetcher: typeof fetch = async (url, init) => {
+    if (++requests > control.requestsPerSweep) return Response.json({ global: true, retry_after: 60 }, { status: 429 });
     const [id, messages] = new URL(String(url)).pathname.split('/').slice(4);
     assert.ok(id);
     if (id === CH) {
@@ -62,6 +64,7 @@ function fixture() {
     db, addCandidate, parents, runReads, lookups, archived, control,
     async sweep() {
       parents.push(0);
+      requests = 0;
       // A fresh keeper each time: progress must survive service restarts.
       const check = createArchiveSweep(db, threads, channels);
       await check({ token: 'fixture', limiter: createLimiter(db), fetch: fetcher }, new AbortController().signal);
@@ -133,4 +136,24 @@ test('new arrivals join behind candidates already waiting for another check', as
   f.control.globalHoldOn = newest;
   await f.sweep();
   assert.deepEqual(f.lookups, [...ids.slice(0, 5), newest]);
+});
+
+test('after a one-day clock rollback, hourly arrivals cannot starve a previously checked quiet thread', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const f = fixture([quiet]);
+  t.after(() => f.db.close());
+  f.control.workingRun = 'run_' + quiet;
+  await f.sweep();
+  assert.deepEqual(f.archived, []);
+
+  t.mock.timers.setTime(now - day);
+  f.control.workingRun = '';
+  f.control.requestsPerSweep = 4;
+  for (const arrival of ids.slice(0, 2)) {
+    t.mock.timers.tick(3_600_000);
+    f.addCandidate(arrival);
+    await f.sweep();
+  }
+  assert.deepEqual(f.archived, [quiet]);
 });
