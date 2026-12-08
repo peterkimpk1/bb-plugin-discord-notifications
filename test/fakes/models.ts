@@ -27,20 +27,38 @@ export const fakeCatalog = (): Record<string, FakeEntry> => ({
   ],
 });
 
+export type FakeInfo = { displayName: string; serviceTiers?: { id: string; label: string }[] };
 /** BB's installed providers: Codex reports service tiers, Claude Code none. */
-const INFOS: Record<string, { displayName: string; serviceTiers?: { id: string; label: string }[] }> = {
+export const fakeInfos = (): Record<string, FakeInfo> => ({
   'claude-code': { displayName: 'Claude Code' },
   codex: { displayName: 'Codex', serviceTiers: [{ id: 'default', label: 'Default' }, { id: 'fast', label: 'Fast' }] },
-};
+});
 
-/** The SDK's `providers` area over a catalog; `reads` records each provider whose models were asked for. */
-export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog(), reads: string[] = []) {
-  const all = () => Object.entries(INFOS).map(([id, info]) => ({ id, available: true, ...info }));
+/**
+ * A provider BB may add later (NM-3681), installed only where a test adds it: no service tiers, and
+ * models whose effort names the registry's order partly or wholly leaves out.
+ */
+export const GOOGLE = 'google-neon';
+export const googleInfo = (): FakeInfo => ({ displayName: 'Google Neon' });
+export const googleModels = () => [
+  model('gemini-neon-2', 'Gemini Neon 2', ['none', 'ultra']),
+  model('gemini-neon-2-lite', 'Gemini Neon 2 Lite', ['low', 'medium', 'high']),
+];
+/** The fake catalog and providers with Google Neon added. */
+export const withGoogle = () => ({ catalog: { ...fakeCatalog(), [GOOGLE]: googleModels() }, infos: { ...fakeInfos(), [GOOGLE]: googleInfo() } });
+
+/**
+ * The SDK's `providers` area over a catalog; `reads` records each provider whose models were asked
+ * for. `infos` are BB's installed providers; a test may add one to it, and to `catalog`, at any time.
+ */
+export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog(), reads: string[] = [], infos: Record<string, FakeInfo> = fakeInfos()) {
+  const all = () => Object.entries(infos).map(([id, info]) => ({ id, available: true, ...info }));
   // A provider answered with another's models is one BB no longer has by the time it answers: its answer's list leaves it out.
   const answering = () => all().filter(p => !(catalog[p.id] && 'fallbackTo' in (catalog[p.id] as object)));
   const fake = {
     reads,
     catalog,
+    infos,
     /** While set, each models answer waits for it. */
     gate: null as Promise<void> | null,
     /** Runs before each provider-list read, by its 1-based number: throwing fails that read, a promise holds it. */
