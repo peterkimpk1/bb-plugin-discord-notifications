@@ -177,15 +177,22 @@ answers cached in the plugin database. Routing reads the routing skill's
 `registry.json` from the `registryPath` setting.
 
 The intake page's **Seats** tab lists each registry seat with its provider,
-model, effort and the work types that use it, and switches a seat's model and
-effort (`src/intake/seats.ts`). Models are the ones BB lists for each provider
-the registry uses (`providers.models`); a model from another provider moves
-the seat to that provider, its pool and its service tier. Efforts stop at the
-registry's floor, or a higher one a work type the seat serves sets. Saving
-rewrites the file through a temporary file and a rename, keeps the file as it
-was beside it as `registry.json.bak-<UTC time>`, reads the result back with
-the starts path's reader, and is refused when the file changed since the page
-read it (its SHA-256). The next start reads the new file; a run already
+model, effort, service tier and the work types that use it, and switches a
+seat's model, effort and tier (`src/intake/seats.ts`). Providers are the ones
+BB has (`providers.list`), never the registry's rows, and models are the ones
+BB lists for each (`providers.models`). A provider whose answer is not its own
+is unavailable: it offers no models and no seat is saved to it. A model from
+another provider moves the seat to that provider and the registry pool named
+for it. A provider BB reports service tiers for needs an explicit tier, preset
+to `default` when the model changes; for one without tiers the field is
+removed. Efforts stop at the registry's floor, or a higher one a work type the
+seat serves sets. The page's token is the file's real path and content hash.
+A save is refused when the path names another file, the content changed, or
+the file holds a number a parse and stringify would change; it may normalise
+formatting, never values. It writes a temporary file, reads it back with the
+starts path's reader, hard-links the old file as `registry.json.bak-<UTC
+time>`, checks the link still has the token's hash and the path still names
+that file, and renames. The next start reads the new file; a run already
 started keeps its model.
 
 `scripts/intake.ts` runs the same code outside BB against a local ledger in

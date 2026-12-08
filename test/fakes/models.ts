@@ -1,6 +1,7 @@
 /**
- * What BB answers to `providers.models` for each provider, in the SDK's shape: the models a provider
- * accepts and the reasoning efforts each takes. A test replaces an entry to make BB say less.
+ * BB's `providers` area as a fake: the installed providers (`list`) and what `models` answers for
+ * each, in the SDK's shape. A test replaces an entry to make BB fail, or to answer as BB does for a
+ * provider it no longer has: with the first available provider's models (`fallbackTo`).
  */
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 
@@ -8,10 +9,12 @@ const efforts = (...list: string[]) => list.map(reasoningEffort => ({ reasoningE
 const model = (id: string, displayName: string, supported: string[]) => ({
   id, model: id, displayName, description: displayName, isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: efforts(...supported),
 });
+type FakeModel = ReturnType<typeof model> & { routeProviderId?: string };
 const CLAUDE = ['low', 'medium', 'high', 'xhigh', 'ultracode', 'max'];
 const CODEX = ['low', 'medium', 'high', 'xhigh'];
 
-export const fakeCatalog = (): Record<string, ReturnType<typeof model>[] | Error> => ({
+export type FakeEntry = FakeModel[] | Error | { fallbackTo: string };
+export const fakeCatalog = (): Record<string, FakeEntry> => ({
   'claude-code': [
     model('claude-opus-5-5', 'Opus 5.5', CLAUDE),
     model('claude-fable-5-2', 'Fable 5.2', CLAUDE),
@@ -24,19 +27,30 @@ export const fakeCatalog = (): Record<string, ReturnType<typeof model>[] | Error
   ],
 });
 
-/** The SDK's `providers` area over a catalog; `reads` records each provider asked for. */
-export function fakeProviders(catalog: Record<string, ReturnType<typeof model>[] | Error> = fakeCatalog(), reads: string[] = []) {
+/** BB's installed providers: Codex reports service tiers, Claude Code none. */
+const INFOS: Record<string, { displayName: string; serviceTiers?: { id: string; label: string }[] }> = {
+  'claude-code': { displayName: 'Claude Code' },
+  codex: { displayName: 'Codex', serviceTiers: [{ id: 'default', label: 'Default' }, { id: 'fast', label: 'Fast' }] },
+};
+
+/** The SDK's `providers` area over a catalog; `reads` records each provider whose models were asked for. */
+export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog(), reads: string[] = []) {
+  const all = () => Object.entries(INFOS).map(([id, info]) => ({ id, available: true, ...info }));
+  // A provider answered with another's models is one BB no longer has by the time it answers: its answer's list leaves it out.
+  const answering = () => all().filter(p => !(catalog[p.id] && 'fallbackTo' in (catalog[p.id] as object)));
   return {
     reads,
     catalog,
     area: {
-      list: async () => [],
+      list: async () => all(),
       models: async ({ providerId }: { providerId?: string } = {}) => {
-        reads.push(providerId ?? '');
-        const entry = catalog[providerId ?? ''];
+        const asked = providerId ?? '';
+        reads.push(asked);
+        let entry = catalog[asked];
         if (entry instanceof Error) throw entry;
-        return { models: entry ?? [], selectedOnlyModels: [], providers: [], permissionCeiling: 'full', modelLoadError: entry ? null : { code: 'provider_unavailable', providerId: providerId ?? '' } };
+        if (entry && 'fallbackTo' in entry) entry = catalog[entry.fallbackTo];
+        return { models: (entry as FakeModel[] | undefined) ?? [], selectedOnlyModels: [], providers: answering(), permissionCeiling: 'full', modelLoadError: null };
       },
-    } as unknown as Pick<BbPluginApi['sdk']['providers'], 'models'>,
+    } as unknown as Pick<BbPluginApi['sdk']['providers'], 'models' | 'list'>,
   };
 }

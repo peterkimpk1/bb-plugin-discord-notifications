@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
@@ -15,7 +15,7 @@ import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { catalogFrom, registryProviders, seatsView, writeSeats, type SeatChange } from './seats.ts';
+import { catalogFrom, seatsView, writeSeats, type Catalog, type SeatChange, type SeatsToken } from './seats.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 import { own } from '../own.ts';
@@ -152,12 +152,16 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     }));
   }
 
-  /** The Seats page: the registry read now, with the models BB lists now for each provider it uses. */
+  /** The Seats page: the registry file the path names now, with BB's providers, models and tiers now. */
   async function seats(signal?: AbortSignal): Promise<SeatsView> {
     const path = settings.current().registryPath;
-    let read: ReturnType<typeof readRegistryFile> | RegistryError;
-    try { read = readRegistryFile(path); } catch (e) { read = e instanceof RegistryError ? e : new RegistryError(String(e)); }
-    const catalog = read instanceof RegistryError ? {} : await catalogFrom(bb.sdk.providers, registryProviders(read.registry), signal);
+    let read: (ReturnType<typeof readRegistryFile> & { real: string }) | RegistryError;
+    try {
+      let real: string;
+      try { real = realpathSync(path); } catch { real = path; }
+      read = { ...readRegistryFile(real), real };
+    } catch (e) { read = e instanceof RegistryError ? e : new RegistryError(String(e)); }
+    const catalog = read instanceof RegistryError ? {} : await catalogFrom(bb.sdk.providers, signal);
     return seatsView(path, read, catalog);
   }
 
@@ -230,16 +234,18 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
      * Switches seats' models and efforts in the routing file, checked against what BB lists now. The
      * next start reads the new file; a run already started keeps what it started with.
      */
-    async saveSeats(hash: string, changes: SeatChange[], signal?: AbortSignal) {
+    async saveSeats(token: SeatsToken, changes: SeatChange[], signal?: AbortSignal) {
       const path = settings.current().registryPath;
-      let providers: string[];
-      try { providers = registryProviders(readRegistryFile(path).registry); }
-      catch (e) { return { ok: false as const, stale: false, problems: [e instanceof RegistryError ? e.message : String(e)] }; }
-      // A model a change names may be another provider's: every provider the registry uses is asked.
-      const result = writeSeats(path, { hash, changes }, await catalogFrom(bb.sdk.providers, providers, signal));
+      let catalog: Catalog;
+      try { catalog = await catalogFrom(bb.sdk.providers, signal); }
+      catch (e) {
+        if (signal?.aborted) throw e;
+        return { ok: false as const, stale: false, problems: ['BB did not list its providers, so no model can be checked. Try again.'] };
+      }
+      const result = writeSeats(path, { token, changes }, catalog);
       if (!result.ok) return { ok: false as const, stale: result.stale, problems: result.problems };
       registryNow();
-      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.model} ${c.effort}`).join('; ')}); the file as it was is at ${result.backup}`);
+      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.model} ${c.effort}${c.serviceTier ? ` ${c.serviceTier}` : ''}`).join('; ')}); the file as it was is at ${result.backup}`);
       return { ok: true as const, view: await seats(signal) };
     },
 

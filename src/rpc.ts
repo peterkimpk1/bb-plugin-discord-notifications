@@ -144,8 +144,10 @@ export type TryResult = z.infer<typeof tryResultSchema>;
  * when the file no longer has it.
  */
 const catalogModelSchema = z.object({ model: z.string(), label: z.string(), efforts: z.array(z.string()) });
+/** The file the page read: its real path and its content hash. A save names it and is refused for any other file or content. */
+export const seatsTokenSchema = z.object({ path: z.string(), hash: z.string() }).strict();
 export const seatsViewSchema = z.object({
-  ok: z.boolean(), error: z.string().nullable(), path: z.string(), hash: z.string().nullable(),
+  ok: z.boolean(), error: z.string().nullable(), path: z.string(), token: seatsTokenSchema.nullable(),
   effortOrder: z.array(z.string()), effortFloor: z.string().nullable(),
   seats: z.array(z.object({
     name: z.string(), provider: z.string(), model: z.string(), effort: z.string(), pool: z.string(), serviceTier: z.string().nullable(),
@@ -154,11 +156,15 @@ export const seatsViewSchema = z.object({
     floor: z.string().nullable(),
     work: z.array(z.string()),
   })),
-  /** A provider the registry's seats use. `pool` is null when its seats disagree on one; `error` when BB could not list its models. */
-  providers: z.array(z.object({ id: z.string(), pool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema) })),
+  /**
+   * BB's providers, and any a seat names that BB does not have. `error` when a provider is
+   * unavailable: it offers no models and no seat can be saved to it. `pool` is the registry pool named
+   * for it, null when there is none. `tiers` are the service tiers BB reports for it, empty when none.
+   */
+  providers: z.array(z.object({ id: z.string(), label: z.string(), pool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema), tiers: z.array(z.string()) })),
 });
 export type SeatsView = z.infer<typeof seatsViewSchema>;
-export const seatChangeSchema = z.object({ seat: z.string().min(1), model: z.string().min(1), effort: z.string().min(1) }).strict();
+export const seatChangeSchema = z.object({ seat: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), serviceTier: z.string().min(1).nullable() }).strict();
 const seatsSaveResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), view: seatsViewSchema }),
   z.object({ ok: z.literal(false), stale: z.boolean(), problems: z.array(z.string()) }),
@@ -184,8 +190,8 @@ export const rpcContract = defineRpcContract({
     output: z.object({ channels: z.record(z.string(), z.string()) }),
   },
   'seats.get': { input: z.null(), output: seatsViewSchema },
-  /** Rewrites the routing registry's seats; refused when the file changed since `hash` was read. */
-  'seats.save': { input: z.object({ hash: z.string(), changes: z.array(seatChangeSchema).min(1).max(50) }).strict(), output: seatsSaveResult },
+  /** Rewrites the routing registry's seats; refused when the path names another file than `token`, or the file changed since. */
+  'seats.save': { input: z.object({ token: seatsTokenSchema, changes: z.array(seatChangeSchema).min(1).max(50) }).strict(), output: seatsSaveResult },
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },

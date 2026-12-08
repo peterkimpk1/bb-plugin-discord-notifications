@@ -208,10 +208,12 @@ Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
 table into a message, a channel or code. The intake page's **Seats** tab is the
 one place the plugin changes it: a seat's model, from the models BB lists for a
-provider the registry uses, and its effort, never below the floor. A save
-rewrites the file atomically with a `.bak-<UTC time>` copy beside it and is
-refused when the file changed since the tab read it. The next start uses the
-new seat; a run already started keeps its model.
+provider BB has; its effort, never below the floor; and its service tier, from
+the tiers BB reports for the provider. A save rewrites only the file the tab
+read, with those bytes, through a rename, with the old file hard-linked beside
+it as `.bak-<UTC time>`. It is refused when the path names another file, the
+file changed, or a number in it would not survive the rewrite. The next start
+uses the new seat; a run already started keeps its model.
 
 ### Mentions, reactions and summary channels
 

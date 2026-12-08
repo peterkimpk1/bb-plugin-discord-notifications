@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { effortOptions, fitEffort, modelOptions, providerName, providerOf, seatChanges, type SeatDraft } from './seats.ts';
+import { effortOptions, modelOptions, providerLabel, providerOf, retarget, seatChanges, tierOptions, type SeatDraft } from './seats.ts';
 
 const draftsOf = (view: SeatsView): Record<string, SeatDraft> =>
-  Object.fromEntries(view.seats.map(s => [s.name, { model: s.model, effort: s.effort }]));
+  Object.fromEntries(view.seats.map(s => [s.name, { model: s.model, effort: s.effort, serviceTier: s.serviceTier }]));
 
 /**
  * Each routing registry seat's model and effort (NM-3670). Models are what BB lists for each
@@ -34,7 +34,8 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
   const save = async () => {
     setSaving(true);
     try {
-      const r = await api.call('seats.save', { hash: view.hash ?? '', changes });
+      if (!view.token) return;
+      const r = await api.call('seats.save', { token: view.token, changes });
       if (!r.ok) { setProblems(r.problems); setStale(r.stale); return; }
       onSaved(r.view);
       toast(`Saved ${changes.length} seat${changes.length === 1 ? '' : 's'}. The next start uses ${changes.length === 1 ? 'it' : 'them'}.`);
@@ -42,9 +43,9 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
   };
   const setModel = (name: string, model: string) => {
     const seat = view.seats.find(s => s.name === name)!;
-    setDrafts(d => ({ ...d, [name]: { model, effort: fitEffort(view, seat, model, d[name]!.effort) } }));
+    setDrafts(d => ({ ...d, [name]: retarget(view, seat, d[name]!, model) }));
   };
-  const listErrors = view.providers.filter(p => p.error).map(p => `${p.error}. Its seats keep their model and can still change effort.`);
+  const listErrors = view.providers.filter(p => p.error).map(p => `${p.error}. A seat on it cannot be saved until it moves to another provider.`);
 
   return (
     <Card
@@ -63,27 +64,28 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
       )}
       <ul className="divide-y divide-border">
         {view.seats.map(seat => {
-          const d = drafts[seat.name] ?? { model: seat.model, effort: seat.effort };
+          const d = drafts[seat.name] ?? { model: seat.model, effort: seat.effort, serviceTier: seat.serviceTier };
           const provider = providerOf(view, seat, d.model);
           const moves = provider !== seat.provider;
           const efforts = effortOptions(view, seat, d.model);
-          const changed = d.model !== seat.model || d.effort !== seat.effort;
+          const tiers = tierOptions(view, seat, d.model);
+          const changed = d.model !== seat.model || d.effort !== seat.effort || d.serviceTier !== seat.serviceTier;
           return (
-            <li key={seat.name} className="grid gap-3 py-3 first:pt-0 last:pb-0 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_minmax(0,9rem)] sm:items-start">
+            <li key={seat.name} className="grid gap-3 py-3 first:pt-0 last:pb-0 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_minmax(0,8rem)_minmax(0,8rem)] sm:items-start">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-sm font-medium">{seat.name}</span>
                   {changed && <span className="size-1.5 shrink-0 rounded-full bg-amber-500" aria-label="Not saved" />}
                 </div>
                 <div className="mt-1 flex flex-wrap gap-1">
-                  <Badge tone={moves ? 'warn' : 'neutral'}>{providerName(provider)}</Badge>
+                  <Badge tone={moves ? 'warn' : 'neutral'}>{providerLabel(view, provider)}</Badge>
                   {seat.work.length
                     ? seat.work.map(w => <Badge key={w} tone="info">{w}</Badge>)
                     : <span className="text-xs text-muted-foreground">No work type uses it</span>}
                 </div>
                 {seat.subagents && <p className="mt-1 text-xs text-muted-foreground">Subagents: {seat.subagents.model} · {seat.subagents.effort}</p>}
               </div>
-              <Field label="Model" hint={moves ? `Moves to ${providerName(provider)}, pool ${view.providers.find(p => p.id === provider)?.pool}` : `Pool ${seat.pool}`}>
+              <Field label="Model" hint={moves ? `Moves to ${providerLabel(view, provider)}, pool ${view.providers.find(p => p.id === provider)?.pool}` : `Pool ${seat.pool}`}>
                 <Listbox label={`${seat.name} model`} value={d.model} options={modelOptions(view, seat)} onChange={m => setModel(seat.name, m)} />
               </Field>
               <Field label="Effort" hint={seat.floor ? `Not below ${seat.floor}` : undefined} error={efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
@@ -93,6 +95,15 @@ export function SeatsPage({ view, onSaved, onReload }: { view: SeatsView; onSave
                   onChange={effort => setDrafts(x => ({ ...x, [seat.name]: { ...d, effort } }))}
                 />
               </Field>
+              {tiers.length > 0 ? (
+                <Field label="Service tier" hint="Back to default when the model changes" error={d.serviceTier && tiers.includes(d.serviceTier) ? undefined : 'Pick a tier'}>
+                  <Listbox
+                    label={`${seat.name} service tier`} value={d.serviceTier && tiers.includes(d.serviceTier) ? d.serviceTier : ''} invalid={!d.serviceTier || !tiers.includes(d.serviceTier)}
+                    options={tiers.map(t => ({ value: t, label: t }))}
+                    onChange={serviceTier => setDrafts(x => ({ ...x, [seat.name]: { ...d, serviceTier } }))}
+                  />
+                </Field>
+              ) : <div className="hidden sm:block" aria-hidden="true" />}
             </li>
           );
         })}
