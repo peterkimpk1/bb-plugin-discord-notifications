@@ -77,6 +77,10 @@ test('a change names a provider BB has, a model BB lists for that provider, an e
   assert.match(refused([change('nobody', 'claude-opus-5-5', 'high')]), /seat nobody is not in the registry/);
   assert.match(refused([change('ui-author', 'claude-opus-5-5', 'high', { pool: 'elsewhere' })]), /pool elsewhere is not in the registry/);
   assert.match(refused([change('lead', 'gpt-6.2-sol', 'high')]), /Codex seat cannot run subagents/, 'the starts path reader refuses what the change would make');
+  const noFable = fakeCatalog();
+  noFable['claude-code'] = (noFable['claude-code'] as { model: string }[]).filter(m => m.model !== 'claude-fable-5-2') as never;
+  assert.match(problemsOf(applySeatChanges(raw, [change('lead', 'claude-fable-5-2', 'xhigh')], await catalog(fakeProviders(noFable)))), /claude-fable-5-2 is not a model BB lists for claude-code/,
+    'a seat\'s own model BB does not list now is refused too, even for effort');
   assert.equal(JSON.stringify(raw), JSON.stringify(fixture()), 'a refused change touches nothing');
 
   const ok = applySeatChanges(raw, [change('ui-author', 'claude-opus-5-5', 'high')], cat);
@@ -432,7 +436,8 @@ test('the page offers each provider\'s models as their own choices, the efforts 
     assert.deepEqual(effortOptions(v, seat('ui-author'), 'claude-code', 'claude-opus-5-5'), ['high', 'xhigh', 'max']);
     assert.deepEqual(effortOptions(v, seat('ui-author'), 'codex', 'gpt-6.2-astra'), ['high', 'xhigh']);
     assert.deepEqual(effortOptions(v, seat('ui-author'), 'codex', 'claude-sonnet-5-5'), ['high'], 'the efforts the picked provider says');
-    assert.deepEqual(effortOptions(v, seat('lead'), 'claude-code', 'claude-fable-5-2'), ['high', 'xhigh', 'max'], 'an unlisted model is limited by the registry alone');
+    assert.deepEqual(effortOptions(v, seat('lead'), 'claude-code', 'claude-fable-5-2'), [], 'a model BB does not list now takes no effort');
+    assert.equal(seatChange(v, seat('lead'), { ...draftOf(seat('lead')), effort: 'xhigh' }), null, 'nor can its seat be saved, even for effort');
     assert.equal(fitEffort(v, seat('ui-author'), 'codex', 'gpt-6.2-astra', 'max'), 'xhigh');
     assert.deepEqual(poolOptions(v), ['claude', 'codex']);
 

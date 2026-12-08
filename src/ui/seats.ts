@@ -23,22 +23,33 @@ export const fromModelKey = (key: string) => {
 
 export const draftOf = (seat: Seat): SeatDraft => ({ provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool });
 
-/** Every model BB lists for an available provider. The seat's current model stays on the list while BB does not list it. */
-export function modelOptions(view: SeatsView, seat: Seat): ModelOption[] {
+const listedModel = (view: SeatsView, provider: string, model: string) => providerIn(view, provider)?.models.find(m => m.model === model);
+/** Whether BB lists this model for this provider now. */
+export const listed = (view: SeatsView, provider: string, model: string) => !!listedModel(view, provider, model);
+
+/**
+ * Every model BB lists for an available provider. The seat's current model, and the model an edit
+ * picked, stay on the list while BB does not list them, marked, so the row shows what it holds.
+ */
+export function modelOptions(view: SeatsView, seat: Seat, draft: SeatDraft = draftOf(seat)): ModelOption[] {
   const out: ModelOption[] = view.providers.flatMap(p => p.models.map(m => ({
     value: modelKey(p.id, m.model), label: m.label, group: p.label,
     detail: p.id === seat.provider ? m.model : `${m.model} · moves the seat to ${p.label}`,
   })));
-  if (!out.some(o => o.value === modelKey(seat.provider, seat.model))) {
-    out.unshift({ value: modelKey(seat.provider, seat.model), label: seat.model, group: providerLabel(view, seat.provider), detail: 'Current model. BB does not list it now' });
+  for (const [held, detail] of [[seat, 'Current model. BB does not list it now'], [draft, 'Picked. BB does not list it now']] as const) {
+    const value = modelKey(held.provider, held.model);
+    if (!out.some(o => o.value === value)) out.unshift({ value, label: held.model, group: providerLabel(view, held.provider), detail });
   }
   return out;
 }
 
-/** The efforts a seat can take with a provider's model: at or above its floor, and only those BB says the model takes. */
+/**
+ * The efforts a seat can take with a provider's model: at or above its floor, and only those BB
+ * reports for the model now. None for a model BB does not list.
+ */
 export function effortOptions(view: SeatsView, seat: Seat, provider: string, model: string): string[] {
-  const listed = providerIn(view, provider)?.models.find(m => m.model === model);
-  return allowedEfforts(view.effortOrder, seat.floor, listed ? listed.efforts : null);
+  const m = listedModel(view, provider, model);
+  return m ? allowedEfforts(view.effortOrder, seat.floor, m.efforts) : [];
 }
 
 /**
@@ -70,29 +81,28 @@ export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
 
 /**
  * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
- * full: a model, an effort that model takes at or above the seat's floor, and a registry pool.
+ * full: a model BB lists for its provider now, an effort BB reports for that model at or above the
+ * seat's floor, and a registry pool.
  */
 export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
-  const valid = d.model !== '' && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && view.pools.includes(d.pool);
+  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && view.pools.includes(d.pool);
   return valid && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
 }
 
-/** An unsaved edit to one seat: the seat as the file had it when the edit began, and the edit. */
-export interface SeatEdit { base: SeatDraft; draft: SeatDraft }
-/** Unsaved edits by seat name. A Map, so any seat name is only ever its own key. */
-export type SeatEdits = ReadonlyMap<string, SeatEdit>;
+/**
+ * Unsaved edits by seat name, and the file they were made on: its token. A Map, so any seat name is
+ * only ever its own key.
+ */
+export interface SeatEdits { token: string | null; drafts: ReadonlyMap<string, SeatDraft> }
+export const NO_EDITS: SeatEdits = { token: null, drafts: new Map() };
+export const tokenKey = (token: SeatsView['token']) => token ? JSON.stringify([token.path, token.hash]) : null;
 
 /**
- * The edits that still apply to this view. An edit is kept only while its seat is in the file as it
- * was when the edit began; any other is dropped and named, never carried onto a newer file.
+ * The drafts that apply to this view. Drafts live only on the file they were made on: a view with
+ * another token (a reload, a refresh, a changed path) drops every one, and they are named. A view
+ * with no file (an error) keeps them.
  */
-export function carryEdits(view: SeatsView, edits: SeatEdits): { kept: SeatEdits; dropped: string[] } {
-  const kept = new Map<string, SeatEdit>();
-  const dropped: string[] = [];
-  for (const [name, edit] of edits) {
-    const seat = view.seats.find(s => s.name === name);
-    if (seat && same(draftOf(seat), edit.base)) kept.set(name, edit);
-    else dropped.push(name);
-  }
-  return { kept, dropped };
+export function editsFor(view: SeatsView, edits: SeatEdits): { drafts: ReadonlyMap<string, SeatDraft>; dropped: string[] } {
+  if (!view.ok || edits.drafts.size === 0 || edits.token === tokenKey(view.token)) return { drafts: edits.drafts, dropped: [] };
+  return { drafts: new Map(), dropped: [...edits.drafts.keys()] };
 }

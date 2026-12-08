@@ -127,12 +127,12 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
       continue;
     }
     const listed = entry.models.find(m => m.model === c.model);
-    // A seat's own model may stay while BB does not list it, so its effort can still change.
-    if (!listed && !(c.provider === seat.provider && c.model === seat.model)) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
+    // Only a model BB lists now, even the seat's own: its efforts are what BB reports for it.
+    if (!listed) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
     if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
     const floor = seatFloor(reg, c.seat);
     if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
-    if (listed && !allowedEfforts(reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+    if (!allowedEfforts(reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
     if (own(reg.pools, c.pool) === undefined) { problems.push(`pool ${c.pool} is not in the registry (${Object.keys(reg.pools).join(', ')})`); continue; }
     const out = next.seats[c.seat] as Record<string, unknown>;
     out.provider = c.provider;

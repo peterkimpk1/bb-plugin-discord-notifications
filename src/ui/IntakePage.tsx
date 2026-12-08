@@ -5,7 +5,7 @@ import { ChannelsPage } from './ChannelsPage.tsx';
 import { LearningPage } from './LearningPage.tsx';
 import { PeoplePage } from './PeoplePage.tsx';
 import { SeatsPage } from './SeatsPage.tsx';
-import type { SeatEdits } from './seats.ts';
+import { NO_EDITS, type SeatEdits } from './seats.ts';
 import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
 
 /** Routes inside the panel: "" or "channels/<id>", "channels/new", "people", "people/<id>", "people/new", "seats", "learning". */
@@ -30,7 +30,7 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
   const [running, setRunning] = useState(false);
   const [learnProblems, setLearnProblems] = useState<string[]>([]);
   // Unsaved seat edits live here, above every error view and tab, so a failed load never loses them.
-  const seatEdits = useState<SeatEdits>(() => new Map());
+  const seatEdits = useState<SeatEdits>(NO_EDITS);
 
   const error = overview.error ?? channels.error ?? learning.error ?? people.error;
   if (error) {

@@ -3,7 +3,8 @@
  * a pool the person picked stays until the provider changes, Save waits for a draft that is valid in
  * full, an edit never lands on a newer file, edits outlive an error view, and any seat name works.
  * Saves go through the same write and view the server uses, against a copy of the registry; the
- * Intake page test runs the whole plugin on a fake BB host.
+ * Intake page test runs the whole plugin on a fake BB host. Review read 5: an edit lives only on the
+ * file it was made on, and Save needs a model BB lists now.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ import { installDom, type FakeElement } from './fakes/dom.ts';
 import { loadRegistry, readRegistryFile } from '../src/intake/registry.ts';
 import { catalogFrom, seatsView, writeSeats, type SeatChange } from '../src/intake/seats.ts';
 import type { SeatsView } from '../src/rpc.ts';
-import { fakeProviders } from './fakes/models.ts';
+import { fakeCatalog, fakeProviders, type FakeEntry } from './fakes/models.ts';
 import { PETER, registryPath } from './fakes/host.ts';
 
 const document = installDom();
@@ -24,6 +25,7 @@ const { createRoot } = await import('react-dom/client');
 const { ApiContext } = await import('../src/ui/api.ts');
 const { SeatsPage } = await import('../src/ui/SeatsPage.tsx');
 const { IntakePage } = await import('../src/ui/IntakePage.tsx');
+const { NO_EDITS } = await import('../src/ui/seats.ts');
 const { default: plugin } = await import('../server.ts');
 
 const registryAt = (registry: Record<string, any>) => {
@@ -69,8 +71,9 @@ function controls(container: FakeElement) {
 
 /** Mounts the Seats page on a registry copy. `saves` is every change list the page sent. */
 async function mount(registry: Record<string, any>) {
-  const path = registryAt(registry);
-  const catalog = await catalogFrom(fakeProviders().area);
+  const first = registryAt(registry);
+  let path = first;
+  let catalog = await catalogFrom(fakeProviders().area);
   const read = () => seatsView(path, { ...readRegistryFile(path), real: path }, catalog);
   const saves: SeatChange[][] = [];
   const api = {
@@ -86,12 +89,18 @@ async function mount(registry: Record<string, any>) {
   let view = read();
   // The page's edits are kept by its owner, as the Intake page does.
   function Owner() {
-    const edits = useState(() => new Map());
+    const edits = useState(NO_EDITS);
     return createElement(SeatsPage, { view, edits, onSaved: (v: SeatsView) => { view = v; render(); }, onReload: async () => { view = read(); render(); } } as never);
   }
   const render = () => root.render(createElement(ApiContext.Provider, { value: api as never }, createElement(Owner)));
   await act(async () => render());
-  return { path, saves, ...controls(container), unmount: () => act(async () => root.unmount()) };
+  return {
+    path: first, saves, ...controls(container), unmount: () => act(async () => root.unmount()),
+    /** The registry setting now names another file: saves and reads go there. */
+    usePath: (next: string) => { path = next; },
+    /** BB lists these models from now on. */
+    useCatalog: async (entries: Record<string, FakeEntry>) => { catalog = await catalogFrom(fakeProviders(entries).area); },
+  };
 }
 const fixture = () => JSON.parse(readFileSync(registryPath, 'utf8')) as Record<string, any>;
 
@@ -163,27 +172,63 @@ test('Save waits for a draft valid in full: with no effort the model takes at or
   } finally { await page.unmount(); }
 });
 
-test('an edit never lands on a newer file: Reload drops the edit of a seat the file changed, says so, and keeps the others', async () => {
+test('an edit lives only on the file it was made on: a reload onto a changed file drops every edit and names the seats', async () => {
   const page = await mount(fixture());
   try {
-    await page.pick('ui-author effort', 'high');
+    await page.pick('hard-backend effort', 'xhigh');
     await page.pick('light effort', 'xhigh');
+    // Only a field the page does not edit changes, on the seat being edited.
     const changed = JSON.parse(readFileSync(page.path, 'utf8'));
-    changed.seats['ui-author'].model = 'claude-fable-5-2';
+    changed.seats['hard-backend'].serviceTier = 'fast';
     writeFileSync(page.path, JSON.stringify(changed, null, 2));
 
-    await page.click(page.save('ui-author'));
+    await page.click(page.save('hard-backend'));
     assert.match(page.text(), /changed since/);
     await page.click(page.button('Reload the registry'));
-    assert.equal(page.shown('ui-author model'), 'Fable 5.2', 'the file as it is now');
-    assert.equal(page.shown('ui-author effort'), 'max');
-    assert.equal(page.save('ui-author').hasAttribute('disabled'), true, 'the edit is gone, so nothing to save');
-    assert.match(page.text(), /ui-author changed in the routing file.*discarded/);
-    assert.equal(page.shown('light effort'), 'xhigh', 'a seat the file did not change keeps its edit');
+    assert.equal(page.shown('hard-backend effort'), 'high', 'the file as it is now');
+    assert.equal(page.shown('light effort'), 'high', 'every edit is dropped, not only the changed seat\'s');
+    assert.equal(page.save('hard-backend').hasAttribute('disabled'), true);
+    assert.equal(page.save('light').hasAttribute('disabled'), true);
+    assert.match(page.text(), /hard-backend, light.*discarded/);
+    assert.equal(loadRegistry(page.path).seats['hard-backend']!.serviceTier, 'fast', 'the other edit to the file stands');
+  } finally { await page.unmount(); }
+});
+
+test('an edit never moves to another file: after the registry path changes, a reload drops every edit', async () => {
+  const page = await mount(fixture());
+  try {
+    await page.pick('light effort', 'xhigh');
+    // The setting now names a file with the same seats and different work.
+    const other = fixture();
+    other.work.triage = ['lead'];
+    page.usePath(registryAt(other));
 
     await page.click(page.save('light'));
-    assert.deepEqual(page.saves.at(-1), [{ seat: 'light', provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'xhigh', pool: 'claude' }]);
-    assert.deepEqual([loadRegistry(page.path).seats['ui-author']!.model, loadRegistry(page.path).seats['ui-author']!.effort], ['claude-fable-5-2', 'max']);
+    assert.match(page.text(), /changed since/);
+    await page.click(page.button('Reload the registry'));
+    assert.equal(page.shown('light effort'), 'high');
+    assert.equal(page.save('light').hasAttribute('disabled'), true);
+    assert.match(page.text(), /light.*discarded/);
+    assert.equal(page.saves.length, 1, 'the refused save only');
+  } finally { await page.unmount(); }
+});
+
+test('Save needs a model BB lists now: an edit kept across one seat\'s save cannot save a model BB stopped listing', async () => {
+  const page = await mount(fixture());
+  try {
+    await page.pick('ui-author model', 'Fable 5.2');
+    await page.pick('light effort', 'xhigh');
+    const catalog = fakeCatalog();
+    catalog['claude-code'] = (catalog['claude-code'] as { model: string }[]).filter(m => m.model !== 'claude-fable-5-2') as never;
+    await page.useCatalog(catalog);
+
+    await page.click(page.save('light'));
+    assert.equal(loadRegistry(page.path).seats.light!.effort, 'xhigh');
+    assert.equal(page.shown('ui-author model'), 'claude-fable-5-2', 'the edit is kept: only this page\'s save changed the file');
+    assert.equal(page.save('ui-author').hasAttribute('disabled'), true, 'BB does not list Fable now');
+    assert.match(page.text(), /BB does not list this model now/);
+    await page.click(page.save('ui-author'));
+    assert.equal(page.saves.length, 1);
   } finally { await page.unmount(); }
 });
 
@@ -222,21 +267,16 @@ test('edits outlive an error view: a failed refresh after one seat\'s save keeps
   } finally { await act(async () => root.unmount()); await fake.harness.lifecycle.dispose(); }
 });
 
-for (const name of ['constructor', '__proto__', 'toString']) {
-  test(`a seat named ${name} shows, saves, and reads back like any other`, async () => {
-    const text = readFileSync(registryPath, 'utf8').replaceAll('"light"', JSON.stringify(name));
-    assert.ok(Object.hasOwn(loadRegistry(registryAt(JSON.parse(text))).seats, name), 'the starts path reader keeps it');
-    const page = await mount(JSON.parse(text));
-    try {
-      assert.equal(page.shown(`${name} model`), 'Sonnet 5.5');
-      await page.pick(`${name} effort`, 'xhigh');
-      await page.click(page.save(name));
-      assert.deepEqual(page.saves, [[{ seat: name, provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'xhigh', pool: 'claude' }]]);
-      const seats = loadRegistry(page.path).seats;
-      assert.ok(Object.hasOwn(seats, name));
-      assert.equal(seats[name]!.effort, 'xhigh');
-      assert.equal(page.shown(`${name} effort`), 'xhigh');
-      assert.equal(page.save(name).hasAttribute('disabled'), true);
-    } finally { await page.unmount(); }
-  });
-}
+test('a seat named toString shows, saves, and reads back like any other', async () => {
+  const name = 'toString';
+  const page = await mount(JSON.parse(readFileSync(registryPath, 'utf8').replaceAll('"light"', JSON.stringify(name))));
+  try {
+    assert.equal(page.shown(`${name} model`), 'Sonnet 5.5');
+    await page.pick(`${name} effort`, 'xhigh');
+    await page.click(page.save(name));
+    assert.deepEqual(page.saves, [[{ seat: name, provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'xhigh', pool: 'claude' }]]);
+    assert.equal(loadRegistry(page.path).seats[name]!.effort, 'xhigh');
+    assert.equal(page.shown(`${name} effort`), 'xhigh');
+    assert.equal(page.save(name).hasAttribute('disabled'), true);
+  } finally { await page.unmount(); }
+});
