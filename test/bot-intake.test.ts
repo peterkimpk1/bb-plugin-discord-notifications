@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLimiter, GLOBAL_BUCKET } from '../src/discord/limiter.ts';
 import { botScope } from '../src/discord/webhook.ts';
+import { bounded } from '../src/lifecycle.ts';
 import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -1184,6 +1185,9 @@ for (const seconds of [1, 31]) {
     const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
     try {
       await t.restart();
+      // The read-11 script assigns the channel responses to the live lookup.
+      // Outbox delivery can otherwise issue its own type lookup for a reaction.
+      await t.stopService('deliver');
       await t.online();
       await t.pastSlack();
       historyGuild(t);
@@ -1196,11 +1200,18 @@ for (const seconds of [1, 31]) {
       };
       t.gw.current.serverClose(1006);
       await until(() => pages === 2);
-      let transient = 0;
+      let lookups = 0;
+      const firstLookup = deferred<number>();
+      const validType = deferred<Response>();
       const historyResponse = t.http.control.respond;
       t.http.control.respond = call => {
-        if (call.method === 'GET' && call.path === `/channels/${CH}` && transient++ === 0)
-          return new Response(null, { status: 502 });
+        if (call.method === 'GET' && call.path === `/channels/${CH}`) {
+          if (++lookups === 1) {
+            firstLookup.resolve(pages);
+            return new Response(null, { status: 502 });
+          }
+          return validType.promise;
+        }
         return historyResponse(call);
       };
       const advance = seconds === 31 ? lookupClock(ctx) : null;
@@ -1211,16 +1222,16 @@ for (const seconds of [1, 31]) {
         // Losing the socket while waiting must not permanently dispose of the request.
         t.gw.replayFrom = t.gw.seq - 1;
         t.gw.current.serverClose(1006);
-        await until(() => transient === 1, 5000);
-        assert.equal(pages, 2, 'catch-up yielded the reset slot to the live lookup');
+        assert.equal(await bounded(firstLookup.promise, undefined, 30_000), 2, 'catch-up yielded the reset slot to the live lookup');
         const background = t.http.calls.length;
         const channel = '123456789012345675';
         await t.rpc('channels.save', {
           channel: { ...factory, id: 'other', name: 'other', discordChannelId: channel }, expectedUpdatedAt: null,
         });
         assert.ok(!t.http.calls.slice(background).some(c => c.path === '/users/@me' || c.path === `/channels/${channel}`));
+        validType.resolve(Response.json({ id: CH, type: 0 }));
         await until(() => messageRow(t, id)?.state === 'started', 6000);
-        assert.ok(transient >= 2);
+        assert.equal(lookups, 2);
         assert.equal(t.world.spawns.length, 1);
       } else {
         await new Promise<void>(resolve => setImmediate(resolve));
