@@ -11,6 +11,7 @@ import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
 import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
 import { LEARNING_MODES } from './src/intake/learn.ts';
+import { forgetChannelHistory } from './src/bot/history.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
 import { providerLoginSource } from './src/bot/logins.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
@@ -297,8 +298,26 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
     // Saving a channel connects nothing again: what a channel answers is a rule the gate applies.
     'channels.save': async ({ channel, expectedUpdatedAt }) => {
-      const problem = await bot.channelProblem(channel.discordChannelId ?? '');
-      return problem ? { ok: false as const, problems: [problem] } : intake.saveChannel(channel, expectedUpdatedAt);
+      const place = channel.discordChannelId ?? '';
+      const validation = bot.channelProblem(place);
+      const enrollment = place && place !== intake.channels.get(channel.id)?.discordChannelId ? bot.prepareEnrollment() : null;
+      const problem = await validation;
+      if (problem) return { ok: false as const, problems: [problem] };
+      let afterCommit: (() => void) | undefined;
+      const saved = intake.db.transaction(() => {
+        const previous = intake.channels.get(channel.id)?.discordChannelId ?? '';
+        const result = intake.saveChannel(channel, expectedUpdatedAt);
+        if (result.ok && previous !== place) {
+          if (previous) forgetChannelHistory(intake.db, previous);
+          if (place) {
+            forgetChannelHistory(intake.db, place);
+            afterCommit = enrollment?.(bot.channelPlaces(place));
+          }
+        }
+        return result;
+      })();
+      afterCommit?.();
+      return saved;
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),
     'discord.channels': () => bot.directory(),

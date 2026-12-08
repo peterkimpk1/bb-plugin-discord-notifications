@@ -141,6 +141,7 @@ function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
   return (
     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       <BotBadge bot={o.bot} onChange={onChange} />
+      {o.bot.reason && <span>{o.bot.reason}</span>}
       {o.registry.ok
         ? <span className="tabular-nums">Routing registry v{o.registry.version} · {o.registry.seats.length} seats</span>
         : <Badge tone="bad"><Icon name="alert" className="size-3" />Routing registry: {o.registry.error ?? 'not set'}</Badge>}
@@ -158,9 +159,10 @@ function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
 function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => void }) {
   if (bot.state === 'off') return <><Badge tone="info">Bot off</Badge><span>Set the bot token in plugin settings to read Discord. Until then nothing is read.</span></>;
   if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>The bot reads nothing and replies to nothing until you turn the pause off in plugin settings.</span></>;
-  if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped: {bot.reason}</Badge>;
-  if (bot.state === 'waiting') return <Badge tone="warn">Bot waiting: {bot.reason}</Badge>;
-  if (bot.state === 'connecting') return <Badge tone="info">Bot connecting</Badge>;
+  if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped</Badge>;
+  if (bot.state === 'waiting') return <Badge tone="warn">Bot waiting</Badge>;
+  if (bot.state === 'stale') return <Badge tone="warn">Gateway proof of life expired</Badge>;
+  if (bot.state !== 'ready') return <Badge tone="info">Bot {bot.state}</Badge>;
   return (
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>

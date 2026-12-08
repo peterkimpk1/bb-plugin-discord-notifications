@@ -248,6 +248,7 @@ test('a bot that is off, connecting or waiting to connect again offers no channe
     // Discord takes the connection and the session resumes. It does not send the server again, and
     // what this same session saw is current once more.
     t.gw.hello = true;
+    await until(() => t.gw.current.closedWith === null);
     for (const s of t.gw.sockets) if (s.closedWith === null) s.push({ op: 10, d: { heartbeat_interval: 45_000 } });
     await until(async () => (await list()).state === 'ready', 8000);
     assert.deepEqual(pickerOptions(await list()).map(o => [o.value, o.detail]), [[TEXT, 'Ready']]);

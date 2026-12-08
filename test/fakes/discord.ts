@@ -126,6 +126,12 @@ export interface DiscordCall {
   at: number;
 }
 
+/** Serve a scripted history in Discord's exclusive before-ID order. */
+export function historyPage<T extends { id: string }>(call: DiscordCall, messages: T[]) {
+  const before = new URL(call.url).searchParams.get('before');
+  return Response.json(messages.filter(m => before === null || BigInt(m.id) < BigInt(before)).slice(0, 100));
+}
+
 /** Discord's attachment hosts. The fake serves what a test put in `cdn`, by path, and 404 for the rest. */
 const CDN = /^(?:cdn\.discordapp\.com|media\.discordapp\.net)$/;
 
@@ -141,7 +147,7 @@ export function fakeDiscordHttp() {
   /** `dead`: a matching request never settles at all, even when its signal aborts, like a call into code that ignores cancellation. */
   /** `clock`: Discord's own time, which it stamps on its answers. A test sets it apart from the plugin's machine's clock. */
   /** `types`: Discord's channel type for an id a test names. Otherwise an id is a text channel (0), or a public thread (11) once a thread was started on that message. */
-  const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall) => Response | Promise<Response> | undefined) | null; clock: () => number; types: Map<string, number> } = { hang: null, dead: null, respond: null, clock: () => Date.now(), types: new Map() };
+  const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall, signal?: AbortSignal | null) => Response | Promise<Response> | undefined) | null; clock: () => number; types: Map<string, number> } = { hang: null, dead: null, respond: null, clock: () => Date.now(), types: new Map() };
   /** Threads started under a message: each has its message's id, and the channel it is in. */
   const started = new Map<string, string>();
   const typeOf = (id: string) => control.types.get(id) ?? (started.has(id) ? 11 : 0);
@@ -171,7 +177,7 @@ export function fakeDiscordHttp() {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     }
-    const scripted = control.respond?.(calls.at(-1)!);
+    const scripted = control.respond?.(calls.at(-1)!, init?.signal);
     if (scripted) return scripted;
     if (CDN.test(host)) {
       const served = cdn.get(path);

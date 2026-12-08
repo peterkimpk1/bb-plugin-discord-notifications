@@ -47,6 +47,7 @@
  * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
  * question, or a `#work` correction.
  */
+import type { RegisterEnrollment } from './history.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Channel, Level } from '../intake/channels.ts';
@@ -93,6 +94,7 @@ export interface BotIntakeDeps {
   download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
+  prepareEnrollment?: () => RegisterEnrollment;
   /**
    * Read on every decision, never cached: a setting changed mid-request applies to that request.
    * `bot` is the bot's own Discord user, from the gateway: whom a mention must name.
@@ -301,14 +303,17 @@ export function createBotIntake(d: BotIntakeDeps) {
     // record is. In a thread, or anything else that holds no thread under a message, it is not a new
     // request and gets no thread. While Discord has not said, nothing starts (`startGate`), and the
     // reply waits in the outbox until it has (`botTransport`).
+    let rateLimited = false;
     if (!bound) {
-      const kind = await d.kinds.of(e.channelId, signal);
+      const kind = await d.kinds.of(e.channelId, signal, live() && e.authorId === d.current().owner);
+      rateLimited = kind === 'rate-limited';
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
-    const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id), channel);
+    const enrollment = !bound ? d.prepareEnrollment?.() : undefined;
+    const plan = withSkipped(await planFor(e, claim, channel, bound, signal, rateLimited), d.intake.images.of(e.id), channel);
     if (signal.aborted) throw new Stopped('stopped');
-    const done = settled(e.id, commit(e, claim, plan, { channel, bound }));
+    const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
     d.queued?.();
     return done;
   }
@@ -414,7 +419,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords, roles }).misplaced);
   }
 
-  async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
+  async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
     // The work-type roles it mentions that are tags now, each read as its #tag. None is a mention of the bot.
@@ -525,7 +530,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: e.mentioned === true },
       ...(e.roles ? { roles: e.roles } : {}),
     };
-    return startFor(claim, ask, plan, signal);
+    return startFor(claim, ask, plan, signal, rateLimited);
   }
 
   /**
@@ -542,7 +547,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /** Reads what the start gate needs from outside, then decides and makes the spawn call in one turn. */
-  async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal): Promise<Plan> {
+  async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
     const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel))) });
@@ -562,7 +567,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
-      running: d.current().running, kind: d.kinds.known(ask.message.channelId),
+      running: d.current().running, kind: d.kinds.known(ask.message.channelId) ?? (rateLimited ? 'rate-limited' : null),
     });
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
@@ -797,8 +802,9 @@ export function createBotIntake(d: BotIntakeDeps) {
    * looked up again to decide it, so a record that moved while a start was in flight sends the reply
    * to no other place; and there is no case in which a reply is posted in the channel itself.
    */
-  function commit(e: Envelope, claim: string, plan: Plan, place: { channel: Channel; bound: BoundThread | null } | null = null): Handled {
-    return d.store.transaction(() => {
+  function commit(e: Envelope, claim: string, plan: Plan, place: { channel: Channel; bound: BoundThread | null } | null = null, enrollment?: RegisterEnrollment): Handled {
+    let afterCommit: (() => void) | undefined;
+    const result = d.store.transaction(() => {
       const revoked = plan.start ? null : allowed(askedOf(e), view());
       const started = plan.start ? applyStart(plan.start) : null;
       const reply = started ? started.reply : plan.reply;
@@ -818,13 +824,17 @@ export function createBotIntake(d: BotIntakeDeps) {
         ? { threadId: place.bound.discordThreadId, under: null }
         : { threadId: e.id, under: { channelId: e.channelId, label: { ...plan.label, messageId: e.id } } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
-      if (!place.bound) d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now());
+      if (!place.bound && d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now())) {
+        afterCommit = enrollment?.([e.id]);
+      }
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
       enqueue(e.id, reply, target);
       // After the reply, in its lane: the reaction changes only once the reply went out.
       end(e, lane, ENDS[done.action]);
       return done;
     });
+    afterCommit?.();
+    return result;
   }
 
   /**

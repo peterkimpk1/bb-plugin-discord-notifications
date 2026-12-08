@@ -233,7 +233,7 @@ const SENDS: { name: string; dead: RegExp; start(t: Host): Promise<{ row: () => 
     async start(t) {
       const id = t.send({ content: 'Fix the dated marketing test #chore' });
       // The acknowledging reaction is a separate row on the same message; only the thread start and the reply count here.
-      return { row: () => replyRow(t, id), sent: () => t.http.calls.filter(c => c.path.includes(id) && !c.path.includes('/reactions/')).length };
+      return { row: () => replyRow(t, id), sent: () => t.http.calls.filter(c => c.method === 'POST' && c.path.includes(id) && !c.path.includes('/reactions/')).length };
     },
   },
   {

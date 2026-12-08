@@ -249,7 +249,7 @@ export interface StartView {
    */
   unchanged: boolean;
   /** What Discord says the request's channel is, or null while it has not said (`kinds.ts`). */
-  kind: ChannelKind | null;
+  kind: ChannelKind | 'rate-limited' | null;
 }
 
 export type Verdict =
@@ -332,6 +332,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
   // A new message in a channel, by Discord's word for the id: never a message in a thread.
   if (place.bound) return no('a reply in a thread starts nothing');
+  if (v.kind === 'rate-limited') return no('the channel type could not be verified within 30 seconds after Discord rate limited the lookup; send the request again');
   if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');
   if (v.kind !== 'channel') return no('this Discord channel is a thread or holds no threads; a run starts only from a message in a text channel');
   const here = shownChannel(channel.name);

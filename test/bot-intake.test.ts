@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BOT_USER } from './fakes/discord.ts';
+import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/discord/limiter.ts';
+import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
@@ -464,14 +465,14 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     const b = t.send({ content: 'Fix the second dated test #chore' });
     await until(() => messageRow(t, b)?.state === 'replied');
     await new Promise(r => setTimeout(r, 300));
-    assert.equal(t.http.calls.length, during, 'while Discord holds the bot, not even another message\'s thread start leaves');
+    assert.equal(t.http.calls.slice(during).filter(c => c.auth !== null).length, 0, 'while Discord holds the bot, not even another message\'s thread start leaves');
     assert.deepEqual([replyRows(t, a)[0]!.status, replyRows(t, b)[0]!.status], ['pending', 'pending']);
     // `a` was posted twice: Discord refused the first unprocessed (429), so sending it again is safe.
     await until(() => t.repliesIn(a).length === 2 && t.repliesIn(b).length === 1, 5000);
     await t.drain();
     assert.deepEqual([t.repliesIn(a).length, t.repliesIn(b).length], [2, 1]);
     assert.deepEqual([...replyRows(t, a), ...replyRows(t, b)].map(r => r.status), ['sent', 'skipped', 'sent', 'skipped']);
-    assert.ok(t.http.calls.every(c => c.path === '/gateway/bot' || c.auth === `Bot ${BOT_TOKEN}`));
+    assert.ok(t.http.calls.every(c => c.path === '/gateway' ? c.auth === null : c.auth === `Bot ${BOT_TOKEN}`));
   } finally { await t.stop(); }
 });
 
@@ -668,5 +669,570 @@ test('a reply is checked again before every request it makes: a pause or a remov
       await t.drain();
       assert.deepEqual(t.repliesIn(m), [], `${change.name}: nothing was posted into the thread, then or later`);
     }
+  } finally { await t.stop(); }
+});
+
+test('routine resumes and fresh sessions catch up channel and bound thread history once, across reload', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const root = t.send({ content: 'Fix the original #chore' });
+    await until(() => t.repliesIn(root).length === 1);
+    t.step(2000);
+    const channelGap = nextId(), threadGap = nextId();
+    const history = (id: string, channel_id: string) => ({
+      id, channel_id, content: 'Fix the gap #chore', mentions: [{ id: BOT_USER.id }], author: { id: PETER }, type: 0,
+    });
+    const pages = new Map([[CH, [history(channelGap, CH), history(root, CH)]], [root, [history(threadGap, root)]]]);
+    t.http.control.respond = call => {
+      const place = /^\/channels\/(\d+)\/messages$/.exec(call.path)?.[1];
+      if (place && call.method === 'GET') return historyPage(call, pages.get(place) ?? []);
+    };
+    for (let i = 1; i <= 6; i++) {
+      t.gw.current.push({ op: 7 });
+      await until(() => t.gw.sent(6).length === i);
+      t.gw.current.push({ op: 11 });
+    }
+    await until(() => t.repliesIn(channelGap).length === 1 && t.repliesIn(root).length === 2);
+    assert.equal(t.gw.sent(2).length, 1);
+    const freshGap = nextId();
+    pages.get(CH)!.unshift(history(freshGap, CH));
+    t.gw.current.push({ op: 0, t: 'READY', s: 200, d: {} });
+    await until(() => t.gw.sent(2).length === 2, 8000);
+    historyGuild(t);
+    await until(() => t.repliesIn(freshGap).length === 1);
+    t.gw.dispatch('MESSAGE_CREATE', history(freshGap, CH));
+    await t.restart();
+    await t.drain();
+    assert.equal(t.repliesIn(freshGap).length, 1);
+    assert.equal(t.repliesIn(root).length, 2);
+  } finally { await t.stop(); }
+});
+
+test('five full history pages or denied access report the place and possible gap', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const first = t.send({ content: 'Initial #chore' });
+    await until(() => t.repliesIn(first).length === 1);
+    let pages = 0;
+    t.step(2000);
+    const base = BigInt(nextId()) + 10000n;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET') return;
+      if (call.path === `/channels/${first}/messages`) return Response.json({}, { status: 403 });
+      if (call.path !== `/channels/${CH}/messages`) return;
+      const top = base - BigInt(pages++ * 100);
+      return Response.json(Array.from({ length: 100 }, (_, i) => ({
+        id: String(top - BigInt(i)), channel_id: CH, author: { id: PETER, bot: true }, content: '', type: 0,
+      })));
+    };
+    t.gw.current.serverClose(1006);
+    await until(async () => {
+      const reason = (await t.status()).intake.bot.reason ?? '';
+      return reason.includes(first) && reason.includes(CH) && /Five-page limit/.test(reason) && /403/.test(reason);
+    });
+    assert.equal(pages, 5);
+  } finally { await t.stop(); }
+});
+
+const historyEnd = (t: Host, place: string) => until(() =>
+  !!t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(place));
+
+function historyGuild(t: Host) {
+  t.gw.dispatch('GUILD_CREATE', {
+    id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: CH, type: 0, name: 'factory' }],
+  });
+}
+
+test('a skipped live message remains skipped after a trigger change, including a live/history overlap', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    t.step(2000);
+    const content = 'Fix the dated fixture #chore';
+    const skipped = t.send({ content, mentions: [] });
+    const overlap = nextId();
+    const control = nextId();
+    let fetched = false;
+    const page = deferred<void>();
+    t.http.control.respond = call => {
+      if (call.path !== `/channels/${CH}/messages` || call.method !== 'GET') return;
+      fetched = true;
+      return page.promise.then(() => historyPage(call, [control, overlap, skipped].map(id => ({
+        id, channel_id: CH, author: { id: PETER }, type: 0, mentions: [], content,
+      }))));
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => fetched);
+    t.send({ id: overlap, content, mentions: [] });
+    await t.setChannel({ trigger: 'every' });
+    page.resolve();
+    await until(() => t.repliesIn(control).length === 1);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id IN (?,?)', skipped, overlap), []);
+  } finally { await t.stop(); }
+});
+
+test('history includes a thread bound after dial and before the replacement handshake', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    historyGuild(t);
+    const classifier = deferred<Response>();
+    t.http.control.respond = call => call.path === '/v1/systemone' ? classifier.promise : undefined;
+    const thread = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.jevCalls() > 0);
+    t.gw.hello = false;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sockets.length === 2);
+    classifier.resolve(jevDown());
+    await until(() => t.repliesIn(thread).length === 1);
+    t.step(2000);
+    const reply = nextId();
+    t.http.control.respond = call => {
+      if (call.method === 'GET' && call.path === `/channels/${thread}/messages`) return historyPage(call, [{
+        id: reply, channel_id: thread, author: { id: PETER }, type: 0, mentions: [{ id: BOT_USER.id }], content: 'Actually #chore',
+      }]);
+    };
+    t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+    await until(() => t.repliesIn(thread).length === 2);
+  } finally { await t.stop(); }
+});
+
+test('enrollment respects the public global hold and discards a clock read canceled by token removal', async () => {
+  const t = await setup();
+  try {
+    const held = '123456789012345670', canceled = '123456789012345671';
+    const start = t.http.calls.length;
+    createLimiter(t.database()).block(PUBLIC_DISCORD_SCOPE, GLOBAL_BUCKET, 60_000);
+    await t.setChannel({ discordChannelId: held });
+    assert.equal(t.http.calls.slice(start).filter(c => c.path === '/gateway').length, 0);
+    t.step(61000);
+    const pending = deferred<Response>();
+    const clockRequest = deferred<AbortSignal>();
+    t.http.control.respond = (call, signal) => {
+      if (call.path !== '/gateway' || !signal ||
+        !t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(canceled)) return;
+      clockRequest.resolve(signal);
+      return pending.promise;
+    };
+    let finished = false;
+    const saving = t.saveChannel({ discordChannelId: canceled }).then(r => { finished = true; return r; });
+    await until(() => t.http.calls.at(-1)?.path === '/gateway');
+    const signal = await clockRequest.promise;
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    try {
+      assert.equal(signal.aborted, true);
+      await until(() => finished, 1000);
+    } finally { pending.resolve(Response.json({})); }
+    await saving;
+    assert.deepEqual(t.rows('SELECT latest FROM bot_history WHERE place=?', canceled), [{ latest: null }]);
+  } finally { await t.stop(); }
+});
+
+test('channel enrollment samples after commit and history excludes a message from the enrollment second', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    const channel = '123456789012345675';
+    t.step(1000 - Date.now() % 1000);
+    const old = t.idSentAt(0);
+    const record = (id: string) => ({ id, channel_id: channel, type: 0, author: { id: PETER }, mentions: [], content: 'Fix the dated fixture #chore' });
+    t.gw.dispatch('MESSAGE_CREATE', record(old));
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: channel, type: 0 }] });
+    const clock = deferred<Response>();
+    const configuredAtProbe: boolean[] = [];
+    t.http.control.respond = call => {
+      if (call.path !== '/gateway') return;
+      const committed = !!t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(channel);
+      configuredAtProbe.push(committed);
+      if (committed) return clock.promise;
+    };
+    const saving = t.saveChannel({ discordChannelId: channel });
+    await until(() => configuredAtProbe.includes(true));
+    clock.resolve(new Response('{}', { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS' } }));
+    assert.ok((await saving).ok);
+    await historyEnd(t, channel);
+    t.step(2000);
+    const fresh = t.idSentAt(0);
+    t.http.control.respond = call => call.path === `/channels/${channel}/messages` && call.method === 'GET'
+      ? historyPage(call, [record(fresh), record(old)]) : undefined;
+    t.gw.current.push({ op: 7 });
+    await until(() => t.repliesIn(fresh).length === 1);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', old), []);
+    assert.deepEqual(configuredAtProbe, [false, true]);
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('thread history starts after binding even when the root message was sent earlier', async () => {
+  const t = await setup({ typesafeApiKey: JEV_KEY });
+  try {
+    historyGuild(t);
+    const classifier = deferred<Response>();
+    t.http.control.respond = call => call.path === '/v1/systemone' ? classifier.promise : undefined;
+    const thread = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.jevCalls() > 0);
+    t.step(3000);
+    const beforeBind = t.idSentAt(0);
+    const reply = (id: string) => ({ id, channel_id: thread, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], type: 0, content: 'Actually #chore' });
+    t.gw.dispatch('MESSAGE_CREATE', reply(beforeBind));
+    classifier.resolve(jevDown());
+    await until(() => t.repliesIn(thread).length === 1);
+    t.step(2000);
+    const afterBind = t.idSentAt(0);
+    t.http.control.respond = call => call.path === `/channels/${thread}/messages` && call.method === 'GET'
+      ? historyPage(call, [reply(afterBind), reply(beforeBind)]) : undefined;
+    t.gw.current.push({ op: 7 });
+    await until(() => !!t.rows('SELECT id FROM bot_messages WHERE id=?', afterBind).length);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', beforeBind), []);
+  } finally { await t.stop(); }
+});
+
+test('a resume replay after enrollment excludes messages sent to the channel before it was configured', async () => {
+  const t = await setup();
+  try {
+    const channel = '123456789012345675';
+    t.gw.hello = false;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sockets.length === 2);
+    const before = t.send({ channel_id: channel, content: 'Fix the dated fixture #chore' });
+    await t.setChannel({ discordChannelId: channel });
+    await historyEnd(t, channel);
+    t.step(2000);
+    const after = t.send({ channel_id: channel, content: 'Fix the other fixture #chore' });
+    t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+    await until(() => t.repliesIn(after).length === 1);
+    assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id=?', before), []);
+  } finally { await t.stop(); }
+});
+
+for (const [placeKind, offset] of [['channel', 200], ['thread', 100]] as const) {
+  test(`fresh history reports the request ${offset} ms after ${placeKind} enrollment and admits the later request`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    try {
+      let now = Math.ceil(Date.now() / 1000) * 1000 + 20;
+      Date.now = () => now;
+      let place: string;
+      let parent = CH;
+      if (placeKind === 'channel') {
+        parent = place = '123456789012345675';
+        await t.setChannel({ discordChannelId: place });
+      } else {
+        place = t.send({ content: 'Fix the original fixture #chore' });
+        await until(() => t.repliesIn(place).length === 1);
+      }
+      await historyEnd(t, place);
+      const guild = () => t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: parent, type: 0 }] });
+      guild();
+      const uncertain = t.idSentAt(offset);
+      const later = t.idSentAt(2000);
+      const message = (id: string) => ({ id, channel_id: place, type: 0, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], content: 'Fix the other fixture #chore' });
+      t.http.control.respond = call => call.path === `/channels/${place}/messages` && call.method === 'GET'
+        ? historyPage(call, [message(later), message(uncertain)]) : undefined;
+      now += 6200;
+      t.gw.current.serverClose(4007);
+      await until(() => t.gw.sent(2).length === 2);
+      guild();
+      await until(() => placeKind === 'channel' ? t.repliesIn(later).length === 1 : t.repliesIn(place).length === 2);
+      assert.equal(t.world.spawns.length, 1, 'only the later channel request or the original thread root starts');
+      assert.equal(messageRow(t, uncertain), undefined);
+      const reason = (await t.status()).intake.bot.reason ?? '';
+      assert.match(reason, new RegExp(`possible history gap.*${place}.*1 message`, 'i'));
+    } finally { await t.stop(); }
+  });
+}
+
+test('an enrollment clock response from a retired socket cannot write the cutoff', async () => {
+  const t = await setup();
+  try {
+    const place = '123456789012345675';
+    const pending = deferred<Response>();
+    let probe: AbortSignal | undefined;
+    t.http.control.respond = (call, signal) => {
+      if (call.path === '/gateway' && t.database().prepare("SELECT 1 FROM intake_channels WHERE json_extract(body,'$.discordChannelId')=?").get(place)) {
+        probe = signal ?? undefined;
+        return pending.promise;
+      }
+    };
+    const saving = t.saveChannel({ discordChannelId: place });
+    await until(() => !!probe);
+    t.gw.hello = false;
+    t.gw.current.serverClose(1006);
+    await until(() => t.gw.sockets.length === 2);
+    pending.resolve(new Response('{}', { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS',
+      'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '30' } }));
+    assert.ok((await saving).ok);
+    assert.equal(probe!.aborted, true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(t.rows("SELECT bucket FROM discord_limits WHERE bucket='gateway'"), []);
+    assert.deepEqual(t.rows('SELECT enrolled_from FROM bot_history WHERE place=?', place), [{ enrolled_from: null }]);
+  } finally { await t.stop(); }
+});
+
+test('a missing pre-commit sample counts every ID before the verified upper edge', async () => {
+  const t = await setup();
+  try {
+    let now = Math.ceil(Date.now() / 1000) * 1000;
+    Date.now = () => now;
+    const place = '123456789012345675';
+    const clock = deferred<Response>();
+    let probes = 0;
+    t.http.control.respond = call => {
+      if (call.path !== '/gateway') return;
+      if (++probes === 1) {
+        now += 60_000;
+        return Response.json({}); // Missing origin Date.
+      }
+      return clock.promise;
+    };
+    const saving = t.saveChannel({ discordChannelId: place });
+    await until(() => probes === 2);
+    const oldest = t.idSentAt(-121_000), earlier = t.idSentAt(-119_000);
+    now += 5000;
+    const duringProbe = t.idSentAt(-2000);
+    clock.resolve(new Response('{}', { headers: { date: new Date(now).toUTCString(), 'cf-cache-status': 'MISS' } }));
+    assert.ok((await saving).ok);
+    await historyEnd(t, place);
+    const later = t.idSentAt(2000);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: place, type: 0 }] });
+    const page = [later, duringProbe, earlier, oldest].map(id => ({
+      id, channel_id: place, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], content: 'Fix the fixture #chore', type: 0,
+    }));
+    t.http.control.respond = call => call.path === `/channels/${place}/messages` && call.method === 'GET' ? historyPage(call, page) : undefined;
+    now += 3000;
+    t.gw.current.push({ op: 7 });
+    await until(() => !!messageRow(t, later));
+    for (const id of [duringProbe, earlier, oldest]) assert.equal(messageRow(t, id), undefined);
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*3 messages`));
+  } finally { await t.stop(); }
+});
+
+for (const [outcome, code] of [['session-start hold', 4007], ['fatal close', 4014]] as const) {
+  test(`status retains a recorded 403 gap alongside the reason for a ${outcome}`, async () => {
+    const t = await setup();
+    try {
+      historyGuild(t);
+      t.http.control.respond = call => call.path === `/channels/${CH}/messages` && call.method === 'GET'
+        ? Response.json({}, { status: 403 }) : undefined;
+      t.gw.current.push({ op: 7 });
+      await until(async () => /403/.test((await t.status()).intake.bot.reason ?? ''));
+      const gap = new RegExp(`Possible history gap.*${CH}.*403`);
+      const sockets = t.gw.sockets.length;
+      t.gw.hello = false;
+      t.gw.current.push({ op: 7 });
+      await until(() => t.gw.sockets.length > sockets);
+      const connecting = (await t.status()).intake.bot;
+      assert.equal(connecting.state, 'connecting');
+      assert.match(connecting.reason ?? '', gap);
+      const received = t.gw.received.bind(t.gw);
+      t.gw.received = (socket, packet) => { if (packet.op !== 6) received(socket, packet); };
+      t.gw.current.push({ op: 10, d: { heartbeat_interval: 60000 } });
+      const resuming = (await t.status()).intake.bot;
+      assert.equal(resuming.state, 'resuming');
+      assert.match(resuming.reason ?? '', gap);
+      t.http.control.respond = call => call.path === '/gateway/bot' ? Response.json({
+        url: 'wss://gateway.test', shards: 1, session_start_limit: { total: 1000, remaining: 0, reset_after: 3600000, max_concurrency: 1 },
+      }) : undefined;
+      t.gw.current.serverClose(code);
+      const stateReason = code === 4007 ? /session starts today/ : /Message Content intent/;
+      await until(async () => stateReason.test((await t.status()).intake.bot.reason ?? ''));
+      assert.match((await t.status()).intake.bot.reason ?? '', gap);
+      await t.harness.behavior.setSettings({ discordBotToken: '' });
+      const off = (await t.status()).intake.bot;
+      assert.equal(off.state, 'off');
+      assert.match(off.reason ?? '', new RegExp(`No bot token.*Possible history gap.*${CH}.*403`));
+    } finally { await t.stop(); }
+  });
+}
+
+test('fresh history cannot use the previous session’s member roles or a later permission grant', async () => {
+  const t = await setup();
+  try {
+    const guild = { id: '987', name: 'Factory', owner_id: PETER,
+      roles: [{ id: '765', permissions: String((1 << 10) | (1 << 16)) }], channels: [{ id: CH, type: 0 }] };
+    const member = { user: { id: BOT_USER.id }, roles: ['765'] };
+    t.gw.dispatch('GUILD_CREATE', { ...guild, members: [member] });
+    let gets = 0;
+    t.http.control.respond = call => {
+      if (call.method === 'GET' && call.path === `/channels/${CH}/messages`) {
+        gets++;
+        return Response.json([]);
+      }
+    };
+    t.step(6000);
+    t.gw.current.serverClose(4007);
+    await until(() => t.gw.sent(2).length === 2);
+    t.gw.dispatch('GUILD_CREATE', guild);
+    await until(async () => /Read Message History unverified/.test((await t.status()).intake.bot.reason ?? ''));
+    t.gw.dispatch('GUILD_MEMBER_UPDATE', { ...member, guild_id: guild.id });
+    assert.equal(gets, 0);
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`Possible history gap.*${CH}`));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', CH), [{ pending: 1 }]);
+  } finally { await t.stop(); }
+});
+
+test('revoking history permission during a GET and restoring it before the empty response leaves a gap', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const page = deferred<Response>();
+    let asked = false;
+    t.http.control.respond = call => {
+      if (call.path === `/channels/${CH}/messages` && call.method === 'GET') {
+        asked = true;
+        return page.promise;
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => asked);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: PETER, roles: [], channels: [{ id: CH, type: 0 }] });
+    historyGuild(t);
+    page.resolve(Response.json([]));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${CH}.*no older message to confirm`, 'i'));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', CH), [{ pending: 1 }]);
+  } finally { await t.stop(); }
+});
+
+test('a fatal close during the first outstanding page exposes the pending gap through token clear', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const page = deferred<Response>();
+    let outstanding: AbortSignal | undefined;
+    t.http.control.respond = (call, signal) => {
+      if (call.path === `/channels/${CH}/messages` && call.method === 'GET') {
+        outstanding = signal ?? undefined;
+        return page.promise;
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => !!outstanding);
+    t.gw.current.serverClose(4014);
+    await until(async () => (await t.status()).intake.bot.state === 'stopped');
+    assert.ok(outstanding!.aborted);
+    page.resolve(Response.json([]));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`Message Content intent.*Possible history gap.*${CH}`));
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`No bot token.*Possible history gap.*${CH}`));
+  } finally { await t.stop(); }
+});
+
+test('a host three minutes fast cannot certify a lower edge after an unverified pre-commit sample', async () => {
+  const t = await setup();
+  try {
+    const place = '123456789012345675';
+    t.wallStep(180_000);
+    t.http.control.respond = call => call.path === '/gateway' ? Response.json({}) : undefined;
+    await t.setChannel({ discordChannelId: place });
+    const sent = t.idSentAt(200);
+    t.wallStep(-180_000);
+    t.step(65_000);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: place, type: 0 }] });
+    const allowPage = deferred<void>();
+    let fetched = false;
+    t.http.control.respond = call => {
+      if (call.path !== `/channels/${place}/messages` || call.method !== 'GET') return;
+      fetched = true;
+      return allowPage.promise.then(() => historyPage(call, [{ id: sent, channel_id: place, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], content: 'Fix this #chore', type: 0 }]));
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => fetched && !!t.database().prepare('SELECT 1 FROM bot_history WHERE place=? AND enrolled_from IS NOT NULL').get(place));
+    allowPage.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*1 message`));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', place), [{ pending: 1 }]);
+    assert.equal(messageRow(t, sent), undefined);
+  } finally { await t.stop(); }
+});
+
+test('catch-up keeps live admissions and gate skips inside the enrollment second settled', async () => {
+  const t = await setup({ discordStarts: true }, {}, { live: true });
+  try {
+    const channel = '123456789012345675';
+    const now = Math.ceil(Date.now() / 1000) * 1000 + 20;
+    Date.now = () => now;
+    await t.setChannel({ discordChannelId: channel });
+    await historyEnd(t, channel);
+    const sent = (mentions: { id: string }[]) => ({
+      id: t.idSentAt(200), channel_id: channel, guild_id: '987', author: { id: PETER }, type: 0, mentions,
+      content: 'Fix the dated fixture #chore',
+    });
+    const admitted = sent([{ id: BOT_USER.id }]), skipped = sent([]);
+    for (const msg of [admitted, skipped]) t.gw.dispatch('MESSAGE_CREATE', msg);
+    await until(() => t.world.spawns.length === 1);
+    await t.setChannel({ trigger: 'every' });
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: channel, type: 0 }] });
+    let pages = 0;
+    t.http.control.respond = call => {
+      if (call.path === `/channels/${channel}/messages` && call.method === 'GET') {
+        pages++;
+        return historyPage(call, [skipped, admitted]);
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => pages === 2);
+    assert.doesNotMatch((await t.status()).intake.bot.reason ?? '', /messages? in the enrollment window/);
+    assert.equal(t.world.spawns.length, 1);
+    assert.equal(messageRow(t, skipped.id), undefined);
+  } finally { await t.stop(); }
+});
+
+for (const seconds of [1, 31]) {
+  test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    try {
+      await t.restart();
+      await t.online();
+      await t.pastSlack();
+      historyGuild(t);
+      let pages = 0;
+      t.http.control.respond = call => {
+        if (call.method !== 'GET' || call.path !== `/channels/${CH}/messages`) return;
+        if (++pages === 1) return Response.json([{ id: t.idSentAt(0), channel_id: CH, type: 0, author: { id: PETER }, content: '' }]);
+        if (pages === 2) return Response.json({ global: true, retry_after: seconds }, { status: 429 });
+        return Response.json([]);
+      };
+      t.gw.current.serverClose(1006);
+      await until(() => pages === 2);
+      const received = performance.now();
+      const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
+      if (seconds === 1) {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(messageRow(t, id)?.state, 'handling');
+        // Losing the socket while waiting must not permanently dispose of the request.
+        t.gw.replayFrom = t.gw.seq - 1;
+        t.gw.current.serverClose(1006);
+        await until(() => messageRow(t, id)?.state === 'started', 4000);
+        assert.equal(t.world.spawns.length, 1);
+      } else {
+        await until(() => messageRow(t, id)?.state === 'refused', 32_000);
+        assert.ok(performance.now() - received >= 29_900, 'the request stays unsettled through the lookup budget');
+        assert.match(messageRow(t, id)!.detail ?? '', /rate limit.*30 seconds|30 seconds.*rate limit/i);
+        assert.equal(t.world.spawns.length, 0);
+      }
+    } finally { await t.stop(); }
+  });
+}
+
+test('clearing the token interrupts a live channel lookup waiting on its own 429', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    await t.restart();
+    await t.online();
+    await t.pastSlack();
+    let lookups = 0;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET' || call.path !== `/channels/${CH}`) return;
+      lookups++;
+      return Response.json({ retry_after: 15 }, { status: 429 });
+    };
+    const id = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => !!t.database().prepare('SELECT 1 FROM discord_limits WHERE bucket=?').get(`channel:${CH}`));
+    assert.equal(messageRow(t, id)?.state, 'handling');
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    await until(() => messageRow(t, id)?.state === 'refused', 1000);
+    assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
+    assert.equal(lookups, 1);
+    assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }
 });

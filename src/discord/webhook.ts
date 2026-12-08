@@ -3,8 +3,8 @@ import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
 import { workNamed } from '../bot/role-names.ts';
-import { API, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
-import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
+import { API, messageSchema as intakeMessageSchema, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
+import { GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
@@ -106,6 +106,8 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
     try { json = (response.headers.get('content-type') ?? '').includes('json') || response.status === 429 || response.ok ? await response.json() : null; }
     catch { json = null; }
     finally { await response.body?.cancel().catch(() => undefined); }
+    // A canceled read may still finish in its transport after the owning connection retired.
+    if (method === 'GET') signal.throwIfAborted();
     const retryMs = sender.limiter.note(sender.scope, sender.route, response, json);
     if (response.ok) return { ok: true, json, pauseMs, originAt };
     const code = z.object({ code: z.number().int() }).safeParse(json);
@@ -301,7 +303,7 @@ export const channelKind = (type: number): ChannelKind => (type === 0 || type ==
 /** How long a reply waits, at least, before Discord is asked again what kind of channel its message is in. */
 const KIND_RETRY_MS = 15_000;
 const channelSchema = z.object({ id: z.string(), type: z.number().int() }).passthrough();
-export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; status: number | null; retryMs: number | null; error: string };
+export type ChannelLookup = { ok: true; kind: ChannelKind } | { ok: false; status: number | null; retryMs: number | null; error: string; held?: boolean };
 
 /**
  * `GET /channels/{id}`: what kind of channel an id is, as Discord has it. A read with no body, on
@@ -313,13 +315,29 @@ export async function botChannel(options: { token: string; limiter: Limiter; fet
     limiter: options.limiter, scope: botScope(options.token), route: `channel:${channelId}`,
     headers: { Authorization: `Bot ${options.token}` }, ...(options.fetch ? { fetch: options.fetch } : {}),
   });
-  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error };
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, retryMs: outcome.retryMs, error: outcome.error, held: outcome.held === true };
   const parsed = channelSchema.safeParse(outcome.json);
   if (!parsed.success || parsed.data.id !== channelId) return { ok: false, status: null, retryMs: null, error: 'Discord returned no channel' };
   return { ok: true, kind: channelKind(parsed.data.type) };
 }
 
 export interface BotRequestOptions { token: string; limiter: Limiter; fetch?: typeof fetch }
+
+/** One backward history page, on the same rate-limit route as the archive read. */
+export async function botHistory(o: BotRequestOptions, place: string, before: string | null, signal: AbortSignal) {
+  if (!SNOWFLAKE.test(place) || (before !== null && !SNOWFLAKE.test(before))) throw new Error('Invalid history cursor');
+  const url = new URL(`${API}/channels/${place}/messages?limit=100`);
+  if (before !== null) url.searchParams.set('before', before);
+  const r = await discordRequest(url, 'GET', null, [], signal, {
+    limiter: o.limiter, scope: botScope(o.token), route: `messages:${place}`, fetch: o.fetch,
+    headers: { Authorization: `Bot ${o.token}`, 'Cache-Control': 'no-cache' },
+  });
+  if (!r.ok) return { ok: false as const, reason: r.error, held: r.held === true, retryMs: r.held || r.status === 429 ? r.retryMs : null };
+  const page = z.array(intakeMessageSchema).max(100).safeParse(r.json);
+  if (!page.success || page.data.some(m => m.channel_id !== place))
+    return { ok: false as const, reason: 'Invalid message history', held: false, retryMs: null };
+  return { ok: true as const, messages: page.data };
+}
 
 const archiveThreadSchema = channelSchema.extend({ thread_metadata: z.object({ archived: z.boolean() }) });
 const guildChannelSchema = channelSchema.extend({ guild_id: z.string().regex(SNOWFLAKE) });
@@ -375,6 +393,17 @@ export async function archiveQuietThread(options: BotRequestOptions, candidate: 
   if (!result.ok) return result.status === 404 ? 'gone' : null;
   const updated = archiveThreadSchema.safeParse(result.json);
   return updated.success && updated.data.id === id && updated.data.thread_metadata.archived ? 'archived' : null;
+}
+
+/** Verified Discord time for history enrollment from the public gateway endpoint. */
+export async function botEnrollmentTime(o: Pick<BotRequestOptions, 'limiter' | 'fetch'>, signal: AbortSignal): Promise<number | null> {
+  const url = new URL(`${API}/gateway`);
+  url.searchParams.set('clock_probe', randomUUID());
+  const outcome = await discordRequest(url, 'GET', null, [], signal, {
+    limiter: o.limiter, scope: PUBLIC_DISCORD_SCOPE, route: 'gateway', fetch: o.fetch,
+    headers: { 'Cache-Control': 'no-cache' },
+  });
+  return outcome.ok ? outcome.originAt : null;
 }
 
 export type GatewayLookup =

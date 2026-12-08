@@ -13,8 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { parseMessage } from '../src/intake/parse.ts';
-import { BOT_USER } from './fakes/discord.ts';
-import { AK, CH, hostSetup, nextId, registryPath, until, type Host } from './fakes/host.ts';
+import { BOT_USER, historyPage } from './fakes/discord.ts';
+import { AK, CH, hostSetup, nextId, PETER, registryPath, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const GUILD = '710000000000000001';
@@ -1028,11 +1028,11 @@ test('a token cleared in settings while a pass waits on Discord stops the pass: 
   } finally { release?.(); await t.stop(); }
 });
 
-test('the role schema is one step at the end of the migration list, keyed by server', async () => {
+test('the role schema is one contiguous group before the history migration, keyed by server', async () => {
   const { default: Database } = await import('better-sqlite3');
   const { MIGRATIONS, migrateLocal } = await import('../src/db.ts');
   const roleStatements = MIGRATIONS.filter(s => /bot_work_roles|bot_role_|role_mentions/.test(s));
-  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length), 'one contiguous step, appended last');
+  assert.deepEqual(roleStatements, MIGRATIONS.slice(-roleStatements.length - 1, -1), 'all deployed role statements precede the history step');
   const db = new Database(':memory:');
   migrateLocal(db as never);
   const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(c => [c.name, c.pk]);
@@ -1040,4 +1040,38 @@ test('the role schema is one step at the end of the migration list, keyed by ser
   assert.deepEqual(columns('bot_role_duplicates'), [], 'no duplicate bookkeeping');
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
   assert.deepEqual(columns('bot_role_work_keys'), [['id', 1], ['work', 0]]);
+});
+
+test('fresh history waits for the guild snapshot before admitting a misplaced role tag', async () => {
+  const t = await setup(...STARTS);
+  try {
+    const g = server(t);
+    await allMade(t);
+    const role = g.roleOf('chore').id;
+    const content = `Fix <@&${role}> the dated fixture #chore`;
+    const live = t.send({ content, guild_id: GUILD, mention_roles: [role] });
+    await until(() => t.repliesIn(live).length === 1);
+    assert.match(t.repliesIn(live)[0]!, /tag before its end/);
+    const id = t.idSentAt(0);
+    const other = t.http.control.respond;
+    const history = { id, channel_id: CH, author: { id: PETER }, type: 0,
+      content, mentions: [{ id: BOT_USER.id }], mention_roles: [role] };
+    let fetched = false;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET' || call.path !== `/channels/${CH}/messages`) return other?.(call);
+      fetched = true;
+      return historyPage(call, [history]);
+    };
+    t.step(6000);
+    t.gw.current.serverClose(4007);
+    await until(() => t.gw.sent(2).length === 2);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(fetched, false, 'no GET before GUILD_CREATE');
+    assert.equal(stateOf(t, id), undefined, 'no admission before GUILD_CREATE');
+    g.snapshot();
+    await until(() => t.repliesIn(id).length === 1);
+    assert.match(t.repliesIn(id)[0]!, /tag before its end/);
+    assert.deepEqual(stateOf(t, id), stateOf(t, live));
+    assert.equal(t.world.spawns.length, 0);
+  } finally { await t.stop(); }
 });
