@@ -203,9 +203,13 @@ whose answer is not its own is unavailable: it offers no models and no seat is
 saved to it. On a provider change the tab asks for the registry pool, preset to
 the one that provider's other seats use; a pool picked stays through model
 changes on that provider. A move to a provider no seat uses yet, other than
-Claude Code and Codex, also offers a new pool named for the provider; the
-registry gets it only when the owner picks it and saves (`newPool` in the
-request), and a pool the registry lacks is refused otherwise. Save stays off
+Claude Code and Codex, also offers a new pool, named for the provider when
+that name is free; the owner can type another name, checked as the writer
+checks it (lower-case letters, digits and dashes, not `__proto__`,
+`constructor` or `prototype`, not a pool the registry has), with the reason
+shown under the box. The registry gets it only when the owner picks it and
+saves (`newPool` in the request), and a pool the registry lacks is refused
+otherwise. Save stays off
 until the seat's edit is valid in full: a model BB lists for its provider now,
 an effort BB reports for that model at or above the floor, and a pool; the
 server refuses the same. While a
@@ -231,8 +235,13 @@ Codex keep main's effort rule everywhere (reader, Seats page, save, start): an
 effort must be in the registry's `effortOrder`, at or above the floor. On any
 other provider the efforts are the names BB reports for the model; a name the
 registry orders must meet the floor, or a higher one a work type the seat
-serves sets, and a name it does not order always passes. A start applies the
-same rule to the seat's stored effort, never a fixed list of reasoning levels. A move to such a
+serves sets, and a name it does not order always passes. A model BB lists
+with no effort names, only a default, is offered at "model default", saved as
+`model-default`, and started with no reasoning level, so BB uses its default;
+the floor does not refuse it. A start on such a provider sends only the effort
+the seat runs at for the work: a typed `effort:` that differs is refused,
+naming the seat and that effort, as the save checked only that one against the
+model. A move to such a
 provider is refused, naming them, when an `effortByWork` effort for a work
 type the seat serves, or its subagents, would not run on the new model; the
 page never rewrites them. A sign-in problem

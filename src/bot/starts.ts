@@ -65,7 +65,7 @@ import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
-import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
+import { FIRST_PROVIDERS, MODEL_DEFAULT } from '../intake/seat-rules.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
@@ -475,6 +475,7 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
 export function spawnRequest(plan: StartPlan): SpawnArgs {
+  const effortSent = plan.effort !== MODEL_DEFAULT;
   return {
     projectId: plan.projectId,
     title: plan.title,
@@ -483,9 +484,10 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
       ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
       : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
     // Another provider's own effort and tier names are BB's to judge: the SDK's types list only the first providers' names.
-    providerId: plan.provider, model: plan.model, reasoningLevel: plan.effort as Reasoning, ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
+    // A model with no effort control is sent no reasoning level, so BB uses its default (`MODEL_DEFAULT`).
+    providerId: plan.provider, model: plan.model, ...(effortSent ? { reasoningLevel: plan.effort as Reasoning } : {}), ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
     executionInputSources: {
-      providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
+      providerId: 'explicit', model: 'explicit', ...(effortSent ? { reasoningLevel: 'explicit' } : {}), ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
     } as const,
     visibility: 'visible' as const,
     // Seeding metadata attributes the thread to this plugin. It is how `findRun` finds it again, and

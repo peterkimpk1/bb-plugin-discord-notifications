@@ -117,7 +117,13 @@ export function validateRegistry(reg: Registry): string[] {
   return out;
 }
 
-/** Same refusals as `check_dispatch` in check_routing.py. An empty list admits the dispatch. */
+/**
+ * Same refusals as `check_dispatch` in check_routing.py. An empty list admits the dispatch. On a
+ * provider other than Claude Code and Codex, the only effort admitted is the one the seat runs at for
+ * the work (`defaultEffort`): the Seats save checked that one against the model's efforts, and a
+ * start asks BB nothing, so a typed `effort:` that differs is refused, ranked or not (review read 3 of
+ * PR #18, finding 1). Claude Code and Codex keep main's floor check.
+ */
 export function checkDispatch(reg: Registry, seat: string, work: string, model: string, effort: string): string[] {
   const entry = own(reg.seats, seat);
   if (!entry) return [`seat ${seat} is not in the registry`];
@@ -126,7 +132,9 @@ export function checkDispatch(reg: Registry, seat: string, work: string, model: 
   const out: string[] = [];
   if (!owners.includes(seat)) out.push(`seat ${seat} does not take ${work} work; it goes to ${owners.join(', ')}`);
   if (model !== entry.model) out.push(`model ${model} is not the ${seat} model (${entry.model})`);
-  if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
+  const runs = FIRST_PROVIDERS.has(entry.provider) ? null : defaultEffort(reg, seat, work);
+  if (runs !== null && effort !== runs) out.push(`seat ${seat} runs at effort ${runs} for ${work} work; effort ${effort} is not one the Seats page saved for ${entry.model}`);
+  else if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
   return out;
 }
 

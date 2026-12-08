@@ -467,7 +467,7 @@ test('a start on a provider BB added sends only the effort its seat was saved wi
   const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle()) }, {}, { live: true });
   try {
     installGoogle(t);
-    for (const typed of ['high', 'max', 'none']) {
+    for (const typed of ['high', 'max', 'low']) {
       const m = t.send({ content: `Fix the dated marketing test effort:${typed} #chore` });
       await until(() => t.repliesIn(m).length === 1);
       assert.equal(t.world.spawns.length, 0, typed);

@@ -1,8 +1,12 @@
 import { useEffect, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
-import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { draftOf, edited, effortOptions, listed, modelKey, modelOptions, otherFile, poolChoices, providerLabel, retarget, routeBlockers, seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState } from './seats.ts';
+import { MODEL_DEFAULT } from '../intake/seat-rules.ts';
+import { Badge, Button, Card, Field, Icon, Listbox, Problems, TextInput, useToast } from './kit.tsx';
+import {
+  draftOf, edited, effortLabel, effortOptions, listed, modelKey, modelOptions, NEW_POOL, newPoolProblem, otherFile, pickPool, poolChoices, providerLabel, retarget, routeBlockers,
+  seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState,
+} from './seats.ts';
 
 /** A tier choice's value: the tier, or null for none, so no tier name can stand for "none". */
 const tierKey = (tier: string | null) => JSON.stringify(tier);
@@ -92,6 +96,9 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
           const efforts = effortOptions(view, seat, d.provider, d.model);
           // BB's own effort names the registry's order leaves out: the floor does not rank them.
           const unranked = efforts.some(e => !view.effortOrder.includes(e));
+          // BB lists the model with no effort control: it runs at BB's default for it.
+          const modelDefault = efforts.length === 1 && efforts[0] === MODEL_DEFAULT;
+          const poolProblem = newPoolProblem(view, d);
           const blocked = mine ? routeBlockers(view, seat, d) : [];
           const changed = mine && edited(seat, d);
           const set = (next: SeatDraft) => setState(s => {
@@ -121,23 +128,34 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                 <Field label="Model" hint={moves ? `Moves to ${providerLabel(view, d.provider)}` : undefined}>
                   <Listbox label={`${seat.name} model`} disabled={locked} value={modelKey(d.provider, d.model)} options={modelOptions(view, seat, d)} onChange={key => set(retarget(view, seat, d, key))} />
                 </Field>
-                <Field label="Effort" hint={unranked ? `BB's names for this model${seat.floor ? `; ranked ones not below ${seat.floor}` : ''}` : seat.floor ? `Not below ${seat.floor}` : undefined} error={!listed(view, d.provider, d.model) ? 'BB does not list this model now. Pick another model' : efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
+                <Field label="Effort" hint={modelDefault ? 'BB lists no effort setting for this model; it runs at its default' : unranked ? `BB's names for this model${seat.floor ? `; ranked ones not below ${seat.floor}` : ''}` : seat.floor ? `Not below ${seat.floor}` : undefined} error={!listed(view, d.provider, d.model) ? 'BB does not list this model now. Pick another model' : efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
                   <Listbox
                     label={`${seat.name} effort`} disabled={locked} value={efforts.includes(d.effort) ? d.effort : ''} invalid={!efforts.includes(d.effort)}
-                    options={efforts.map(e => ({ value: e, label: e }))}
+                    options={efforts.map(e => ({ value: e, label: effortLabel(e) }))}
                     onChange={effort => set({ ...d, effort })}
                   />
                 </Field>
                 <div className="grid min-w-0 gap-3">
                   {moves ? (
-                    <Field label="Pool" hint="The usage pool its runs count against" error={d.pool ? undefined : 'Pick a pool'}>
-                      <Listbox label={`${seat.name} pool`} disabled={locked} value={d.pool} invalid={!d.pool} options={poolChoices(view, seat, d.provider)} onChange={pool => set({ ...d, pool })} />
+                    <Field label="Pool" hint="The usage pool its runs count against" error={d.pool || d.newPool ? undefined : 'Pick a pool'}>
+                      <Listbox
+                        label={`${seat.name} pool`} disabled={locked} value={d.newPool ? NEW_POOL : d.pool} invalid={!d.pool || !!poolProblem}
+                        options={poolChoices(view, seat, d)} onChange={value => set(pickPool(view, seat, d, value))}
+                      />
                     </Field>
                   ) : (
                     <div className="min-w-0">
                       <span className="text-xs font-medium text-muted-foreground">Pool</span>
                       <p className="mt-1.5 truncate text-sm">{seat.pool}</p>
                     </div>
+                  )}
+                  {moves && d.newPool && (
+                    <Field label="New pool name" hint="Lower-case letters, digits and dashes" error={poolProblem ?? undefined}>
+                      <TextInput
+                        aria-label={`${seat.name} new pool`} disabled={locked} value={d.pool} invalid={!!poolProblem} spellCheck={false}
+                        onChange={e => set({ ...d, pool: e.currentTarget.value, newPool: true })}
+                      />
+                    </Field>
                   )}
                   {showsTier(view, d) && (
                     <Field label="Tier" error={tierValid(view, d) ? undefined : `BB no longer reports service tier ${d.serviceTier} for ${providerLabel(view, d.provider)}. Pick one it reports`}>

@@ -1,6 +1,6 @@
 import type { Channel } from './channels.ts';
 import type { SeatRoute } from './route.ts';
-import { FIRST_PROVIDERS } from './seat-rules.ts';
+import { FIRST_PROVIDERS, MODEL_DEFAULT } from './seat-rules.ts';
 import { TASK_KEY } from './tasks.ts';
 
 export const REQUEST_LIMIT = 4000;
@@ -120,7 +120,8 @@ export function spawnArgs(seat: SeatRoute, options: { projectId: string; permiss
     ...place,
     '--provider', seat.provider,
     '--model', seat.model,
-    '--reasoning-level', seat.effort,
+    // A model with no effort control is started at BB's default for it.
+    ...(seat.effort === MODEL_DEFAULT ? [] : ['--reasoning-level', seat.effort]),
     ...(tier ? ['--service-tier', tier] : []),
     '--permission-mode', options.permissionMode,
     '--title', options.title,

@@ -18,7 +18,7 @@ import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
 import { SERVICE_TIER } from './brief.ts';
 import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { allowedEfforts, FIRST_PROVIDERS, passesFloor, poolNameProblem, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
+import { allowedEfforts, FIRST_PROVIDERS, MODEL_DEFAULT, newPoolNameProblem, passesFloor, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
 
 /** A provider BB has, with its models and service tiers, or why it is unavailable. */
 export type ProviderEntry = { label: string; models: CatalogModel[]; tiers: string[] } | { label: string; error: string };
@@ -140,10 +140,8 @@ function newPoolProblem(reg: Registry, next: Record<string, any>, from: string, 
   if (FIRST_PROVIDERS.has(c.provider)) return `seat ${c.seat}: ${c.provider} takes one of the registry's pools, never a new one`;
   const user = Object.entries(reg.seats).find(([, s]) => s.provider === c.provider);
   if (user) return `seat ${c.seat}: ${c.provider} already has a seat in pool ${user[1].pool}; pick a registry pool`;
-  const bad = poolNameProblem(c.pool);
-  if (bad) return `seat ${c.seat}: ${bad}`;
-  if (Object.hasOwn(next.pools, c.pool)) return `pool ${c.pool} is already in the registry; pick it instead of a new one`;
-  return null;
+  const bad = newPoolNameProblem(Object.keys(next.pools), c.pool);
+  return bad && `seat ${c.seat}: ${bad}`;
 }
 
 /**
@@ -180,7 +178,8 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
       if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
       if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
     } else {
-      if (!listed.efforts.includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+      const takes = listed.efforts.length ? listed.efforts.includes(c.effort) : c.effort === MODEL_DEFAULT;
+      if (!takes) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
       if (!passesFloor(c.provider, reg.effortOrder, floor, c.effort)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
     }
     if (!allowedEfforts(c.provider, reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }

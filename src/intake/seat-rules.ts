@@ -16,6 +16,14 @@ export interface CatalogModel { model: string; label: string; efforts: string[] 
  */
 export const FIRST_PROVIDERS: ReadonlySet<string> = new Set(['claude-code', 'codex']);
 
+/**
+ * The effort a seat on a provider other than Claude Code and Codex is saved with when BB lists its
+ * model with no effort control: no effort names, only BB's own default (review read 3 of PR #18,
+ * finding 2). A start sends no reasoning level for it, so BB uses the model's default. The registry
+ * does not order it, so the floor never refuses it.
+ */
+export const MODEL_DEFAULT = 'model-default';
+
 /** Names every JavaScript object already has a meaning for. No seat, work type or new pool may take one. */
 export const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
@@ -38,13 +46,15 @@ export function passesFloor(provider: string, order: readonly string[], floor: s
  * The efforts a seat on `provider` can take with a model BB reports `supported` for. On Claude Code
  * and Codex, main's rule: the registry's order at or above the floor, and only those the model
  * takes. On any other provider: the names BB reports, in BB's order, that pass the floor
- * (`passesFloor`). `supported` null means BB did not say, so only the registry limits it.
+ * (`passesFloor`), or `MODEL_DEFAULT` alone when BB reports none for the model. `supported` null
+ * means BB did not say, so only the registry limits it.
  */
 export function allowedEfforts(provider: string, order: readonly string[], floor: string | null, supported: readonly string[] | null): string[] {
   if (!supported || FIRST_PROVIDERS.has(provider)) {
     const from = floor === null ? 0 : Math.max(0, order.indexOf(floor));
     return order.slice(from).filter(e => !supported || supported.includes(e));
   }
+  if (!supported.length) return [MODEL_DEFAULT];
   return supported.filter(e => passesFloor(provider, order, floor, e));
 }
 
@@ -86,6 +96,14 @@ export function poolNameProblem(name: string): string | null {
   if (RESERVED_NAMES.includes(name)) return `pool name ${name} is reserved; ${RESERVED_NAMES.join(', ')} cannot name a pool`;
   if (!POOL_NAME.test(name)) return `pool name ${JSON.stringify(name)} must be 1 to 40 lower-case letters, digits and dashes`;
   return null;
+}
+
+/**
+ * Why `name` cannot be a new pool next to `pools`, the pools the registry has: the writer's and the
+ * Seats page's one check (review read 3 of PR #18, finding 3).
+ */
+export function newPoolNameProblem(pools: readonly string[], name: string): string | null {
+  return poolNameProblem(name) ?? (pools.includes(name) ? `pool ${name} is already in the registry; pick it instead of a new one` : null);
 }
 
 /** The name the page offers for a provider's new pool: its id in lower case, dashes for anything else. Null when that is no pool name. */

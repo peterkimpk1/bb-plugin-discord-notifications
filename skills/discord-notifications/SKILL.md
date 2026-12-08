@@ -218,7 +218,11 @@ tiers, and their starts always get `default`, as before. A seat on any other
 provider picks its tier from those BB reports for the provider, or none; the
 save refuses one BB does not report, and its start sends the stored tier as
 stored without asking BB. If BB does not confirm such a start, the reply names
-the seat to fix on the Seats page.
+the seat to fix on the Seats page. On such a provider a typed `effort:` other
+than the one the seat runs at is refused, naming both; a model with no effort
+control is saved at "model default" (`model-default`) and started without a
+reasoning level; and a new pool's name can be typed, checked as the writer
+checks it.
 A move that would leave an `effortByWork` effort or subagents the new model
 cannot run is refused, naming them. A save
 rewrites only the file the tab read, with those bytes, through a rename, with
