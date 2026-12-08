@@ -85,8 +85,8 @@ export function usePopover() {
 
 /** `group`: options that share one are listed under it as a heading, in the order given. */
 export interface Option<T extends string> { value: T; label: string; detail?: string; group?: string }
-export function Listbox<T extends string>({ value, options, onChange, label, placeholder = 'Choose…', align = 'start', invalid }: {
-  value: T | ''; options: Option<T>[]; onChange: (value: T) => void; label: string; placeholder?: string; align?: 'start' | 'end'; invalid?: boolean;
+export function Listbox<T extends string>({ value, options, onChange, label, placeholder = 'Choose…', align = 'start', invalid, disabled }: {
+  value: T | ''; options: Option<T>[]; onChange: (value: T) => void; label: string; placeholder?: string; align?: 'start' | 'end'; invalid?: boolean; disabled?: boolean;
 }) {
   const pop = usePopover();
   const id = useId();
@@ -103,18 +103,19 @@ export function Listbox<T extends string>({ value, options, onChange, label, pla
         aria-haspopup="listbox"
         aria-expanded={pop.open}
         aria-controls={id}
+        disabled={disabled}
         onClick={() => pop.setOpen(o => !o)}
         onKeyDown={e => { if (e.key === 'ArrowDown' && !pop.open) { e.preventDefault(); pop.setOpen(true); } }}
         className={cx(
           'flex h-8 w-full items-center justify-between gap-2 rounded-md border bg-background px-2.5 text-left text-sm',
-          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60',
           invalid ? 'border-destructive' : 'border-border',
         )}
       >
         <span className={cx('truncate', !current && 'text-muted-foreground')}>{current?.label ?? placeholder}</span>
         <Icon name="chevron" className="text-muted-foreground" />
       </button>
-      {pop.open && (
+      {pop.open && !disabled && (
         <ul
           id={id}
           role="listbox"

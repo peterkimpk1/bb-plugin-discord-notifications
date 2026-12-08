@@ -89,45 +89,27 @@ export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
   return valid && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
 }
 
-/**
- * Unsaved edits by seat name, the file they were made on (its token), and the seat whose save is
- * awaiting its reply. A Map, so any seat name is only ever its own key. The Intake page keeps this,
- * so leaving the Seats tab mid-save loses nothing.
- */
-export interface SeatEdits { token: string | null; drafts: ReadonlyMap<string, SeatDraft>; saving: string | null }
-export const NO_EDITS: SeatEdits = { token: null, drafts: new Map(), saving: null };
+type Token = NonNullable<SeatsView['token']>;
 export const tokenKey = (token: SeatsView['token']) => token ? JSON.stringify([token.path, token.hash]) : null;
 
-/**
- * The token rule, the one check every use of it goes through: whether the drafts apply to this view.
- * Drafts live only on the file they were made on, so a view with another token (a reload, a refresh,
- * a changed path) does not keep them. A view with no file (an error) does. So does every view while
- * a save is in flight: its reply decides which file the drafts are on.
- */
-export const draftsApply = (view: SeatsView, edits: SeatEdits) =>
-  !view.ok || edits.saving !== null || edits.drafts.size === 0 || edits.token === tokenKey(view.token);
-
-/** The drafts that apply to this view, and the seats whose drafts it drops, named. */
-export function editsFor(view: SeatsView, edits: SeatEdits): { drafts: ReadonlyMap<string, SeatDraft>; dropped: string[] } {
-  return draftsApply(view, edits) ? { drafts: edits.drafts, dropped: [] } : { drafts: new Map(), dropped: [...edits.drafts.keys()] };
-}
-
-/** A new draft for a seat. While a save is in flight the drafts stay on its file; its reply moves them. */
-export function withDraft(view: SeatsView, edits: SeatEdits, seat: Seat, next: SeatDraft): SeatEdits {
-  const drafts = new Map(draftsApply(view, edits) ? edits.drafts : []);
-  if (edited(seat, next)) drafts.set(seat.name, next);
-  else drafts.delete(seat.name);
-  return { ...edits, token: edits.saving !== null ? edits.token : tokenKey(view.token), drafts };
-}
+/** The one seat being edited, its draft, and the file it was started on: that file's token. */
+export interface SeatEdit { seat: string; token: Token; draft: SeatDraft }
 
 /**
- * Where the drafts are once a save is answered. A committed save moves the others to the token it
- * wrote: the server writes only over the token it was sent, so that file is theirs plus this save
- * alone. A refusal or an error moves nothing. Either way the save is no longer in flight.
+ * The Seats tab's state, kept by the Intake page so leaving the tab loses nothing. One draft at a
+ * time. While a save is in flight the tab is read-only; a committed save ends the draft and bumps
+ * `loads`, so the tab reads its view from the server again.
  */
-export function afterSave(edits: SeatEdits, seat: string, from: string | null, written: SeatsView['token'] | null): SeatEdits {
-  if (!written || edits.token !== from) return { ...edits, saving: null };
-  const drafts = new Map(edits.drafts);
-  drafts.delete(seat);
-  return { token: tokenKey(written), drafts, saving: null };
+export interface SeatsState {
+  edit: SeatEdit | null;
+  saving: boolean;
+  /** Why the last save was refused, and whether the file had changed under it. */
+  refused: { problems: string[]; stale: boolean } | null;
+  /** The seat whose draft a view of another file discarded, to say so. */
+  discarded: string | null;
+  loads: number;
 }
+export const SEATS_START: SeatsState = { edit: null, saving: false, refused: null, discarded: null, loads: 0 };
+
+/** Whether a view shows another file than the one the draft was started on. A view with no file (an error) does not. */
+export const otherFile = (view: SeatsView, edit: SeatEdit | null) => !!edit && view.ok && tokenKey(view.token) !== tokenKey(edit.token);

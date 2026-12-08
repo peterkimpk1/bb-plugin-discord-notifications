@@ -181,22 +181,20 @@ model, effort, pool and the work types that use it, and switches a seat's
 model and effort (`src/intake/seats.ts`). Providers are the ones BB has
 (`providers.list`), never the registry's rows, and each provider's models are
 the ones BB lists for it (`providers.models`), offered as their own choices
-even when two providers share a model id. Each seat has its own Save, which
-sends only that seat and leaves other seats' unsaved edits as they are; it
-names the provider and model picked and saves exactly that pair. A provider
+even when two providers share a model id. One seat is edited at a time: the
+other rows stay locked until its edit is saved or discarded. Save sends only
+that seat; it names the provider and model picked and saves exactly that pair. A provider
 whose answer is not its own is unavailable: it offers no models and no seat is
 saved to it. On a provider change the tab asks for the registry pool, preset to
 the one that provider's other seats use; a pool picked stays through model
 changes on that provider. Save stays off until the seat's edit is valid in
 full: a model BB lists for its provider now, an effort BB reports for that
-model at or above the floor, and a pool; the server refuses the same. Unsaved
-edits are kept above any error view, so a failed load never loses them. They
-live only on the file they were made on: a view with another token (a reload,
-a refresh, a changed path) discards every edit and the tab names the seats
-that lost one. While a save awaits its reply, no
-view discards an edit, even a Seats tab opened again meanwhile; once it is
-answered, a commit moves the other edits to the token it wrote (that file is
-theirs plus that save alone), and a refusal or an error moves nothing. The registry reader refuses a
+model at or above the floor, and a pool; the server refuses the same. While a
+save is in flight the tab is read-only. A committed save ends the edit and the
+tab reads the file again. The edit is kept with the token of the file it was
+started on, above the tab and any error view, so leaving the tab or a failed
+load never loses it; a view with another token (a reload, a refresh, a
+changed path) discards it, and the tab says which seat lost it. The registry reader refuses a
 seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
 Service tiers are not edited: a saved seat on a provider BB

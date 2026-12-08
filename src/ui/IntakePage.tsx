@@ -5,7 +5,7 @@ import { ChannelsPage } from './ChannelsPage.tsx';
 import { LearningPage } from './LearningPage.tsx';
 import { PeoplePage } from './PeoplePage.tsx';
 import { SeatsPage } from './SeatsPage.tsx';
-import { NO_EDITS, type SeatEdits } from './seats.ts';
+import { SEATS_START, type SeatsState } from './seats.ts';
 import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
 
 /** Routes inside the panel: "" or "channels/<id>", "channels/new", "people", "people/<id>", "people/new", "seats", "learning". */
@@ -29,8 +29,8 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
   const people = useLoad(a => a.call('people.list', null).then(r => r.people));
   const [running, setRunning] = useState(false);
   const [learnProblems, setLearnProblems] = useState<string[]>([]);
-  // Unsaved seat edits live here, above every error view and tab, so a failed load never loses them.
-  const seatEdits = useState<SeatEdits>(NO_EDITS);
+  // The Seats tab's draft and save live here, above every error view and tab, so leaving the tab loses nothing.
+  const seatsState = useState<SeatsState>(SEATS_START);
 
   const error = overview.error ?? channels.error ?? learning.error ?? people.error;
   if (error) {
@@ -107,7 +107,7 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
           onCancelCreate={() => navigate('people', true)}
         />
       ) : route.tab === 'seats' ? (
-        <SeatsTab edits={seatEdits} onSaved={() => { void overview.reload(); }} />
+        <SeatsTab key={seatsState[0].loads} state={seatsState} onSaved={() => { void overview.reload(); }} />
       ) : (
         <LearningPage view={learning.data} onChange={learning.reload} running={running} onRun={runLearning} problems={learnProblems} />
       )}
@@ -115,12 +115,12 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
   );
 }
 
-/** Read only while the tab is open: it asks BB for each provider's models. */
-function SeatsTab({ edits, onSaved }: { edits: [SeatEdits, Dispatch<SetStateAction<SeatEdits>>]; onSaved: () => void }) {
+/** Read only while the tab is open, and again after each committed save (its key is the save count). */
+function SeatsTab({ state, onSaved }: { state: [SeatsState, Dispatch<SetStateAction<SeatsState>>]; onSaved: () => void }) {
   const seats = useLoad(a => a.call('seats.get', null));
   if (seats.error) return <><Problems problems={[`Could not load the seats: ${seats.error}`]} /><Button onClick={() => { void seats.reload(); }}>Try again</Button></>;
   if (!seats.data) return <div aria-busy="true" aria-label="Loading" className="h-64 animate-pulse rounded-lg bg-muted/60" />;
-  return <SeatsPage view={seats.data} edits={edits} onSaved={v => { seats.set(v); onSaved(); }} onReload={seats.reload} />;
+  return <SeatsPage view={seats.data} state={state} onSaved={onSaved} onReload={seats.reload} />;
 }
 
 function Shell({ children }: { children: React.ReactNode }) {
