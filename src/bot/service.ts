@@ -203,31 +203,34 @@ export function createBot(
   let connection: Connection | null = null;
   const currentConnection = () => connection && !connection.signal.aborted && connection.token === settings.current().token ? connection : null;
 
-  async function anchorHistory(active: Connection, ids: string[]) {
-    if (active !== currentConnection()) return;
+  // Any verified clock sample can close enrollments that already existed when the request began.
+  // With committed places, probe only if an end is outstanding. A pre-commit call always needs a sample.
+  async function sampleEnrollment(active: Connection, committedPlaces?: string[]): Promise<number | null> {
+    if (active !== currentConnection()) return null;
     try {
-      const registrations = ids.flatMap(id => {
-        if (!trackedPlace(id)) return [];
-        const enrollment = active.checkpoints.unanchored(id);
-        return enrollment === null ? [] : [{ id, enrollment }];
-      });
-      if (!registrations.length) return;
-      const after = await active.rest.enrollmentTime(active.signal);
-      if (after === null || active !== currentConnection()) return;
-      const upper = firstIdAt(after + 1000); // Discord's origin Date identifies a whole second.
+      for (const id of committedPlaces ?? []) {
+        if (trackedPlace(id)) active.checkpoints.unanchored(id);
+      }
+      const registrations = active.checkpoints.awaitingEnd();
+      if (committedPlaces && !registrations.length) return null;
+      const sample = await active.rest.enrollmentTime(active.signal);
+      if (sample === null || active !== currentConnection()) return null;
+      const upper = firstIdAt(sample + 1000); // Discord's origin Date identifies a whole second.
       intake.db.transaction(() => {
         for (const { id, enrollment } of registrations) {
           if (trackedPlace(id)) active.checkpoints.anchor(enrollment, upper);
         }
       })();
+      return sample;
     } catch (error) {
       if (!active.signal.aborted) bb.log.warn(line(`discord history enrollment: ${safeReason(error)}`));
+      return null;
     }
   }
 
   async function prepareEnrollment(): Promise<RegisterEnrollment> {
     const source = currentConnection();
-    const before = source ? await source.rest.enrollmentTime(source.signal) : null;
+    const before = source ? await sampleEnrollment(source) : null;
     return ids => {
       const active = currentConnection();
       const preCommitId = before !== null && active === source ? firstIdAt(before) : undefined;
@@ -236,7 +239,7 @@ export function createBot(
         // postpone the upper sample, but cannot replace the lower edge with a later time.
         active?.checkpoints.unanchored(id, preCommitId);
       }
-      return async () => { if (active) await anchorHistory(active, ids); };
+      return async () => { if (active) await sampleEnrollment(active, ids); };
     };
   }
   let restart: AbortController | null = null;
@@ -539,7 +542,7 @@ export function createBot(
             if (s.kind === 'ready') {
               self = s.user;
               const active = currentConnection();
-              if (active) void anchorHistory(active, places().map(p => p.id));
+              if (active) void sampleEnrollment(active, places().map(p => p.id));
             }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),

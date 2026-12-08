@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, factory, hostSetup, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 
@@ -462,10 +462,12 @@ test('the bot\'s replies leave through the outbox: one global limit holds every 
     await until(() => limited === 1);
     const during = t.http.calls.length;
     const b = t.send({ content: 'Fix the second dated test #chore' });
-    await until(() => messageRow(t, b)?.state === 'replied');
+    // The second request is durable while its pre-binding clock probe waits on the global hold.
+    await until(() => messageRow(t, b)?.state === 'handling');
     await new Promise(r => setTimeout(r, 300));
     assert.equal(t.http.calls.length, during, 'while Discord holds the bot, not even another message\'s thread start leaves');
-    assert.deepEqual([replyRows(t, a)[0]!.status, replyRows(t, b)[0]!.status], ['pending', 'pending']);
+    assert.equal(replyRows(t, a)[0]!.status, 'pending');
+    assert.deepEqual(replyRows(t, b), [], 'the binding and its reply await the clock probe');
     // `a` was posted twice: Discord refused the first unprocessed (429), so sending it again is safe.
     await until(() => t.repliesIn(a).length === 2 && t.repliesIn(b).length === 1, 5000);
     await t.drain();
@@ -1174,5 +1176,56 @@ test('live delivery withholds a request sent during a pending channel enrollment
     await until(() => t.database().prepare('SELECT pending FROM bot_history WHERE place=?').pluck().get(channel) === 0);
     assert.match((await t.status()).intake.bot.reason ?? '', gap);
     assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a 50 ms enrollment hold after saving a channel allows the next live request on the same socket', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    const channel = '123456789012345675';
+    const socket = t.gw.current;
+    let probes = 0;
+    t.http.control.respond = call => {
+      if (call.path === '/gateway' && ++probes === 1) {
+        return Response.json({}, { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS',
+          'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '0.05' } });
+      }
+    };
+    assert.ok((await t.saveChannel({ discordChannelId: channel })).ok);
+    assert.ok(t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(channel),
+      'the saved channel still has no enrollment end');
+    assert.equal(probes, 2);
+    t.step(60_000);
+    const id = t.send({ channel_id: channel, content: 'Fix the dated fixture #chore' });
+    await until(() => t.repliesIn(id).length === 1);
+    assert.equal(t.world.spawns.length, 1);
+    assert.equal(t.gw.current, socket);
+  } finally { await t.stop(); }
+});
+
+test('a hold beyond the enrollment budget is visible until the next successful probe', async () => {
+  const t = await setup();
+  try {
+    const place = '123456789012345675';
+    let probes = 0;
+    t.http.control.respond = call => {
+      if (call.path === '/gateway' && ++probes === 1) {
+        return Response.json({}, { headers: { date: new Date(Date.now()).toUTCString(), 'cf-cache-status': 'MISS',
+          'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '60' } });
+      }
+    };
+    const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('channels.save', {
+      channel: { ...factory, id: 'other', name: 'other', discordChannelId: place }, expectedUpdatedAt: null,
+    });
+    assert.ok(saved.ok, saved.problems?.join(', '));
+    assert.equal(probes, 1);
+    const enrolling = new RegExp(`${place} \\(enrolling`, 'i');
+    assert.match((await t.status()).intake.bot.reason ?? '', enrolling);
+    t.step(61_000);
+    // Binding a thread in the original channel supplies a new verified clock sample.
+    const root = t.send({ content: 'Fix the dated fixture #chore' });
+    await until(() => t.repliesIn(root).length === 1);
+    assert.ok(t.database().prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(place));
+    assert.doesNotMatch((await t.status()).intake.bot.reason ?? '', enrolling);
   } finally { await t.stop(); }
 });

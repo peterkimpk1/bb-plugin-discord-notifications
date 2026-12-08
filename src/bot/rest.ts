@@ -3,6 +3,7 @@
  * through the outbox and `botTransport` (`src/discord/webhook.ts`), like every other Discord send.
  */
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Limiter } from '../discord/limiter.ts';
 import { originDate } from './discord.ts';
 import { botEnrollmentTime, botGateway } from '../discord/webhook.ts';
@@ -63,12 +64,24 @@ export interface DiscordRest {
   gatewayBot(signal: AbortSignal): Promise<{ url: string; remaining: number; resetAfterMs: number }>;
 }
 
-/** One request, at most ten seconds, on the bot's shared rate-limit scope. A failure throws fixed text. */
+const ENROLLMENT_BUDGET_MS = 30_000;
 export function createRest(o: { token: string; limiter: Limiter; fetch?: typeof fetch }): DiscordRest {
   return {
     async enrollmentTime(signal) {
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-      return bounded(botEnrollmentTime(o, deadline), deadline, 10_000).catch(() => null);
+      const end = performance.now() + ENROLLMENT_BUDGET_MS;
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(ENROLLMENT_BUDGET_MS)]);
+      try {
+        while (!deadline.aborted && performance.now() < end) {
+          const attempt = AbortSignal.any([deadline, AbortSignal.timeout(10_000)]);
+          const result = await bounded(botEnrollmentTime(o, attempt), attempt, 10_000);
+          if (attempt.aborted || performance.now() >= end) return null;
+          if (result.ok) return result.originAt;
+          if (!result.held && result.status !== 429) return null;
+          if (result.retryMs === null || result.retryMs >= end - performance.now()) return null;
+          await sleep(Math.max(1, result.retryMs), undefined, { signal: deadline });
+        }
+      } catch { /* The enrollment stays open for the next verified sample. */ }
+      return null;
     },
     async gatewayBot(signal) {
       const r = await botGateway(o, signal);

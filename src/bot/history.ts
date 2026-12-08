@@ -11,21 +11,23 @@ type Row = { enrollment: number; window_start: string | null; enrolled_from: str
 const key = (id: string) => id.padStart(20, '0');
 
 const NO_PROOF = 'no older message to confirm';
+const ENROLLING = 'enrolling, awaiting verified Discord time';
 
 // Without a usable token, the saved directory identifies the last bot. The directory
 // retains only one token's rows, including when its socket stops or settings are cleared.
 export function historyProblems(db: Db, hash: string | null, places?: HistoryPlace[]) {
-  const rows = db.prepare(`SELECT h.place,h.pending,h.window_start,h.problem,count(u.message_id) AS uncertain
+  const rows = db.prepare(`SELECT h.place,h.pending,h.window_start,h.enrolled_from,h.problem,count(u.message_id) AS uncertain
     FROM bot_history h LEFT JOIN bot_history_uncertain u ON h.enrollment=u.enrollment
     WHERE h.token_hash=coalesce(?, (SELECT token_hash FROM bot_directory LIMIT 1))
     GROUP BY h.enrollment
-    ORDER BY h.place`).all(hash) as { place: string; pending: number; window_start: string | null; problem: string | null; uncertain: number }[];
+    ORDER BY h.place`).all(hash) as { place: string; pending: number; window_start: string | null; enrolled_from: string | null; problem: string | null; uncertain: number }[];
   const reasons = new Map(rows.map(r => [r.place, [
-    r.problem, r.pending && NO_PROOF, r.pending && r.window_start === null && 'enrollment start unknown',
+    r.enrolled_from === null && ENROLLING, r.problem, r.pending && NO_PROOF,
+    r.pending && r.window_start === null && 'enrollment start unknown',
     r.uncertain && `${r.uncertain} message${r.uncertain === 1 ? '' : 's'} in the enrollment window`,
   ].filter(Boolean).join('; ')]));
   return (places?.map(p => p.id) ?? [...reasons.keys()]).flatMap(place => {
-    const problem = reasons.get(place) ?? NO_PROOF;
+    const problem = reasons.get(place) ?? `${ENROLLING}; ${NO_PROOF}`;
     return problem ? [{ place, problem }] : [];
   });
 }
@@ -47,6 +49,8 @@ export function createHistory(db: Db, hash: string) {
     const window = enrollmentFor(place, preCommitId);
     return window.enrolled_from === null ? window.enrollment : null;
   }
+  const awaitingEnd = () => db.prepare('SELECT place AS id,enrollment FROM bot_history WHERE token_hash=? AND enrolled_from IS NULL')
+    .all(hash) as { id: string; enrollment: number }[];
   function anchor(enrollment: number, upperId: string) {
     const upper = key(upperId);
     const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=? WHERE token_hash=? AND enrollment=?
@@ -198,7 +202,7 @@ export function createHistory(db: Db, hash: string) {
         .run(complete ? 0 : 1, problem, hash, frozen.enrollment);
     }
   }
-  return { unanchored, anchor, canAdmit, skipped, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };
+  return { unanchored, awaitingEnd, anchor, canAdmit, skipped, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };
 }
 
 /** A new channel mapping invalidates any earlier enrollment, including its bound threads, for every token. */
