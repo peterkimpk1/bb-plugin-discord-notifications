@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
-import { API, gatewayBotSchema, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
+import { API, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
@@ -10,7 +10,7 @@ import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedF
 const USER_AGENT = 'DiscordBot (https://getbb.app, 0.1.0)';
 
 export type HttpOutcome =
-  | { ok: true; json: unknown; pauseMs: number }
+  | { ok: true; json: unknown; pauseMs: number; originAt: number | null }
   | { ok: false; retryMs: number | null; error: string; code: number | null; pauseMs: number; ambiguous?: boolean; held?: boolean; status?: number };
 
 /**
@@ -91,17 +91,19 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
   // reported as that (nothing was sent) and not as this deadline (something may have been).
   const timeout = files.length > 0 ? 60_000 : 15_000;
   try {
+    const requested = Date.now();
     const response = await (sender.fetch ?? fetch)(url, {
       method, headers: { 'user-agent': USER_AGENT, ...sender.headers, ...request.headers }, ...(request.body === undefined ? {} : { body: request.body }), redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
+    const originAt = originDate(response, requested, Date.now());
     const pauseMs = bucketPause(response.headers);
     let json: unknown = null;
     try { json = (response.headers.get('content-type') ?? '').includes('json') || response.status === 429 || response.ok ? await response.json() : null; }
     catch { json = null; }
     finally { await response.body?.cancel().catch(() => undefined); }
     const retryMs = sender.limiter.note(sender.scope, sender.route, response, json);
-    if (response.ok) return { ok: true, json, pauseMs };
+    if (response.ok) return { ok: true, json, pauseMs, originAt };
     const code = z.object({ code: z.number().int() }).safeParse(json);
     if (retryMs !== null) return { ok: false, retryMs, error: 'Discord HTTP 429', code: code.success ? code.data.code : null, pauseMs, status: 429 };
     return {
@@ -198,6 +200,8 @@ export function botTransport(options: {
    * such a thread, or on one in a channel `kind` says can hold a thread, and nowhere else.
    */
   opened?: (channelId: string) => boolean;
+  /** Called only for a confirmed creation, never for an existing thread under the same message. */
+  onCreated?: (threadId: string) => void;
   /**
    * Whether an id is known to be a channel and not a thread: a channel record points at it, or
    * Discord has said so. The bot posts in threads only, so a message bound for such an id is not
@@ -232,6 +236,10 @@ export function botTransport(options: {
       if (no) return no;
       const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages/${messageId}/threads`), 'POST',
         { name, auto_archive_duration: THREAD_ARCHIVE_MINUTES }, [], signal, sender(`threads:${channelId}`));
+      if (outcome.ok) {
+        const created = channelSchema.safeParse(outcome.json);
+        if (created.success && created.data.id === messageId && channelKind(created.data.type) === 'thread') options.onCreated?.(messageId);
+      }
       // A message has at most one thread and its id is the message's id, so "already exists" is success.
       if (outcome.ok || outcome.code === THREAD_ALREADY_EXISTS) return { ok: true, message: { id: messageId, channelId: messageId }, pauseMs: outcome.pauseMs };
       return failed(outcome);
@@ -305,6 +313,64 @@ export async function botChannel(options: { token: string; limiter: Limiter; fet
   const parsed = channelSchema.safeParse(outcome.json);
   if (!parsed.success || parsed.data.id !== channelId) return { ok: false, status: null, retryMs: null, error: 'Discord returned no channel' };
   return { ok: true, kind: channelKind(parsed.data.type) };
+}
+
+export interface BotRequestOptions { token: string; limiter: Limiter; fetch?: typeof fetch }
+
+const archiveThreadSchema = channelSchema.extend({ thread_metadata: z.object({ archived: z.boolean() }) });
+const guildChannelSchema = channelSchema.extend({ guild_id: z.string().regex(SNOWFLAKE) });
+const boundThreadSchema = archiveThreadSchema.extend({ parent_id: z.string().regex(SNOWFLAKE), guild_id: guildChannelSchema.shape.guild_id });
+const lastMessageSchema = z.tuple([messageSchema.extend({ id: z.string().regex(/^[1-9]\d{0,19}$/).refine(id => id.length < 20 || id <= '18446744073709551615') })]);
+
+interface ArchiveCandidate {
+  id: string;
+  parentId: string;
+  inScope(): boolean;
+  atRest(): Promise<boolean>;
+}
+
+// The sweep visits candidates sequentially. Keep one validated guild (or a failed read)
+// per parent for this pass, including when Discord holds the parent's route.
+async function archiveParentGuild(parentId: string, signal: AbortSignal, sender: Sender, cache: Map<string, string | null>) {
+  const cached = cache.get(parentId);
+  if (cached !== undefined) return cached;
+  const parent = await discordRequest(new URL(`${API}/channels/${parentId}`), 'GET', null, [], signal, { ...sender, route: `channel:${parentId}` });
+  const place = parent.ok ? guildChannelSchema.safeParse(parent.json) : null;
+  const guild = place?.success && place.data.id === parentId && channelKind(place.data.type) === 'channel' ? place.data.guild_id : null;
+  cache.set(parentId, guild);
+  return guild;
+}
+
+export async function archiveQuietThread(options: BotRequestOptions, candidate: ArchiveCandidate, signal: AbortSignal, parentGuilds: Map<string, string | null>) {
+  const { id, parentId } = candidate;
+  if (!SNOWFLAKE.test(id) || !SNOWFLAKE.test(parentId)) return null;
+  const url = new URL(`${API}/channels/${id}`);
+  const sender = {
+    limiter: options.limiter, fetch: options.fetch, scope: botScope(options.token), headers: { Authorization: `Bot ${options.token}` }, route: `channel:${id}`,
+  };
+  const channel = await discordRequest(url, 'GET', null, [], signal, sender);
+  if (!channel.ok) return channel.status === 404 ? 'gone' : null;
+  const thread = boundThreadSchema.safeParse(channel.json);
+  if (!thread.success || thread.data.id !== id || channelKind(thread.data.type) !== 'thread' || thread.data.parent_id !== parentId) return null;
+
+  const guild = await archiveParentGuild(parentId, signal, sender, parentGuilds);
+  if (guild !== thread.data.guild_id) return null;
+  if (thread.data.thread_metadata.archived) return 'archived';
+
+  if (signal.aborted || !await candidate.atRest()) return null;
+  const history = new URL(url.href + '/messages?limit=1');
+  history.searchParams.set('clock_probe', randomUUID());
+  const messages = await discordRequest(history, 'GET', null, [], signal, {
+    ...sender, route: `messages:${id}`, headers: { ...sender.headers, 'Cache-Control': 'no-cache' },
+  });
+  if (!messages.ok) return messages.status === 404 ? 'gone' : null;
+  const latest = lastMessageSchema.safeParse(messages.json);
+  if (!latest.success || latest.data[0].channel_id !== id || messages.originAt === null) return null;
+  if (messages.originAt - sentAt(latest.data[0].id) < THREAD_ARCHIVE_MINUTES * 60_000 || !candidate.inScope()) return null;
+  const result = await discordRequest(url, 'PATCH', { archived: true }, [], signal, sender);
+  if (!result.ok) return result.status === 404 ? 'gone' : null;
+  const updated = archiveThreadSchema.safeParse(result.json);
+  return updated.success && updated.data.id === id && updated.data.thread_metadata.archived ? 'archived' : null;
 }
 
 export type GatewayLookup =

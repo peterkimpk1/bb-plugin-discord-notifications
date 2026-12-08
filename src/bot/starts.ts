@@ -534,7 +534,10 @@ export function createStartStore(db: Db, seal: Sealer) {
       return db.transaction(() => {
         const confirmed = db.prepare(`UPDATE bot_starts SET state='confirmed', run_thread_id=?, confirmed_at=?, detail=NULL WHERE request_id=? AND ${UNSHOWN}`)
           .run(threadId, now, requestId).changes === 1;
-        if (confirmed) db.prepare('INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE request_id=?').run(requestId);
+        if (confirmed) {
+          db.prepare('UPDATE bot_run_archives SET run_id=? WHERE discord_id=?').run(threadId, requestId);
+          db.prepare('INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE request_id=?').run(requestId);
+        }
         return confirmed;
       })();
     },
@@ -714,9 +717,13 @@ export async function workingThreads(threads: Threads, signal: AbortSignal | und
  * Which of these threads BB shows working now, read from BB thread by thread: its live state, not
  * what BB Tasks last recorded about the attachment. Null when BB cannot say for any one of them.
  */
-export async function workingAmong(threads: Threads, ids: readonly string[], signal: AbortSignal | undefined): Promise<string[] | null> {
+export async function workingAmong(threads: { get(input: { threadId: string }): Promise<unknown> }, ids: readonly string[], signal: AbortSignal | undefined): Promise<string[] | null> {
   try {
-    const read = await Promise.all([...new Set(ids)].map(threadId => unlessGone(async () => threadSchema.parse(await bounded(threads.get({ threadId }), signal, HOST_MS)))));
+    const read = await Promise.all([...new Set(ids)].map(threadId => unlessGone(async () => {
+      const thread = threadSchema.parse(await bounded(threads.get({ threadId }), signal, HOST_MS));
+      if (thread.id !== threadId) throw new Error('BB returned a different thread');
+      return thread;
+    })));
     // A thread BB says it does not have holds nothing. Any other failure to read one is not an answer.
     return read.filter(t => t !== GONE).filter(isWorking).map(t => t.id);
   } catch {

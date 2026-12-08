@@ -33,6 +33,7 @@ import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { createBotStore, tokenHash } from './store.ts';
+import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, type RoleSyncInput } from './roles.ts';
 import { RegistryError } from '../intake/registry.ts';
@@ -59,6 +60,7 @@ export interface LiveDeps {
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
+  sweepMs?: number;
   socket?: SocketFactory;
   fetch?: typeof fetch;
   random?: () => number;
@@ -103,6 +105,7 @@ export function createBot(
 ) {
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
+  const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
   const directory = createDirectory(intake.db, intake.seal);
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
   const roles = createRoleKeeper({ db: intake.db });
@@ -378,7 +381,8 @@ export function createBot(
           await tokenChanged(signal);
           continue;
         }
-        const rest = createRest({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+        const options = { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
+        const rest = createRest(options);
         directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
         const stop = () => run.abort();
@@ -387,6 +391,13 @@ export function createBot(
         // The roles are kept for this run's token only, on the run's own controller: a token removed
         // or replaced in settings aborts it (`settingsChanged`), and no write goes out after.
         void keepRoles(token, run.signal).catch(() => undefined);
+        const checkArchives = () => {
+          void sweep?.(options, run.signal).catch(error => {
+            if (!run.signal.aborted) bb.log.warn(line(`discord archive sweep: ${safeReason(error)}`));
+          });
+        };
+        checkArchives();
+        const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: s => rest.gatewayBot(s), session: store.session(token), identified: store.identified,
@@ -397,8 +408,9 @@ export function createBot(
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
-        signal.removeEventListener('abort', stop);
+        clearInterval(archiveTimer);
         run.abort();
+        signal.removeEventListener('abort', stop);
         roles.off();
         restart = null;
         if (signal.aborted) break;
@@ -438,7 +450,15 @@ export function createBot(
         if (kind) return kind !== 'thread';
         return store.thread(id) === null && intake.channels.byDiscordId(id) !== null;
       };
-      if (sender?.token !== s.token) sender = { token: s.token, transport: botTransport({ token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, opened: id => store.thread(id) !== null, isChannel, ...(deps.fetch ? { fetch: deps.fetch } : {}) }) };
+      if (sender?.token !== s.token) {
+        const transport = botTransport({
+          token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
+          opened: id => store.thread(id) !== null,
+          onCreated: id => recordCreatedRunThread(intake.db, id),
+          ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        });
+        sender = { token: s.token, transport };
+      }
       return sender.transport;
     },
     /** Call from the settings listener. A new or removed token restarts the bot. */

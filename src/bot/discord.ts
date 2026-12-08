@@ -10,6 +10,20 @@ export const API = 'https://discord.com/api/v10';
 /** Appended to the gateway URL and to `resume_gateway_url`, which Discord returns without it. */
 export const GATEWAY_QUERY = 'v=10&encoding=json';
 
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+/** When Discord created the message: the top bits of its id. A gateway field, not something the sender types. */
+export const sentAt = (messageId: string) => Number(BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS;
+
+// These CF-Cache-Status values identify a response served from the origin for this request.
+const ORIGIN_RESPONSE = new Set(['MISS', 'BYPASS', 'DYNAMIC', 'EXPIRED']);
+
+/** Start of the Discord origin's Date second, if it overlaps this request. */
+export function originDate(response: Response, requested: number, received: number): number | null {
+  if (!response.ok || response.headers.has('age') || !ORIGIN_RESPONSE.has(response.headers.get('cf-cache-status') ?? '')) return null;
+  const at = Date.parse(response.headers.get('date') ?? '');
+  return at + 1000 > requested && at <= received ? at : null;
+}
+
 export const OP = {
   dispatch: 0, heartbeat: 1, identify: 2, resume: 6, reconnect: 7, invalidSession: 9, hello: 10, heartbeatAck: 11,
 } as const;
@@ -49,8 +63,8 @@ export const RESUMABLE_CLOSE = 4000;
 export const PERSON_MESSAGE_TYPES: ReadonlySet<number> = new Set([0, 19]);
 /** "A thread has already been created for this message". That thread's id is the message id. */
 export const THREAD_ALREADY_EXISTS = 160004;
-/** One week; a thread stays open while a run is likely to report into it. */
-export const THREAD_ARCHIVE_MINUTES = 10080;
+/** Three quiet days before Discord's own auto-archive. */
+export const THREAD_ARCHIVE_MINUTES = 4320;
 
 const snowflake = z.string().regex(/^\d{1,20}$/);
 

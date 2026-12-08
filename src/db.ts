@@ -1,3 +1,4 @@
+import { ARCHIVE_MIGRATIONS } from './bot/archive.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { BOT_MIGRATIONS, MENTION_MIGRATIONS, SEAL_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
@@ -41,6 +42,7 @@ export const MIGRATIONS: string[] = [
   ...DIRECTORY_MIGRATIONS,
   ...MENTION_MIGRATIONS,
   ...RUN_CHANNEL_MIGRATIONS,
+  ...ARCHIVE_MIGRATIONS,
   ...ROLE_MIGRATIONS,
 ];
 
