@@ -286,6 +286,25 @@ export const shownId = (id: string) => (/^[A-Za-z0-9_-]{1,64}$/.test(id) ? `\`${
 /** A channel as a reply names it: the same letters, digits and dashes its threads are named with. */
 const shownChannel = (name: string) => `#${name.replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'channel'}`;
 
+export function startWindowProblem(id: string, windows: StartView['window'], on: boolean): string | null {
+  // Starting is on, and has been without a break since the request arrived: it arrived in the window
+  // that is open now. Read from what was recorded when it arrived, so a switch turned off and on
+  // again, a pause or a reload in between ends it however short it was.
+  const window = windows.current();
+  if (!on || !window) return 'starting runs from Discord was turned off while this waited';
+  if (windows.of(id) !== window.seq) {
+    return 'starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused, the bot\'s token changed or the plugin restarted; send it again';
+  }
+  // A message Discord delivered late may have been sent before the window opened, and arrive in it.
+  // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
+  // made after it opened. Unless the message is clearly the later, it is not started.
+  if (window.discordAt === null) return 'Discord\'s time has not been read since starting runs from Discord came on, so it cannot be told whether this was sent after; send it again in a minute';
+  if (sentAt(id) < window.discordAt + CLOCK_SLACK_MS) {
+    return 'it was sent before starting runs from Discord had been on for a minute (after the switch, a pause ending or the plugin loading); send it again';
+  }
+  return null;
+}
+
 /**
  * Whether this request may start now, and with what. Synchronous and read from current state only,
  * so the caller can make the spawn call in the same turn. Every refusal names its reason in words
@@ -299,22 +318,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The bot is running. A request that waited while its token was removed or Discord turned it away
   // starts nothing: the bot could not even say what it started.
   if (!v.running) return no('the bot was turned off or lost its token while this waited');
-  // Starting is on, and has been without a break since the request arrived: it arrived in the window
-  // that is open now. Read from what was recorded when it arrived, so a switch turned off and on
-  // again, a pause or a reload in between ends it however short it was.
-  const window = v.window.current();
-  if (!v.settings.on || !window) return no('starting runs from Discord was turned off while this waited');
-  if (v.window.of(ask.message.id) !== window.seq) {
-    return no('starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused, the bot\'s token changed or the plugin restarted; send it again');
-  }
-  // A message Discord delivered late may have been sent before the window opened, and arrive in it.
-  // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
-  // made after it opened. Unless the message is clearly the later, it is not started.
-  if (window.discordAt === null) return no('Discord\'s time has not been read since starting runs from Discord came on, so it cannot be told whether this was sent after; send it again in a minute');
-  const sent = sentAt(ask.message.id);
-  if (sent < window.discordAt + CLOCK_SLACK_MS) {
-    return no('it was sent before starting runs from Discord had been on for a minute (after the switch, a pause ending or the plugin loading); send it again');
-  }
+  const windowProblem = startWindowProblem(ask.message.id, v.window, v.settings.on);
+  if (windowProblem) return no(windowProblem);
   if (!v.owner || ask.message.authorId !== v.owner) return no('only the owner\'s messages start runs');
   // The seal changed the message, so what is stored and read is not what the owner typed, and what
   // it took out could be what would have stopped this start. Nothing of such a message starts a run.
@@ -421,7 +426,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
 
   // Caps. The day's are counted from the start records, by Discord's time for each request. The
   // runs going are BB's working threads from this plugin, and the starts BB has not shown yet.
-  const today = v.starts.today(channel.id, ask.message.authorId, dayOf(sent));
+  const today = v.starts.today(channel.id, ask.message.authorId, dayOf(sentAt(ask.message.id)));
   if (today.channel >= channel.channelDailyCap) return no(`${here} has used today's ${channel.channelDailyCap} runs`, 'runs a day for the channel');
   if (today.author >= channel.perUserDailyCap) return no(`you have used today's ${channel.perUserDailyCap} runs in ${here}`, 'runs a day per person');
   if (today.all >= v.settings.perDay) return no(`today's ${v.settings.perDay} runs from Discord are used`, 'runs a day');

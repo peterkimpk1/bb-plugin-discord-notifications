@@ -92,6 +92,31 @@ test('an unknown enrollment boundary cannot admit pre-enrollment messages', asyn
   f.db.close();
 });
 
+test('an unverified enrollment resumes at its last processed page even after a 403 or reload', async () => {
+  const f = fixture();
+  try {
+    forgetChannelHistory(f.db, '1');
+    const requests: (string | null)[] = [];
+    const responses = [
+      Response.json([{ id: '8000000', channel_id: '1', type: 0, author: { id: '2' }, content: 'old' }]),
+      new Response(null, { status: 403 }), Response.json([]), Response.json([]),
+    ];
+    const http = { token: 'test', limiter: freshLimiter(), fetch: async (url: RequestInfo | URL) => {
+      requests.push(new URL(String(url)).searchParams.get('before'));
+      return responses.shift()!;
+    } };
+    for (let pass = 1; pass <= 4; pass++) {
+      const history = createHistory(f.db, 'bot');
+      history.freeze(f.places);
+      await history.scan(f.places, http, new AbortController().signal, () => ({ readable: true, guild: '10' }),
+        () => assert.fail('unverified enrollment admitted a message'));
+      assert.equal(requests.length, pass);
+      assert.match(history.problems()[0]!.problem, /enrollment start unknown/);
+    }
+    assert.deepEqual(requests, [null, '8000000', '8000000', null]);
+  } finally { f.db.close(); }
+});
+
 test('a short route hold between history pages retries the same cursor inside one scan', async () => {
   const f = fixture();
   const ids = Array.from({ length: 100 }, (_, i) => String(8_500_000 - i));

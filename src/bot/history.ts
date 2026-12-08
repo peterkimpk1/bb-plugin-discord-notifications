@@ -7,7 +7,7 @@ import { bounded } from '../lifecycle.ts';
 /** Register inside the membership transaction, then start the background clock probe after commit. */
 export type RegisterEnrollment = (places: string[]) => () => void;
 export interface HistoryPlace { id: string; parent: string }
-type Row = { enrollment: number; upgrade_baseline: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null };
+type Row = { enrollment: number; upgrade_baseline: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null; scan_before: string | null };
 const key = (id: string) => id.padStart(20, '0');
 
 const NO_PROOF = 'no older message to confirm';
@@ -34,7 +34,7 @@ export function historyProblems(db: Db, hash: string | null, places?: HistoryPla
 
 /** The frozen lower bound survives newer live writes, partial scans and process restarts. */
 export function createHistory(db: Db, hash: string) {
-  const row = (id: string) => db.prepare('SELECT enrollment,upgrade_baseline,window_start,enrolled_from,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
+  const row = (id: string) => db.prepare('SELECT enrollment,upgrade_baseline,window_start,enrolled_from,pending,lower_bound,scan_before FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
   function unanchored(place: string, preCommitId?: string) {
     // Reserve the first scan down to the start of membership, even if live intake advances
     // latest before the first reconnect. A missing sample leaves the lower edge unknown.
@@ -133,14 +133,19 @@ export function createHistory(db: Db, hash: string) {
       // checkpoint millisecond on the returned page for message-ID deduplication.
       const boundary = frozen.lower_bound === null ? null : BigInt(frozen.lower_bound);
       const floor = boundary === null ? null : (boundary >> 22n) << 22n;
-      let before: string | null = null;
+      // An unknown start can consume one request per connection. Its cursor only
+      // resumes pagination and never serves as evidence of coverage.
+      const requestLimit = boundary === null ? 1 : 5;
+      let nextCursor = boundary === null ? frozen.scan_before : null;
+      let before: string | null = nextCursor;
       const batch: DiscordMessage[] = [];
       let foundOlder = false;
       let pageGuild: string | null = null;
-      let problem: string | null = 'Five-page limit';
+      const pageLimitProblem = boundary === null ? null : 'Five-page limit';
+      let problem: string | null = pageLimitProblem;
       try {
         let requests = 0;
-        while (requests < 5) {
+        while (requests < requestLimit) {
           if (!current() || !row(id)?.pending) break;
           if (pages >= 50) { problem = 'Fifty-page total limit'; break; }
           if (performance.now() >= end || signal.aborted) { problem = 'Time limit'; break; }
@@ -165,12 +170,12 @@ export function createHistory(db: Db, hash: string) {
           if (page.ok || !page.held) { requests++; pages++; }
           if (!page.ok) {
             problem = page.reason;
-            if (page.retryMs === null || requests >= 5 || pages >= 50) break;
+            if (page.retryMs === null || requests >= requestLimit || pages >= 50) break;
             if (page.retryMs >= end - performance.now()) { problem = 'Rate limit exceeds the remaining catch-up time'; break; }
             await sleep(Math.max(1, page.retryMs), undefined, { signal });
             continue;
           }
-          problem = 'Five-page limit';
+          problem = pageLimitProblem;
           if (!current()) break;
           pageGuild = access.guild;
           const window = row(id)!;
@@ -199,20 +204,23 @@ export function createHistory(db: Db, hash: string) {
           problem = 'Current guild or Read Message History unverified';
         } else if (context) {
           const window = row(id)!;
-          if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
           for (const m of batch.reverse()) {
             if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; break; }
             if (!canRecover(window, m.id)) continue;
             admit({ ...m, guild_id: context.guild });
             observe(id, m.id);
           }
+          if (boundary === null && problem === null) {
+            nextCursor = batch.length ? before : null;
+          }
+          if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
         }
       } catch { problem = signal.aborted ? 'Time limit' : 'History read or intake write failed'; }
       if (socket.aborted) return;
       if (signal.aborted || performance.now() >= end) problem = 'Time limit';
       const complete = foundOlder && problem === null;
-      db.prepare('UPDATE bot_history SET pending=?,problem=? WHERE token_hash=? AND enrollment=? AND pending=1')
-        .run(complete ? 0 : 1, problem, hash, frozen.enrollment);
+      db.prepare('UPDATE bot_history SET pending=?,problem=?,scan_before=? WHERE token_hash=? AND enrollment=? AND pending=1')
+        .run(complete ? 0 : 1, problem, nextCursor, hash, frozen.enrollment);
     }
   }
   return { unanchored, anchor, canReplay, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };

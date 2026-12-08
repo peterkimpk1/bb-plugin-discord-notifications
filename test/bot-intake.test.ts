@@ -4,9 +4,10 @@ import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/disco
 import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, factory, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
+const healthyChannel = '123456789012345675';
 
 test('with no token the bot stays off and the plugin behaves as today; a token turns it on; a disabled intent stops it', async () => {
   const t = await setup({ discordBotToken: '' });
@@ -711,8 +712,9 @@ test('routine resumes and fresh sessions catch up channel and bound thread histo
 });
 
 test('five full history pages or denied access report the place and possible gap', async () => {
-  const t = await setup();
+  const t = await setup({}, { discordChannelId: healthyChannel });
   try {
+    await t.setChannel({ discordChannelId: CH });
     historyGuild(t);
     const first = t.send({ content: 'Initial #chore' });
     await until(() => t.repliesIn(first).length === 1);
@@ -1180,8 +1182,9 @@ test('catch-up keeps live admissions and gate skips inside the enrollment second
 
 for (const seconds of [1, 31]) {
   test(`a ${seconds} s global 429 after catch-up uses the last slot is handled by the live start lookup`, async ctx => {
-    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    const t = await setup({ discordStarts: true }, { trigger: 'every', discordChannelId: healthyChannel }, { live: true });
     try {
+      await t.setChannel({ discordChannelId: CH });
       await t.restart();
       // The read-11 script assigns the channel responses to the live lookup.
       // Outbox delivery can otherwise issue its own type lookup for a reaction.
@@ -1261,9 +1264,9 @@ async function stopAtPreviousHistorySchema(t: Host) {
   await t.stopService('discord-bot');
   await t.stopService('deliver');
   const db = t.database();
-  db.exec('ALTER TABLE bot_history DROP COLUMN upgrade_baseline');
+  db.exec('ALTER TABLE bot_messages DROP COLUMN live_delivery; ALTER TABLE bot_history DROP COLUMN scan_before; ALTER TABLE bot_history DROP COLUMN upgrade_baseline');
   const upgrade = MIGRATIONS.findIndex(sql => sql.startsWith('ALTER TABLE bot_history ADD COLUMN upgrade_baseline'));
-  db.prepare('DELETE FROM _bb_migrations WHERE id=?').run(upgrade);
+  db.prepare('DELETE FROM _bb_migrations WHERE id>=?').run(upgrade);
 }
 
 test('a pre-history channel keeps its first verified connection baseline across reconnects', async () => {
@@ -1322,3 +1325,110 @@ test('when an upgrade row lacks its end, its first connection samples before rea
     assert.equal(messageRow(t, old), undefined);
   } finally { await t.stop(); }
 });
+
+
+async function restartWithHealthyChannel(t: Host) {
+  const saved = await t.rpc<{ ok: boolean }>('channels.save', {
+    channel: { ...factory, id: 'healthy', name: 'healthy', discordChannelId: healthyChannel, trigger: 'every' }, expectedUpdatedAt: null,
+  });
+  assert.ok(saved.ok);
+  await t.restart();
+  await t.stopService('deliver');
+  await t.online();
+  await t.pastSlack();
+  historyGuild(t);
+}
+
+test('an unknown start reads one page per reconnect and leaves the second slot for a live lookup', async () => {
+  const t = await setup({ discordStarts: true }, {}, { live: true });
+  try {
+    await restartWithHealthyChannel(t);
+    await historyEnd(t, CH);
+    const db = t.database();
+    assert.equal(db.prepare('SELECT window_start FROM bot_history WHERE place=?').pluck().get(CH), null);
+    const skip = t.send({ content: 'not addressed to the bot', mentions: [] });
+    await until(() => !!db.prepare('SELECT 1 FROM bot_history_skips WHERE message_id=?').get(skip));
+    const end = BigInt(String(db.prepare('SELECT enrolled_from FROM bot_history WHERE place=?').pluck().get(CH)));
+    const messages = Array.from({ length: 200 }, (_, i) => ({
+      id: String(end - BigInt(i + 1)), channel_id: CH, type: 0, author: { id: PETER },
+      mentions: [BOT_USER], content: 'Recover this fixture #chore',
+    }));
+    let slots = 2;
+    const requests: string[] = [], cursors: (string | null)[] = [];
+    t.http.control.respond = call => {
+      if (!call.auth) return;
+      requests.push(call.path);
+      if (--slots < 0) return Response.json({ global: true, retry_after: 31 }, { status: 429 });
+      if (call.path === `/channels/${CH}/messages`) {
+        cursors.push(new URL(call.url).searchParams.get('before'));
+        return historyPage(call, messages);
+      }
+    };
+    t.gw.current.serverClose(1006);
+    await until(() => cursors.length > 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [`/channels/${CH}/messages`]);
+    const id = t.send({ channel_id: healthyChannel, content: 'Fix the healthy fixture #chore' });
+    await until(() => messageRow(t, id)?.state === 'started');
+    assert.equal(t.world.spawns.length, 1);
+    assert.deepEqual(requests, [`/channels/${CH}/messages`, `/channels/${healthyChannel}`]);
+    slots = 2;
+    t.gw.current.serverClose(1006);
+    await until(() => cursors.length === 2);
+    assert.deepEqual(cursors, [null, messages[99]!.id]);
+    assert.equal(db.prepare('SELECT count(*) FROM bot_history_uncertain').pluck().get(), 200);
+    assert.equal(db.prepare('SELECT count(*) FROM bot_messages WHERE discord_channel_id=?').pluck().get(CH), 0);
+    assert.match((await t.status()).intake.bot.reason ?? '', /enrollment start unknown/);
+  } finally { await t.stop(); }
+});
+
+test('three recovered pre-window requests leave the live worker free without a channel lookup', async () => {
+  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+  try {
+    const newest = BigInt(t.idSentAt(0));
+    const old = [0n, 1n, 2n].map(i => ({ id: String(newest - i), channel_id: CH, type: 0,
+      author: { id: PETER }, content: 'Fix the old fixture #chore' }));
+    await restartWithHealthyChannel(t);
+    let reads = 0;
+    t.http.control.respond = call => {
+      if (call.method !== 'GET') return;
+      if (call.path === `/channels/${CH}/messages`) return historyPage(call, old);
+      if (call.path === `/channels/${CH}`) { reads++; return new Response(null, { status: 502 }); }
+    };
+    t.gw.current.serverClose(1006);
+    await until(() => old.every(m => !!messageRow(t, m.id)));
+    const live = t.send({ channel_id: healthyChannel, content: 'Fix the healthy fixture #chore' });
+    assert.equal(reads, 0, 'age is checked before the channel lookup');
+    await until(() => messageRow(t, live)?.state === 'started');
+    for (const m of old) {
+      assert.equal(messageRow(t, m.id)?.state, 'refused');
+      assert.match(messageRow(t, m.id)?.detail ?? '', /before starting runs.*minute/);
+    }
+    assert.equal(reads, 0);
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+for (const source of ['history', 'replay'] as const) {
+  test(`an in-window owner request from ${source} makes one channel lookup on 502`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    try {
+      await restartWithHealthyChannel(t);
+      let reads = 0;
+      const missed = { id: t.idSentAt(0), channel_id: CH, author: { id: PETER }, type: 0, content: 'Fix this #chore' };
+      t.http.control.respond = call => {
+        if (call.method !== 'GET') return;
+        if (call.path === `/channels/${CH}/messages`) return historyPage(call, source === 'history' ? [missed] : []);
+        if (call.path === `/channels/${CH}`) { reads++; return new Response(null, { status: 502 }); }
+      };
+      t.gw.current.serverClose(1006);
+      if (source === 'replay') t.gw.dispatch('MESSAGE_CREATE', missed);
+      await until(() => reads > 0);
+      const live = t.send({ channel_id: healthyChannel, content: 'Fix the healthy fixture #chore' });
+      await until(() => reads > 1 || messageRow(t, live)?.state === 'started');
+      assert.equal(reads, 1);
+      assert.equal(messageRow(t, missed.id)?.state, 'refused');
+      assert.equal(t.world.spawns.length, 1);
+    } finally { await t.stop(); }
+  });
+}

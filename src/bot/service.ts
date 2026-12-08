@@ -309,7 +309,7 @@ export function createBot(
           const giveBack = () => { try { store.release(next.id, taken.claim); } catch { /* the next load requeues it */ } };
           signal.addEventListener('abort', giveBack, { once: true });
           try {
-            const h = await handler.handle(next, taken.claim, signal);
+            const h = await handler.handle(next, taken.claim, signal, taken.liveDelivery);
             bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
           } catch (error) {
             if (signal.aborted) return;
@@ -447,11 +447,11 @@ export function createBot(
       history.freeze([place]);
       if (!history.canReplay(place.id, parsed.data.id)) return;
     }
-    admitMessage(parsed.data, place);
+    admitMessage(parsed.data, !replaying, place);
     if (place) history?.observe(place.id, parsed.data.id);
   }
-  function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id)) {
-    const result = handler.admit(message);
+  function admitMessage(message: DiscordMessage, liveDelivery: boolean, place = trackedPlace(message.channel_id)) {
+    const result = handler.admit(message, liveDelivery);
     if (place && result.kind === 'skip') history?.skip(message.id);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
@@ -521,7 +521,7 @@ export function createBot(
                 if (channel) return { guild: guild.id, readable: !channel.missing.some(p => p === 'Read Message History' || p === 'View Channel') };
               }
             };
-            void checkpoints.scan(frozen, options, socket, permission, admitMessage, {
+            void checkpoints.scan(frozen, options, socket, permission, m => admitMessage(m, false), {
               enrollment: currentConnection()?.enrollment,
               current: p => trackedPlace(p.id)?.parent === p.parent,
               async waitDirectory(parent, signal) {

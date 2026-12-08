@@ -69,7 +69,7 @@ import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
 import { BOT, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
-import { findRun, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
+import { findRun, SLOW, spawnRequest, startGate, startWindowProblem, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
 /** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
@@ -247,7 +247,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * The gateway's entry. Synchronous, and its record is written before it returns, so the gateway
    * can only move its cursor past a message that is already stored or settled.
    */
-  function admit(m: DiscordMessage): { kind: 'duplicate' | 'admitted' } | { kind: 'skip'; why: string } | { kind: 'settled'; state: Settled; why: string } {
+  function admit(m: DiscordMessage, liveDelivery = false): { kind: 'duplicate' | 'admitted' } | { kind: 'skip'; why: string } | { kind: 'settled'; state: Settled; why: string } {
     const a = gate(m, view());
     if (a.kind === 'skip') return { kind: 'skip', why: a.why };
     if (a.kind === 'admit') {
@@ -256,7 +256,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // anything reads it. Its attachments are recorded with it, once: a duplicate delivery or a replay
       // records and fetches nothing.
       const first = d.store.transaction(() => {
-        if (!d.store.admit(e, now())) return false;
+        if (!d.store.admit(e, now(), liveDelivery)) return false;
         d.intake.images.record(e.id, withinBacklog(a.files, d.intake.images.waiting()), now());
         react(e, e.where === 'channel' ? e.id : e.channelId, 'seen', 'seen');
         return true;
@@ -292,7 +292,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * Rejects when `signal` aborts or something fails before the commit; then nothing was done, except
    * a start record, which the next pass finds.
    */
-  async function handle(e: Envelope, claim: string, signal: AbortSignal): Promise<Handled> {
+  async function handle(e: Envelope, claim: string, signal: AbortSignal, liveDelivery = false): Promise<Handled> {
     // Asked again at the commit; asked here first so a message that no longer counts costs no outside call.
     const early = allowed(askedOf(e), view());
     if (early) return settled(e.id, commit(e, claim, quiet(early)));
@@ -305,7 +305,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     // reply waits in the outbox until it has (`botTransport`).
     let rateLimited = false;
     if (!bound) {
-      const kind = await d.kinds.of(e.channelId, signal, live() && e.authorId === d.current().owner);
+      const mayStart = live() && e.authorId === d.current().owner;
+      const outsideWindow = !liveDelivery && mayStart && startWindowProblem(e.id, d.store.windows, true);
+      const kind = outsideWindow ? d.kinds.known(e.channelId) : await d.kinds.of(e.channelId, signal, liveDelivery && mayStart);
       rateLimited = kind === 'rate-limited';
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));

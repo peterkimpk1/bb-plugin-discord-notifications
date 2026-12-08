@@ -57,6 +57,8 @@ export const MIGRATIONS: string[] = [
      WHERE window_start IS NULL;
    DELETE FROM bot_history_uncertain WHERE EXISTS (SELECT 1 FROM bot_history h
      WHERE h.enrollment=bot_history_uncertain.enrollment AND h.upgrade_baseline=1 AND message_id<h.enrolled_from)`,
+  `ALTER TABLE bot_history ADD COLUMN scan_before TEXT;
+   ALTER TABLE bot_messages ADD COLUMN live_delivery INTEGER NOT NULL DEFAULT 0`,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
