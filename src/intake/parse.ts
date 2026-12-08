@@ -7,7 +7,9 @@
  * whitespace, and the tags are the unbroken run of tokens at its end that are each, whole, one of:
  * - `#<work>`: a registry work key (`#chore`) or one of the channel's keywords (`#css`);
  * - `seat:`, `model:`, `effort:`, `project:`, `task:` or `work:` with one value in that key's form;
- * - `#dry`, `#dry-run` or `#dryrun`.
+ * - `#dry`, `#dry-run` or `#dryrun`;
+ * - a mention of a work-type role that counts now (`<@&id>`, `context.roles`): that work's tag,
+ *   read exactly as `#<work>` is.
  * Read backwards from the last token, the run ends at the first token that is none of these: a
  * word, a tag with anything written against it (`#chore.`, `#chore[notes](link)`), or a key with a
  * value it cannot have. Everything before the run is the request as typed, and nothing in it is
@@ -19,6 +21,8 @@
  * - a key the channel ceiling owns (`mode:`, `pr:`, `deploy:` and the rest) anywhere is refused;
  * - a work tag or a specifier key before the run is listed in `Parsed.misplaced`. It was not read,
  *   so the message asked for something by name that it would not get, and nothing is started from it.
+ *   So is a work-type role (`context.roles`) mentioned anywhere before the run of tags, as
+ *   `@<work>`. It is found by its id (`<@&id>`) wherever it stands, whatever touches it.
  * A key is the word and its colon, whatever follows: `project:other`, `project: other` and a bare
  * `project:` are all the key. A key with a space after its colon is not a whole tag, so the run
  * ends there.
@@ -52,8 +56,10 @@ export interface Parsed {
   /** Channel keywords found in the request text; hints only. */
   keywordHits: KeywordHit[];
   /**
-   * A `#<work>` or `#<keyword>` hashtag was given, in the run of tags at the end or before it
-   * (`misplaced`). `work:` is not a hashtag.
+   * A `#<work>` or `#<keyword>` hashtag, or a work-type role mention (`@<work>`), was given, in the
+   * run of tags at the end or before it (`misplaced`). `work:` is not a hashtag. Whether the message
+   * is meant for the bot is routing's to say (`route.ts`): a channel that answers only a mention
+   * never reads one that does not mention the bot's own user, whatever it is tagged.
    */
   tagged: boolean;
   /** What the grammar refuses. Any problem refuses the message. */
@@ -92,7 +98,10 @@ export function asksDry(text: string): boolean {
   return DRY.test(text);
 }
 
-export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[] }): Parsed {
+const ROLE_MENTION = /^<@&(\d{1,20})>$/;
+
+export function parseMessage(raw: string, context: { workKeys: string[]; keywords: KeywordHit[]; roles?: Record<string, string> }): Parsed {
+  const roles = context.roles ?? {};
   const spec: Specifier = { dry: asksDry(raw) };
   let tagged = false;
   const problems: string[] = [];
@@ -111,6 +120,11 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   const tagOf = (token: string): { key: SpecKey; value: string; from?: Specifier['workFrom'] } | 'dry' | null => {
     const lower = token.toLowerCase();
     if (DRY_TAGS.has(lower)) return 'dry';
+    const role = ROLE_MENTION.exec(token)?.[1];
+    if (role !== undefined) {
+      const work = Object.hasOwn(roles, role) ? roles[role]! : undefined;
+      return work !== undefined && context.workKeys.includes(work) ? { key: 'work', value: work, from: 'tag' } : null;
+    }
     if (token.startsWith('#')) {
       const tag = lower.slice(1);
       if (context.workKeys.includes(tag)) return { key: 'work', value: tag, from: 'tag' };
@@ -134,8 +148,9 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
   for (const token of tokens.slice(first)) {
     const tag = tagOf(token[0]);
     if (tag && tag !== 'dry') {
-      // A hashtag that names work, as against `work:`, is how a message says it is meant for the bot (`tagged`).
-      if (token[0].startsWith('#')) tagged = true;
+      // A hashtag that names work, as against `work:`, is how a message says it is meant for the bot
+      // (`tagged`). A work-type role is that hashtag in every way, here too.
+      if (token[0].startsWith('#') || token[0].startsWith('<@&')) tagged = true;
       set(tag.key, tag.value, tag.from);
     }
   }
@@ -159,6 +174,16 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     for (const m of head.matchAll(hashtag)) misplaced.push(`#${m[1]!.toLowerCase()}`);
   }
   for (const m of head.matchAll(SPECIFIER)) misplaced.push(`${m[1]!.toLowerCase()}:`);
+  // A work-type role anywhere before the run of tags, found by its id in the text itself, so no
+  // punctuation against it hides it.
+  const run = first < tokens.length ? tokens[first]!.index : raw.length;
+  for (const [id, work] of Object.entries(roles)) {
+    if (!context.workKeys.includes(work)) continue;
+    const mention = `<@&${id}>`;
+    for (let at = raw.indexOf(mention); at !== -1; at = raw.indexOf(mention, at + 1)) {
+      if (at < run) { misplaced.push(`@${work}`); break; }
+    }
+  }
 
   const text = head.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim();
   const prose = text.replace(CODE, ' ');
@@ -168,7 +193,7 @@ export function parseMessage(raw: string, context: { workKeys: string[]; keyword
     if (re.test(prose)) keywordHits.push({ word: k.word, work: k.work });
   }
   const placed = [...new Set(misplaced)];
-  return { text, spec, keywordHits, tagged: tagged || placed.some(m => m.startsWith('#')), problems: [...new Set(problems)], misplaced: placed };
+  return { text, spec, keywordHits, tagged: tagged || placed.some(m => m.startsWith('#') || m.startsWith('@')), problems: [...new Set(problems)], misplaced: placed };
 }
 
 /**

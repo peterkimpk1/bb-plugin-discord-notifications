@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
+import { workNamed } from '../bot/role-names.ts';
 import { API, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
@@ -82,6 +83,9 @@ interface Sender {
  * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
  * those takes a `Sealed` request.
  */
+/** The deadline of a request with no files (`discordRequest`): a role create is out for no longer. */
+export const REQUEST_MS = 15_000;
+
 async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
@@ -89,7 +93,7 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
   const request = requestBody(body, files);
   // Longer than the runtime's own ten-second connect timeout, so a connection that never opened is
   // reported as that (nothing was sent) and not as this deadline (something may have been).
-  const timeout = files.length > 0 ? 60_000 : 15_000;
+  const timeout = files.length > 0 ? 60_000 : REQUEST_MS;
   try {
     const requested = Date.now();
     const response = await (sender.fetch ?? fetch)(url, {
@@ -390,6 +394,56 @@ export async function botGateway(options: { token: string; limiter: Limiter; fet
   const parsed = gatewayBotSchema.safeParse(outcome.json);
   if (!parsed.success) return { ok: false, status: null, retryMs: null, error: 'Discord returned no gateway address' };
   return { ok: true, url: parsed.data.url, remaining: parsed.data.session_start_limit.remaining, resetAfterMs: parsed.data.session_start_limit.reset_after };
+}
+
+/** The bot's token, its limiter and, in tests, the fake HTTP side: what every bot request is made with. */
+export interface BotHttp { token: string; limiter: Limiter; fetch?: typeof fetch }
+/**
+ * A role as Discord lists it (Permissions > Role Object): only what the role keeper reads. Its name is
+ * never kept: it is reduced as it is parsed to `work`, the work key it equals exactly, or null
+ * (`workNamed`). `permissions` is Discord's bit set as a decimal string: `'0'` is none.
+ */
+export interface GuildRole { id: string; work: string | null; permissions: string }
+const guildRoleSchema = (keys: Iterable<string>) => z.object({ id: z.string().regex(SNOWFLAKE), name: z.string(), permissions: z.string().regex(/^\d{1,40}$/) })
+  .transform((r): GuildRole => ({ id: r.id, work: workNamed(r.name, keys), permissions: BigInt(r.permissions).toString() }));
+/**
+ * The answer to one role request. A failure keeps Discord's numeric code (50013 Missing Permissions)
+ * and whether the request may have been carried out all the same.
+ */
+export type RoleCall<T> = { ok: true; value: T } | { ok: false; status: number | null; code: number | null; retryMs: number | null; error: string; ambiguous: boolean };
+/** What Discord's audit log says made a change: the plugin, never a person or a message. */
+const ROLE_REASON = 'BB Discord plugin: work-type roles';
+
+async function roleRequest<T>(o: BotHttp, path: string, method: 'GET' | 'POST', body: object | null, route: string, signal: AbortSignal, read: (json: unknown) => { value: T } | null): Promise<RoleCall<T>> {
+  const outcome = await discordRequest(new URL(`${API}${path}`), method, body, [], signal, {
+    limiter: o.limiter, scope: botScope(o.token), route,
+    headers: { Authorization: `Bot ${o.token}`, ...(method === 'GET' ? {} : { 'X-Audit-Log-Reason': ROLE_REASON }) }, ...(o.fetch ? { fetch: o.fetch } : {}),
+  });
+  if (!outcome.ok) return { ok: false, status: outcome.status ?? null, code: outcome.code, retryMs: outcome.retryMs, error: outcome.error, ambiguous: outcome.ambiguous === true };
+  const got = read(outcome.json);
+  return got === null ? { ok: false, status: null, code: null, retryMs: null, error: 'Discord returned no role', ambiguous: method !== 'GET' } : { ok: true, value: got.value };
+}
+const bad = <T>(error: string): RoleCall<T> => ({ ok: false, status: null, code: null, retryMs: null, error, ambiguous: false });
+const ids = (...values: string[]) => values.every(v => SNOWFLAKE.test(v));
+/** `GET /guilds/{id}/roles`: every role in a server, with the work key its name equals (of `keys`) and its permissions. A read; it never retries. */
+export function botRoles(o: BotHttp, guildId: string, keys: Iterable<string>, signal: AbortSignal): Promise<RoleCall<GuildRole[]>> {
+  if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles`, 'GET', null, `guild-roles:${guildId}`, signal, json => {
+    const r = z.array(guildRoleSchema(keys)).safeParse(json);
+    return r.success ? { value: r.data } : null;
+  });
+}
+
+/**
+ * `POST /guilds/{id}/roles`: a new role named after a work type, mentionable, with no permissions and
+ * not shown apart. Never repeated by the caller on an ambiguous failure: it may have been made.
+ */
+export function botCreateRole(o: BotHttp, guildId: string, work: string, signal: AbortSignal): Promise<RoleCall<GuildRole>> {
+  if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
+  return roleRequest(o, `/guilds/${guildId}/roles`, 'POST', { name: work, permissions: '0', mentionable: true, hoist: false }, `guild-roles:${guildId}`, signal, json => {
+    const r = guildRoleSchema([work]).safeParse(json);
+    return r.success ? { value: r.data } : null;
+  });
 }
 
 export function validateWebhook(value: string): boolean {

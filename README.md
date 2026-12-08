@@ -92,7 +92,22 @@ reads only configured channels, by default only messages that mention the bot's
 user, reacts with 👀 as soon as it reads one, and replies in a thread under it
 with the route the message would take. The bot always asks Discord for the
 Message Content intent, so it has to be turned on for the bot in the developer
-portal (Bot, Privileged Gateway Intents) in every setup. A channel can instead
+portal (Bot, Privileged Gateway Intents) in every setup.
+With Manage Roles, Claudia creates one mentionable role with no permissions
+per registry work type in each server that holds a configured channel, once,
+and records its id for that server (`src/bot/roles.ts`): typing `@chore`
+autocompletes. A mention of such a role is read exactly as `#chore` is, in
+every channel mode, while it is still in the server with no permissions: the
+tag in the run of tags at the end, and anywhere before the end, found by its
+id, not read, so nothing starts. It is not a mention of the bot: a channel
+that answers only a mention still needs one. After creating a role Claudia
+never edits, renames, assigns or deletes one. A recorded role missing from the
+server is made again only after a later list confirms it is gone. A create
+whose outcome is unknown is never retried on its own: status lists it as
+unconfirmed, with its attempt number, until the owner chooses Create again on
+the Intake page for that attempt; a create still in flight cannot be cleared. Without
+Manage Roles nothing is asked of Discord, and status and the Intake page say
+the permission is missing. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
 Without a TypeSafe key, a plain request gets the registry's kinds of work that

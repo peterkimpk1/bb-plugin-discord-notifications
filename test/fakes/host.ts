@@ -139,11 +139,12 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; spawnMs?: number } = {}) =>
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; spawnMs?: number; rolesTickMs?: number };
+export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
-async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; spawnMs?: number }) {
+async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: Extra) {
   const bbWorld: FakeBb = {
     threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
@@ -371,6 +372,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       deliver = host.harness.behavior.runService('deliver');
       return async () => { for (const s of dead) { s.controller.abort(); await s.done; } };
     }, setChannel, saveChannel, setPerson, status, online, logs,
+    /** Runs one of the plugin's CLI commands as `bb` does, and gives what it printed. */
+    cli: async (argv: string[]) => { const r = await host.harness.behavior.runCli(argv); return `${r.stdout}${r.stderr ?? ''}`; },
     /** A BB thread event for a thread the fake BB holds, as the host delivers it. */
     async emit(type: 'thread.created' | 'thread.idle' | 'thread.failed' | 'interaction.pending', threadId: string, rest: Record<string, unknown> = {}) {
       const t = bbWorld.threads.find(x => x.id === threadId)!;

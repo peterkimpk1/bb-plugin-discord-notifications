@@ -223,8 +223,8 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 
 - **Answers**: *Only when mentioned* (the default) or *Every message*. In a
   mention channel the bot reads only a message that mentions the bot's own user,
-  in the channel and in its threads. Mentioning one of the bot's roles does not
-  count. Any other message is not recorded at all: no reaction, no reply, no
+  in the channel and in its threads. Mentioning a role does not count, a
+  work-type role included (see **Work-type roles**). Any other message is not recorded at all: no reaction, no reply, no
   ledger row. So in a mention channel every reply that asks for a message (an
   answer, a new request, the same one again) says that message has to mention
   the bot.
@@ -752,6 +752,113 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   another word (`#drywall`). With starting off it changes nothing: every
   Discord message is a dry run.
 - A channel keyword in plain prose (`css`) is only a hint to Jev.
+- A mention of a work-type role (see **Work-type roles**) is a whole token of
+  the run of tags at the end, like `#<work>`: there it is that work's tag, and
+  every rule above applies to it as to a typed tag, in every channel mode:
+  in a channel that reads every message it marks the message as tagged, as
+  `#chore` does. Two different ones name two work types.
+  Anywhere before the run, the start of the message included, it is not read,
+  like a tag before the end (`@chore` in the reply's not-read list), and
+  nothing is started. That is found by the role's id in the text
+  (`<@&id>`) for every role Discord lists as mentioned, so brackets or
+  punctuation against it do not hide it. The text keeps it where it was typed.
+
+### Work-type roles
+
+The work types are roles in Discord too (NM-3661), so `@chore` autocompletes.
+Claudia needs Manage Roles to create them; the invite link asks for it. The
+code is `src/bot/roles.ts`.
+
+- In each server that holds a configured channel, Claudia creates one role per
+  registry work type, named exactly after it, mentionable, with no permissions
+  and not shown apart, once. She records its id for that server
+  (`bot_work_roles`), whatever bot account made it. After that she never
+  edits, renames, assigns or deletes any role, hers included. A work type
+  added to the registry gets its role at the next pass. One whose work type
+  left the registry stays where it is, and `status` lists it under `orphaned`
+  until someone deletes it in Discord; if the work type comes back, it is that
+  work type's role again.
+- A role mention is a tag only in the run of tags at the end, and only while
+  its id is recorded for that server, the role is still in the server, still
+  named exactly after its work type and with no permissions (as the gateway
+  last said), and its work type is in the registry. Intake and `status` use
+  the same check (`notATag`). It is checked when the message arrives and
+  again when a run is started, so a role that was renamed, gained permissions
+  or was deleted in between names nothing. A message stores only the role
+  ids, in its stored envelope. It is read exactly as the typed `#tag`, and it
+  is not a mention of the bot: a mention channel needs a mention of the bot
+  as before. Any other role is never a tag.
+- Claudia never stores, logs or shows a role's name: anyone can name a role,
+  and a name can hold a secret. Wherever one arrives, a gateway event or a
+  REST role list, it is reduced at once to one fact by one function
+  (`workNamed`, `src/bot/role-names.ts`): the work key it equals exactly, of
+  the registry's and every recorded work type, or none. The gateway
+  directory stores that fact as a number, never as text the sealer could
+  rewrite, so a work key that looks like a credential, or one that reads
+  `[redacted]`, gets the same answer in intake and `status`.
+- Each server row in the directory carries its format (`DIRECTORY_FORMAT`).
+  A row of any older format is never used: at start it is dropped with the
+  stored gateway session, in one transaction (both go or neither), so the
+  bot identifies fresh and Discord sends every server whole, names reduced as
+  above. That also removes role names an older version kept. A stored
+  session is resumed only while the directory holds a current-format server
+  row for its token, or the bot's last READY was recorded listing no server.
+  No recorded list is unknown, never none: the session is dropped and the
+  bot identifies fresh. A row of the current format resumes as before.
+- READY's session is saved in the same transaction as what the directory
+  keeps of READY (its session and server list): if the directory cannot keep
+  it, no session is saved and the bot identifies again. Any other event the
+  directory cannot keep holds the gateway's cursor, so a resume replays it.
+- A recorded role renamed in Discord is not a tag, whatever its new name, even
+  another work type's. `status` names roles only by work type and id: "Claudia's
+  chore role (ID) no longer has the name chore; rename it back". No
+  replacement is made while it exists. Renamed back, it is the tag again.
+- A recorded role missing from the server is named in status. It is made
+  again only on a later pass whose role list confirms it is still gone.
+- A create is recorded as `sending`, with the next attempt number, before it
+  is sent. One whose outcome is not known (a timeout, a 5xx, an abort, or a
+  process that ended with it outstanding) becomes `unconfirmed`: `status`
+  lists the work type and attempt under `unconfirmed`, and nothing more is
+  created for it in that server until the owner chooses **Create again** on
+  the Intake page (`roles.createAgain`). Create again names the attempt the
+  page showed and opens only that attempt while it is `unconfirmed`: a create
+  still `sending`, a made role and an older attempt from a stale page are
+  refused. Rows are never deleted, so an attempt number is never reused.
+- Only the process that sent a create changes its `sending` row again, when
+  the request ends, however it ends. That write is retried with backoff (six
+  tries); if the database stays locked it is written before that process's
+  next pass, with no restart. A pass that takes over a claim never changes a
+  row. Rows left `sending` by a process that exited become `unconfirmed`
+  once, when the next process starts, before its first pass.
+- Right before every create, including one Create again opened, the
+  server's roles are listed again, and no create is sent while a role with
+  the work type's name is in the server.
+- Discord takes no idempotency key, so a second role after a crash or a
+  second process cannot be ruled out; it is made impossible to miss instead,
+  from Discord rather than from memory. Each pass reports, from its own
+  latest role list, every role named for a work type whose id is not recorded
+  for any work type in that server: `status` lists
+  each under `others` and says "a role (ID) is named for chore; Claudia does
+  not use it; if Claudia made it, it is safe to delete". A pass that
+  sent a create lists the server again after it, so the status is always
+  read from one list taken after the pass's last create. A create that
+  succeeds is recorded when the work type has no recorded role yet, whatever
+  its attempt; nothing is ever adopted by name, and no role is deleted.
+- The wall clock decides no row's state. It is written for people to read
+  (`updated_at`, `missing_since`, `checkedAt`), and it times out
+  a claim (`bot_role_claims.expires_at`), which only keeps one pass at a
+  time.
+- One pass per server at a time, whatever the process or bot account
+  (`bot_role_claims`, by the server alone). Before each create the pass renews
+  its claim and checks that the token it began with is still the bot's;
+  removing or replacing the token in settings stops it.
+- The keeper looks when a server arrives, the bot's own roles change or a
+  role is changed or deleted, when the registry's work types change, after Create again,
+  and every ten minutes otherwise, or a minute after a problem.
+- Without Manage Roles nothing is asked of Discord in that server. `status`
+  (`intake.bot.roles`) names the server and the missing permission, and the
+  Intake page says so. Typed `#tags` work either way. An unreadable registry
+  creates nothing.
 - A message can never set the permission mode, the pull request limit, merge,
   deploy, production or caps (`permission:`, `pr:`, `deploy:` and similar are
   refused, wherever they are typed in the message, with or without a space

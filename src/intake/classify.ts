@@ -94,6 +94,8 @@ export async function classify(ctx: IntakeContext, input: {
   ran?: MessageRecord['ran']; threadId?: string | null; title?: string | null; signal?: AbortSignal;
   /** The message is meant for the bot (`RouteInput.addressed`). */
   addressed?: boolean;
+  /** The work-type roles the message mentions that are tags now, role id to work (`tagRoles`, `parseMessage`). */
+  roles?: Record<string, string>;
   /**
    * The BB project of the task the request tags, as the caller read it from BB Tasks, or null when
    * it cannot be told. It counts only for a request with a `task:` tag and no `project:` tag: its
@@ -107,7 +109,7 @@ export async function classify(ctx: IntakeContext, input: {
   const text = ctx.seal.text(input.text);
   // The one text there is. A message the seal changed is read as sealed, and the bot starts no run
   // from it (`BotStore.unchanged`), so nothing the seal took out can be what a start was decided on.
-  const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords });
+  const read = parseMessage(text, { workKeys: Object.keys(registry.work), keywords: channel.keywords, roles: input.roles ?? {} });
   const askedDry = read.spec.dry;
   const parsed = { ...read, spec: { ...read.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
@@ -168,8 +170,8 @@ function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; aut
  * of it. The classifier is not asked again: its answer is the one already given.
  * Nothing is awaited and nothing is written, so a caller can decide on it in the same turn.
  */
-export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'> & { addressed?: boolean | undefined }, now: { channel: Channel; author: string; images: number; taskProject: string | null }): Outcome {
-  const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords });
+export function routeNow(ctx: RouteContext, was: Pick<Classification, 'text' | 'jev' | 'jevError'> & { addressed?: boolean | undefined }, now: { channel: Channel; author: string; images: number; taskProject: string | null; roles?: Record<string, string> }): Outcome {
+  const read = parseMessage(was.text, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords, roles: now.roles ?? {} });
   // As the bot classifies: a dry run whatever the message says.
   const parsed = { ...read, spec: { ...read.spec, dry: true } };
   return routeWith(ctx, { channel: now.channel, parsed, author: now.author, jev: was.jev, jevError: was.jevError, replay: false, images: now.images, taskProject: now.taskProject, addressed: was.addressed });

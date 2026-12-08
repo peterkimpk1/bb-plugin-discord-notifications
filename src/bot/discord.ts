@@ -123,6 +123,11 @@ export const messageSchema = z.object({
    */
   mentions: z.array(z.object({ id: snowflake })).optional(),
   /**
+   * The roles the message mentions, by id. A work-type role Claudia made is a tag in the run of tags
+   * at the end of the text, read as its `#tag` (`gate.ts`, `roles.ts`); it is not a mention of the bot.
+   */
+  mention_roles: z.array(snowflake).optional(),
+  /**
    * The files on the message. Each is read on its own in `attachments.ts`, so one this schema did
    * not expect is skipped and named, never a reason to drop the message.
    */

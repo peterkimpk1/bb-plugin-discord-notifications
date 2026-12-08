@@ -91,7 +91,9 @@ const toChoice = (stored: string | null): OpenChoice | null => {
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };
 
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional() });
+/** Ids only: Discord's snowflakes. A role's work is read again each time (`tagRoles`), never stored. */
+const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),
@@ -334,6 +336,8 @@ export function createBotStore(db: Db, seal: Sealer) {
         },
       };
     },
+    /** Drops the stored gateway session, whatever token it is for: the next connection identifies. */
+    forgetSession() { db.prepare('DELETE FROM bot_session WHERE id=1').run(); },
     /** The bot's user from the stored session for this token. */
     sessionUser(token: string): { id: string; username: string } | null {
       const row = db.prepare('SELECT token_hash, body FROM bot_session WHERE id=1').get() as { token_hash: string; body: string } | undefined;

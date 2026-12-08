@@ -391,7 +391,8 @@ test('a bot in no server is shown the invite steps; a bot with no token shows no
     assert.equal(invite.origin + invite.pathname, 'https://discord.com/oauth2/authorize');
     assert.equal(invite.searchParams.get('client_id'), '700000000000000099');
     assert.equal(invite.searchParams.get('scope'), 'bot');
-    assert.equal(BigInt(invite.searchParams.get('permissions')!), EVERYONE, 'it asks for exactly the permissions the bot needs');
+    // The channel permissions, and Manage Roles for the work-type roles (NM-3661).
+    assert.equal(BigInt(invite.searchParams.get('permissions')!), EVERYONE | (1n << 28n), 'it asks for exactly the permissions the bot needs');
 
     // A READY that no longer lists a server means the bot was removed from it while away.
     t.gw.dispatch('GUILD_CREATE', guildCreate());

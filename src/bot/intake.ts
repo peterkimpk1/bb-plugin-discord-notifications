@@ -60,7 +60,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
 import type { BotUser, DiscordMessage } from './discord.ts';
-import { allowed, askedOf, gate, placeOf, type Envelope, type GateView, type Refusal } from './gate.ts';
+import { allowed, askedOf, gate, placeOf, tagRoles, workRolesOf, type Envelope, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type LoginSource } from './logins.ts';
 import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
@@ -101,6 +101,8 @@ export interface BotIntakeDeps {
   current(): { owner: string | null; paused: boolean; imageMaxBytes: number; running: boolean; bot?: BotUser | null };
   /** What kind of Discord channel an id is (`kinds.ts`). */
   kinds: Kinds;
+  /** The registry work type a role is a tag for now (`GateView.workRole`), or null. Without it no role is a tag. */
+  workRole?(guildId: string, roleId: string): string | null;
   starts?: StartDeps;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
@@ -194,6 +196,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       paused: s.paused, owner: s.owner || null, self: s.bot?.id ?? null, pausedSince: ms => d.store.pauses.since(ms),
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
+      ...(d.workRole ? { workRole: d.workRole } : {}),
     };
   };
   /** Whether starting runs is on right now. Off without the start dependencies. */
@@ -273,7 +276,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         // named here too, so the message sent again is one whose tags are read: only the names of
         // the grammar's own tags are taken from it (`Parsed.misplaced`), and none of its text.
         const notRead = say.typedOnly(live(), reachFor(home));
-        enqueue(m.id, home ? early(notRead, m.content, home) : notRead, { threadId: a.notice.threadId, under });
+        enqueue(m.id, home ? early(notRead, m.content, home, tagRoles(workRolesOf(m, view()), view())) : notRead, { threadId: a.notice.threadId, under });
         react({ id: m.id, channelId: m.channel_id }, a.notice.threadId, 'answered', 'refused');
       }
       return true;
@@ -406,20 +409,22 @@ export function createBotIntake(d: BotIntakeDeps) {
    * read, the channel's keywords and the keys of the grammar are still known. What it adds to the
    * reply is names of the grammar's own tags, never a value or a word of the message.
    */
-  function early(reply: say.Reply, text: string, channel: Channel): say.Reply {
+  function early(reply: say.Reply, text: string, channel: Channel, roles: Record<string, string> = {}): say.Reply {
     const reg = d.intake.registry();
-    return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords }).misplaced);
+    return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords, roles }).misplaced);
   }
 
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
+    // The work-type roles it mentions that are tags now, each read as its #tag. None is a mention of the bot.
+    const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
     const words = e.text.trim();
     const number = /^\d{1,3}[.)]?$/.test(words) ? Number(words.replace(/[.)]$/, '')) : null;
     const pick = open && number !== null ? open.options[number - 1] : undefined;
-    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel)), e.text, channel), label: none, row: null });
+    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel)), e.text, channel, roles), label: none, row: null });
     // A number that is none of the options, and anything that mentions the bot, is an answer that
     // missed: the question is asked again. Anything else said in the thread is a message of its own,
     // and routing decides below whether it is answered at all, as it does for every message.
@@ -439,7 +444,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Routing cannot run, so it cannot say whether this is chatter. Only a message meant for the bot is told.
       if (!meant) return { state: 'ignored', why: `${SETUP_UNAVAILABLE}, and the message was not addressed to the bot`, reply: null, label: none, row: null };
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
-      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on, reachFor(channel)), text, channel), label: none, row: null };
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on, reachFor(channel)), text, channel, pick ? {} : roles), label: none, row: null };
     }
     const owner = d.current().owner || null;
     // A request that may start a run and tags a task is in its task's project unless it names one
@@ -449,7 +454,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // starting off nothing is asked.
     let taskProject: string | null = null;
     if (on && d.starts && e.authorId === owner && !bound) {
-      const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords });
+      const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: pick ? {} : roles });
       if (spec.task && !spec.project) {
         try { taskProject = (await bounded(d.starts.tasks.facts(spec.task, signal), signal, TASKS_MS))?.bbProjectId ?? null; }
         catch (error) { if (signal.aborted) throw error; }
@@ -459,7 +464,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
       // A mention is meant for the bot. A reply in its thread is not, by being there: an answer to
       // its open question was read above, and anything else needs a mention, a hashtag or a keyword.
-      addressed: e.mentioned === true,
+      addressed: e.mentioned === true, roles: pick ? {} : roles,
     }, signal);
     // Not an answer to the open question, and not addressed to the bot by a mention: what routing
     // reads as chatter gets no reply; anything else is told how to answer the question.
@@ -518,6 +523,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt,
       route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
       classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: e.mentioned === true },
+      ...(e.roles ? { roles: e.roles } : {}),
     };
     return startFor(claim, ask, plan, signal);
   }
@@ -551,7 +557,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
     // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
-    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow }) : null;
+    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) }) : null;
     const verdict = startGate(ask, facts, {
       routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),

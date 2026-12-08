@@ -27,6 +27,25 @@ export interface Envelope {
   text: string;
   /** It mentioned the bot's user. In a channel that reads every message, a mention addresses the bot. */
   mentioned?: boolean;
+  /** The work-type roles it mentioned that counted when it arrived (`workRolesOf`). A role mention is not a mention of the bot. */
+  roles?: RoleMentions;
+}
+
+/**
+ * The work-type roles a message mentioned: its server and the role ids, and nothing else. Every later
+ * read resolves each id again (`tagRoles`), so a role that stopped counting since names no work.
+ */
+export interface RoleMentions { guildId: string; ids: string[] }
+
+/** Of the work-type roles a message mentioned, the ones that count now (`GateView.workRole`): role id to the work it names. */
+export function tagRoles(roles: RoleMentions | undefined, view: Pick<GateView, 'workRole'>): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!roles || !view.workRole) return out;
+  for (const id of roles.ids) {
+    const work = view.workRole(roles.guildId, id);
+    if (work !== null) out[id] = work;
+  }
+  return out;
 }
 
 /**
@@ -48,6 +67,12 @@ export interface GateView {
   channel(id: string): Channel | null;
   thread(discordThreadId: string): BoundThread | null;
   person(discordUserId: string): Person | null;
+  /**
+   * The registry work type a role is a tag for now, or null: Claudia recorded it for that work type
+   * in that server, it is still in the server with no permissions, and the work type is in the
+   * registry (`roles.ts`). Without it no role is a tag.
+   */
+  workRole?(guildId: string, roleId: string): string | null;
 }
 
 export type Refusal = 'paused' | 'ignored' | 'refused';
@@ -138,6 +163,13 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
+/** The work-type roles a message mentions that count now, by id (`mention_roles`). Undefined when none. */
+export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): RoleMentions | undefined {
+  if (!m.guild_id || !view.workRole) return undefined;
+  const ids = [...new Set(m.mention_roles ?? [])].filter(id => view.workRole!(m.guild_id!, id) !== null);
+  return ids.length ? { guildId: m.guild_id, ids } : undefined;
+}
+
 export function gate(m: DiscordMessage, view: GateView): Admission {
   // The same order as `placeOf`: a thread the bot opened first, so its id is never read as a channel's.
   const bound = view.thread(m.channel_id);
@@ -171,9 +203,11 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
   if (!content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 
+  // A work-type role is read as its #tag at the end of the text (`parseMessage`). It is not a mention of the bot.
+  const roles = workRolesOf(m, view);
   return {
     kind: 'admit',
-    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}) },
+    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}), ...(roles ? { roles } : {}) },
     ...admitFiles(m.attachments),
   };
 }
