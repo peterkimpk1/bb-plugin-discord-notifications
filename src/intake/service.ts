@@ -34,6 +34,17 @@ export interface IntakeSettings {
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
 
+/** The promise, or a rejection as soon as the signal aborts, so a stopping plugin is not left waiting on it. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 export function createIntake(bb: Api, settings: { current(): IntakeSettings; set(patch: { channelWebhooks?: string | null; webhookUrl?: string | null }): Promise<unknown> }, seal: Sealer) {
   const db = openDatabase(bb);
   const channels = createChannelStore(db);
@@ -244,13 +255,14 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       // The active path, read after the last await: the write below is synchronous, so nothing changes it in between.
       const result = writeSeats(settings.current().registryPath, { token, changes }, catalog);
       if (!result.ok) return { ok: false as const, stale: result.stale, problems: result.problems };
-      registryNow();
-      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${c.effort} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
-      // Committed: whatever happens reading the seats again, the save stands and its token is the one written.
-      try { return { ok: true as const, token: result.token, view: await seats(signal), refreshProblem: null }; }
-      catch (e) {
-        if (signal?.aborted) throw e;
-        return { ok: true as const, token: result.token, view: null, refreshProblem: 'Saved, but the seats could not be read again. Reload the Seats tab.' };
+      // Committed. From here on nothing can fail the save, not even the plugin stopping: it answers with the token written.
+      const saved = { ok: true as const, token: result.token };
+      try {
+        registryNow();
+        bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${c.effort} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
+        return { ...saved, view: await untilAborted(seats(signal), signal), refreshProblem: null };
+      } catch {
+        return { ...saved, view: null, refreshProblem: 'Saved, but the seats could not be read again. Reload the Seats tab.' };
       }
     },
 

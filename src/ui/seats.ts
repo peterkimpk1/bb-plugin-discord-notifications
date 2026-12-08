@@ -55,21 +55,19 @@ export function fitEffort(view: SeatsView, seat: Seat, provider: string, model: 
 export const poolOptions = (view: SeatsView) => view.pools;
 
 /**
- * A draft after picking another model: the effort fitted, and the pool the seat's own when the
- * provider stays, else the one the provider's other seats use, else none until the person picks.
+ * A draft after picking another model: the effort fitted. The pool stays while the provider does;
+ * a provider change presets it: the seat's own pool back on its own provider, else the pool that
+ * provider's other seats use, else none until the person picks.
  */
 export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, key: string): SeatDraft {
   const { provider, model } = fromModelKey(key);
-  const pool = provider === seat.provider ? seat.pool : providerIn(view, provider)?.seatPool ?? '';
+  const pool = provider === draft.provider ? draft.pool : provider === seat.provider ? seat.pool : providerIn(view, provider)?.seatPool ?? '';
   return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool };
 }
 
-/** The changes to send: seats whose provider, model, effort or pool differs from the file, with a pool picked. */
-export function seatChanges(view: SeatsView, drafts: Record<string, SeatDraft>) {
-  return view.seats.flatMap(s => {
-    const d = drafts[s.name];
-    if (!d || !d.pool) return [];
-    return d.provider !== s.provider || d.model !== s.model || d.effort !== s.effort || d.pool !== s.pool
-      ? [{ seat: s.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool }] : [];
-  });
+export const edited = (seat: Seat, d: SeatDraft) => d.provider !== seat.provider || d.model !== seat.model || d.effort !== seat.effort || d.pool !== seat.pool;
+
+/** The change one seat's Save sends: null while the draft matches the file or has no pool picked. */
+export function seatChange(seat: Seat, d: SeatDraft) {
+  return d.pool && edited(seat, d) ? { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool } : null;
 }

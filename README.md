@@ -181,11 +181,14 @@ model, effort, pool and the work types that use it, and switches a seat's
 model and effort (`src/intake/seats.ts`). Providers are the ones BB has
 (`providers.list`), never the registry's rows, and each provider's models are
 the ones BB lists for it (`providers.models`), offered as their own choices
-even when two providers share a model id. A save names the provider and model
-picked and saves exactly that pair. A provider whose answer is not its own is
-unavailable: it offers no models and no seat is saved to it. On a provider
-change the tab asks for the registry pool, preset to the one that provider's
-other seats use. Service tiers are not edited: a saved seat on a provider BB
+even when two providers share a model id. Each seat has its own Save, which
+sends only that seat and leaves other seats' unsaved edits as they are; it
+names the provider and model picked and saves exactly that pair. A provider
+whose answer is not its own is unavailable: it offers no models and no seat is
+saved to it. On a provider change the tab asks for the registry pool, preset to
+the one that provider's other seats use; a pool picked stays through model
+changes on that provider, and the seat cannot be saved until it has one.
+Service tiers are not edited: a saved seat on a provider BB
 reports tiers for is on `default`, the tier Discord starts pin, and one
 without tiers has no field. Efforts stop at the registry's floor, or a higher
 one a work type the seat serves sets.
@@ -197,8 +200,9 @@ and stringify would change; it may normalise formatting, never values. It
 writes a temporary file, reads it back with the starts path's reader,
 hard-links the old file as `registry.json.bak-<UTC time>`, checks the link
 still has the token's hash and the path still names that file, and renames. A
-committed save always answers with the token of the bytes written; reading the
-seats again afterwards can fail on its own without undoing it. The next start
+committed save always answers with the token of the bytes written, even when
+the plugin stops before it answers; reading the seats again afterwards can fail
+on its own without undoing it. The next start
 reads the new file; a run already started keeps its model.
 
 `scripts/intake.ts` runs the same code outside BB against a local ledger in

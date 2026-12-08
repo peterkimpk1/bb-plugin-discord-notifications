@@ -43,13 +43,12 @@ export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog()
     catalog,
     /** While set, each models answer waits for it. */
     gate: null as Promise<void> | null,
-    /** Which provider-list reads fail, by their 1-based number. */
-    listFails: (_n: number) => false,
+    /** Runs before each provider-list read, by its 1-based number: throwing fails that read, a promise holds it. */
+    beforeList: (_n: number): void | Promise<void> => {},
     listCalls: 0,
     area: {
       list: async () => {
-        fake.listCalls++;
-        if (fake.listFails(fake.listCalls)) throw new Error('BB did not answer');
+        await fake.beforeList(++fake.listCalls);
         return all();
       },
       models: async ({ providerId }: { providerId?: string } = {}) => {

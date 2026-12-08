@@ -17,7 +17,7 @@ import { allowedEfforts } from '../src/intake/seat-rules.ts';
 import { applySeatChanges, catalogFrom, readToken, registryHash, seatFloor, unsafeNumbers, writeSeats, type Catalog, type SeatChange } from '../src/intake/seats.ts';
 import type { SeatsView } from '../src/rpc.ts';
 import plugin from '../server.ts';
-import { draftOf, effortOptions, fitEffort, modelKey, modelOptions, poolOptions, retarget, seatChanges } from '../src/ui/seats.ts';
+import { draftOf, effortOptions, fitEffort, modelKey, modelOptions, poolOptions, retarget, seatChange } from '../src/ui/seats.ts';
 import { fakeCatalog, fakeProviders, type FakeEntry } from './fakes/models.ts';
 import { hostSetup, PETER, registryPath, until } from './fakes/host.ts';
 
@@ -342,7 +342,7 @@ test('a committed save reports success with the token of the bytes written, even
   try {
     const v = await rpc<SeatsView>('seats.get');
     // The save reads BB's providers once to check the change, then once more to refresh: only that one fails.
-    providers.listFails = n => n === 3;
+    providers.beforeList = n => { if (n === 3) throw new Error('BB did not answer'); };
     const r = await rpc<Saved>('seats.save', { token: v.token, changes: [change('ui-author', 'claude-opus-5-5', 'high')] });
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.deepEqual(r.token, { path, hash: registryHash(readFileSync(path, 'utf8')) });
@@ -352,6 +352,26 @@ test('a committed save reports success with the token of the bytes written, even
     const next = await rpc<Saved>('seats.save', { token: r.token, changes: [change('light', 'claude-sonnet-5-5', 'xhigh')] });
     assert.equal(next.ok, true, 'the returned token saves again');
   } finally { await harness.lifecycle.dispose(); }
+});
+
+test('a committed save still answers success with its token when the plugin is disposed while the seats are read again', async () => {
+  const path = registryCopy();
+  const providers = fakeProviders();
+  const { harness, rpc } = await host(path, providers);
+  let release!: () => void;
+  try {
+    const v = await rpc<SeatsView>('seats.get');
+    const held = new Promise<void>(r => { release = r; });
+    providers.beforeList = n => n === 3 ? held : undefined;
+    const saving = rpc<Saved>('seats.save', { token: v.token, changes: [change('ui-author', 'claude-opus-5-5', 'high')] });
+    await until(() => providers.listCalls === 3);
+    assert.equal(loadRegistry(path).seats['ui-author']!.effort, 'high', 'committed before the refresh');
+    await harness.lifecycle.dispose();
+    const r = await saving;
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.deepEqual(r.token, { path, hash: registryHash(readFileSync(path, 'utf8')) });
+    assert.equal(r.view, null);
+  } finally { release?.(); await harness.lifecycle.dispose(); }
 });
 
 test('with no readable registry the Seats view says why and a save writes nothing', async () => {
@@ -423,11 +443,12 @@ test('the page offers each provider\'s models as their own choices, the efforts 
     assert.deepEqual(retarget(v, seat('ui-author'), draft, modelKey('claude-code', 'claude-sonnet-5-5')), { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'max', pool: 'claude' },
       'the same provider keeps the seat\'s pool');
 
-    assert.deepEqual(seatChanges(v, {
-      'ui-author': { ...draft, effort: 'high' },
-      light: draftOf(seat('light')),
-      'hard-backend': { provider: 'claude-code', model: 'claude-fable-5-2', effort: 'high', pool: 'claude' },
-    }), [change('ui-author', 'claude-opus-5-5', 'high'), change('hard-backend', 'claude-fable-5-2', 'high')], 'an unchanged seat is not sent');
+    const picked = { ...retarget(v, seat('ui-author'), draft, modelKey('codex', 'gpt-6.2-sol')), pool: 'claude' };
+    assert.equal(retarget(v, seat('ui-author'), picked, modelKey('codex', 'gpt-6.2-astra')).pool, 'claude', 'a model change on the same provider keeps the picked pool');
+    assert.equal(retarget(v, seat('ui-author'), picked, modelKey('claude-code', 'claude-sonnet-5-5')).pool, 'claude', 'back on its own provider, the seat\'s pool');
+
+    assert.deepEqual(seatChange(seat('ui-author'), { ...draft, effort: 'high' }), change('ui-author', 'claude-opus-5-5', 'high'));
+    assert.equal(seatChange(seat('light'), draftOf(seat('light'))), null, 'an unchanged seat has nothing to send');
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -444,7 +465,7 @@ test('with no other seat on a provider the pool is not preset, and the page send
     const seat = v.seats.find(s => s.name === 'hard-backend')!;
     const moved = retarget(v, seat, draftOf(seat), modelKey('codex', 'gpt-6.2-astra'));
     assert.equal(moved.pool, '');
-    assert.deepEqual(seatChanges(v, { 'hard-backend': moved }), [], 'a seat with no pool picked is not sent');
-    assert.deepEqual(seatChanges(v, { 'hard-backend': { ...moved, pool: 'codex' } }), [change('hard-backend', 'gpt-6.2-astra', 'high')]);
+    assert.equal(seatChange(seat, moved), null, 'a seat with no pool picked is not sent');
+    assert.deepEqual(seatChange(seat, { ...moved, pool: 'codex' }), change('hard-backend', 'gpt-6.2-astra', 'high'));
   } finally { await harness.lifecycle.dispose(); }
 });
