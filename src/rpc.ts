@@ -138,6 +138,32 @@ export const tryResultSchema = z.object({
 });
 export type TryResult = z.infer<typeof tryResultSchema>;
 
+/**
+ * The Seats page (NM-3670): each registry seat, the work types that use it, and the models BB lists
+ * per provider. `hash` is the registry file's content hash as read; a save names it and is refused
+ * when the file no longer has it.
+ */
+const catalogModelSchema = z.object({ model: z.string(), label: z.string(), efforts: z.array(z.string()) });
+export const seatsViewSchema = z.object({
+  ok: z.boolean(), error: z.string().nullable(), path: z.string(), hash: z.string().nullable(),
+  effortOrder: z.array(z.string()), effortFloor: z.string().nullable(),
+  seats: z.array(z.object({
+    name: z.string(), provider: z.string(), model: z.string(), effort: z.string(), pool: z.string(), serviceTier: z.string().nullable(),
+    subagents: z.object({ model: z.string(), effort: z.string() }).nullable(),
+    /** The lowest effort this seat may take: the registry's floor, or a higher one a work type it serves sets. */
+    floor: z.string().nullable(),
+    work: z.array(z.string()),
+  })),
+  /** A provider the registry's seats use. `pool` is null when its seats disagree on one; `error` when BB could not list its models. */
+  providers: z.array(z.object({ id: z.string(), pool: z.string().nullable(), error: z.string().nullable(), models: z.array(catalogModelSchema) })),
+});
+export type SeatsView = z.infer<typeof seatsViewSchema>;
+export const seatChangeSchema = z.object({ seat: z.string().min(1), model: z.string().min(1), effort: z.string().min(1) }).strict();
+const seatsSaveResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), view: seatsViewSchema }),
+  z.object({ ok: z.literal(false), stale: z.boolean(), problems: z.array(z.string()) }),
+]);
+
 export const rpcContract = defineRpcContract({
   overview: { input: z.null(), output: overviewSchema },
   'channels.list': { input: z.null(), output: z.object({ channels: z.array(channelViewSchema) }) },
@@ -157,6 +183,9 @@ export const rpcContract = defineRpcContract({
     input: z.object({ threadIds: z.array(z.string().regex(/^thr_[a-z0-9_-]{1,64}$/)).min(1).max(200) }).strict(),
     output: z.object({ channels: z.record(z.string(), z.string()) }),
   },
+  'seats.get': { input: z.null(), output: seatsViewSchema },
+  /** Rewrites the routing registry's seats; refused when the file changed since `hash` was read. */
+  'seats.save': { input: z.object({ hash: z.string(), changes: z.array(seatChangeSchema).min(1).max(50) }).strict(), output: seatsSaveResult },
   'people.list': { input: z.null(), output: z.object({ people: z.array(personViewSchema) }) },
   'people.save': { input: z.object({ person: personInputSchema, expectedUpdatedAt: z.number().nullable() }).strict(), output: personResult },
   'people.remove': { input: z.object({ id: z.string() }).strict(), output: z.object({ ok: z.boolean(), problems: z.array(z.string()) }) },

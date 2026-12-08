@@ -12,6 +12,7 @@ import type { PersonInput } from '../../src/intake/people.ts';
 import type { ChannelView, Overview } from '../../src/rpc.ts';
 import plugin from '../../server.ts';
 import { FakeGateway, fakeDiscordHttp } from './discord.ts';
+import { fakeProviders } from './models.ts';
 
 export const registryPath = new URL('../fixtures/registry.json', import.meta.url).pathname;
 export const notifyHook = 'https://discord.com/api/webhooks/123456789012345678/notify-token';
@@ -185,6 +186,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
     },
+    // The models BB reports per provider, for the Seats page (NM-3670).
+    providers: fakeProviders().area,
     system: {
       providerStates: async ({ hostId }: { hostId: string }) => {
         bbWorld.loginReads.push(hostId);

@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { openDatabase } from '../db.ts';
 import { validateWebhook } from '../notification.ts';
-import type { ChannelView, ImageResult, ImageView, LearningView, TryResult, VersionView } from '../rpc.ts';
+import type { ChannelView, ImageResult, ImageView, LearningView, SeatsView, TryResult, VersionView } from '../rpc.ts';
 import type { Sealer } from '../egress.ts';
 import {
   channelInputSchema, channelProblems, createChannelStore, DEFAULT_CHANNEL_ID, parseWebhookMap, PERMISSION_MODES, PULL_REQUEST_LIMITS,
@@ -14,7 +14,8 @@ import { createImageStore, type MessageImage } from './images.ts';
 import { BASE_CRITERIA, createJevClient, ranked } from './jev.ts';
 import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
-import { loadRegistry, RegistryError, type Registry } from './registry.ts';
+import { loadRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
+import { catalogFrom, registryProviders, seatsView, writeSeats, type SeatChange } from './seats.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 import { own } from '../own.ts';
@@ -151,6 +152,15 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     }));
   }
 
+  /** The Seats page: the registry read now, with the models BB lists now for each provider it uses. */
+  async function seats(signal?: AbortSignal): Promise<SeatsView> {
+    const path = settings.current().registryPath;
+    let read: ReturnType<typeof readRegistryFile> | RegistryError;
+    try { read = readRegistryFile(path); } catch (e) { read = e instanceof RegistryError ? e : new RegistryError(String(e)); }
+    const catalog = read instanceof RegistryError ? {} : await catalogFrom(bb.sdk.providers, registryProviders(read.registry), signal);
+    return seatsView(path, read, catalog);
+  }
+
   const webhookSet = (id: string) => {
     const s = settings.current();
     if (id === DEFAULT_CHANNEL_ID) return !!s.webhookUrl && validateWebhook(s.webhookUrl);
@@ -212,6 +222,25 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
         options: { permissionModes: [...PERMISSION_MODES], pullRequest: [...PULL_REQUEST_LIMITS] },
         hosts: await hosts(),
       };
+    },
+
+    seats,
+
+    /**
+     * Switches seats' models and efforts in the routing file, checked against what BB lists now. The
+     * next start reads the new file; a run already started keeps what it started with.
+     */
+    async saveSeats(hash: string, changes: SeatChange[], signal?: AbortSignal) {
+      const path = settings.current().registryPath;
+      let providers: string[];
+      try { providers = registryProviders(readRegistryFile(path).registry); }
+      catch (e) { return { ok: false as const, stale: false, problems: [e instanceof RegistryError ? e.message : String(e)] }; }
+      // A model a change names may be another provider's: every provider the registry uses is asked.
+      const result = writeSeats(path, { hash, changes }, await catalogFrom(bb.sdk.providers, providers, signal));
+      if (!result.ok) return { ok: false as const, stale: result.stale, problems: result.problems };
+      registryNow();
+      bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.model} ${c.effort}`).join('; ')}); the file as it was is at ${result.backup}`);
+      return { ok: true as const, view: await seats(signal) };
     },
 
     listChannels() { return { channels: channels.list().map(view) }; },

@@ -455,7 +455,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
       <Problems problems={d.problems} />
       {!overview.registry.ok && <Problems problems={[`Registry: ${overview.registry.error ?? 'unavailable'}`]} />}
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Seats it can route to" wide hint="Model and effort come from the routing registry, not from this page">
+        <Field label="Seats it can route to" wide hint="Each seat's model and effort are set on the Seats tab">
           <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
         </Field>
         <Field label="Permission mode">

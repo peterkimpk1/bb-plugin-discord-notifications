@@ -8,7 +8,7 @@ import { parseMessage } from '../src/intake/parse.ts';
 import { parseRegistry, shapeOf } from '../src/intake/registry.ts';
 import { route, type Outcome } from '../src/intake/route.ts';
 import type { PersonInput } from '../src/intake/people.ts';
-import type { ChannelView, DirectoryView, LearningView, Overview, PersonView, TryResult, VersionView } from '../src/rpc.ts';
+import type { ChannelView, DirectoryView, LearningView, Overview, PersonView, SeatsView, TryResult, VersionView } from '../src/rpc.ts';
 import { ApiContext, type Api } from '../src/ui/api.ts';
 import { IntakePage } from '../src/ui/IntakePage.tsx';
 import { ToastHost } from '../src/ui/kit.tsx';
@@ -218,6 +218,25 @@ const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'fac
           ],
         };
 
+/** The Seats page's view of the fixture, with a synthetic model list per provider as BB would report it. */
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+let seatsView: SeatsView = {
+  ok: true, error: null, path: '~/.config/bb-factory/registry.json', hash: 'demo-1', effortOrder: REG.effortOrder, effortFloor: REG.effortFloor ?? null,
+  seats: Object.entries(REG.seats).map(([name, s]) => ({
+    name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool, serviceTier: s.serviceTier ?? null,
+    subagents: s.subagents || null, floor: REG.effortFloor ?? null, work: Object.entries(REG.work).filter(([, x]) => x.includes(name)).map(([w]) => w),
+  })),
+  providers: [
+    { id: 'claude-code', pool: 'claude', error: null, models: [
+      { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts }, { model: 'claude-fable-5-2', label: 'Fable 5.2', efforts },
+      { model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts }, { model: 'claude-haiku-5-5', label: 'Haiku 5.5', efforts: ['low', 'medium', 'high'] },
+    ] },
+    { id: 'codex', pool: 'codex', error: null, models: [
+      { model: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', efforts: efforts.slice(0, 4) }, { model: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: efforts.slice(0, 4) },
+    ] },
+  ],
+};
+
 const wait = (ms = 220) => new Promise(r => setTimeout(r, ms));
 const validWebhook = (url: string) => /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url);
 
@@ -278,6 +297,21 @@ const api: Api = {
         };
         if (o.kind === 'route' && shapeOf(REG, o.work, o.seats[0]!.seat) !== 'one-thread') result.why = [...result.why, `shape: ${shapeOf(REG, o.work, o.seats[0]!.seat)}`];
         return result;
+      }
+      case 'seats.get': return seatsView;
+      case 'seats.save': {
+        if (i.hash !== seatsView.hash) return { ok: false, stale: true, problems: ['The routing registry changed since this page read it. Reload the seats and try again.'] };
+        const changes = i.changes as { seat: string; model: string; effort: string }[];
+        const providerOf = (model: string) => seatsView.providers.find(p => p.models.some(m => m.model === model));
+        seatsView = {
+          ...seatsView, hash: `demo-${Date.now()}`,
+          seats: seatsView.seats.map(s => {
+            const c = changes.find(x => x.seat === s.name);
+            const p = c && providerOf(c.model);
+            return c ? { ...s, model: c.model, effort: c.effort, ...(p ? { provider: p.id, pool: p.pool ?? s.pool } : {}) } : s;
+          }),
+        };
+        return { ok: true, view: seatsView };
       }
       case 'people.list': return { people };
       case 'people.save': {

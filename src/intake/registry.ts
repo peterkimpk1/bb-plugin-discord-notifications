@@ -41,6 +41,11 @@ export function parseRegistry(json: unknown): Registry {
 }
 
 export function loadRegistry(path: string): Registry {
+  return readRegistryFile(path).registry;
+}
+
+/** The registry and the exact text it was read from, in one read: the Seats page hashes that text. */
+export function readRegistryFile(path: string): { text: string; json: unknown; registry: Registry } {
   if (!path) throw new RegistryError('Set registryPath to the routing registry.json');
   let text: string;
   try { text = readFileSync(path, 'utf8'); }
@@ -48,7 +53,7 @@ export function loadRegistry(path: string): Registry {
   let json: unknown;
   try { json = JSON.parse(text); }
   catch { throw new RegistryError(`The registry at ${path} is not JSON`); }
-  return parseRegistry(json);
+  return { text, json, registry: parseRegistry(json) };
 }
 
 const rank = (reg: Registry, effort: string | undefined) => effort ? reg.effortOrder.indexOf(effort) : -1;
