@@ -729,7 +729,7 @@ test('five full history pages or denied access report the place and possible gap
     t.gw.current.serverClose(1006);
     await until(async () => {
       const reason = (await t.status()).intake.bot.reason ?? '';
-      return reason.includes(first) && reason.includes(CH) && /gap/i.test(reason);
+      return reason.includes(first) && reason.includes(CH) && /Five-page limit/.test(reason) && /403/.test(reason);
     });
     assert.equal(pages, 5);
   } finally { await t.stop(); }
@@ -749,12 +749,13 @@ test('a skipped live message remains skipped after a trigger change, including a
     const content = 'Fix the dated fixture #chore';
     const skipped = t.send({ content, mentions: [] });
     const overlap = nextId();
+    const control = nextId();
     let fetched = false;
     const page = deferred<void>();
     t.http.control.respond = call => {
       if (call.path !== `/channels/${CH}/messages` || call.method !== 'GET') return;
       fetched = true;
-      return page.promise.then(() => historyPage(call, [overlap, skipped].map(id => ({
+      return page.promise.then(() => historyPage(call, [control, overlap, skipped].map(id => ({
         id, channel_id: CH, author: { id: PETER }, type: 0, mentions: [], content,
       }))));
     };
@@ -763,7 +764,7 @@ test('a skipped live message remains skipped after a trigger change, including a
     t.send({ id: overlap, content, mentions: [] });
     await t.setChannel({ trigger: 'every' });
     page.resolve();
-    await until(async () => !(await t.status()).intake.bot.reason?.includes('Checking'));
+    await until(() => t.repliesIn(control).length === 1);
     assert.deepEqual(t.rows('SELECT id FROM bot_messages WHERE id IN (?,?)', skipped, overlap), []);
   } finally { await t.stop(); }
 });
@@ -961,7 +962,7 @@ test('an enrollment clock response from a retired socket cannot write the cutoff
   } finally { await t.stop(); }
 });
 
-test('a failed pre-commit sample uses the commit clock margin and a delayed post-commit sample keeps the whole interval', async () => {
+test('a missing pre-commit sample counts every ID before the verified upper edge', async () => {
   const t = await setup();
   try {
     let now = Math.ceil(Date.now() / 1000) * 1000;
@@ -979,22 +980,22 @@ test('a failed pre-commit sample uses the commit clock margin and a delayed post
     };
     const saving = t.saveChannel({ discordChannelId: place });
     await until(() => probes === 2);
-    const beforeMargin = t.idSentAt(-121_000), insideMargin = t.idSentAt(-119_000);
+    const oldest = t.idSentAt(-121_000), earlier = t.idSentAt(-119_000);
     now += 5000;
     const duringProbe = t.idSentAt(-2000);
     clock.resolve(new Response('{}', { headers: { date: new Date(now).toUTCString(), 'cf-cache-status': 'MISS' } }));
     assert.ok((await saving).ok);
     const later = t.idSentAt(2000);
     t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: place, type: 0 }] });
-    const page = [later, duringProbe, insideMargin, beforeMargin].map(id => ({
+    const page = [later, duringProbe, earlier, oldest].map(id => ({
       id, channel_id: place, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], content: 'Fix the fixture #chore', type: 0,
     }));
     t.http.control.respond = call => call.path === `/channels/${place}/messages` && call.method === 'GET' ? historyPage(call, page) : undefined;
     now += 3000;
     t.gw.current.push({ op: 7 });
     await until(() => !!messageRow(t, later));
-    for (const id of [duringProbe, insideMargin, beforeMargin]) assert.equal(messageRow(t, id), undefined);
-    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*2 messages`));
+    for (const id of [duringProbe, earlier, oldest]) assert.equal(messageRow(t, id), undefined);
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*3 messages`));
   } finally { await t.stop(); }
 });
 
@@ -1059,5 +1060,80 @@ test('fresh history cannot use the previous session’s member roles or a later 
     assert.equal(gets, 0);
     assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`Possible history gap.*${CH}`));
     assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', CH), [{ pending: 1 }]);
+  } finally { await t.stop(); }
+});
+
+test('revoking history permission during a GET and restoring it before the empty response leaves a gap', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const page = deferred<Response>();
+    let asked = false;
+    t.http.control.respond = call => {
+      if (call.path === `/channels/${CH}/messages` && call.method === 'GET') {
+        asked = true;
+        return page.promise;
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => asked);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: PETER, roles: [], channels: [{ id: CH, type: 0 }] });
+    historyGuild(t);
+    page.resolve(Response.json([]));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${CH}.*no older message to confirm`, 'i'));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', CH), [{ pending: 1 }]);
+  } finally { await t.stop(); }
+});
+
+test('a fatal close during the first outstanding page exposes the pending gap through token clear', async () => {
+  const t = await setup();
+  try {
+    historyGuild(t);
+    const page = deferred<Response>();
+    let outstanding: AbortSignal | undefined;
+    t.http.control.respond = (call, signal) => {
+      if (call.path === `/channels/${CH}/messages` && call.method === 'GET') {
+        outstanding = signal ?? undefined;
+        return page.promise;
+      }
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => !!outstanding);
+    t.gw.current.serverClose(4014);
+    await until(async () => (await t.status()).intake.bot.state === 'stopped');
+    assert.ok(outstanding!.aborted);
+    page.resolve(Response.json([]));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`Message Content intent.*Possible history gap.*${CH}`));
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`No bot token.*Possible history gap.*${CH}`));
+  } finally { await t.stop(); }
+});
+
+test('a host three minutes fast cannot certify a lower edge after an unverified pre-commit sample', async () => {
+  const t = await setup();
+  try {
+    const place = '123456789012345675';
+    t.wallStep(180_000);
+    t.http.control.respond = call => call.path === '/gateway' ? Response.json({}) : undefined;
+    await t.setChannel({ discordChannelId: place });
+    const sent = t.idSentAt(200);
+    t.wallStep(-180_000);
+    t.step(65_000);
+    t.gw.dispatch('GUILD_CREATE', { id: '987', name: 'Factory', owner_id: BOT_USER.id, roles: [], channels: [{ id: place, type: 0 }] });
+    const allowPage = deferred<void>();
+    let fetched = false;
+    t.http.control.respond = call => {
+      if (call.path !== `/channels/${place}/messages` || call.method !== 'GET') return;
+      fetched = true;
+      return allowPage.promise.then(() => historyPage(call, [{ id: sent, channel_id: place, author: { id: PETER }, mentions: [{ id: BOT_USER.id }], content: 'Fix this #chore', type: 0 }]));
+    };
+    t.gw.current.push({ op: 7 });
+    await until(() => fetched && !!t.database().prepare('SELECT 1 FROM bot_history WHERE place=? AND enrolled_from IS NOT NULL').get(place));
+    allowPage.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.match((await t.status()).intake.bot.reason ?? '', new RegExp(`${place}.*1 message`));
+    assert.deepEqual(t.rows('SELECT pending FROM bot_history WHERE place=?', place), [{ pending: 1 }]);
+    assert.equal(messageRow(t, sent), undefined);
   } finally { await t.stop(); }
 });

@@ -24,7 +24,9 @@ test('the fiftieth page ends the pass, including when empty places consumed it',
   let requests = 0;
   await f.run(async () => { requests++; return Response.json([]); });
   assert.equal(requests, 50);
-  assert.deepEqual(f.history.problems().map(p => p.place), ['51', '52']);
+  const gaps = f.history.problems();
+  assert.equal(gaps.length, 52);
+  assert.deepEqual(gaps.filter(p => p.problem.includes('Fifty-page')).map(p => p.place), ['51', '52']);
   f.db.close();
 });
 
@@ -75,7 +77,7 @@ test('a channel re-enrolled during an outstanding history read uses its new boun
     return Response.json([{ id: '8000000', channel_id: '1', author: { id: '2' }, type: 0, content: '' }]);
   });
   assert.deepEqual(f.admitted, []);
-  assert.deepEqual(f.history.problems(), []);
+  assert.deepEqual(f.history.problems(), [{ place: '1', problem: 'no older message to confirm' }]);
   f.db.close();
 });
 
@@ -115,7 +117,8 @@ test('a global history 429 retries inside budget and a longer hold reports the p
     return Response.json([]);
   });
   assert.equal(calls, 3);
-  assert.deepEqual(f.history.problems().map(p => p.place), ['2']);
+  assert.deepEqual(f.history.problems().map(p => p.place), ['1', '2']);
+  assert.match(f.history.problems()[1]!.problem, /rate limit/i);
   f.db.close();
 });
 

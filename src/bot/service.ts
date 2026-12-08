@@ -34,7 +34,7 @@ import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { placeOf } from './gate.ts';
-import { createHistory, historyProblems, recordMembership, type RegisterEnrollment, type HistoryPlace } from './history.ts';
+import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
@@ -189,8 +189,6 @@ export function createBot(
   let state: BotState = { kind: 'off' };
   const shownState = (): BotState => state.kind === 'ready' && !state.alive() ? { kind: 'stale' } : state;
   let history: ReturnType<typeof createHistory> | null = null;
-  let scanning = false;
-  let historyFailure: string | null = null;
   function places(): HistoryPlace[] {
     const channels = new Map(intake.channels.list().filter(c => c.discordChannelId).map(c => [c.id, c.discordChannelId]));
     const threads = intake.db.prepare('SELECT channel,discord_thread_id AS id,parent_channel_id AS parent FROM bot_threads').all() as (HistoryPlace & { channel: string })[];
@@ -231,11 +229,9 @@ export function createBot(
     const source = currentConnection();
     const before = source ? await source.rest.enrollmentTime(source.signal) : null;
     return ids => {
-      const committedAt = Date.now();
       const active = currentConnection();
       const preCommitId = before !== null && active === source ? firstIdAt(before) : undefined;
       for (const id of ids) {
-        recordMembership(intake.db, id, committedAt);
         // Persist the lower edge with the membership itself. A crash or socket retirement can
         // postpone the upper sample, but cannot replace the lower edge with a later time.
         active?.checkpoints.unanchored(id, preCommitId);
@@ -490,6 +486,7 @@ export function createBot(
         const options = { token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
         const rest = createRest(options);
         const checkpoints = createHistory(intake.db, tokenHash(token));
+        checkpoints.freeze(places());
         history = checkpoints;
         directory.forgetOthers(tokenHash(token));
         const run = new AbortController();
@@ -509,16 +506,15 @@ export function createBot(
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: signal => rest.gatewayBot(signal),
-          onSocket: signal => { connection = { token, rest, signal, checkpoints }; },
+          onSocket: signal => {
+            connection = { token, rest, signal, checkpoints };
+            signal.addEventListener('abort', () => checkpoints.freeze(places()), { once: true });
+          },
           session: resumable(token), identified: store.identified,
           atomically: fn => intake.db.transaction(fn)(),
           catchUp: socket => {
             const frozen = places();
             checkpoints.freeze(frozen);
-            scanning = true;
-            historyFailure = null;
-            const clear = () => { scanning = false; };
-            socket.addEventListener('abort', clear, { once: true });
             const view = () => directory.view(tokenHash(token), self?.id ?? null);
             const permission = (parent: string, current = view()) => {
               for (const guild of current.guilds) {
@@ -535,12 +531,9 @@ export function createBot(
                   await once(directoryChanges, 'change', { signal });
                 }
               },
-            })
-              .catch(() => { if (!socket.aborted) historyFailure = 'Possible history gap in ' + frozen.map(p => p.id).join(', '); })
-              .finally(() => {
-                socket.removeEventListener('abort', clear);
-                if (!socket.aborted) clear();
-              });
+            }).catch(error => {
+              if (!socket.aborted) bb.log.warn(line(`discord history: ${safeReason(error)}`));
+            });
           },
           onDispatch: dispatch,
           onState: s => {
@@ -617,7 +610,6 @@ export function createBot(
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
       if (next.token === prev.token) return;
-      historyFailure = null;
       self = next.token ? store.sessionUser(next.token) : null;
       restart?.abort();
       for (const wake of [...waiters]) wake();
@@ -682,14 +674,12 @@ export function createBot(
     status() {
       const s = settings.current();
       const shown: BotState = s.token ? shownState() : { kind: 'off' };
-      const recorded = historyProblems(intake.db, s.token && isBotToken(s.token) ? tokenHash(s.token) : null);
-      const currentPlaces = recorded.length ? new Set(places().map(p => p.id)) : null;
-      const gaps = recorded.filter(p => currentPlaces?.has(p.place));
+      const gaps = historyProblems(intake.db, s.token && isBotToken(s.token) ? tokenHash(s.token) : null, places());
       const stateReason = shown.kind === 'stopped' || shown.kind === 'waiting' ? shown.reason : shown.kind === 'off' ? 'No bot token is set' : null;
       const coverage = gaps.length ? 'Possible history gap: ' + gaps.map(p => `${p.place} (${p.problem})`).join(', ') : null;
       return {
         state: shown.kind,
-        reason: [stateReason, coverage, historyFailure, scanning && !coverage && 'Checking recent Discord history'].filter(Boolean).join('. ') || null,
+        reason: [stateReason, coverage].filter(Boolean).join('. ') || null,
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
