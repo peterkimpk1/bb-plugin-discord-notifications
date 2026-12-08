@@ -65,7 +65,7 @@ import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
-import { FIRST_PROVIDERS, MODEL_DEFAULT } from '../intake/seat-rules.ts';
+import { effortShown, FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import type { Outcome } from '../intake/route.ts';
 import { TASK_KEY, type TaskFacts } from '../intake/tasks.ts';
 import type { ChannelKind } from '../discord/webhook.ts';
@@ -144,7 +144,8 @@ export interface StartPlan {
   work: string;
   provider: string;
   model: string;
-  effort: string;
+  /** The effort it is sent, or null for a seat at its model default: no effort is sent (`effortMode`). */
+  effort: string | null;
   /** The tier the seat starts on, or null for one that names none (`startTier`). */
   serviceTier: string | null;
   permissionMode: PermissionMode;
@@ -159,7 +160,12 @@ export interface StartPlan {
   brief: string;
 }
 
-export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier'> {
+/**
+ * `effort` is the effort as replies show it (`effortShown`): written for the started reply, never
+ * sent, compared or read back as an effort.
+ */
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | 'effort'> {
+  effort: string;
   state: StartState;
   runThreadId: string | null;
   detail: string | null;
@@ -410,12 +416,13 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // An effort the registry orders. On a provider other than Claude Code and Codex, also the one the
   // registry names for this seat and work: a model's own name the order leaves out, which the Seats
   // save took from BB's names for the model (NM-3681). `checkDispatch` applies the floor to ranked names only.
-  if (!isEffort(reg, route.effort) && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
-    return no(`effort ${route.effort} is no longer in the registry`);
+  const ordered = route.effort !== null && isEffort(reg, route.effort);
+  if (!ordered && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
+    return no(`effort ${effortShown(route.effort)} is no longer in the registry`);
   }
   const dispatch = checkDispatch(reg, route.seat, o.work, route.model, route.effort);
   if (dispatch.length) return no(dispatch.join('; '));
-  if (FIRST_PROVIDERS.has(seat.provider) && !REASONING.includes(route.effort)) return no(`effort ${route.effort} is not a BB reasoning level`);
+  if (FIRST_PROVIDERS.has(seat.provider) && (route.effort === null || !REASONING.includes(route.effort))) return no(`effort ${effortShown(route.effort)} is not a BB reasoning level`);
   const seen = channelFor(channel, person);
   if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
   // The seat's provider, signed in on that machine as of this read. No other seat or provider is tried.
@@ -475,7 +482,7 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
  */
 export type SpawnArgs = Parameters<BbPluginApi['sdk']['threads']['spawn']>[0];
 export function spawnRequest(plan: StartPlan): SpawnArgs {
-  const effortSent = plan.effort !== MODEL_DEFAULT;
+  const effort = plan.effort;
   return {
     projectId: plan.projectId,
     title: plan.title,
@@ -484,10 +491,10 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
       ? { type: 'provider' as const, environmentProviderId: ENVIRONMENT_PROVIDER_ID, inputs: { task: plan.task, request: plan.requestId }, machine: { type: 'existing' as const, hostId: plan.hostId } }
       : { type: 'host' as const, hostId: plan.hostId, workspace: { type: 'managed-worktree' as const, baseBranch: { kind: 'default' as const } } },
     // Another provider's own effort and tier names are BB's to judge: the SDK's types list only the first providers' names.
-    // A model with no effort control is sent no reasoning level, so BB uses its default (`MODEL_DEFAULT`).
-    providerId: plan.provider, model: plan.model, ...(effortSent ? { reasoningLevel: plan.effort as Reasoning } : {}), ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
+    // A seat at its model default is sent no reasoning level, so BB uses the model's default (`effortMode`).
+    providerId: plan.provider, model: plan.model, ...(effort !== null ? { reasoningLevel: effort as Reasoning } : {}), ...(plan.serviceTier ? { serviceTier: plan.serviceTier as Tier } : {}), permissionMode: plan.permissionMode,
     executionInputSources: {
-      providerId: 'explicit', model: 'explicit', ...(effortSent ? { reasoningLevel: 'explicit' } : {}), ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
+      providerId: 'explicit', model: 'explicit', ...(effort !== null ? { reasoningLevel: 'explicit' } : {}), ...(plan.serviceTier ? { serviceTier: 'explicit' } : {}), permissionMode: 'explicit',
     } as const,
     visibility: 'visible' as const,
     // Seeding metadata attributes the thread to this plugin. It is how `findRun` finds it again, and
@@ -531,7 +538,7 @@ export function createStartStore(db: Db, seal: Sealer) {
         const added = db.prepare(`INSERT INTO bot_starts(request_id,channel,author_id,state,project_id,host_id,seat,work,provider,model,effort,
             permission_mode,pull_request,workspace,task,task_id,title,sent_at) VALUES(?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.channel, plan.authorId, plan.projectId, plan.hostId, plan.seat, plan.work,
-          plan.provider, plan.model, plan.effort, plan.permissionMode, plan.pullRequest, plan.workspace, plan.task, plan.taskId, plan.title, sentAt(plan.requestId)).changes === 1;
+          plan.provider, plan.model, effortShown(plan.effort), plan.permissionMode, plan.pullRequest, plan.workspace, plan.task, plan.taskId, plan.title, sentAt(plan.requestId)).changes === 1;
         return added ? 'reserved' : 'exists';
       })();
     },

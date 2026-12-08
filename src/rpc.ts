@@ -6,7 +6,8 @@ import { GENERATED_NAME, IMAGE_MIMES } from './intake/images.ts';
 import { personInputSchema } from './intake/people.ts';
 
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
-const seatSchema = z.object({ name: z.string(), provider: z.string(), model: z.string(), effort: z.string() });
+/** `effort` null: the seat runs at its model's default (`effortMode`). */
+const seatSchema = z.object({ name: z.string(), provider: z.string(), model: z.string(), effort: z.string().nullable() });
 export const botStatusSchema = z.object({
   state: z.enum(['off', 'connecting', 'identifying', 'resuming', 'stale', 'ready', 'waiting', 'stopped']),
   reason: z.string().nullable(),
@@ -154,7 +155,8 @@ export type TryResult = z.infer<typeof tryResultSchema>;
  * per provider. `hash` is the registry file's content hash as read; a save names it and is refused
  * when the file no longer has it.
  */
-const catalogModelSchema = z.object({ model: z.string(), label: z.string(), efforts: z.array(z.string()) });
+/** `defaultEffort`: BB's default effort name, only for a model it lists with no efforts. */
+const catalogModelSchema = z.object({ model: z.string(), label: z.string(), efforts: z.array(z.string()), defaultEffort: z.string().optional() });
 /** The file the page read: its real path and its content hash. A save names it and is refused for any other file or content. */
 export const seatsTokenSchema = z.object({ path: z.string(), hash: z.string() }).strict();
 export const seatsViewSchema = z.object({
@@ -163,7 +165,8 @@ export const seatsViewSchema = z.object({
   /** The registry's pools, for a seat moving to another provider. */
   pools: z.array(z.string()),
   seats: z.array(z.object({
-    name: z.string(), provider: z.string(), model: z.string(), effort: z.string(), pool: z.string(),
+    /** `effort` null: the seat runs at its model's default (`effortMode`). */
+    name: z.string(), provider: z.string(), model: z.string(), effort: z.string().nullable(), pool: z.string(),
     subagents: z.object({ model: z.string(), effort: z.string() }).nullable(),
     /** The lowest effort this seat may take: the registry's floor, or a higher one a work type it serves sets. */
     floor: z.string().nullable(),
@@ -190,10 +193,15 @@ export type SeatsView = z.infer<typeof seatsViewSchema>;
  * provider no seat uses yet. `serviceTier` only for a seat on a provider other than Claude Code and
  * Codex, which stay on their standard tier: one BB reports for the provider, or absent for none.
  */
-export const seatChangeSchema = z.object({
-  seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), effort: z.string().min(1), pool: z.string().min(1), newPool: z.literal(true).optional(),
+const seatChangeBase = {
+  seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), pool: z.string().min(1), newPool: z.literal(true).optional(),
   serviceTier: z.string().min(1).optional(),
-}).strict();
+};
+/** An effort by name, or the model default for a model BB lists with no effort control: one of them. */
+export const seatChangeSchema = z.union([
+  z.object({ ...seatChangeBase, effort: z.string().min(1) }).strict(),
+  z.object({ ...seatChangeBase, effortMode: z.literal('model-default') }).strict(),
+]);
 /**
  * A committed save is a success with the token of the bytes written. `view` is the seats read again
  * after it, null when that failed; `refreshProblem` says why, and the save still stands.

@@ -16,6 +16,7 @@ import { learn, type LearningMode } from './learn.ts';
 import { createLedger, type Version } from './ledger.ts';
 import { loadRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
 import { catalogFrom, seatsView, writeSeats, type Catalog, type SeatChange, type SeatsToken } from './seats.ts';
+import { effortShown } from './seat-rules.ts';
 import { createPeopleStore, personInputSchema, type PersonInput } from './people.ts';
 import { indexThreads, sdkSource, seedRows } from './seed.ts';
 import { own } from '../own.ts';
@@ -204,7 +205,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
   const channelFor = (id: string) => channels.get(id) ?? historyChannel(requireRegistry());
   const tryHeadline = (c: Classification): string => {
     const o = c.outcome;
-    const seat = (s: { seat: string; model: string; effort: string }) => `${s.seat} · ${s.model} · ${s.effort}`;
+    const seat = (s: { seat: string; model: string; effort: string | null }) => `${s.seat} · ${s.model} · ${effortShown(s.effort)}`;
     if (o.kind === 'route') return `${o.work} → ${o.seats.map(seat).join(' + ')}`;
     if (o.kind === 'choose') return `Asks the person to pick: ${o.options.map(x => x.work).join(' or ')}`;
     if (o.kind === 'ignore') return 'No route: Jev reads it as chatter';
@@ -259,7 +260,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
       const saved = { ok: true as const, token: result.token };
       try {
         registryNow();
-        bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${c.effort} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
+        bb.log.info(`routing registry seats changed (${changes.map(c => `${c.seat}: ${c.provider} ${c.model} ${effortShown(c.effort ?? null)} ${c.pool}`).join('; ')}); the file as it was is at ${result.backup}`);
         return { ...saved, view: await untilAborted(seats(signal), signal), refreshProblem: null };
       } catch {
         return { ...saved, view: null, refreshProblem: 'Saved, but the seats could not be read again. Reload the Seats tab.' };

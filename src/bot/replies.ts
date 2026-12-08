@@ -29,6 +29,7 @@ import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 import { REDACTED, shownId } from './starts.ts';
+import { effortShown } from '../intake/seat-rules.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -164,7 +165,7 @@ export function render(reply: Reply, level: 'full' | 'summary'): string {
   return level === 'full' ? reply.full.join('\n') : renderSummary(reply.summary);
 }
 
-const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${s.effort})`;
+const seatLine = (s: SeatRoute) => `${s.seat} (${s.model}, ${effortShown(s.effort)})`;
 const bullets = (lines: string[]) => lines.map(l => `- ${l}`).join('\n');
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? '' : '.'}`;
 const routeOf = (o: { work: string; seats: { seat: string }[] }): RouteName => ({ work: o.work, seats: o.seats.map(s => s.seat) });
@@ -314,8 +315,14 @@ export function twoRoutes(options: Candidate[], machine: MachineNote, live = fal
   );
 }
 
-export function refused(why: string[], live = false, r: Reach = null): Reply {
-  return join(fixed(live ? 'no-route-on' : 'no-route-off'), fullOnly(bullets(why)), summaryOnly({ say: 'reason-in-bb' }), reach(r));
+/**
+ * `route`: the work and seats a refusal was for, when the router gives them (a seat on a provider
+ * other than Claude Code and Codex): the summary names them as a route line, as every other reply
+ * about a seat does, and the full reply's reasons already name the seat (review read 4 of PR #18,
+ * finding 2). Without it the reply is main's.
+ */
+export function refused(why: string[], live = false, r: Reach = null, route?: RouteName): Reply {
+  return join(fixed(live ? 'no-route-on' : 'no-route-off'), fullOnly(bullets(why)), ...(route ? [summaryOnly({ route })] : []), summaryOnly({ say: 'reason-in-bb' }), reach(r));
 }
 
 /**

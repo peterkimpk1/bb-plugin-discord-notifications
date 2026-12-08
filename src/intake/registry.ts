@@ -8,15 +8,22 @@ import { FIRST_PROVIDERS, passesFloor, RESERVED_NAMES } from './seat-rules.ts';
  * This module reads it and applies the same refusals as `check_routing.py`;
  * it never carries a copy of the registry's table.
  */
+/**
+ * A seat. `effortMode: "model-default"` marks a seat whose model BB lists with no effort control
+ * (review read 4 of PR #18, finding 1): its `effort` then keeps BB's name for the model's default,
+ * for tools that read every seat's effort, and this plugin reads the seat's effort as null, never as
+ * a name. A seat without it runs at its `effort`, whatever that name is.
+ */
 const seatSchema = z.object({
   provider: z.string(),
   model: z.string(),
   effort: z.string(),
+  effortMode: z.literal('model-default').optional(),
   serviceTier: z.string().optional(),
   pool: z.string(),
   subagents: z.union([z.literal(false), z.object({ model: z.string(), effort: z.string() })]),
   coverWhenPoolLow: z.string().optional(),
-});
+}).transform(({ effortMode, ...seat }): Omit<typeof seat, 'effort'> & { effort: string | null } => (effortMode ? { ...seat, effort: null } : seat));
 const registrySchema = z.object({
   version: z.number(),
   effortOrder: z.array(z.string()).min(1),
@@ -67,15 +74,18 @@ export const floorFor = (reg: Registry, work?: string): string | null =>
  * Claude Code and Codex, and on any other provider only names the registry orders are ranked
  * (`passesFloor`, NM-3681).
  */
-export const belowFloor = (reg: Registry, provider: string, effort: string | undefined, work?: string) =>
-  !passesFloor(provider, reg.effortOrder, floorFor(reg, work), effort ?? '');
+export const belowFloor = (reg: Registry, provider: string, effort: string | null | undefined, work?: string) =>
+  effort !== null && !passesFloor(provider, reg.effortOrder, floorFor(reg, work), effort ?? '');
+/** How a reason names an effort: by its name, or a seat's model default (`effortMode`). */
+export const atEffort = (effort: string | null) => (effort === null ? 'the model default' : `effort ${effort}`);
 /**
  * The provider whose effort rule a work type's per-work effort follows: Claude Code's or Codex's
  * (main's rule) when any seat of the work is on one, or the work has none; else its seats' provider,
  * every other provider sharing one rule.
  */
 const workProvider = (reg: Registry, work: string): string => {
-  const providers = (own(reg.work, work) ?? []).map(n => own(reg.seats, n)?.provider ?? '');
+  // A seat the work names that does not exist has no provider; the reader refuses it on its own.
+  const providers = (own(reg.work, work) ?? []).flatMap(n => { const seat = own(reg.seats, n); return seat ? [seat.provider] : []; });
   return providers.find(p => FIRST_PROVIDERS.has(p)) ?? providers[0] ?? [...FIRST_PROVIDERS][0]!;
 };
 export const isEffort = (reg: Registry, effort: string) => reg.effortOrder.includes(effort);
@@ -98,6 +108,8 @@ export function validateRegistry(reg: Registry): string[] {
   if (badFloor) return [`effort floor ${badFloor} is not in effortOrder`];
   const out: string[] = [];
   for (const [name, seat] of Object.entries(reg.seats)) {
+    // A model without effort control is allowed at any floor; only a provider other than Claude Code and Codex has one.
+    if (seat.effort === null && FIRST_PROVIDERS.has(seat.provider)) out.push(`seat ${name}: effortMode model-default is only for a provider other than Claude Code and Codex`);
     if (belowFloor(reg, seat.provider, seat.effort)) out.push(`seat ${name}: effort ${seat.effort} is below ${reg.effortFloor}`);
     if (own(reg.pools, seat.pool) === undefined) out.push(`seat ${name}: unknown pool ${seat.pool}`);
     if (seat.subagents && seat.provider === 'codex') out.push(`seat ${name}: a Codex seat cannot run subagents`);
@@ -124,7 +136,7 @@ export function validateRegistry(reg: Registry): string[] {
  * start asks BB nothing, so a typed `effort:` that differs is refused, ranked or not (review read 3 of
  * PR #18, finding 1). Claude Code and Codex keep main's floor check.
  */
-export function checkDispatch(reg: Registry, seat: string, work: string, model: string, effort: string): string[] {
+export function checkDispatch(reg: Registry, seat: string, work: string, model: string, effort: string | null): string[] {
   const entry = own(reg.seats, seat);
   if (!entry) return [`seat ${seat} is not in the registry`];
   const owners = own(reg.work, work);
@@ -132,9 +144,10 @@ export function checkDispatch(reg: Registry, seat: string, work: string, model: 
   const out: string[] = [];
   if (!owners.includes(seat)) out.push(`seat ${seat} does not take ${work} work; it goes to ${owners.join(', ')}`);
   if (model !== entry.model) out.push(`model ${model} is not the ${seat} model (${entry.model})`);
-  const runs = FIRST_PROVIDERS.has(entry.provider) ? null : defaultEffort(reg, seat, work);
-  if (runs !== null && effort !== runs) out.push(`seat ${seat} runs at effort ${runs} for ${work} work; effort ${effort} is not one the Seats page saved for ${entry.model}`);
-  else if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
+  const runs = defaultEffort(reg, seat, work);
+  if (!FIRST_PROVIDERS.has(entry.provider) && effort !== runs) {
+    out.push(`seat ${seat} runs at ${atEffort(runs)} for ${work} work; ${atEffort(effort)} is not one the Seats page saved for ${entry.model}`);
+  } else if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
   return out;
 }
 
@@ -158,8 +171,8 @@ export function resolveModel(reg: Registry, typed: string): { model: string } | 
 export const seatsForModel = (reg: Registry, model: string) =>
   Object.entries(reg.seats).filter(([, s]) => s.model === model).map(([name]) => name);
 
-/** The registry's default effort for a seat doing a kind of work. */
-export function defaultEffort(reg: Registry, seat: string, work: string): string {
+/** The registry's default effort for a seat doing a kind of work; null for a seat at its model default. */
+export function defaultEffort(reg: Registry, seat: string, work: string): string | null {
   return own(reg.effortByWork, work) ?? own(reg.seats, seat)!.effort;
 }
 

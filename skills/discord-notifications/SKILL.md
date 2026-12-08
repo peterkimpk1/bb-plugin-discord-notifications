@@ -220,8 +220,8 @@ save refuses one BB does not report, and its start sends the stored tier as
 stored without asking BB. If BB does not confirm such a start, the reply names
 the seat to fix on the Seats page. On such a provider a typed `effort:` other
 than the one the seat runs at is refused, naming both; a model with no effort
-control is saved at "model default" (`model-default`) and started without a
-reasoning level; and a new pool's name can be typed, checked as the writer
+control is saved at "model default" (`"effortMode": "model-default"`, never an
+effort name) and started without a reasoning level; and a new pool's name can be typed, checked as the writer
 checks it.
 A move that would leave an `effortByWork` effort or subagents the new model
 cannot run is refused, naming them. A save

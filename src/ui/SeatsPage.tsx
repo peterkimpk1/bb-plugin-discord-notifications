@@ -1,10 +1,10 @@
 import { useEffect, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
-import { MODEL_DEFAULT } from '../intake/seat-rules.ts';
+import { effortShown } from '../intake/seat-rules.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, TextInput, useToast } from './kit.tsx';
 import {
-  draftOf, edited, effortLabel, effortOptions, listed, modelKey, modelOptions, NEW_POOL, newPoolProblem, otherFile, pickPool, poolChoices, providerLabel, retarget, routeBlockers,
+  draftOf, edited, effortFromKey, effortKey, effortOptions, listed, modelKey, modelOptions, NEW_POOL, newPoolProblem, poolKey, otherFile, pickPool, poolChoices, providerLabel, retarget, routeBlockers,
   seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState,
 } from './seats.ts';
 
@@ -95,9 +95,9 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
           const moves = d.provider !== seat.provider;
           const efforts = effortOptions(view, seat, d.provider, d.model);
           // BB's own effort names the registry's order leaves out: the floor does not rank them.
-          const unranked = efforts.some(e => !view.effortOrder.includes(e));
+          const unranked = efforts.some(e => e !== null && !view.effortOrder.includes(e));
           // BB lists the model with no effort control: it runs at BB's default for it.
-          const modelDefault = efforts.length === 1 && efforts[0] === MODEL_DEFAULT;
+          const modelDefault = efforts.length === 1 && efforts[0] === null;
           const poolProblem = newPoolProblem(view, d);
           const blocked = mine ? routeBlockers(view, seat, d) : [];
           const changed = mine && edited(seat, d);
@@ -130,16 +130,16 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                 </Field>
                 <Field label="Effort" hint={modelDefault ? 'BB lists no effort setting for this model; it runs at its default' : unranked ? `BB's names for this model${seat.floor ? `; ranked ones not below ${seat.floor}` : ''}` : seat.floor ? `Not below ${seat.floor}` : undefined} error={!listed(view, d.provider, d.model) ? 'BB does not list this model now. Pick another model' : efforts.length ? undefined : 'This model takes no effort at or above the floor'}>
                   <Listbox
-                    label={`${seat.name} effort`} disabled={locked} value={efforts.includes(d.effort) ? d.effort : ''} invalid={!efforts.includes(d.effort)}
-                    options={efforts.map(e => ({ value: e, label: effortLabel(e) }))}
-                    onChange={effort => set({ ...d, effort })}
+                    label={`${seat.name} effort`} disabled={locked} value={efforts.includes(d.effort) ? effortKey(d.effort) : ''} invalid={!efforts.includes(d.effort)}
+                    options={efforts.map(e => ({ value: effortKey(e), label: effortShown(e) }))}
+                    onChange={key => set({ ...d, effort: effortFromKey(key) })}
                   />
                 </Field>
                 <div className="grid min-w-0 gap-3">
                   {moves ? (
                     <Field label="Pool" hint="The usage pool its runs count against" error={d.pool || d.newPool ? undefined : 'Pick a pool'}>
                       <Listbox
-                        label={`${seat.name} pool`} disabled={locked} value={d.newPool ? NEW_POOL : d.pool} invalid={!d.pool || !!poolProblem}
+                        label={`${seat.name} pool`} disabled={locked} value={d.newPool ? NEW_POOL : view.pools.includes(d.pool) ? poolKey(d.pool) : ''} invalid={!d.pool || !!poolProblem}
                         options={poolChoices(view, seat, d)} onChange={value => set(pickPool(view, seat, d, value))}
                       />
                     </Field>

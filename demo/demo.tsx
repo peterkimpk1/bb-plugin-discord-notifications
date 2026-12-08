@@ -182,7 +182,7 @@ const asChannel = (c: ChannelView): Channel => {
   return rest;
 };
 function headline(o: Outcome): string {
-  const seat = (s: { seat: string; model: string; effort: string }) => `${s.seat} · ${s.model} · ${s.effort}`;
+  const seat = (s: { seat: string; model: string; effort: string | null }) => `${s.seat} · ${s.model} · ${s.effort ?? 'model default'}`;
   if (o.kind === 'route') return `${o.work} → ${o.seats.map(seat).join(' + ')}`;
   if (o.kind === 'choose') return `Asks the person to pick: ${o.options.map(x => x.work).join(' or ')}`;
   if (o.kind === 'ignore') return 'No route: Jev reads it as chatter';

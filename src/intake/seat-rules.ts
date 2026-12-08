@@ -3,8 +3,12 @@
  * NM-3681). Plain data and no Node imports, so the page bundle can use it.
  */
 
-/** A model BB says a provider accepts, with the efforts BB says it takes. */
-export interface CatalogModel { model: string; label: string; efforts: string[] }
+/**
+ * A model BB says a provider accepts, with the efforts BB says it takes. `defaultEffort` is BB's
+ * name for its default effort, kept only for a model BB lists with no efforts: a seat on it is saved
+ * at its model default (`effortChoices`).
+ */
+export interface CatalogModel { model: string; label: string; efforts: string[]; defaultEffort?: string }
 
 /**
  * The providers seats used before any provider BB adds could take one (NM-3681). Their seats keep
@@ -17,12 +21,10 @@ export interface CatalogModel { model: string; label: string; efforts: string[] 
 export const FIRST_PROVIDERS: ReadonlySet<string> = new Set(['claude-code', 'codex']);
 
 /**
- * The effort a seat on a provider other than Claude Code and Codex is saved with when BB lists its
- * model with no effort control: no effort names, only BB's own default (review read 3 of PR #18,
- * finding 2). A start sends no reasoning level for it, so BB uses the model's default. The registry
- * does not order it, so the floor never refuses it.
+ * How a seat's effort is shown: its name, or "model default" for a seat whose model BB lists with no
+ * effort control (`effortMode`, read as null). For people only: never compared, written or sent.
  */
-export const MODEL_DEFAULT = 'model-default';
+export const effortShown = (effort: string | null) => effort ?? 'model default';
 
 /** Names every JavaScript object already has a meaning for. No seat, work type or new pool may take one. */
 export const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
@@ -46,16 +48,25 @@ export function passesFloor(provider: string, order: readonly string[], floor: s
  * The efforts a seat on `provider` can take with a model BB reports `supported` for. On Claude Code
  * and Codex, main's rule: the registry's order at or above the floor, and only those the model
  * takes. On any other provider: the names BB reports, in BB's order, that pass the floor
- * (`passesFloor`), or `MODEL_DEFAULT` alone when BB reports none for the model. `supported` null
- * means BB did not say, so only the registry limits it.
+ * (`passesFloor`). `supported` null means BB did not say, so only the registry limits it.
  */
 export function allowedEfforts(provider: string, order: readonly string[], floor: string | null, supported: readonly string[] | null): string[] {
   if (!supported || FIRST_PROVIDERS.has(provider)) {
     const from = floor === null ? 0 : Math.max(0, order.indexOf(floor));
     return order.slice(from).filter(e => !supported || supported.includes(e));
   }
-  if (!supported.length) return [MODEL_DEFAULT];
   return supported.filter(e => passesFloor(provider, order, floor, e));
+}
+
+/**
+ * What a seat can run at with `model`: the efforts `allowedEfforts` gives, by name, or null alone, the
+ * model's default, for a model BB lists with no efforts and a default, on a provider other than Claude
+ * Code and Codex (review read 3 of PR #18, finding 2). The floor does not apply to the model default.
+ * Null is never an effort name, so a real effort called anything stays that effort (read 4, finding 1).
+ */
+export function effortChoices(provider: string, order: readonly string[], floor: string | null, model: CatalogModel): (string | null)[] {
+  if (!FIRST_PROVIDERS.has(provider) && model.efforts.length === 0 && model.defaultEffort) return [null];
+  return allowedEfforts(provider, order, floor, model.efforts);
 }
 
 /** What else in the registry routes to a seat and depends on its model: the per-work efforts set for work it serves, and its subagents. */

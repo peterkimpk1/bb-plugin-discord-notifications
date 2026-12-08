@@ -236,12 +236,17 @@ effort must be in the registry's `effortOrder`, at or above the floor. On any
 other provider the efforts are the names BB reports for the model; a name the
 registry orders must meet the floor, or a higher one a work type the seat
 serves sets, and a name it does not order always passes. A model BB lists
-with no effort names, only a default, is offered at "model default", saved as
-`model-default`, and started with no reasoning level, so BB uses its default;
-the floor does not refuse it. A start on such a provider sends only the effort
-the seat runs at for the work: a typed `effort:` that differs is refused,
-naming the seat and that effort, as the save checked only that one against the
-model. A move to such a
+with no effort names, only a default, is offered at "model default" and saved
+with `"effortMode": "model-default"` on the seat, its `effort` keeping BB's
+name for that default for tools that read every seat's effort; the plugin
+reads such a seat as having no effort and starts it with no reasoning level,
+so BB uses its default, and the floor does not refuse it. A real effort with
+any name, `model-default` included, is an effort like any other. A start on
+such a provider sends only the effort the seat runs at for the work: a typed
+`effort:` that differs is refused, naming the seat and that effort, as the
+save checked only that one against the model, and a summary reply names the
+route as well. The Seats page's lists use values no pool or effort name can
+take, so a pool or effort named like a page action is only itself. A move to such a
 provider is refused, naming them, when an `effortByWork` effort for a work
 type the seat serves, or its subagents, would not run on the new model; the
 page never rewrites them. A sign-in problem

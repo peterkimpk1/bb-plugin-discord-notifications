@@ -4,6 +4,7 @@ import type { Parsed } from './parse.ts';
 import { outOfBoundsWhy } from './guard.ts';
 import { own } from '../own.ts';
 import { phraseIn } from './parse.ts';
+import { FIRST_PROVIDERS } from './seat-rules.ts';
 import type { Person } from './people.ts';
 import {
   checkDispatch, defaultEffort, isEffort, resolveModel, seatsForModel, shapeOf, type Registry,
@@ -11,7 +12,8 @@ import {
 
 export interface Rule { phrase: string; work: string; support: number; precision: number }
 export interface SeatRoute {
-  seat: string; provider: string; model: string; effort: string; serviceTier?: string;
+  /** `effort` null: the seat's model runs at BB's default for it (`effortMode`). */
+  seat: string; provider: string; model: string; effort: string | null; serviceTier?: string;
   shape: ReturnType<typeof shapeOf>;
 }
 export interface Candidate { work: string; p: number; seats: SeatRoute[]; refusals: string[] }
@@ -21,7 +23,11 @@ export type Outcome =
   /** `kinds`: nothing read what the request means, so the options are the kinds of work the channel takes. */
   | { kind: 'choose'; options: Candidate[]; projectId: string; task: string | null; dry: boolean; machine: string | null; why: string[]; kinds?: true }
   | { kind: 'ignore'; why: string[] }
-  | { kind: 'refused'; why: string[] };
+  /**
+   * `route`: the work and seats a refusal was for, when one is on a provider other than Claude Code
+   * and Codex, so every reply names the seat (review read 4 of PR #18, finding 2).
+   */
+  | { kind: 'refused'; why: string[]; route?: { work: string; seats: string[] } };
 
 export interface RouteInput {
   registry: Registry;
@@ -66,6 +72,9 @@ export interface RouteInput {
 }
 
 const pct = (p: number) => `${Math.round(p * 100)}%`;
+/** A refusal of a route to these seats: it carries them when any is on a provider other than Claude Code and Codex. */
+const refusedFor = (work: string, seats: readonly SeatRoute[], why: string[]): Extract<Outcome, { kind: 'refused' }> =>
+  seats.some(s => !FIRST_PROVIDERS.has(s.provider)) ? { kind: 'refused', why, route: { work, seats: seats.map(s => s.seat) } } : { kind: 'refused', why };
 const noEffort = (reg: Registry) => `effort: names no effort level; the levels are ${reg.effortOrder.join(', ')}`;
 
 /** The learned rule this text triggers, or none when rules disagree. */
@@ -107,7 +116,7 @@ function ceilingRefusals(channel: Channel, person: Person | null, seats: SeatRou
  * A refusal names the key whose value is wrong and never the value: what a message holds is not
  * repeated into a reply, a log or the ledger's outcome. What it lists is the registry's own.
  */
-function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; why: string[] } | { refused: string[] } {
+function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; why: string[] } | { refused: string[]; route?: { work: string; seats: SeatRoute[] } } {
   const { registry: reg, parsed: { spec }, jev } = input;
   const refused: string[] = [];
   let model: string | undefined;
@@ -143,7 +152,7 @@ function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; w
   const routes = seats.map(seat => seatRoute(reg, seat, work!, spec.effort));
   const refusals = routes.flatMap(r => checkDispatch(reg, r.seat, work!, r.model, r.effort));
   if (model && !routes.some(r => r.model === model)) refusals.push(`model ${model} is not the model of any seat that takes ${work} work`);
-  if (refusals.length) return { refused: refusals };
+  if (refusals.length) return { refused: refusals, route: { work, seats: routes } };
   if (spec.effort) why.push(`effort ${spec.effort} was given`);
   return { work, seats: routes, why };
 }
@@ -234,7 +243,7 @@ export function route(input: RouteInput): Outcome {
   // 1. The person said what they want.
   if (spec.work || spec.seat || spec.model) {
     const r = explicitRoute(input);
-    if ('refused' in r) return { kind: 'refused', why: r.refused };
+    if ('refused' in r) return r.route ? refusedFor(r.route.work, r.route.seats, r.refused) : { kind: 'refused', why: r.refused };
     return finish('specifier', r.work, 1, r.seats, r.why);
   }
   // A lone effort still routes by meaning. The registry's floor for the chosen work decides whether it stands.
@@ -266,7 +275,7 @@ export function route(input: RouteInput): Outcome {
   const rule = matchRule(input.rules, parsed.text);
   if (rule && own(reg.work, rule.work)) {
     const c = withEffort(candidateFor(reg, rule.work, rule.precision));
-    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    if (c.refusals.length) return refusedFor(c.work, c.seats, c.refusals);
     return finish('rule', rule.work, rule.precision, c.seats, [`a learned rule picked ${rule.work} (${rule.support} corrections, ${pct(rule.precision)} precise on replay)`]);
   }
 
@@ -292,7 +301,7 @@ export function route(input: RouteInput): Outcome {
   }
   if (topIntent?.option === 'question' && topIntent.p >= input.threshold && own(reg.work, input.questionWork)) {
     const c = withEffort(candidateFor(reg, input.questionWork, topIntent.p));
-    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    if (c.refusals.length) return refusedFor(c.work, c.seats, c.refusals);
     return finish('jev', input.questionWork, topIntent.p, c.seats, [`Jev reads a question (${pct(topIntent.p)}); questions go to ${input.questionWork}`]);
   }
 
@@ -302,7 +311,7 @@ export function route(input: RouteInput): Outcome {
   const hintNote = parsed.keywordHits.length ? [`keywords hit: ${parsed.keywordHits.map(h => `${h.word} → ${h.work}`).join(', ')}`] : [];
   if (top && top.p >= input.threshold && requestP >= input.threshold) {
     const c = withEffort(candidateFor(reg, top.option, top.p));
-    if (c.refusals.length) return { kind: 'refused', why: c.refusals };
+    if (c.refusals.length) return refusedFor(c.work, c.seats, c.refusals);
     return finish('jev', top.option, top.p, c.seats, [`Jev reads ${top.option} (${pct(top.p)}), a request (${pct(requestP)})`, ...hintNote]);
   }
 

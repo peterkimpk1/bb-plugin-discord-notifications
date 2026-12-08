@@ -5,7 +5,7 @@
  * Code and Codex the service tiers BB reports for it (NM-3681). Plain data, so the page and its
  * tests read the same answer.
  */
-import { allowedEfforts, FIRST_PROVIDERS, MODEL_DEFAULT, newPoolName, newPoolNameProblem, routeProblems } from '../intake/seat-rules.ts';
+import { effortChoices, effortShown, FIRST_PROVIDERS, newPoolName, newPoolNameProblem, routeProblems } from '../intake/seat-rules.ts';
 import type { SeatsView } from '../rpc.ts';
 
 type Seat = SeatsView['seats'][number];
@@ -15,7 +15,7 @@ type Seat = SeatsView['seats'][number];
  * Claude Code and Codex it is never sent, as they stay on main's tier. `newPool` is the owner naming
  * a new pool: `pool` is then that name, offered or typed, and never a registry pool.
  */
-export interface SeatDraft { provider: string; model: string; effort: string; pool: string; serviceTier: string | null; newPool?: true }
+export interface SeatDraft { provider: string; model: string; effort: string | null; pool: string; serviceTier: string | null; newPool?: true }
 export interface ModelOption { value: string; label: string; group: string; detail: string }
 
 const providerIn = (view: SeatsView, id: string) => view.providers.find(p => p.id === id);
@@ -41,8 +41,15 @@ export const showsTier = (view: SeatsView, d: SeatDraft) => !FIRST_PROVIDERS.has
 export const tierValid = (view: SeatsView, d: SeatDraft) => FIRST_PROVIDERS.has(d.provider) || d.serviceTier === null || tierOptions(view, d.provider).includes(d.serviceTier);
 
 const listedModel = (view: SeatsView, provider: string, model: string) => providerIn(view, provider)?.models.find(m => m.model === model);
-/** How the page names an effort: a model without effort control runs at "model default". */
-export const effortLabel = (effort: string) => (effort === MODEL_DEFAULT ? 'model default' : effort);
+/**
+ * A choice's value in the page's lists: JSON of what it picks, so no name BB, the registry or the
+ * owner can write is ever read as another choice (review read 4 of PR #18, findings 1 and 3). An
+ * effort is its name, or null for the model default; a pool is `["pool", name]`, a new pool `["new"]`.
+ */
+export const effortKey = (effort: string | null) => JSON.stringify(effort);
+export const effortFromKey = (key: string) => JSON.parse(key) as string | null;
+export const poolKey = (pool: string) => JSON.stringify(['pool', pool]);
+export const NEW_POOL = JSON.stringify(['new']);
 
 /** Whether BB lists this model for this provider now. */
 export const listed = (view: SeatsView, provider: string, model: string) => !!listedModel(view, provider, model);
@@ -67,9 +74,9 @@ export function modelOptions(view: SeatsView, seat: Seat, draft: SeatDraft = dra
  * The efforts a seat can take with a provider's model: at or above its floor, and only those BB
  * reports for the model now. None for a model BB does not list.
  */
-export function effortOptions(view: SeatsView, seat: Seat, provider: string, model: string): string[] {
+export function effortOptions(view: SeatsView, seat: Seat, provider: string, model: string): (string | null)[] {
   const m = listedModel(view, provider, model);
-  return m ? allowedEfforts(provider, view.effortOrder, seat.floor, m.efforts) : [];
+  return m ? effortChoices(provider, view.effortOrder, seat.floor, m) : [];
 }
 
 /** Why the draft would leave a route to the seat its model cannot run (`routeProblems`); the server refuses the same. */
@@ -83,11 +90,13 @@ export function routeBlockers(view: SeatsView, seat: Seat, d: SeatDraft): string
  * The effort kept when the model changes: the same one when the new model takes it, else the
  * nearest one above it, else the highest the model takes. Empty when it takes none.
  */
-export function fitEffort(view: SeatsView, seat: Seat, provider: string, model: string, effort: string): string {
+export function fitEffort(view: SeatsView, seat: Seat, provider: string, model: string, effort: string | null): string | null {
   const options = effortOptions(view, seat, provider, model);
   if (options.includes(effort)) return effort;
-  const rank = (e: string) => view.effortOrder.indexOf(e);
-  return options.find(e => rank(e) > rank(effort)) ?? options.at(-1) ?? '';
+  const rank = (e: string | null) => (e === null ? -1 : view.effortOrder.indexOf(e));
+  // `find` and `at` give undefined for none; null is the model default, a choice.
+  const above = options.find(e => rank(e) > rank(effort));
+  return above !== undefined ? above : options.length ? options[options.length - 1]! : '';
 }
 
 export const poolOptions = (view: SeatsView) => view.pools;
@@ -108,8 +117,6 @@ export function newPool(view: SeatsView, seat: Seat, provider: string): string |
 export const newPoolAllowed = (view: SeatsView, seat: Seat, provider: string) =>
   !FIRST_PROVIDERS.has(provider) && provider !== seat.provider && !view.seats.some(s => s.provider === provider);
 
-/** The pool choice that names a new pool; no registry pool name is JSON. */
-export const NEW_POOL = '["new pool"]';
 
 /**
  * Why the draft's new pool name cannot be saved, or null: the writer's check (`newPoolNameProblem`),
@@ -128,7 +135,7 @@ export function poolChoices(view: SeatsView, seat: Seat, d: SeatDraft): { value:
   const offered = newPool(view, seat, d.provider);
   const name = d.newPool && d.pool ? d.pool : offered;
   return [
-    ...poolOptions(view).map(p => ({ value: p, label: p })),
+    ...poolOptions(view).map(p => ({ value: poolKey(p), label: p })),
     ...(newPoolAllowed(view, seat, d.provider) ? [{ value: NEW_POOL, label: name ? `New pool: ${name}` : 'New pool…', detail: 'Added to the routing registry when you save' }] : []),
   ];
 }
@@ -136,7 +143,7 @@ export function poolChoices(view: SeatsView, seat: Seat, d: SeatDraft): { value:
 /** The draft after a pool choice: a registry pool, or a new pool named as offered (or not yet, for the owner to type). */
 export function pickPool(view: SeatsView, seat: Seat, d: SeatDraft, value: string): SeatDraft {
   const { newPool: _, ...rest } = d;
-  if (value !== NEW_POOL) return { ...rest, pool: value };
+  if (value !== NEW_POOL) return { ...rest, pool: (JSON.parse(value) as ['pool', string])[1] };
   return { ...rest, pool: d.newPool ? d.pool : newPool(view, seat, d.provider) ?? '', newPool: true };
 }
 
@@ -171,7 +178,8 @@ export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
     && tierValid(view, d) && routeBlockers(view, seat, d).length === 0;
   if (!valid || !edited(seat, d)) return null;
   const tier = FIRST_PROVIDERS.has(d.provider) ? null : d.serviceTier;
-  return { seat: seat.name, provider: d.provider, model: d.model, effort: d.effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}), ...(tier !== null ? { serviceTier: tier } : {}) };
+  const effort = d.effort === null ? { effortMode: 'model-default' as const } : { effort: d.effort };
+  return { seat: seat.name, provider: d.provider, model: d.model, ...effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}), ...(tier !== null ? { serviceTier: tier } : {}) };
 }
 
 type Token = NonNullable<SeatsView['token']>;

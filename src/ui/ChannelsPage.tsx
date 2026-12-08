@@ -3,6 +3,7 @@ import type { ChannelInput } from '../intake/channels.ts';
 import type { ChannelView, DirectoryView, Overview, TryResult } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
 import { current, pickerNote, pickerOptions } from './picker.ts';
+import { effortShown } from '../intake/seat-rules.ts';
 import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
 export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
@@ -400,7 +401,7 @@ export function SeatPicker({ seats, selected, onToggle }: { seats: Overview['reg
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-medium">{seat.name}</span>
-              <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {seat.effort}</span>
+              <span className="block truncate font-mono text-xs text-muted-foreground">{seat.model} · {effortShown(seat.effort)}</span>
             </span>
           </button>
         );

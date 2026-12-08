@@ -729,7 +729,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // `task:` tag's value is the message's until BB Tasks has given the task, which only a start
     // asks for (`startFor`), and nothing of a message is written into a name the bot posts.
     const placed = (reply: say.Reply) => say.withNotRead(reply, c.parsed.misplaced);
-    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on, live.reach)), label: { work: null, task: null }, row };
+    if (o.kind === 'refused') return { state: 'refused', why: o.why.join('; '), reply: placed(say.refused(o.why, live.on, live.reach, o.route)), label: { work: null, task: null }, row };
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: null }, row };

@@ -18,7 +18,7 @@ import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
 import { SERVICE_TIER } from './brief.ts';
 import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
-import { allowedEfforts, FIRST_PROVIDERS, MODEL_DEFAULT, newPoolNameProblem, passesFloor, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
+import { allowedEfforts, effortChoices, FIRST_PROVIDERS, newPoolNameProblem, passesFloor, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
 
 /** A provider BB has, with its models and service tiers, or why it is unavailable. */
 export type ProviderEntry = { label: string; models: CatalogModel[]; tiers: string[] } | { label: string; error: string };
@@ -27,9 +27,10 @@ export type Catalog = Record<string, ProviderEntry>;
 /**
  * Exactly what the person picked: the provider and its model, the effort, and the registry pool.
  * `newPool` is the owner asking for `pool` to be added to the registry; without it, a pool the
- * registry does not have is refused.
+ * registry does not have is refused. A change names an `effort`, or `effortMode: "model-default"`
+ * for a model BB lists with no effort control, never both (review read 4 of PR #18, finding 1).
  */
-export interface SeatChange { seat: string; provider: string; model: string; effort: string; pool: string; newPool?: true; serviceTier?: string }
+export interface SeatChange { seat: string; provider: string; model: string; effort?: string; effortMode?: 'model-default'; pool: string; newPool?: true; serviceTier?: string }
 /** What the page read: the file's real path and its content hash. A save writes only that file with those bytes. */
 export interface SeatsToken { path: string; hash: string }
 
@@ -57,7 +58,12 @@ export async function catalogFrom(providers: Pick<BbPluginApi['sdk']['providers'
       if (!r.models.length && r.modelLoadError) return [p.id, { label, error: unavailable(p.id, `BB could not list its models (${r.modelLoadError.code})`) }];
       return [p.id, {
         label, tiers: (p.serviceTiers ?? []).map(t => t.id),
-        models: r.models.map(m => ({ model: m.model, label: m.displayName || m.model, efforts: m.supportedReasoningEfforts.map(e => e.reasoningEffort) })),
+        models: r.models.map(m => {
+          const efforts = m.supportedReasoningEfforts.map(e => e.reasoningEffort);
+          // BB's default is kept only for a model with no efforts: a seat on it runs at that default.
+          const fallback = efforts.length === 0 && typeof m.defaultReasoningEffort === 'string' && m.defaultReasoningEffort ? { defaultEffort: m.defaultReasoningEffort } : {};
+          return { model: m.model, label: m.displayName || m.model, efforts, ...fallback };
+        }),
       }];
     } catch (e) {
       if (signal?.aborted) throw e;
@@ -173,16 +179,21 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     // Only a model BB lists now, even the seat's own: its efforts are what BB reports for it.
     if (!listed) { problems.push(`${c.model} is not a model BB lists for ${c.provider}`); continue; }
     const floor = seatFloor(reg, c.seat);
-    if (FIRST_PROVIDERS.has(c.provider)) {
+    const effort = c.effort;
+    if ((effort === undefined) === (c.effortMode === undefined)) { problems.push(`seat ${c.seat}: name an effort or the model default, one of them`); continue; }
+    if (effort === undefined) {
+      // A model with no effort control: its default, at any floor, only off Claude Code and Codex.
+      if (FIRST_PROVIDERS.has(c.provider)) { problems.push(`seat ${c.seat}: ${c.provider} runs at an effort the registry orders; it has no model default`); continue; }
+      if (!effortChoices(c.provider, reg.effortOrder, floor, listed).includes(null)) { problems.push(`seat ${c.seat}: BB lists effort settings for ${c.model}; pick one of them`); continue; }
+    } else if (FIRST_PROVIDERS.has(c.provider)) {
       // Main's checks, in main's words.
-      if (rank(c.effort) < 0) { problems.push(`${c.effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
-      if (floor && rank(c.effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
+      if (rank(effort) < 0) { problems.push(`${effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
+      if (floor && rank(effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${effort} is below its floor ${floor}`); continue; }
     } else {
-      const takes = listed.efforts.length ? listed.efforts.includes(c.effort) : c.effort === MODEL_DEFAULT;
-      if (!takes) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
-      if (!passesFloor(c.provider, reg.effortOrder, floor, c.effort)) { problems.push(`seat ${c.seat}: effort ${c.effort} is below its floor ${floor}`); continue; }
+      if (!listed.efforts.includes(effort)) { problems.push(`${c.model} does not take effort ${effort}`); continue; }
+      if (!passesFloor(c.provider, reg.effortOrder, floor, effort)) { problems.push(`seat ${c.seat}: effort ${effort} is below its floor ${floor}`); continue; }
     }
-    if (!allowedEfforts(c.provider, reg.effortOrder, floor, listed.efforts).includes(c.effort)) { problems.push(`${c.model} does not take effort ${c.effort}`); continue; }
+    if (effort !== undefined && !allowedEfforts(c.provider, reg.effortOrder, floor, listed.efforts).includes(effort)) { problems.push(`${c.model} does not take effort ${effort}`); continue; }
     const tierProblem = serviceTierProblem(c, entry.tiers);
     if (tierProblem) { problems.push(tierProblem); continue; }
     if (c.newPool) {
@@ -195,7 +206,9 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     const out = next.seats[c.seat] as Record<string, unknown>;
     out.provider = c.provider;
     out.model = c.model;
-    out.effort = c.effort;
+    // At the model default, `effort` keeps BB's name for it, for tools that read every seat's effort; this plugin reads the mode.
+    if (c.effortMode !== undefined) Object.assign(out, { effort: listed.defaultEffort, effortMode: c.effortMode });
+    else { out.effort = c.effort; delete out.effortMode; }
     out.pool = c.pool;
     const tier = FIRST_PROVIDERS.has(c.provider) ? (entry.tiers.length ? SERVICE_TIER : undefined) : c.serviceTier;
     if (tier !== undefined) out.serviceTier = tier;
