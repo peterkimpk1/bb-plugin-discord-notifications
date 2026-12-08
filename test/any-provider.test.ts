@@ -27,6 +27,7 @@ import { fakeProviders, GOOGLE, googleInfo, googleModels, withGoogle } from './f
 import { hostSetup, registryPath, until, type Host } from './fakes/host.ts';
 import { seal } from './fakes/seal.ts';
 
+
 const document = installDom();
 const { act, createElement, useState } = await import('react');
 const { createRoot } = await import('react-dom/client');
@@ -202,7 +203,8 @@ test('one effort rule for a provider BB added: the names BB reports, the floor r
   const reg = parseRegistry(onGoogle());
   assert.equal(reg.seats['chores-reviews']!.effort, 'ultra', 'the reader takes an effort the registry does not order on a provider BB added');
   assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gemini-neon-2', 'ultra'), [], 'and the floor does not refuse it');
-  assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gemini-neon-2', 'medium'), ['effort medium is below high'], 'an ordered name still meets the floor');
+  assert.deepEqual(checkDispatch(reg, 'chores-reviews', 'chore', 'gemini-neon-2', 'medium'), ['seat chores-reviews runs at effort ultra for chore work; effort medium is not one the Seats page saved for gemini-neon-2'],
+    'any other effort is refused, ranked or not, naming the effort the seat runs at (read 3, finding 1)');
   assert.throws(() => parseRegistry(onGoogle({ effort: 'medium' })), /seat chores-reviews: effort medium is below high/);
   const byWork = onGoogle();
   byWork.effortByWork = { ...byWork.effortByWork, chore: 'none' };
@@ -368,7 +370,15 @@ async function mount(path: string, catalog?: Awaited<ReturnType<typeof googleCat
     await click(choice);
   };
   const has = (label: string) => container.findAll(e => e.getAttribute('aria-label') === label).length > 0;
-  return { saves, view: () => view, byLabel, has, click, options, pick, shown: (label: string) => byLabel(label).textContent, text: () => container.textContent, unmount: () => act(async () => root.unmount()) };
+  /** Types into a text box as React sees it: its change handler with the new value. */
+  const type = (label: string, value: string) => act(async () => {
+    const el = byLabel(label) as unknown as Record<string, unknown>;
+    const props = Object.entries(el).find(([k]) => k.startsWith('__reactProps'))?.[1] as { onChange(e: unknown): void } | undefined;
+    assert.ok(props, `${label} is no text box`);
+    el.value = value;
+    props.onChange({ target: el, currentTarget: el });
+  });
+  return { saves, view: () => view, byLabel, has, type, click, options, pick, shown: (label: string) => byLabel(label).textContent, text: () => container.textContent, unmount: () => act(async () => root.unmount()) };
 }
 
 test('on the Seats page, moving a seat to a provider no seat uses offers a new pool named for it, and Save writes it', async () => {
@@ -441,6 +451,111 @@ test('the Seats RPC takes a tier for a provider BB added and refuses one BB does
     const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('seats.save', { token: view.token, changes: [{ ...change, serviceTier: 'priority' }] });
     assert.ok(saved.ok, saved.problems?.join('; '));
   } finally { await t.stop(); }
+});
+
+/** What the registry stores for a seat whose model BB gives no effort control. */
+const MODEL_DEFAULT = 'model-default';
+/** A model BB lists with no effort control: an empty effort list and only a default (the ACP bridge's shape). */
+const flatModel = () => ({ ...googleModels()[0]!, id: 'neon-flat', model: 'neon-flat', displayName: 'Neon Flat', supportedReasoningEfforts: [], defaultReasoningEffort: 'medium' });
+const flatCatalog = () => {
+  const g = withGoogle();
+  (g.catalog[GOOGLE] as unknown[]).push(flatModel());
+  return { g, catalog: catalogFrom(fakeProviders(g.catalog, [], g.infos).area) };
+};
+
+test('a start on a provider BB added sends only the effort its seat was saved with: a typed effort: is refused, naming the seat and its effort (read 3, finding 1)', async () => {
+  const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle()) }, {}, { live: true });
+  try {
+    installGoogle(t);
+    for (const typed of ['high', 'max', 'none']) {
+      const m = t.send({ content: `Fix the dated marketing test effort:${typed} #chore` });
+      await until(() => t.repliesIn(m).length === 1);
+      assert.equal(t.world.spawns.length, 0, typed);
+      assert.match(t.repliesIn(m)[0]!, new RegExp(`^\\*\\*No route\\.\\*\\*[^]*seat chores-reviews runs at effort ultra for chore work; effort ${typed} is not one the Seats page saved for gemini-neon-2`), typed);
+    }
+    const dry = await t.rpc<{ kind: string; commands: string[]; why: string[] }>('channels.try', { id: 'factory', text: 'Fix the dated marketing test effort:high #chore', user: '' });
+    assert.deepEqual([dry.kind, dry.commands], ['refused', []]);
+    assert.match(dry.why.join('; '), /seat chores-reviews runs at effort ultra for chore work/);
+    // Untyped, it starts at the effort it was saved with.
+    const s = await startOne(t, 'Fix the dated marketing test #chore');
+    assert.deepEqual([s.model, s.reasoningLevel], ['gemini-neon-2', 'ultra']);
+  } finally { await t.stop(); }
+});
+
+test('a model BB lists with no effort control is offered and saved at the model default, and its start sends no effort (read 3, finding 2)', async () => {
+  const { g, catalog: pending } = flatCatalog();
+  const catalog = await pending;
+  const path = registryAt(fixture());
+  const view = seatsView(path, { ...readRegistryFile(path), real: path }, catalog);
+  const chores = view.seats.find(s => s.name === 'chores-reviews')!;
+  assert.deepEqual(effortOptions(view, chores, GOOGLE, 'neon-flat'), [MODEL_DEFAULT], 'offered, at the floor high: a model without effort control is not refused by the floor');
+  assert.deepEqual(effortOptions(view, chores, 'codex', 'gpt-6.2-sol'), ['high', 'xhigh'], 'Codex as on main');
+  const change: SeatChange = { seat: 'chores-reviews', provider: GOOGLE, model: 'neon-flat', effort: MODEL_DEFAULT, pool: 'google-neon', newPool: true };
+  assert.deepEqual(seatChange(view, chores, { provider: GOOGLE, model: 'neon-flat', effort: MODEL_DEFAULT, pool: 'google-neon', serviceTier: null, newPool: true }), change, 'the page sends it');
+  assert.match(problemsOf(applySeatChanges(fixture(), [{ ...change, model: 'gemini-neon-2' }], catalog)), /gemini-neon-2 does not take effort model-default/, 'only for a model BB gives no efforts');
+  assert.match(problemsOf(applySeatChanges(fixture(), [{ ...change, effort: 'high' }], catalog)), /neon-flat does not take effort high/);
+  assert.match(problemsOf(applySeatChanges(fixture(), [{ seat: 'light', provider: 'codex', model: 'gpt-6.2-sol', effort: MODEL_DEFAULT, pool: 'codex' }], catalog)), /model-default is not an effort in the registry/, 'never on Claude Code or Codex');
+  const saved = writeSeats(path, { token: readToken(path), changes: [change] }, catalog);
+  assert.ok(saved.ok, problemsOf(saved as never));
+  assert.equal(loadRegistry(path).seats['chores-reviews']!.effort, MODEL_DEFAULT);
+
+  const t = await setup({ discordStarts: true, registryPath: path }, {}, { live: true });
+  try {
+    installGoogle(t);
+    t.world.bb.providers.catalog[GOOGLE] = g.catalog[GOOGLE]!;
+    const s = await startOne(t, 'Fix the dated marketing test #chore');
+    assert.deepEqual([s.providerId, s.model], [GOOGLE, 'neon-flat']);
+    assert.equal('reasoningLevel' in s, false, 'BB uses the model\'s default');
+    assert.equal('reasoningLevel' in s.executionInputSources, false);
+    const [command] = (await t.rpc<{ commands: string[] }>('channels.try', { id: 'factory', text: 'Fix the dated marketing test #chore', user: '' })).commands;
+    assert.ok(command && !command.includes('--reasoning-level'), command);
+  } finally { await t.stop(); }
+});
+
+test('on the Seats page, a model BB lists with no effort control shows "model default" and saves it (read 3, finding 2)', async () => {
+  const path = registryAt(onGoogle());
+  const page = await mount(path, await flatCatalog().catalog);
+  try {
+    await page.pick('chores-reviews model', 'Neon Flat');
+    assert.deepEqual(await page.options('chores-reviews effort'), ['model default']);
+    assert.equal(page.shown('chores-reviews effort'), 'model default');
+    await page.click(page.byLabel('Save chores-reviews'));
+    assert.deepEqual(page.saves.map(s => s.changes), [[{ seat: 'chores-reviews', provider: GOOGLE, model: 'neon-flat', effort: MODEL_DEFAULT, pool: 'google-neon' }]]);
+  } finally { await page.unmount(); }
+});
+
+test('on the Seats page, a seat moving to a provider no pool serves can name its new pool, checked as the writer checks it (read 3, finding 3)', async () => {
+  // A Claude Code seat already uses a pool named google-neon; no seat uses the Google Neon provider.
+  const reg = fixture();
+  reg.pools['google-neon'] = 'Claude overflow';
+  reg.seats.light.pool = 'google-neon';
+  const path = registryAt(reg);
+  const page = await mount(path);
+  try {
+    await page.pick('chores-reviews model', 'Gemini Neon 2');
+    await page.pick('chores-reviews effort', 'ultra');
+    assert.deepEqual(await page.options('chores-reviews pool'), ['claude', 'codex', 'google-neon', 'New pool…']);
+    assert.equal(page.has('chores-reviews new pool'), false);
+    await page.pick('chores-reviews pool', 'New pool…');
+    assert.equal(page.has('chores-reviews new pool'), true);
+    const save = () => page.byLabel('Save chores-reviews').hasAttribute('disabled');
+    assert.equal(save(), true, 'no name yet');
+    for (const [name, why] of [
+      ['google-neon', 'pool google-neon is already in the registry; pick it instead of a new one'],
+      ['__proto__', 'pool name __proto__ is reserved; __proto__, constructor, prototype cannot name a pool'],
+      ['Neon Pool', 'pool name "Neon Pool" must be 1 to 40 lower-case letters, digits and dashes'],
+    ] as const) {
+      await page.type('chores-reviews new pool', name);
+      assert.ok(page.text().includes(why), `${name}: ${page.text()}`);
+      assert.equal(save(), true, name);
+    }
+    await page.type('chores-reviews new pool', 'google-neon-new');
+    assert.equal(save(), false);
+    assert.equal(page.shown('chores-reviews pool'), 'New pool: google-neon-new');
+    await page.click(page.byLabel('Save chores-reviews'));
+    assert.deepEqual(page.saves.map(s => s.changes), [[{ seat: 'chores-reviews', provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', pool: 'google-neon-new', newPool: true }]]);
+    assert.deepEqual([loadRegistry(path).seats['chores-reviews']!.pool, Object.keys(loadRegistry(path).pools)], ['google-neon-new', ['claude', 'codex', 'google-neon', 'google-neon-new']]);
+  } finally { await page.unmount(); }
 });
 
 test('a sign-in problem names a provider the plugin does not know as BB names it, and by its id when BB\'s name is not plain', async () => {

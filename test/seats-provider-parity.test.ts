@@ -306,3 +306,17 @@ test('a Claude Code or Codex start BB does not confirm is answered in main\'s wo
     } finally { await t.stop(); }
   }
 });
+
+test('a typed effort: on a Claude Code or Codex seat starts as main starts it', async () => {
+  const t = await setup({ discordStarts: true, startsAtOnce: 5 }, { runsAtOnce: 5 }, { live: true });
+  try {
+    const codex = await startOne(t, 'Fix the dated marketing test effort:xhigh #chore');
+    assert.deepEqual(codex.spawn, sent({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', m: codex.m, work: 'chore', permissionMode: 'accept-edits' }));
+    const claude = await startOne(t, 'Rebuild the orders table header effort:high #ui');
+    assert.deepEqual(claude.spawn, sent({ provider: 'claude-code', model: 'claude-opus-5-5', effort: 'high', m: claude.m, work: 'ui', permissionMode: 'accept-edits' }));
+    const low = t.send({ content: 'Fix the dated marketing test effort:medium #chore' });
+    await until(() => t.repliesIn(low).length === 1);
+    assert.equal(t.world.spawns.length, 2);
+    assert.match(t.repliesIn(low)[0]!, /^\*\*No route\.\*\*[^]*effort medium is below high/);
+  } finally { await t.stop(); }
+});
