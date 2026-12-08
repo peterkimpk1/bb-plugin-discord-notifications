@@ -2,7 +2,7 @@ import { useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { SeatsView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, useToast } from './kit.tsx';
-import { draftOf, edited, editsFor, effortOptions, listed, modelKey, modelOptions, poolOptions, providerLabel, retarget, seatChange, tokenKey, type SeatDraft, type SeatEdits } from './seats.ts';
+import { afterSave, draftOf, edited, editsFor, effortOptions, listed, modelKey, modelOptions, poolOptions, providerLabel, retarget, seatChange, tokenKey, withDraft, type SeatDraft, type SeatEdits } from './seats.ts';
 
 type Seat = SeatsView['seats'][number];
 const withEntry = <V,>(map: ReadonlyMap<string, V>, key: string, value: V) => new Map(map).set(key, value);
@@ -30,13 +30,13 @@ export function SeatsPage({ view, edits: [stored, setEdits], onSaved, onReload }
   const [problems, setProblems] = useState<ReadonlyMap<string, string[]>>(new Map());
   const [discarded, setDiscarded] = useState<string[]>([]);
   const [stale, setStale] = useState(false);
-  const [saving, setSaving] = useState<string | null>(null);
+  const saving = stored.saving;
   const key = tokenKey(view.token);
   const { drafts, dropped } = editsFor(view, stored);
   useEffect(() => { setStale(false); }, [view]);
   useEffect(() => {
     if (!dropped.length) return;
-    setEdits(e => editsFor(view, e).dropped.length ? { token: key, drafts: new Map() } : e);
+    setEdits(e => editsFor(view, e).dropped.length ? { ...e, token: key, drafts: new Map() } : e);
     setDiscarded(dropped);
   }, [view, dropped.join('\n')]);
 
@@ -53,19 +53,20 @@ export function SeatsPage({ view, edits: [stored, setEdits], onSaved, onReload }
   const save = async (seat: Seat, draft: SeatDraft) => {
     const change = seatChange(view, seat, draft);
     if (!view.token || !change) return;
-    setSaving(seat.name);
+    // The save is in flight in the Intake page's state: no view drops a draft until it is answered,
+    // even a Seats tab opened again meanwhile on the file this save writes.
+    setEdits(e => ({ ...e, saving: seat.name }));
+    let written: SeatsView['token'] | null = null;
     try {
       const r = await api.call('seats.save', { token: view.token, changes: [change] });
       if (!r.ok) { setProblems(p => withEntry(p, seat.name, r.problems)); setStale(r.stale); return; }
-      // The file at the new token is the file these drafts were made on plus this save alone: the
-      // server writes only over the token it was sent. So the other drafts move to the new token.
-      setEdits(e => e.token === key ? { token: tokenKey(r.token), drafts: without(e.drafts, seat.name) } : e);
+      written = r.token;
       setProblems(p => without(p, seat.name));
       const what = `Saved ${seat.name}. The next start uses it.`;
       if (r.view) { onSaved(r.view); toast(what); }
       // The file is saved; only reading it back failed. Read it again rather than keep a page that no longer matches it.
       else { toast(`${what} ${r.refreshProblem ?? ''}`.trim()); void onReload(); }
-    } finally { setSaving(null); }
+    } finally { setEdits(e => afterSave(e, seat.name, key, written)); }
   };
   const listErrors = view.providers.filter(p => p.error).map(p => `${p.error}. A seat on it cannot be saved until it moves to another provider.`);
 
@@ -92,10 +93,7 @@ export function SeatsPage({ view, edits: [stored, setEdits], onSaved, onReload }
           const efforts = effortOptions(view, seat, d.provider, d.model);
           const changed = edited(seat, d);
           const set = (next: SeatDraft) => {
-            setEdits(e => {
-              const current = e.token === key ? e.drafts : new Map<string, SeatDraft>();
-              return { token: key, drafts: edited(seat, next) ? withEntry(current, seat.name, next) : without(current, seat.name) };
-            });
+            setEdits(e => withDraft(view, e, seat, next));
             setProblems(p => without(p, seat.name));
             setDiscarded([]);
           };

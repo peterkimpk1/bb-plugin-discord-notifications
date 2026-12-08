@@ -193,8 +193,10 @@ model at or above the floor, and a pool; the server refuses the same. Unsaved
 edits are kept above any error view, so a failed load never loses them. They
 live only on the file they were made on: a view with another token (a reload,
 a refresh, a changed path) discards every edit and the tab names the seats
-that lost one. A seat's own save moves the other edits to the token it wrote,
-since that file is theirs plus that save alone. The registry reader refuses a
+that lost one. While a save awaits its reply, no
+view discards an edit, even a Seats tab opened again meanwhile; once it is
+answered, a commit moves the other edits to the token it wrote (that file is
+theirs plus that save alone), and a refusal or an error moves nothing. The registry reader refuses a
 seat or work type named `__proto__`, `constructor` or `prototype`; tables
 keyed by names have no prototype, so any other name works.
 Service tiers are not edited: a saved seat on a provider BB

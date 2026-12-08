@@ -25,7 +25,8 @@ const { createRoot } = await import('react-dom/client');
 const { ApiContext } = await import('../src/ui/api.ts');
 const { SeatsPage } = await import('../src/ui/SeatsPage.tsx');
 const { IntakePage } = await import('../src/ui/IntakePage.tsx');
-const { NO_EDITS } = await import('../src/ui/seats.ts');
+const seatsUi = await import('../src/ui/seats.ts');
+const { NO_EDITS } = seatsUi;
 const { default: plugin } = await import('../server.ts');
 
 const registryAt = (registry: Record<string, any>) => {
@@ -265,6 +266,73 @@ test('edits outlive an error view: a failed refresh after one seat\'s save keeps
     assert.equal(page.shown('light effort'), 'xhigh', 'the other seat\'s edit is still there');
     assert.equal(page.save('light').hasAttribute('disabled'), false);
   } finally { await act(async () => root.unmount()); await fake.harness.lifecycle.dispose(); }
+});
+
+test('leaving Seats and coming back while a save awaits its reply keeps the other seat\'s draft', async () => {
+  const path = registryAt(fixture());
+  const fake = createFakePluginHost({
+    pluginId: 'discord-notifications',
+    settings: { registryPath: path, ownerDiscordUserId: PETER },
+    sdk: { projects: { list: async () => [{ id: 'proj_npi', name: 'npi-manager' }] }, providers: fakeProviders().area } as never,
+  });
+  await plugin(fake.bb);
+  // The server commits at once; its reply to the page waits until the test lets it through.
+  let reply!: () => void;
+  const replied = new Promise<void>(r => { reply = r; });
+  const api = {
+    call: async (method: string, input: unknown) => {
+      const answer = await fake.harness.behavior.callRpc(method, input ?? null);
+      if (method === 'seats.save') await replied;
+      return answer;
+    },
+  };
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container as never);
+  const page = controls(container);
+  function Panel() {
+    const [subPath, navigate] = useState('seats');
+    return createElement(IntakePage, { subPath, navigate });
+  }
+  const tab = (name: string) => container.findAll(e => e.getAttribute('role') === 'tab' && e.textContent.startsWith(name))[0]!;
+  try {
+    await act(async () => root.render(createElement(ApiContext.Provider, { value: api as never }, createElement(Panel))));
+    await page.settle(() => page.all('ui-author effort').length > 0);
+    await page.pick('ui-author effort', 'high');
+    await page.pick('light effort', 'xhigh');
+
+    await page.click(page.save('ui-author'));
+    await page.settle(() => loadRegistry(path).seats['ui-author']!.effort === 'high');
+    await page.click(tab('People'));
+    await page.click(tab('Seats'));
+    // The new tab reads the file as the save wrote it, before the save's reply arrives.
+    await page.settle(() => page.all('light effort').length > 0);
+    assert.equal(page.shown('ui-author effort'), 'high');
+    assert.equal(page.shown('light effort'), 'xhigh', 'no view discards drafts while a save is in flight');
+
+    reply();
+    await page.settle(() => !/Saving…/.test(page.text()));
+    assert.equal(page.shown('light effort'), 'xhigh', 'the reply moves the draft to the written file');
+    assert.doesNotMatch(page.text(), /discarded/);
+    assert.equal(page.save('light').hasAttribute('disabled'), false);
+    await page.click(page.save('light'));
+    await page.settle(() => loadRegistry(path).seats.light!.effort === 'xhigh');
+  } finally { reply(); await act(async () => root.unmount()); await fake.harness.lifecycle.dispose(); }
+});
+
+test('once a save is answered: a commit moves the other drafts to the written token, a refusal or an error moves nothing', () => {
+  const { afterSave, draftsApply, tokenKey } = seatsUi;
+  const t0 = { path: '/r.json', hash: 'a' };
+  const t1 = { path: '/r.json', hash: 'b' };
+  const draft = { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'xhigh', pool: 'claude' };
+  const inFlight = { token: tokenKey(t0), drafts: new Map([['ui-author', draft], ['light', draft]]), saving: 'ui-author' };
+  const view = { ok: true, token: t1 } as SeatsView;
+  assert.equal(draftsApply(view, inFlight), true, 'no view drops drafts while the save is in flight');
+  const moved = afterSave(inFlight, 'ui-author', tokenKey(t0), t1);
+  assert.deepEqual([moved.token, [...moved.drafts.keys()], moved.saving], [tokenKey(t1), ['light'], null]);
+  assert.equal(draftsApply(view, moved), true);
+  const refused = afterSave(inFlight, 'ui-author', tokenKey(t0), null);
+  assert.deepEqual([refused.token, [...refused.drafts.keys()], refused.saving], [tokenKey(t0), ['ui-author', 'light'], null]);
+  assert.equal(draftsApply(view, refused), false, 'after a refusal, a view of another file drops them');
 });
 
 test('a seat named toString shows, saves, and reads back like any other', async () => {
