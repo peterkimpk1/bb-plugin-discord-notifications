@@ -4,10 +4,9 @@ import { createLimiter, GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE } from '../src/disco
 import { MIGRATIONS } from '../src/db.ts';
 import { BOT_USER, historyPage } from './fakes/discord.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, BOT_TOKEN, CH, factory, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
+import { AK, BOT_TOKEN, CH, hostSetup, lookupClock, JEV_KEY, NO_RECORD, nextId, notifyHook, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
-const healthyChannel = '123456789012345675';
 
 test('with no token the bot stays off and the plugin behaves as today; a token turns it on; a disabled intent stops it', async () => {
   const t = await setup({ discordBotToken: '' });
@@ -1184,9 +1183,6 @@ for (const seconds of [1, 31]) {
     const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
     try {
       await t.restart();
-      // The read-11 script assigns the channel responses to the live lookup.
-      // Outbox delivery can otherwise issue its own type lookup for a reaction.
-      await t.stopService('deliver');
       await t.online();
       await t.pastSlack();
       historyGuild(t);
@@ -1199,15 +1195,6 @@ for (const seconds of [1, 31]) {
       };
       t.gw.current.serverClose(1006);
       await until(() => pages === 2);
-      let lookups = 0;
-      const historyResponse = t.http.control.respond;
-      t.http.control.respond = call => {
-        if (call.method === 'GET' && call.path === `/channels/${CH}`) {
-          if (++lookups === 1) return new Response(null, { status: 502 });
-          return Response.json({ id: CH, type: 0 });
-        }
-        return historyResponse(call);
-      };
       const advance = seconds === 31 ? lookupClock(ctx) : null;
       const id = t.send({ channel_id: CH, content: 'Fix the dated fixture #chore' });
       if (seconds === 1) {
@@ -1216,8 +1203,7 @@ for (const seconds of [1, 31]) {
         // Losing the socket while waiting must not permanently dispose of the request.
         t.gw.replayFrom = t.gw.seq - 1;
         t.gw.current.serverClose(1006);
-        await until(() => messageRow(t, id)?.state === 'started', 6000);
-        assert.equal(lookups, 2);
+        await until(() => messageRow(t, id)?.state === 'started', 4000);
         assert.equal(t.world.spawns.length, 1);
       } else {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -1254,31 +1240,6 @@ test('clearing the token interrupts a live channel lookup waiting on its own 429
     assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
     assert.equal(lookups, 1);
     assert.equal(t.world.spawns.length, 0);
-  } finally { await t.stop(); }
-});
-
-test('clearing the token interrupts a live channel lookup retrying a 502', async () => {
-  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
-  try {
-    await t.restart();
-    await t.online();
-    await t.pastSlack();
-    let lookups = 0;
-    t.http.control.respond = call => {
-      if (call.method !== 'GET' || call.path !== `/channels/${CH}`) return;
-      lookups++;
-      return new Response(null, { status: 502 });
-    };
-    const id = t.send({ content: 'Fix the dated fixture #chore' });
-    await until(() => lookups === 1);
-    assert.equal(messageRow(t, id)?.state, 'handling');
-    await t.harness.behavior.setSettings({ discordBotToken: '' });
-    await until(() => messageRow(t, id)?.state === 'refused', 1000);
-    assert.match(messageRow(t, id)?.detail ?? '', /turned off or lost its token/);
-    await new Promise(resolve => setTimeout(resolve, 1100));
-    assert.equal(lookups, 1);
-    assert.equal(t.world.spawns.length, 0);
-    assert.ok(!t.logs.some(l => l.includes(BOT_TOKEN)));
   } finally { await t.stop(); }
 });
 
@@ -1346,40 +1307,3 @@ test('a carried-over place without a verified end gets its baseline from the fir
     assert.equal(messageRow(t, old), undefined);
   } finally { await t.stop(); }
 });
-
-async function restartWithHealthyChannel(t: Host) {
-  const saved = await t.rpc<{ ok: boolean }>('channels.save', {
-    channel: { ...factory, id: 'healthy', name: 'healthy', discordChannelId: healthyChannel, trigger: 'every' }, expectedUpdatedAt: null,
-  });
-  assert.ok(saved.ok);
-  await t.restart();
-  await t.stopService('deliver');
-  await t.online();
-  await t.pastSlack();
-  historyGuild(t);
-}
-
-for (const source of ['history', 'replay'] as const) {
-  test(`an in-window owner request from ${source} makes one channel lookup on 502, as on main`, async () => {
-    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
-    try {
-      await restartWithHealthyChannel(t);
-      let reads = 0;
-      const missed = { id: t.idSentAt(0), channel_id: CH, author: { id: PETER }, type: 0, content: 'Fix this #chore' };
-      t.http.control.respond = call => {
-        if (call.method !== 'GET') return;
-        if (call.path === `/channels/${CH}/messages`) return historyPage(call, source === 'history' ? [missed] : []);
-        if (call.path === `/channels/${CH}`) { reads++; return new Response(null, { status: 502 }); }
-      };
-      t.gw.current.serverClose(1006);
-      if (source === 'replay') t.gw.dispatch('MESSAGE_CREATE', missed);
-      // Alone in the queue, it is settled on the first 502, as on main: only live delivery retries.
-      await until(() => messageRow(t, missed.id)?.state === 'refused');
-      assert.equal(reads, 1);
-      const live = t.send({ channel_id: healthyChannel, content: 'Fix the healthy fixture #chore' });
-      await until(() => messageRow(t, live)?.state === 'started');
-      assert.equal(reads, 1);
-      assert.equal(t.world.spawns.length, 1);
-    } finally { await t.stop(); }
-  });
-}

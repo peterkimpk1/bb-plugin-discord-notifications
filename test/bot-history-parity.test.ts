@@ -205,22 +205,31 @@ test('read 4: the first reconnect after the upgrade reads main\'s pages and leav
   } finally { await t.stop(); }
 });
 
-test('read 3: a live request retrying a 502 lookup never holds a request queued behind it', async () => {
-  const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
-  try {
-    await withHealthyChannel(t);
-    let reads = 0;
-    serve(t, () => Response.json([]));
-    const respond = t.http.control.respond!;
-    t.http.control.respond = call => {
-      if (call.method === 'GET' && call.path === `/channels/${CH}`) { reads++; return new Response(null, { status: 502 }); }
-      return respond(call);
-    };
-    const first = t.send({ content: 'Fix the broken channel fixture #chore' });
-    await until(() => reads > 0);
-    const second = t.send({ channel_id: HEALTHY, content: 'Fix the healthy fixture #chore' });
-    await until(() => state(t, second) === 'started');
-    assert.equal(state(t, first), 'refused');
-    assert.equal(t.world.spawns.length, 1);
-  } finally { await t.stop(); }
-});
+// Review read 5: a live 502 is settled at once, as on main, so the next healthy request is never
+// held behind a retry, a stalled retry response or a long hold that only a retry would meet.
+for (const retry of ['stalled', '65 s global 429'] as const) {
+  test(`read 5: a live 502 lookup is not retried, so a healthy request queued behind it starts (${retry})`, async () => {
+    const t = await setup({ discordStarts: true }, { trigger: 'every' }, { live: true });
+    try {
+      await withHealthyChannel(t);
+      let reads = 0;
+      serve(t, () => Response.json([]));
+      const respond = t.http.control.respond!;
+      t.http.control.respond = (call, signal) => {
+        if (call.method !== 'GET' || call.path !== `/channels/${CH}`) return respond(call, signal);
+        if (++reads === 1) return new Response(null, { status: 502 });
+        return retry === 'stalled' ? new Promise<Response>(() => undefined)
+          : Response.json({ global: true, retry_after: 65 }, { status: 429 });
+      };
+      const first = t.send({ content: 'Fix the broken channel fixture #chore' });
+      // Main settles on the 502. A retry would be in flight here, as in the read 5 repro.
+      await until(() => reads > 1 || state(t, first) === 'refused');
+      const second = t.send({ channel_id: HEALTHY, content: 'Fix the healthy fixture #chore' });
+      await until(() => state(t, second) === 'started');
+      assert.equal(state(t, first), 'refused');
+      assert.equal(reads, 1);
+      assert.ok(t.http.calls.some(c => c.method === 'GET' && c.path === `/channels/${HEALTHY}`));
+      assert.equal(t.world.spawns.length, 1);
+    } finally { await t.stop(); }
+  });
+}

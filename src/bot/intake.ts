@@ -292,7 +292,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * Rejects when `signal` aborts or something fails before the commit; then nothing was done, except
    * a start record, which the next pass finds.
    */
-  async function handle(e: Envelope, claim: string, signal: AbortSignal, serverErrors?: AbortSignal): Promise<Handled> {
+  async function handle(e: Envelope, claim: string, signal: AbortSignal): Promise<Handled> {
     // Asked again at the commit; asked here first so a message that no longer counts costs no outside call.
     const early = allowed(askedOf(e), view());
     if (early) return settled(e.id, commit(e, claim, quiet(early)));
@@ -305,8 +305,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // reply waits in the outbox until it has (`botTransport`).
     let rateLimited = false;
     if (!bound) {
-      const mayStart = live() && e.authorId === d.current().owner;
-      const kind = await d.kinds.of(e.channelId, signal, mayStart, mayStart ? serverErrors : undefined);
+      const kind = await d.kinds.of(e.channelId, signal, live() && e.authorId === d.current().owner);
       rateLimited = kind === 'rate-limited';
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));

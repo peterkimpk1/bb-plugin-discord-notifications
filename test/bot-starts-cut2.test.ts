@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { hasRequest } from '../src/intake/parse.ts';
-import { AK, CH, hostSetup, lookupClock, PETER, until, type Host } from './fakes/host.ts';
+import { AK, CH, hostSetup, PETER, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, channel: Record<string, unknown> = {}) =>
@@ -203,17 +203,14 @@ test('a thread is not a channel: a channel record cannot be pointed at one, a me
   } finally { await t.stop(); }
 });
 
-test('while Discord has not said what kind of channel an id is, nothing starts there and no thread is asked for; once it has, a request starts (cut read 2, P1)', async ctx => {
+test('while Discord has not said what kind of channel an id is, nothing starts there and no thread is asked for; once it has, a request starts (cut read 2, P1)', async () => {
   const t = await live({ startsAtOnce: 9 }, { runsAtOnce: 9 });
   try {
     const fresh = '700000000000000004';
     pointChannelAt(t, fresh);
-    const advance = lookupClock(ctx);
-    // Discord returns 500 throughout the live lookup budget.
+    // Discord does not answer for the channel.
     t.http.control.respond = call => (call.method === 'GET' && call.path === `/channels/${fresh}` ? new Response(JSON.stringify({ message: 'Internal Server Error', code: 0 }), { status: 500, headers: { 'content-type': 'application/json' } }) : undefined);
     const m = t.send({ content: 'Tidy the fixture records #chore', channel_id: fresh });
-    await until(() => t.http.calls.some(c => c.path === `/channels/${fresh}`));
-    advance(30_000);
     await settled(t, m);
     assert.equal(stateOf(t, m)!.state, 'refused');
     assert.match(stateOf(t, m)!.detail, /Discord has not said what kind of channel this is/);
