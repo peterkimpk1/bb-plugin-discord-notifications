@@ -434,6 +434,26 @@ test('a stored session with no recorded server list is never resumed: an absent 
   } finally { await t.stop(); }
 });
 
+test('the reviewer\'s read-12 case: a current-format server row with a null directory session and no recorded server list leads to a fresh identify, whatever rows are kept (read 12)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    await t.stopService('discord-bot');
+    await t.stopService('deliver');
+    const row = t.database().prepare('SELECT token_hash, key, body FROM bot_directory WHERE key=?').get(`guild:${GUILD}`) as { token_hash: string; key: string; body: string };
+    t.database().prepare('UPDATE bot_directory SET body=? WHERE token_hash=? AND key=?').run(JSON.stringify({ ...JSON.parse(row.body), session: null }), row.token_hash, row.key);
+    t.database().prepare("DELETE FROM bot_directory WHERE key IN ('session','member')").run();
+    assert.equal(t.rows('SELECT id FROM bot_session').length, 1, 'a stored session to resume');
+    const [identified, resumed] = [t.gw.sent(2).length, t.gw.sent(6).length];
+    await t.reload();
+    await until(() => t.gw.sent(2).length === identified + 1, 8000);
+    assert.equal(t.gw.sent(6).length, resumed, 'not resumed');
+    g.snapshot();
+    await until(() => serverSeen(t), 8000);
+  } finally { await t.stop(); }
+});
+
 test('a directory row of the current format is kept: a restart resumes the stored session, and the recorded role is a tag at once (read 9)', async () => {
   const t = await setup({}, {}, { rolesTickMs: 20 });
   try {

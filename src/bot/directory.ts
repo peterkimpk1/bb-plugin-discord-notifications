@@ -379,11 +379,14 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
      * Otherwise the session must be dropped, so the bot identifies and Discord sends every server whole.
      */
     resumable(hash: string): boolean {
+      // No recorded server list is unknown, whatever server rows are kept.
+      const member = memberOf(hash);
+      if (member === null) return false;
+      if (member.length === 0) return true;
       for (const row of db.prepare("SELECT body FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").all(hash) as { body: string }[]) {
         try { if ((JSON.parse(row.body) as { format?: unknown }).format === DIRECTORY_FORMAT) return true; } catch { /* not a current row */ }
       }
-      const member = memberOf(hash);
-      return member !== null && member.length === 0;
+      return false;
     },
 
     /** Drops everything kept for any other bot token. */
