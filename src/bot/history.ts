@@ -4,30 +4,30 @@ import type { DiscordMessage } from './discord.ts';
 import { botHistory, type BotRequestOptions } from '../discord/webhook.ts';
 import { bounded } from '../lifecycle.ts';
 
-/** Register inside the membership transaction, then run the returned clock probe after commit. */
-export type RegisterEnrollment = (places: string[]) => () => Promise<void>;
+/** Register inside the membership transaction, then start the background clock probe after commit. */
+export type RegisterEnrollment = (places: string[]) => () => void;
 export interface HistoryPlace { id: string; parent: string }
 type Row = { enrollment: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null };
 const key = (id: string) => id.padStart(20, '0');
 
 const NO_PROOF = 'no older message to confirm';
-const ENROLLING = 'enrolling, awaiting verified Discord time';
 
 // Without a usable token, the saved directory identifies the last bot. The directory
 // retains only one token's rows, including when its socket stops or settings are cleared.
 export function historyProblems(db: Db, hash: string | null, places?: HistoryPlace[]) {
-  const rows = db.prepare(`SELECT h.place,h.pending,h.window_start,h.enrolled_from,h.problem,count(u.message_id) AS uncertain
+  const rows = db.prepare(`SELECT h.place,h.pending,h.window_start,h.problem,count(u.message_id) AS uncertain
     FROM bot_history h LEFT JOIN bot_history_uncertain u ON h.enrollment=u.enrollment
+      AND NOT EXISTS (SELECT 1 FROM bot_messages WHERE id=ltrim(u.message_id,'0'))
+      AND NOT EXISTS (SELECT 1 FROM bot_history_skips WHERE token_hash=h.token_hash AND message_id=ltrim(u.message_id,'0'))
     WHERE h.token_hash=coalesce(?, (SELECT token_hash FROM bot_directory LIMIT 1))
     GROUP BY h.enrollment
-    ORDER BY h.place`).all(hash) as { place: string; pending: number; window_start: string | null; enrolled_from: string | null; problem: string | null; uncertain: number }[];
+    ORDER BY h.place`).all(hash) as { place: string; pending: number; window_start: string | null; problem: string | null; uncertain: number }[];
   const reasons = new Map(rows.map(r => [r.place, [
-    r.enrolled_from === null && ENROLLING, r.problem, r.pending && NO_PROOF,
-    r.pending && r.window_start === null && 'enrollment start unknown',
+    r.problem, r.pending && NO_PROOF, r.pending && r.window_start === null && 'enrollment start unknown',
     r.uncertain && `${r.uncertain} message${r.uncertain === 1 ? '' : 's'} in the enrollment window`,
   ].filter(Boolean).join('; ')]));
   return (places?.map(p => p.id) ?? [...reasons.keys()]).flatMap(place => {
-    const problem = reasons.get(place) ?? `${ENROLLING}; ${NO_PROOF}`;
+    const problem = reasons.get(place) ?? NO_PROOF;
     return problem ? [{ place, problem }] : [];
   });
 }
@@ -35,22 +35,16 @@ export function historyProblems(db: Db, hash: string | null, places?: HistoryPla
 /** The frozen lower bound survives newer live writes, partial scans and process restarts. */
 export function createHistory(db: Db, hash: string) {
   const row = (id: string) => db.prepare('SELECT enrollment,window_start,enrolled_from,pending,lower_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
-  function enrollmentFor(place: string, preCommitId?: string): Row {
+  function unanchored(place: string, preCommitId?: string) {
     // Reserve the first scan down to the start of membership, even if live intake advances
     // latest before the first reconnect. A missing sample leaves the lower edge unknown.
     const known = row(place);
-    if (known) return known;
+    if (known) return known.enrolled_from === null ? known.enrollment : null;
     const start = preCommitId === undefined ? null : key(preCommitId);
     const inserted = db.prepare(`INSERT INTO bot_history(token_hash,place,window_start,lower_bound)
       VALUES(?,?,?,?)`).run(hash, place, start, start);
-    return { enrollment: Number(inserted.lastInsertRowid), window_start: start, enrolled_from: null, pending: 1, lower_bound: start };
+    return Number(inserted.lastInsertRowid);
   }
-  function unanchored(place: string, preCommitId?: string) {
-    const window = enrollmentFor(place, preCommitId);
-    return window.enrolled_from === null ? window.enrollment : null;
-  }
-  const awaitingEnd = () => db.prepare('SELECT place AS id,enrollment FROM bot_history WHERE token_hash=? AND enrolled_from IS NULL')
-    .all(hash) as { id: string; enrollment: number }[];
   function anchor(enrollment: number, upperId: string) {
     const upper = key(upperId);
     const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=? WHERE token_hash=? AND enrollment=?
@@ -60,17 +54,21 @@ export function createHistory(db: Db, hash: string) {
       db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND message_id>=?').run(enrollment, upper);
     }
   }
-  // Count each uncertain ID once across live dispatch, Gateway replay, REST and restarts.
+  const processed = db.prepare(`SELECT 1 FROM bot_messages WHERE id=?
+    UNION ALL SELECT 1 FROM bot_history_skips WHERE token_hash=? AND message_id=? LIMIT 1`);
+  // Count each uncertain ID once across Gateway replay, REST and restarts.
   // Only IDs beyond the uncertain window can go through intake.
-  function withinMembership(window: Row, id: string) {
+  function canRecover(window: Row, id: string) {
+    if (processed.get(id, hash, id)) return false;
     const value = key(id);
     if (window.window_start !== null && value < window.window_start) return false;
     if (window.enrolled_from !== null && value >= window.enrolled_from) return true;
     db.prepare('INSERT OR IGNORE INTO bot_history_uncertain(enrollment,message_id) VALUES(?,?)').run(window.enrollment, value);
     return false;
   }
-  function canAdmit(place: string, id: string) {
-    return withinMembership(enrollmentFor(place), id);
+  function canReplay(place: string, id: string) {
+    const window = row(place);
+    return !!window && canRecover(window, id);
   }
   function observe(place: string, id: string, source: 'live' | 'recovery') {
     const value = key(id);
@@ -79,7 +77,6 @@ export function createHistory(db: Db, hash: string) {
       WHERE token_hash=? AND place=? AND enrolled_from<=?`).run(value, Number(source === 'live'), value, hash, place, value);
   }
   // Only the ID is needed to preserve a skip. It never enters the intake ledger or outbox.
-  const skipped = (id: string) => !!db.prepare('SELECT 1 FROM bot_history_skips WHERE token_hash=? AND message_id=?').get(hash, id);
   const skip = (id: string) => db.prepare('INSERT OR IGNORE INTO bot_history_skips VALUES(?,?)').run(hash, id);
 
   function freeze(places: HistoryPlace[]) {
@@ -166,7 +163,7 @@ export function createHistory(db: Db, hash: string) {
               if (before && BigInt(m.id) >= BigInt(before)) throw new Error('Unordered history');
               if (m.guild_id && m.guild_id !== access.guild) throw new Error('History guild mismatch');
               before = m.id;
-              withinMembership(window, m.id);
+              canRecover(window, m.id);
               const snowflake = BigInt(m.id);
               if (boundary !== null && snowflake < boundary) foundOlder = true;
               if (floor === null || snowflake >= floor) batch.push(m);
@@ -189,7 +186,7 @@ export function createHistory(db: Db, hash: string) {
           if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
           for (const m of batch.reverse()) {
             if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; break; }
-            if (!withinMembership(window, m.id)) continue;
+            if (!canRecover(window, m.id)) continue;
             admit({ ...m, guild_id: context.guild });
             observe(id, m.id, 'recovery');
           }
@@ -202,7 +199,7 @@ export function createHistory(db: Db, hash: string) {
         .run(complete ? 0 : 1, problem, hash, frozen.enrollment);
     }
   }
-  return { unanchored, awaitingEnd, anchor, canAdmit, skipped, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };
+  return { unanchored, anchor, canReplay, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };
 }
 
 /** A new channel mapping invalidates any earlier enrollment, including its bound threads, for every token. */

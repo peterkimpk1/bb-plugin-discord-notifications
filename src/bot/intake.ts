@@ -94,7 +94,7 @@ export interface BotIntakeDeps {
   download(source: string, maxBytes: number, signal: AbortSignal, timeoutMs: number): Promise<Fetched>;
   /** Called after reply rows were committed, so the delivery service need not wait for its next tick. */
   queued?: () => void;
-  prepareEnrollment?: () => Promise<RegisterEnrollment>;
+  prepareEnrollment?: () => RegisterEnrollment;
   /**
    * Read on every decision, never cached: a setting changed mid-request applies to that request.
    * `bot` is the bot's own Discord user, from the gateway: whom a mention must name.
@@ -308,9 +308,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
+    const enrollment = !bound ? d.prepareEnrollment?.() : undefined;
     const plan = withSkipped(await planFor(e, claim, channel, bound, signal), d.intake.images.of(e.id), channel);
-    if (signal.aborted) throw new Stopped('stopped');
-    const enrollment = !bound && (plan.start || plan.reply) ? await d.prepareEnrollment?.() : undefined;
     if (signal.aborted) throw new Stopped('stopped');
     const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
     d.queued?.();
@@ -802,7 +801,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * to no other place; and there is no case in which a reply is posted in the channel itself.
    */
   function commit(e: Envelope, claim: string, plan: Plan, place: { channel: Channel; bound: BoundThread | null } | null = null, enrollment?: RegisterEnrollment): Handled {
-    let afterCommit: (() => Promise<void>) | undefined;
+    let afterCommit: (() => void) | undefined;
     const result = d.store.transaction(() => {
       const revoked = plan.start ? null : allowed(askedOf(e), view());
       const started = plan.start ? applyStart(plan.start) : null;
@@ -832,7 +831,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       end(e, lane, ENDS[done.action]);
       return done;
     });
-    void afterCommit?.();
+    afterCommit?.();
     return result;
   }
 

@@ -167,7 +167,7 @@ test('a live checkpoint and a full page inside the enrollment window cannot prov
     const page = cursor === null ? ids : ['4194304', '1'];
     return Response.json(page.map(id => ({ id, channel_id: '1', type: 0, author: { id: '2' }, content: '' })));
   };
-  assert.equal(f.history.canAdmit('1', ids[0]!), false);
+  assert.equal(f.history.canReplay('1', ids[0]!), false);
   await f.run(pages);
   assert.deepEqual(seen, [null, ids.at(-1)]);
   assert.deepEqual(f.admitted, []);

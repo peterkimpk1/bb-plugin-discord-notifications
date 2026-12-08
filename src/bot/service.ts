@@ -203,34 +203,34 @@ export function createBot(
   let connection: Connection | null = null;
   const currentConnection = () => connection && !connection.signal.aborted && connection.token === settings.current().token ? connection : null;
 
-  // Any verified clock sample can close enrollments that already existed when the request began.
-  // With committed places, probe only if an end is outstanding. A pre-commit call always needs a sample.
-  async function sampleEnrollment(active: Connection, committedPlaces?: string[]): Promise<number | null> {
-    if (active !== currentConnection()) return null;
+  async function anchorHistory(active: Connection, ids: string[]) {
+    if (active !== currentConnection()) return;
     try {
-      for (const id of committedPlaces ?? []) {
-        if (trackedPlace(id)) active.checkpoints.unanchored(id);
-      }
-      const registrations = active.checkpoints.awaitingEnd();
-      if (committedPlaces && !registrations.length) return null;
-      const sample = await active.rest.enrollmentTime(active.signal);
-      if (sample === null || active !== currentConnection()) return null;
-      const upper = firstIdAt(sample + 1000); // Discord's origin Date identifies a whole second.
+      const registrations = ids.flatMap(id => {
+        if (!trackedPlace(id)) return [];
+        const enrollment = active.checkpoints.unanchored(id);
+        return enrollment === null ? [] : [{ id, enrollment }];
+      });
+      if (!registrations.length) return;
+      const after = await active.rest.enrollmentTime(active.signal);
+      if (after === null || active !== currentConnection()) return;
+      const upper = firstIdAt(after + 1000); // Discord's origin Date identifies a whole second.
       intake.db.transaction(() => {
         for (const { id, enrollment } of registrations) {
           if (trackedPlace(id)) active.checkpoints.anchor(enrollment, upper);
         }
       })();
-      return sample;
     } catch (error) {
       if (!active.signal.aborted) bb.log.warn(line(`discord history enrollment: ${safeReason(error)}`));
-      return null;
     }
   }
 
-  async function prepareEnrollment(): Promise<RegisterEnrollment> {
+  // Sample in parallel with ordinary channel validation or message handling. Only a
+  // verified reply already received at commit can establish the history window's start.
+  function prepareEnrollment(): RegisterEnrollment {
     const source = currentConnection();
-    const before = source ? await sampleEnrollment(source) : null;
+    let before: number | null = null;
+    if (source) void source.rest.enrollmentTime(source.signal).then(sample => { before = sample; });
     return ids => {
       const active = currentConnection();
       const preCommitId = before !== null && active === source ? firstIdAt(before) : undefined;
@@ -239,7 +239,7 @@ export function createBot(
         // postpone the upper sample, but cannot replace the lower edge with a later time.
         active?.checkpoints.unanchored(id, preCommitId);
       }
-      return async () => { if (active) await sampleEnrollment(active, ids); };
+      return () => { if (active) void anchorHistory(active, ids); };
     };
   }
   let restart: AbortController | null = null;
@@ -446,17 +446,18 @@ export function createBot(
     if (!parsed.success) return;
     const place = trackedPlace(parsed.data.channel_id);
     // The replay itself can deliver a newer message in a thread bound since dial.
-    if (place && replaying) history?.freeze([place]);
-    if (admitMessage(parsed.data, place) && place) history?.observe(place.id, parsed.data.id, replaying ? 'recovery' : 'live');
+    if (place && replaying && history) {
+      history.freeze([place]);
+      if (!history.canReplay(place.id, parsed.data.id)) return;
+    }
+    admitMessage(parsed.data, place);
+    if (place) history?.observe(place.id, parsed.data.id, replaying ? 'recovery' : 'live');
   }
   function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id)) {
-    if (place && !history?.canAdmit(place.id, message.id)) return false;
-    if (place && history?.skipped(message.id)) return true;
     const result = handler.admit(message);
     if (place && result.kind === 'skip') history?.skip(message.id);
     if (result.kind === 'admitted') { fetchMore(); kick(); }
     else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
-    return true;
   }
 
   bb.background.service('discord-bot', {
@@ -542,7 +543,7 @@ export function createBot(
             if (s.kind === 'ready') {
               self = s.user;
               const active = currentConnection();
-              if (active) void sampleEnrollment(active, places().map(p => p.id));
+              if (active) void anchorHistory(active, places().map(p => p.id));
             }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),

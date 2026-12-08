@@ -298,11 +298,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
     // Saving a channel connects nothing again: what a channel answers is a rule the gate applies.
     'channels.save': async ({ channel, expectedUpdatedAt }) => {
-      const problem = await bot.channelProblem(channel.discordChannelId ?? '');
-      if (problem) return { ok: false as const, problems: [problem] };
       const place = channel.discordChannelId ?? '';
-      const enrollment = place && place !== intake.channels.get(channel.id)?.discordChannelId ? await bot.prepareEnrollment() : null;
-      let afterCommit: (() => Promise<void>) | undefined;
+      const validation = bot.channelProblem(place);
+      const enrollment = place && place !== intake.channels.get(channel.id)?.discordChannelId ? bot.prepareEnrollment() : null;
+      const problem = await validation;
+      if (problem) return { ok: false as const, problems: [problem] };
+      let afterCommit: (() => void) | undefined;
       const saved = intake.db.transaction(() => {
         const previous = intake.channels.get(channel.id)?.discordChannelId ?? '';
         const result = intake.saveChannel(channel, expectedUpdatedAt);
@@ -315,7 +316,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         }
         return result;
       })();
-      await afterCommit?.();
+      afterCommit?.();
       return saved;
     },
     'channels.remove': ({ id }) => intake.removeChannel(id),
