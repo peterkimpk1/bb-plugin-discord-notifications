@@ -82,6 +82,9 @@ interface Sender {
  * Not exported: the only ways to reach it are this file's transports and `sendWebhook`, and each of
  * those takes a `Sealed` request.
  */
+/** The deadline of a request with no files (`discordRequest`): a role create is out for no longer. */
+export const REQUEST_MS = 15_000;
+
 async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', body: object | null, files: ResolvedFile[], signal: AbortSignal, sender: Sender): Promise<HttpOutcome> {
   if (signal.aborted) return { ok: false, retryMs: 1000, error: 'Delivery canceled', code: null, pauseMs: 0, held: true };
   const hold = sender.limiter.waitMs(sender.scope, sender.route);
@@ -89,7 +92,7 @@ async function discordRequest(url: URL, method: 'GET' | 'POST' | 'PATCH' | 'PUT'
   const request = requestBody(body, files);
   // Longer than the runtime's own ten-second connect timeout, so a connection that never opened is
   // reported as that (nothing was sent) and not as this deadline (something may have been).
-  const timeout = files.length > 0 ? 60_000 : 15_000;
+  const timeout = files.length > 0 ? 60_000 : REQUEST_MS;
   try {
     const requested = Date.now();
     const response = await (sender.fetch ?? fetch)(url, {

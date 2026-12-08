@@ -15,8 +15,11 @@
  *   in status with its attempt number, and nothing more is created for that work type in that
  *   server until the owner chooses Create again on the Intake page for that very attempt (`retry`).
  *   Create again never touches a create still `sending`, nor an attempt the page did not show;
- * - a role someone else made with a work type's name is named in status, never taken, and no role is
- *   made for that work type while it is there.
+ * - right before every create the server's roles are listed again. A role with the work type's name
+ *   that Claudia did not record (found-unowned: someone else's, or an earlier attempt's that landed
+ *   late) is named in status, never taken, and no role is made for that work type while it is there.
+ * No elapsed wall-clock time decides a row's state: the wall clock is written for people to read,
+ * and it times out a claim, which only decides which pass works next (`sendingProblem`).
  * Without Manage Roles nothing is asked of Discord in that server, and status says so. An unreadable
  * registry creates nothing. One pass per server at a time across every process and bot account
  * (`bot_role_claims`, by server): before each create a pass renews its claim and checks that its
@@ -24,7 +27,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Db } from '../db.ts';
-import { botCreateRole, botRoles, type BotHttp, type RoleCall } from '../discord/webhook.ts';
+import { botCreateRole, botRoles, REQUEST_MS, type BotHttp, type RoleCall } from '../discord/webhook.ts';
 import { MANAGE_ROLES } from './directory.ts';
 import { safeReason } from './rest.ts';
 
@@ -32,18 +35,17 @@ import { safeReason } from './rest.ts';
  * The work-type roles' whole schema, one step appended to the plugin's one migration list.
  * `bot_work_roles` has one row per server and work type, never deleted, in one of four states:
  * - `open`: no role, and one may be created;
- * - `sending`: a create went out as attempt `attempt`, by the pass `sent_by`, at `sent_at`;
+ * - `sending`: a create went out as attempt `attempt`, sent by the keeper `sent_by` (one per process);
  * - `unconfirmed`: the create ended with no confirmed result. Only Create again opens it;
  * - `made`: Claudia created the role `role_id`.
  * `attempt` counts the creates sent for that work type in that server and only goes up, so Create
  * again names the one attempt it was shown, and a create's answer is recorded for its own attempt
- * while no later one exists. `sent_by` stays set while the pass that sent the attempt may still be
- * waiting on Discord's answer, and is cleared once it records the answer or lets go of its claim.
- * `missing_since` is when a list first lacked a made role. `bot_role_claims` holds the one pass
- * working in a server until `expires_at`.
+ * while no later one exists. No elapsed wall-clock time ever changes a row's state (`sendingProblem`).
+ * `missing_since` is set while a made role is missing from the server's list; only whether it is set
+ * is read. `bot_role_claims` holds the one pass working in a server until `expires_at`.
  */
 export const ROLE_MIGRATIONS = [
-  `CREATE TABLE bot_work_roles (guild_id TEXT NOT NULL, work TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL, role_id TEXT, sent_by TEXT, sent_at INTEGER, missing_since INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY(guild_id, work))`,
+  `CREATE TABLE bot_work_roles (guild_id TEXT NOT NULL, work TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL, role_id TEXT, sent_by TEXT, missing_since INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY(guild_id, work))`,
   `CREATE TABLE bot_role_claims (guild_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
 ];
 
@@ -51,13 +53,8 @@ export const ROLE_MIGRATIONS = [
 const MISSING_PERMISSIONS = 50013;
 /** How long a claim on a server holds without being renewed. Each create renews it. */
 export const CLAIM_MS = 120_000;
-/**
- * How long after an attempt was sent (`sent_at`) no pass may still be waiting on it, when the pass
- * that sent it never said it stopped waiting (a process that ended). Far longer than the request's
- * deadline (15 seconds, a minute with files), so a claim taken over after a clock step never turns a
- * create still in flight into `unconfirmed`.
- */
-export const SEND_WAIT_MS = 10 * 60_000;
+/** Keepers alive in this process, by id: a `sending` row of one of them is that keeper's to settle. */
+const LIVE = new Set<string>();
 
 /** A server as the keeper reads it from the gateway (`directory.servers`). */
 export interface RoleServer { id: string; name: string; permissions: bigint | null }
@@ -74,6 +71,8 @@ export interface RoleServerStatus {
   unconfirmed: { work: string; attempt: number }[];
   /** Roles made for a work type the registry no longer has. They are left in place. */
   orphaned: { work: string; roleId: string }[];
+  /** Work types with a role of their name Claudia did not record (found-unowned): none is made for them, and that role is left alone. */
+  unowned: { work: string; roleIds: string[] }[];
 }
 export interface RoleStatus {
   /** `off`: no usable token or no session. `ok`: every server in step. `problem`: see each server. */
@@ -82,7 +81,7 @@ export interface RoleStatus {
   servers: RoleServerStatus[];
 }
 
-interface Row { work: string; state: 'open' | 'sending' | 'unconfirmed' | 'made'; attempt: number; role_id: string | null; sent_by: string | null; sent_at: number | null; missing_since: number | null }
+interface Row { work: string; state: 'open' | 'sending' | 'unconfirmed' | 'made'; attempt: number; role_id: string | null; sent_by: string | null; missing_since: number | null }
 
 export interface RoleSyncInput {
   http: BotHttp;
@@ -96,26 +95,45 @@ export interface RoleSyncInput {
 /** The pass may not write any more: its token was replaced or removed, its claim lapsed, or it was stopped. */
 class Halt extends Error {}
 
-const empty = (s: RoleServer): RoleServerStatus => ({ id: s.id, name: s.name, roles: [], missing: [], problems: [], unconfirmed: [], orphaned: [] });
+const empty = (s: RoleServer): RoleServerStatus => ({ id: s.id, name: s.name, roles: [], missing: [], problems: [], unconfirmed: [], orphaned: [], unowned: [] });
 
-export function createRoleKeeper(d: { db: Db; now?: () => number }) {
+/**
+ * `now` is the wall clock, written to rows and status for people to read and used for the claim's
+ * expiry, never to decide a row's state. `mono` only goes forward: how long this keeper has run.
+ */
+export function createRoleKeeper(d: { db: Db; now?: () => number; mono?: () => number }) {
   const now = d.now ?? (() => Date.now());
+  const mono = d.mono ?? (() => performance.now());
+  /** This keeper, as `sent_by` names it. Its own `sending` rows are settled by it alone, when each request ends. */
+  const self = randomUUID();
+  LIVE.add(self);
+  const started = mono();
   let last: RoleStatus = { state: 'off', checkedAt: null, servers: [] };
-  /** Attempts this keeper is waiting on Discord for right now, whatever any clock says. */
+  /** Attempts this keeper is waiting on Discord for right now. */
   const inFlight = new Set<string>();
   const flightKey = (guild: string, work: string, attempt: number) => `${guild}\u0000${work}\u0000${attempt}`;
-  /** Whether a pass may still be waiting on that attempt's create: this keeper's, or another's that has not let go yet. */
-  const waiting = (guild: string, row: Pick<Row, 'work' | 'attempt' | 'sent_by' | 'sent_at'>) =>
-    inFlight.has(flightKey(guild, row.work, row.attempt)) || (row.sent_by !== null && now() - (row.sent_at ?? 0) < SEND_WAIT_MS);
+  /**
+   * Why a `sending` row must be left as it is, or null when it may be read as `unconfirmed`. A row a
+   * keeper of this process sent is that keeper's: it settles the row when its own request ends, on
+   * its own request's deadline, whatever the clocks say. A row sent by no keeper of this process was
+   * left by an earlier one (the plugin runs one process at a time): it is read as unconfirmed only
+   * once this keeper has run for a request's whole deadline on its own monotonic clock, by when a
+   * request that process sent has ended.
+   */
+  const sendingProblem = (row: Pick<Row, 'work' | 'attempt' | 'sent_by'>): string | null => {
+    if (row.sent_by !== null && LIVE.has(row.sent_by)) return `the create for ${row.work} (attempt ${row.attempt}) is still waiting on Discord`;
+    if (mono() - started < REQUEST_MS) return `the create for ${row.work} (attempt ${row.attempt}) was sent before Claudia started; it is read as unconfirmed ${Math.ceil(REQUEST_MS / 1000)} seconds after she started`;
+    return null;
+  };
 
-  const rows = (guild: string) => d.db.prepare('SELECT work, state, attempt, role_id, sent_by, sent_at, missing_since FROM bot_work_roles WHERE guild_id=?').all(guild) as Row[];
+  const rows = (guild: string) => d.db.prepare('SELECT work, state, attempt, role_id, sent_by, missing_since FROM bot_work_roles WHERE guild_id=?').all(guild) as Row[];
   /** A made role is gone: the work type is open again, its attempts still counted. */
   const reopen = (guild: string, work: string) => d.db.prepare("UPDATE bot_work_roles SET state='open', role_id=NULL, missing_since=NULL, updated_at=? WHERE guild_id=? AND work=? AND state='made'").run(now(), guild, work);
   /** A create about to go out, as the next attempt, only from `open` or no row. The attempt, or null when the row was not open. */
-  const sending = (guild: string, work: string, owner: string): number | null => {
+  const sending = (guild: string, work: string): number | null => {
     const changed = d.db.prepare(
-      "INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,sent_by,sent_at,missing_since,updated_at) VALUES(?,?,'sending',1,NULL,?,?,NULL,?) ON CONFLICT(guild_id,work) DO UPDATE SET state='sending', attempt=bot_work_roles.attempt+1, sent_by=excluded.sent_by, sent_at=excluded.sent_at, updated_at=excluded.updated_at WHERE bot_work_roles.state='open'",
-    ).run(guild, work, owner, now(), now()).changes === 1;
+      "INSERT INTO bot_work_roles(guild_id,work,state,attempt,role_id,sent_by,missing_since,updated_at) VALUES(?,?,'sending',1,NULL,?,NULL,?) ON CONFLICT(guild_id,work) DO UPDATE SET state='sending', attempt=bot_work_roles.attempt+1, sent_by=excluded.sent_by, updated_at=excluded.updated_at WHERE bot_work_roles.state='open'",
+    ).run(guild, work, self, now()).changes === 1;
     return changed ? (d.db.prepare('SELECT attempt FROM bot_work_roles WHERE guild_id=? AND work=?').get(guild, work) as { attempt: number }).attempt : null;
   };
   /**
@@ -133,12 +151,9 @@ export function createRoleKeeper(d: { db: Db; now?: () => number }) {
     'INSERT INTO bot_role_claims(guild_id,owner,expires_at) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at WHERE bot_role_claims.expires_at <= ?',
   ).run(guild, owner, now() + CLAIM_MS, now()).changes === 1;
   const renew = (guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE guild_id=? AND owner=?').run(now() + CLAIM_MS, guild, owner).changes === 1;
-  /** Lets go of the claim, and of every attempt the pass sent there: it waits on none of them any more. */
-  const release = (guild: string, owner: string) => {
-    d.db.prepare('UPDATE bot_work_roles SET sent_by=NULL WHERE guild_id=? AND sent_by=?').run(guild, owner);
-    d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
-  };
+  const release = (guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
 
+  const unownedProblem = (work: string, ids: string[]) => `a role named ${work} (${ids.join(', ')}) that Claudia did not make is in the server, so none is made for ${work}`;
   const unconfirmedProblem = (work: string, attempt: number, why?: string) =>
     `the role for ${work} (attempt ${attempt}) may or may not have been made${why ? ` (${why})` : ''}; nothing more is made for it until you choose Create again`;
 
@@ -162,14 +177,10 @@ export function createRoleKeeper(d: { db: Db; now?: () => number }) {
     for (const row of rows(s.id)) {
       if (row.state === 'open') continue;
       if (row.state === 'sending') {
-        // A claim taken over is not a claim let go: while the pass that sent it may still be waiting
-        // on Discord, the create is left to it, and its answer is recorded when it comes.
-        if (waiting(s.id, row)) {
-          out.problems.push(`the create for ${row.work} (attempt ${row.attempt}) is still waiting on Discord in another pass`);
-          known.add(row.work);
-          continue;
-        }
-        // The pass that sent it let go, or ended, without an answer.
+        // Holding the claim says nothing about it: the create is left to the keeper that sent it.
+        const wait = sendingProblem(row);
+        if (wait) { out.problems.push(wait); known.add(row.work); continue; }
+        // Sent by an earlier process, whose request has ended without an answer here.
         d.db.prepare("UPDATE bot_work_roles SET state='unconfirmed', sent_by=NULL, updated_at=? WHERE guild_id=? AND work=? AND attempt=? AND state='sending'").run(now(), s.id, row.work, row.attempt);
       }
       if (row.state !== 'made') {
@@ -199,15 +210,24 @@ export function createRoleKeeper(d: { db: Db; now?: () => number }) {
     for (const work of input.work) {
       if (known.has(work)) continue;
       const same = listed.value.filter(r => r.name === work);
-      if (same.length) { out.problems.push(`a role named ${work} (${same.map(r => r.id).join(', ')}) that Claudia did not make is in the server, so none is made for ${work}`); continue; }
+      if (same.length) { out.unowned.push({ work, roleIds: same.map(r => r.id) }); out.problems.push(unownedProblem(work, same.map(r => r.id))); continue; }
+      // The server's roles again, right before the create: a role an earlier attempt made that landed
+      // since the pass began, or one someone made, is found here, and nothing is sent.
+      const now_ = await botRoles(input.http, s.id, signal);
+      if (!now_.ok) { out.problems.push(`Discord did not list the server's roles before the role for ${work} was made: ${now_.error}`); continue; }
+      const found = now_.value.filter(r => r.name === work);
+      if (found.length) { out.unowned.push({ work, roleIds: found.map(r => r.id) }); out.problems.push(unownedProblem(work, found.map(r => r.id))); continue; }
       if (signal.aborted || !input.current() || !renew(s.id, owner)) throw new Halt();
-      // `sending` before the request goes out: a crash leaves it so, and the next pass reads it as unconfirmed.
-      const attempt = sending(s.id, work, owner);
+      // `sending` before the request goes out: settled by this keeper when the request ends, or by a
+      // later process after a crash (`sendingProblem`).
+      const attempt = sending(s.id, work);
       if (attempt === null) continue;
       const flight = flightKey(s.id, work, attempt);
       inFlight.add(flight);
       let made: Awaited<ReturnType<typeof botCreateRole>>;
-      try { made = await botCreateRole(input.http, s.id, work, signal); } finally { inFlight.delete(flight); }
+      try { made = await botCreateRole(input.http, s.id, work, signal); }
+      catch (error) { ended(s.id, work, attempt, 'unconfirmed'); throw error; }
+      finally { inFlight.delete(flight); }
       if (made.ok) { ended(s.id, work, attempt, 'made', made.value.id); out.roles.push(work); continue; }
       if (made.ambiguous) {
         ended(s.id, work, attempt, 'unconfirmed');
@@ -249,13 +269,14 @@ export function createRoleKeeper(d: { db: Db; now?: () => number }) {
     },
     /**
      * Create again for the one attempt the owner was shown: opens it, so a later pass may make the
-     * role, only while that attempt is still the work type's latest and `unconfirmed`, and no pass may
-     * still be waiting on its create (`waiting`). A create still `sending`, a made role, and an older
-     * attempt (a stale page) are left as they are. True when opened.
+     * role, only while that attempt is still the work type's latest and `unconfirmed`: only the keeper
+     * that sent it, once its request ended, or a later process (`sendingProblem`) makes it so. A
+     * create still `sending`, a made role, and an older attempt (a stale page) are left as they are.
+     * True when opened.
      */
     retry(guildId: string, work: string, attempt: number): boolean {
       if (inFlight.has(flightKey(guildId, work, attempt))) return false;
-      const opened = d.db.prepare("UPDATE bot_work_roles SET state='open', updated_at=? WHERE guild_id=? AND work=? AND attempt=? AND state='unconfirmed' AND (sent_by IS NULL OR sent_at <= ?)").run(now(), guildId, work, attempt, now() - SEND_WAIT_MS).changes === 1;
+      const opened = d.db.prepare("UPDATE bot_work_roles SET state='open', updated_at=? WHERE guild_id=? AND work=? AND attempt=? AND state='unconfirmed'").run(now(), guildId, work, attempt).changes === 1;
       if (opened) last = { ...last, servers: last.servers.map(s => s.id !== guildId ? s : { ...s, unconfirmed: s.unconfirmed.filter(u => u.work !== work), problems: s.problems.filter(p => !p.startsWith(`the role for ${work} (attempt ${attempt})`)) }) };
       return opened;
     },

@@ -26,7 +26,7 @@ export const botStatusSchema = z.object({
    */
   roles: z.object({
     state: z.enum(['off', 'ok', 'problem']), checkedAt: z.number().nullable(),
-    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), unconfirmed: z.array(z.object({ work: z.string(), attempt: z.number().int() })), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
+    servers: z.array(z.object({ id: z.string(), name: z.string(), roles: z.array(z.string()), missing: z.array(z.string()), problems: z.array(z.string()), unconfirmed: z.array(z.object({ work: z.string(), attempt: z.number().int() })), unowned: z.array(z.object({ work: z.string(), roleIds: z.array(z.string()) })), orphaned: z.array(z.object({ work: z.string(), roleId: z.string() })) })),
   }),
 });
 export type BotStatus = z.infer<typeof botStatusSchema>;
@@ -173,7 +173,7 @@ export const rpcContract = defineRpcContract({
   /**
    * Create again: opens the work-type role create whose outcome is unknown, for the attempt the page
    * showed, so the next pass may make it (`roles.ts`). Refused for any other attempt or state, and
-   * while any pass may still be waiting on that attempt's create.
+   * while that attempt's create is still `sending`.
    */
   'roles.createAgain': { input: z.object({ guildId: z.string().regex(/^\d{1,20}$/), work: z.string().min(1).max(100), attempt: z.number().int().min(1) }).strict(), output: z.object({ cleared: z.boolean() }) },
   'learning.get': { input: z.null(), output: learningSchema },

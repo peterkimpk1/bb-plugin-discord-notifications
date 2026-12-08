@@ -108,7 +108,9 @@ export function createBot(
   const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
   const directory = createDirectory(intake.db, intake.seal);
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
-  const roles = createRoleKeeper({ db: intake.db });
+  /** Only goes forward: when the role keeper looks next, and how long it has run (`roles.ts`). */
+  const mono = deps.mono ?? (() => performance.now());
+  const roles = createRoleKeeper({ db: intake.db, mono });
   /** The bot's own Discord user: from READY, or from the session a resume continues. Whom a mention must name. */
   let self: BotUser | null = (() => { const t = settings.current().token; return t ? store.sessionUser(t) : null; })();
   /** A token in the shape Discord issues is set: without one the bot reads nothing and says nothing. */
@@ -304,17 +306,17 @@ export function createBot(
    */
   async function keepRoles(token: string, signal: AbortSignal) {
     let seen = '';
-    let at = 0;
+    let at = -Infinity;
     while (!signal.aborted) {
       const input = rolesInput(token, signal);
       if (!input) { roles.off(); seen = ''; }
       else {
         const now = JSON.stringify([tokenHash(token), input.work, input.servers.map(x => [x.id, String(x.permissions)])]);
         const every = roles.status().state === 'problem' ? ROLES_RETRY_MS : ROLES_EVERY_MS;
-        if (rolesAsked || now !== seen || Date.now() - at >= every) {
+        if (rolesAsked || now !== seen || mono() - at >= every) {
           rolesAsked = false;
           seen = now;
-          at = Date.now();
+          at = mono();
           const r = await roles.sync(input, signal).catch(error => { bb.log.warn(line(`discord roles: ${safeReason(error)}`)); return null; });
           if (r?.state === 'problem' && !signal.aborted) bb.log.warn(line(`discord roles: ${r.servers.flatMap(x => [...x.missing.map(p => `${x.id} lacks ${p}`), ...x.problems.map(p => `${x.id}: ${p}`)]).join('; ')}`));
         }
