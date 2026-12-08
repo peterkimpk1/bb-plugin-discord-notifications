@@ -168,7 +168,7 @@ test('a role mention names work only while its id is recorded for that server an
     const g = server(t, { theirTriage: true });
     await allMade(t, WORK.length - 1);
     const status = await rolesStatus(t);
-    assert.match(status.servers[0]!.problems.join(' '), new RegExp(`another role named triage \\(${THEIR_TRIAGE}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
+    assert.match(status.servers[0]!.problems.join(' '), new RegExp(`a role \\(${THEIR_TRIAGE}\\) is named for triage; Claudia does not use it; if Claudia made it, it is safe to delete`));
     assert.ok(!g.ours().some(r => r.name === 'triage'));
     const route = async (role: string) => {
       const m = t.send({ content: `Sort the incoming bug reports <@&${role}>`, mention_roles: [role], guild_id: GUILD });
@@ -215,7 +215,7 @@ test('the reviewer\'s rename replay: Claudia\'s chore role renamed to ui in Disc
     assert.match(await route(ui), /Route: ui /);
     await until(async () => (await rolesStatus(t)).servers[0]?.problems.some(p => p.includes(chore)) === true, 8000);
     const s = (await rolesStatus(t)).servers[0]!;
-    assert.deepEqual(s.problems.filter(p => p.includes(chore)), [`Claudia's chore role (${chore}) has been renamed to ui; it no longer works as a tag; rename it back to chore`], 'no delete advice');
+    assert.deepEqual(s.problems.filter(p => p.includes(chore)), [`Claudia's chore role (${chore}) no longer has the name chore; rename it back`], 'no delete advice');
     assert.deepEqual(s.others, []);
     assert.ok(!s.roles.includes('chore') && s.roles.includes('ui'), 'status and intake agree');
     await new Promise(r => setTimeout(r, 200));
@@ -228,6 +228,58 @@ test('the reviewer\'s rename replay: Claudia\'s chore role renamed to ui in Disc
     assert.equal(g.writes.length, creates);
   } finally { await t.stop(); }
 });
+
+/** Every text value the plugin's database holds, in every table. */
+const everything = (t: Host) => (t.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'"))
+  .map(({ name }) => JSON.stringify(t.rows(`SELECT * FROM "${name}"`))).join('\n');
+const SECRET_NAME = `ghp_${'Zq7'.repeat(12)}`;
+
+test('the reviewer\'s secret-name replay: Claudia\'s chore role renamed to a credential, and someone\'s role with a secret name, never reach status, the CLI, the logs or the database; status names them by work type and id only (read 8, finding 1)', async () => {
+  const t = await setup({}, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const chore = g.roleOf('chore').id;
+    g.adminEdit(chore, { name: SECRET_NAME });
+    g.adminEdit(DESIGNERS, { name: `designers ${SECRET_NAME}` });
+    await until(async () => (await rolesStatus(t)).servers[0]?.problems.some(p => p.includes(chore)) === true, 8000);
+    const s = (await rolesStatus(t)).servers[0]!;
+    assert.deepEqual(s.problems.filter(p => p.includes(chore)), [`Claudia's chore role (${chore}) no longer has the name chore; rename it back`]);
+    assert.deepEqual(s.others, []);
+    for (const [where, text] of [['status', await t.cli(['status'])], ['logs', JSON.stringify(t.logs)], ['database', everything(t)]] as const) {
+      assert.ok(!text.includes(SECRET_NAME.slice(4, 20)), `${where} holds the secret`);
+    }
+    // No role's name is stored at all, sealed or not: not even the part of one that is harmless.
+    assert.ok(!everything(t).includes('designers'), 'the database holds a role name');
+  } finally { await t.stop(); }
+});
+
+for (const key of [`ghp_${'Kw4'.repeat(12)}`, '[redacted]']) {
+  test(`a work key ${key.startsWith('ghp_') ? 'shaped like a credential' : 'that reads [redacted]'} gives the same answer in intake and status, named and renamed (read 8, finding 2)`, async () => {
+    const registry = registryCopy();
+    editWork(registry, w => { w[key] = ['chores-reviews']; });
+    const t = await setup({ registryPath: registry }, {}, { rolesTickMs: 20 });
+    try {
+      const g = server(t);
+      await allMade(t, WORK.length + 1);
+      const role = g.roleOf(key).id;
+      const routes = async () => {
+        const m = t.send({ content: `Fix the dated marketing test <@&${role}>`, mention_roles: [role], guild_id: GUILD });
+        await until(() => t.repliesIn(m).length === 1, 8000);
+        return /Route: \[redacted\] → /.test(t.repliesIn(m)[0]!);
+      };
+      const tag = async () => (await rolesStatus(t)).servers[0]!.roles.includes(key);
+      assert.deepEqual([await routes(), await tag()], [true, true], 'named for its work type: a tag in both');
+      // Renamed to a secret, which the sealer would turn into [redacted].
+      g.adminEdit(role, { name: SECRET_NAME });
+      await until(async () => !(await tag()), 8000);
+      assert.deepEqual([await routes(), await tag()], [false, false], 'renamed: a tag in neither');
+      g.adminEdit(role, { name: key });
+      await until(tag, 8000);
+      assert.deepEqual([await routes(), await tag()], [true, true], 'named back: a tag in both');
+    } finally { await t.stop(); }
+  });
+}
 
 test('a trailing @chore role mention and a typed #chore get the same outcome in every channel mode, mentioned or not, with no classifier: the role never addresses Claudia in a mention-only channel (read 2, finding 2)', async () => {
   const t = await setup({}, { keywords: [] }, { rolesTickMs: 20 });
@@ -394,7 +446,7 @@ test('a recorded role is never reported as another role, whatever it is named no
     chore.name = name;
     const r = await sync(k, w.input(['chore', 'ui']));
     assert.deepEqual([r.servers[0]!.others, r.servers[0]!.roles], [[], ['ui']], name);
-    assert.deepEqual(r.servers[0]!.problems, [`Claudia's chore role (${chore.id}) has been renamed to ${name}; it no longer works as a tag; rename it back to chore`]);
+    assert.deepEqual(r.servers[0]!.problems, [`Claudia's chore role (${chore.id}) no longer has the name chore; rename it back`]);
     assert.equal(w.posts(), 2, 'no replacement');
   }
   chore.name = 'chore';
@@ -548,7 +600,7 @@ test('the reviewer\'s two-process replay: the first create\'s late 200 is never 
   assert.deepEqual(late.servers[0]!.others, [{ work: 'chore', roleId: extra.id }], 'the late pass lists the server after its create');
   const after = await sync(k2, w.input(['chore']));
   assert.deepEqual(after.servers[0]!.others, [{ work: 'chore', roleId: extra.id }]);
-  assert.match(after.servers[0]!.problems.join(' '), new RegExp(`another role named chore \\(${extra.id}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
+  assert.match(after.servers[0]!.problems.join(' '), new RegExp(`a role \\(${extra.id}\\) is named for chore; Claudia does not use it; if Claudia made it, it is safe to delete`));
   assert.ok(!w.writes.some(x => x.includes(extra.id)), 'never edited or deleted');
   w.roles.splice(w.roles.indexOf(extra), 1);
   const cleared = await sync(k2, w.input(['chore']));
@@ -666,7 +718,7 @@ test('a role an earlier attempt made that lands between attempts is found by the
   const landed = w.roles.find(x => x.name === 'chore')!;
   assert.equal(w.posts(), 1, 'no second create');
   assert.deepEqual(r.servers[0]!.others, [{ work: 'chore', roleId: landed.id }]);
-  assert.match(r.servers[0]!.problems.join(' '), new RegExp(`another role named chore \\(${landed.id}\\) exists; Claudia does not use it; if Claudia made it, it is safe to delete`));
+  assert.match(r.servers[0]!.problems.join(' '), new RegExp(`a role \\(${landed.id}\\) is named for chore; Claudia does not use it; if Claudia made it, it is safe to delete`));
   assert.deepEqual(w.row('chore'), { state: 'open', attempt: 1, role_id: null }, 'never taken as hers');
   await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 1);
@@ -712,7 +764,7 @@ test('a lost create that did make its role is never taken after Create again: th
   const r = await sync(k, w.input(['chore']));
   assert.equal(w.posts(), 1);
   assert.deepEqual(w.row('chore'), { state: 'open', attempt: 1, role_id: null }, 'no role recorded');
-  assert.match(r.servers[0]!.problems.join(' '), /another role named chore \(\d+\) exists; Claudia does not use it; if Claudia made it, it is safe to delete/);
+  assert.match(r.servers[0]!.problems.join(' '), /a role \(\d+\) is named for chore; Claudia does not use it; if Claudia made it, it is safe to delete/);
 });
 
 test('a create cut off by a stop is unconfirmed too, and is not sent again by the next pass (rule 4)', async () => {
@@ -798,4 +850,5 @@ test('the role schema is one step at the end of the migration list, keyed by ser
   assert.deepEqual(columns('bot_work_roles'), [['guild_id', 1], ['work', 2], ['state', 0], ['attempt', 0], ['role_id', 0], ['missing_since', 0], ['updated_at', 0]]);
   assert.deepEqual(columns('bot_role_duplicates'), [], 'no duplicate bookkeeping');
   assert.deepEqual(columns('bot_role_claims'), [['guild_id', 1], ['owner', 0], ['expires_at', 0]]);
+  assert.deepEqual(columns('bot_role_work_keys'), [['id', 1], ['work', 0]]);
 });

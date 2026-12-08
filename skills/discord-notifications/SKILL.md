@@ -775,14 +775,22 @@ code is `src/bot/roles.ts`.
   last said), and its work type is in the registry. Intake and `status` use
   the same check (`notATag`). It is checked when the message arrives and
   again when a run is started, so a role that was renamed, gained permissions
-  or was deleted in between names nothing.
+  or was deleted in between names nothing. A message stores only the role
+  ids, in its stored envelope. It is read exactly as the typed `#tag`, and it
+  is not a mention of the bot: a mention channel needs a mention of the bot
+  as before. Any other role is never a tag.
+- Claudia never stores, logs or shows a role's name: anyone can name a role,
+  and a name can hold a secret. Wherever one arrives, a gateway event or a
+  REST role list, it is reduced at once to one fact by one function
+  (`workNamed`, `src/bot/role-names.ts`): the work key it equals exactly, of
+  the registry's and every recorded work type, or none. The gateway
+  directory stores that fact as a number, never as text the sealer could
+  rewrite, so a work key that looks like a credential, or one that reads
+  `[redacted]`, gets the same answer in intake and `status`.
 - A recorded role renamed in Discord is not a tag, whatever its new name, even
-  another work type's. `status` says "Claudia's chore role (ID) has been
-  renamed to ui; it no longer works as a tag; rename it back to chore", and
-  no replacement is made while it exists. Renamed back, it is the tag again. A message stores only the role ids, in its stored envelope. It is
-  read exactly as the typed `#tag`, and it is not a mention of the bot: a
-  mention channel needs a mention of the bot as before. Any other role is
-  never a tag.
+  another work type's. `status` names roles only by work type and id: "Claudia's
+  chore role (ID) no longer has the name chore; rename it back". No
+  replacement is made while it exists. Renamed back, it is the tag again.
 - A recorded role missing from the server is named in status. It is made
   again only on a later pass whose role list confirms it is still gone.
 - A create is recorded as `sending`, with the next attempt number, before it
@@ -808,8 +816,8 @@ code is `src/bot/roles.ts`.
   from Discord rather than from memory. Each pass reports, from its own
   latest role list, every role named for a work type whose id is not recorded
   for any work type in that server: `status` lists
-  each under `others` and says "another role named chore (ID) exists; Claudia
-  does not use it; if Claudia made it, it is safe to delete". A pass that
+  each under `others` and says "a role (ID) is named for chore; Claudia does
+  not use it; if Claudia made it, it is safe to delete". A pass that
   sent a create lists the server again after it, so the status is always
   read from one list taken after the pass's last create. A create that
   succeeds is recorded when the work type has no recorded role yet, whatever

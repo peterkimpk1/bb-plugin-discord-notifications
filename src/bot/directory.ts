@@ -19,6 +19,7 @@
 import { z } from 'zod';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
+import { workId, workNamed, workOfId } from './role-names.ts';
 
 /** Appended to the plugin's one migration list. Never edit a shipped statement. */
 export const DIRECTORY_MIGRATIONS = [
@@ -53,8 +54,7 @@ const channelSchema = z.object({
   permission_overwrites: z.array(overwriteSchema).nullish(), flags: z.number().int().nullish(), guild_id: snowflake.nullish(),
 });
 const roleSchema = z.object({ id: snowflake, name: z.string().optional(), permissions: z.string().regex(/^\d+$/) });
-/** Role id to name, for the roles Discord sent a name for. */
-const namesOf = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => r.name === undefined ? [] : [[r.id, r.name]]));
+
 const memberSchema = z.object({ user: z.object({ id: snowflake }).optional(), roles: z.array(snowflake) });
 const guildSchema = z.object({
   id: snowflake, name: z.string(), owner_id: snowflake, roles: z.array(roleSchema),
@@ -64,8 +64,11 @@ const guildSchema = z.object({
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
   id: z.string(), name: z.string(), ownerId: z.string(), roles: z.record(z.string(), z.string()), myRoles: z.array(z.string()).nullable(),
-  /** Role id to its current name. Absent in a row kept before names were: no role there has a known name. */
-  roleNames: z.record(z.string(), z.string()).optional(),
+  /**
+   * Role id to the work key its current name equals, as `workId` numbers (`role-names.ts`), for the
+   * roles whose name equals one. Never the name. Absent in a row kept before: no role there names work.
+   */
+  roleWork: z.record(z.string(), z.number().int()).optional(),
   /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
   session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
@@ -137,7 +140,20 @@ export interface DirectoryView {
 /** What the page shows for a channel. */
 export const channelLabel = (c: { id: string; name: string }) => (c.name ? `#${c.name}` : `Hidden channel ${c.id}`);
 
-export function createDirectory(db: Db, seal: Sealer) {
+/**
+ * `workKeys` are the work keys a role's name is compared with as it arrives (`knownWork`): the name
+ * itself is never kept.
+ */
+export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<string> = () => []) {
+  /** The one fact kept of a role's name: the work key it equals, as a number, or none. */
+  const workOfName = (name: string | undefined, keys: Iterable<string>) => {
+    const work = name === undefined ? null : workNamed(name, keys);
+    return work === null ? null : workId(db, work);
+  };
+  const roleWorkOf = (roles: z.infer<typeof roleSchema>[]) => {
+    const keys = [...workKeys()];
+    return Object.fromEntries(roles.flatMap(r => { const id = workOfName(r.name, keys); return id === null ? [] : [[r.id, id]]; }));
+  };
   const read = (hash: string, key: string): unknown => {
     const row = db.prepare('SELECT body FROM bot_directory WHERE token_hash=? AND key=?').get(hash, key) as { body: string } | undefined;
     try { return row ? JSON.parse(row.body) : null; } catch { return null; }
@@ -200,7 +216,7 @@ export function createDirectory(db: Db, seal: Sealer) {
           write(hash, `guild:${g.data.id}`, {
             id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
-            roleNames: namesOf(g.data.roles),
+            roleWork: roleWorkOf(g.data.roles),
             myRoles: me ? me.roles : before?.myRoles ?? null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
             session: sessionOf(hash),
@@ -213,7 +229,7 @@ export function createDirectory(db: Db, seal: Sealer) {
         case 'GUILD_UPDATE': {
           const g = guildSchema.safeParse(data);
           if (!g.success) return;
-          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleNames = namesOf(g.data.roles); });
+          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleWork = roleWorkOf(g.data.roles); });
           return;
         }
         case 'GUILD_DELETE': {
@@ -233,15 +249,16 @@ export function createDirectory(db: Db, seal: Sealer) {
           if (r.success) change(hash, r.data.guild_id, now, x => {
             const { id, name, permissions } = r.data.role;
             x.roles[id] = permissions;
-            const names = { ...x.roleNames };
-            if (name === undefined) delete names[id]; else names[id] = name;
-            x.roleNames = names;
+            const work = { ...x.roleWork };
+            const named = workOfName(name, workKeys());
+            if (named === null) delete work[id]; else work[id] = named;
+            x.roleWork = work;
           });
           return;
         }
         case 'GUILD_ROLE_DELETE': {
           const r = z.object({ guild_id: snowflake, role_id: snowflake }).safeParse(data);
-          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; if (x.roleNames) delete x.roleNames[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
+          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; if (x.roleWork) delete x.roleWork[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
           return;
         }
         case 'CHANNEL_CREATE':
@@ -313,15 +330,15 @@ export function createDirectory(db: Db, seal: Sealer) {
     },
 
     /**
-     * A role as a server this session sent has it now: its name (null when Discord sent none) and its
-     * permissions as Discord's decimal bit set (`'0'` is none). Null for a role that is not there, one
-     * in another server, and any role while the server is not current.
+     * A role as a server this session sent has it now: the work key its name equals, or null
+     * (`role-names.ts`), and its permissions as Discord's decimal bit set (`'0'` is none). Null for a
+     * role that is not there, one in another server, and any role while the server is not current.
      */
-    role(hash: string, guildId: string, roleId: string): { id: string; name: string | null; permissions: string } | null {
+    role(hash: string, guildId: string, roleId: string): { id: string; work: string | null; permissions: string } | null {
       const g = guild(hash, guildId);
       if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
       const p = g.roles[roleId];
-      return p === undefined ? null : { id: roleId, name: g.roleNames?.[roleId] ?? null, permissions: BigInt(p).toString() };
+      return p === undefined ? null : { id: roleId, work: workOfId(db, g.roleWork?.[roleId]), permissions: BigInt(p).toString() };
     },
 
     /** Drops everything kept for any other bot token. */

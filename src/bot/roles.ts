@@ -32,6 +32,7 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from '../db.ts';
 import { botCreateRole, botRoles, type BotHttp, type GuildRole, type RoleCall } from '../discord/webhook.ts';
 import { MANAGE_ROLES } from './directory.ts';
+import { knownWork } from './role-names.ts';
 import { safeReason } from './rest.ts';
 
 /**
@@ -44,11 +45,13 @@ import { safeReason } from './rest.ts';
  * `attempt` counts the creates sent for that work type in that server and only goes up, so Create
  * again names the one attempt it was shown. `missing_since` is set while a made role is missing from
  * the server's list; only whether it is set is read. `bot_role_claims` holds the one pass working in a
- * server until `expires_at`.
+ * server until `expires_at`. `bot_role_work_keys` numbers work keys for the gateway directory, which
+ * keeps of a role's name only the work key it equals (`role-names.ts`); it only grows.
  */
 export const ROLE_MIGRATIONS = [
   `CREATE TABLE bot_work_roles (guild_id TEXT NOT NULL, work TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL, role_id TEXT, missing_since INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY(guild_id, work))`,
   `CREATE TABLE bot_role_claims (guild_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+  `CREATE TABLE bot_role_work_keys (id INTEGER PRIMARY KEY, work TEXT NOT NULL UNIQUE)`,
 ];
 
 /** Discord: Missing Permissions. */
@@ -112,12 +115,14 @@ interface Notes { missing: string[]; problems: string[]; why: Map<string, string
 class Halt extends Error {}
 
 /**
- * Whether a role Claudia recorded for `work` works as its tag now: it must still be named `work` and
- * have no permissions. Null when it does, else why not, in the words status uses. The keeper's status
- * and intake (`GateView.workRole`) both ask this, so a role is a tag in one exactly when it is in the other.
+ * Whether a role Claudia recorded for `work` works as its tag now: its name must still equal `work`
+ * (`role.work`, the one fact kept of its name, `role-names.ts`) and it must have no permissions. Null
+ * when it does, else why not, in the words status uses: work types and ids only, never the name. The
+ * keeper's status and intake (`GateView.workRole`) both ask this, so a role is a tag in one exactly
+ * when it is in the other.
  */
-export function notATag(work: string, role: { id: string; name: string | null; permissions: string }): string | null {
-  if (role.name !== work) return `Claudia's ${work} role (${role.id}) has been renamed to ${role.name ?? 'a name Discord has not sent'}; it no longer works as a tag; rename it back to ${work}`;
+export function notATag(work: string, role: { id: string; work: string | null; permissions: string }): string | null {
+  if (role.work !== work) return `Claudia's ${work} role (${role.id}) no longer has the name ${work}; rename it back`;
   if (BigInt(role.permissions) !== 0n) return `role ${role.id} for ${work} has permissions, so it is not a tag`;
   return null;
 }
@@ -183,7 +188,7 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
   const renew = (guild: string, owner: string) => d.db.prepare('UPDATE bot_role_claims SET expires_at=? WHERE guild_id=? AND owner=?').run(now() + CLAIM_MS, guild, owner).changes === 1;
   const release = (guild: string, owner: string) => d.db.prepare('DELETE FROM bot_role_claims WHERE guild_id=? AND owner=?').run(guild, owner);
 
-  const otherProblem = (work: string, roleId: string) => `another role named ${work} (${roleId}) exists; Claudia does not use it; if Claudia made it, it is safe to delete`;
+  const otherProblem = (work: string, roleId: string) => `a role (${roleId}) is named for ${work}; Claudia does not use it; if Claudia made it, it is safe to delete`;
   const unconfirmedProblem = (work: string, attempt: number, why?: string) =>
     `the role for ${work} (attempt ${attempt}) may or may not have been made${why ? ` (${why})` : ''}; nothing more is made for it until you choose Create again`;
 
@@ -209,12 +214,10 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
       if (why) out.problems.push(why);
       else out.roles.push(row.work);
     }
-    for (const w of new Set([...(work ?? []), ...rows(s.id).map(r => r.work)])) {
-      for (const role of list) {
-        if (role.name !== w || recorded.has(role.id)) continue;
-        out.others.push({ work: w, roleId: role.id });
-        out.problems.push(otherProblem(w, role.id));
-      }
+    for (const role of list) {
+      if (role.work === null || recorded.has(role.id)) continue;
+      out.others.push({ work: role.work, roleId: role.id });
+      out.problems.push(otherProblem(role.work, role.id));
     }
     out.problems.push(...notes.problems);
     return out;
@@ -225,8 +228,10 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
     if ((s.permissions & MANAGE_ROLES) !== MANAGE_ROLES) return { ...empty(s), missing: ['Manage Roles'] };
     const refused = (call: RoleCall<unknown>) => !call.ok && (call.code === MISSING_PERMISSIONS || call.status === 403);
     const notes: Notes = { missing: [], problems: [], why: new Map() };
+    // What a role's name is compared with as each list is read: the name itself is never kept.
+    const keys = knownWork(d.db, input.work ?? []);
 
-    const first = await botRoles(input.http, s.id, signal);
+    const first = await botRoles(input.http, s.id, keys, signal);
     if (!first.ok) {
       if (refused(first)) return { ...empty(s), missing: ['Manage Roles'] };
       return { ...empty(s), problems: [`Discord did not list the server's roles: ${first.error}`] };
@@ -248,14 +253,14 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
     const standing = new Set(rows(s.id).filter(r => r.state !== 'open').map(r => r.work));
     for (const work of input.work ?? []) {
       if (standing.has(work)) continue;
-      if (list.some(r => r.name === work)) continue;
+      if (list.some(r => r.work === work)) continue;
       // The server's roles again, right before the create: a role of that name that landed since,
       // an earlier attempt's or anyone's, stops it.
-      const fresh = await botRoles(input.http, s.id, signal);
+      const fresh = await botRoles(input.http, s.id, keys, signal);
       if (!fresh.ok) { notes.problems.push(`Discord did not list the server's roles before the role for ${work} was made: ${fresh.error}`); continue; }
       list = fresh.value;
       behind = false;
-      if (list.some(r => r.name === work)) continue;
+      if (list.some(r => r.work === work)) continue;
       if (signal.aborted || !input.current() || !renew(s.id, owner)) throw new Halt();
       const attempt = sending(s.id, work);
       if (attempt === null) continue;
@@ -273,7 +278,7 @@ export function createRoleKeeper(d: { db: Db; now?: () => number; sleep?: (ms: n
     }
     if (behind) {
       // A create went out after the latest list: the status is read from a list taken after it.
-      const after = await botRoles(input.http, s.id, signal);
+      const after = await botRoles(input.http, s.id, keys, signal);
       if (after.ok) list = after.value;
       else notes.problems.push(`Discord did not list the server's roles after the creates, so this status is from the list before them: ${after.error}`);
     }

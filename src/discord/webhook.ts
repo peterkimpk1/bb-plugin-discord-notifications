@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { open } from '../egress.ts';
 import type { Sealed } from '../egress.ts';
+import { workNamed } from '../bot/role-names.ts';
 import { API, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, type Limiter } from './limiter.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
@@ -398,12 +399,13 @@ export async function botGateway(options: { token: string; limiter: Limiter; fet
 /** The bot's token, its limiter and, in tests, the fake HTTP side: what every bot request is made with. */
 export interface BotHttp { token: string; limiter: Limiter; fetch?: typeof fetch }
 /**
- * A role as Discord lists it (Permissions > Role Object): only what the role keeper reads.
- * `permissions` is Discord's bit set as a decimal string: `'0'` is none.
+ * A role as Discord lists it (Permissions > Role Object): only what the role keeper reads. Its name is
+ * never kept: it is reduced as it is parsed to `work`, the work key it equals exactly, or null
+ * (`workNamed`). `permissions` is Discord's bit set as a decimal string: `'0'` is none.
  */
-export interface GuildRole { id: string; name: string; permissions: string }
-const guildRoleSchema = z.object({ id: z.string().regex(SNOWFLAKE), name: z.string(), permissions: z.string().regex(/^\d{1,40}$/) })
-  .passthrough().transform((r): GuildRole => ({ id: r.id, name: r.name, permissions: BigInt(r.permissions).toString() }));
+export interface GuildRole { id: string; work: string | null; permissions: string }
+const guildRoleSchema = (keys: Iterable<string>) => z.object({ id: z.string().regex(SNOWFLAKE), name: z.string(), permissions: z.string().regex(/^\d{1,40}$/) })
+  .transform((r): GuildRole => ({ id: r.id, work: workNamed(r.name, keys), permissions: BigInt(r.permissions).toString() }));
 /**
  * The answer to one role request. A failure keeps Discord's numeric code (50013 Missing Permissions)
  * and whether the request may have been carried out all the same.
@@ -423,13 +425,11 @@ async function roleRequest<T>(o: BotHttp, path: string, method: 'GET' | 'POST', 
 }
 const bad = <T>(error: string): RoleCall<T> => ({ ok: false, status: null, code: null, retryMs: null, error, ambiguous: false });
 const ids = (...values: string[]) => values.every(v => SNOWFLAKE.test(v));
-const oneRole = (json: unknown) => { const r = guildRoleSchema.safeParse(json); return r.success ? { value: r.data } : null; };
-
-/** `GET /guilds/{id}/roles`: every role in a server, with its name and permissions. A read; it never retries. */
-export function botRoles(o: BotHttp, guildId: string, signal: AbortSignal): Promise<RoleCall<GuildRole[]>> {
+/** `GET /guilds/{id}/roles`: every role in a server, with the work key its name equals (of `keys`) and its permissions. A read; it never retries. */
+export function botRoles(o: BotHttp, guildId: string, keys: Iterable<string>, signal: AbortSignal): Promise<RoleCall<GuildRole[]>> {
   if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
   return roleRequest(o, `/guilds/${guildId}/roles`, 'GET', null, `guild-roles:${guildId}`, signal, json => {
-    const r = z.array(guildRoleSchema).safeParse(json);
+    const r = z.array(guildRoleSchema(keys)).safeParse(json);
     return r.success ? { value: r.data } : null;
   });
 }
@@ -438,9 +438,12 @@ export function botRoles(o: BotHttp, guildId: string, signal: AbortSignal): Prom
  * `POST /guilds/{id}/roles`: a new role named after a work type, mentionable, with no permissions and
  * not shown apart. Never repeated by the caller on an ambiguous failure: it may have been made.
  */
-export function botCreateRole(o: BotHttp, guildId: string, name: string, signal: AbortSignal): Promise<RoleCall<GuildRole>> {
+export function botCreateRole(o: BotHttp, guildId: string, work: string, signal: AbortSignal): Promise<RoleCall<GuildRole>> {
   if (!ids(guildId)) return Promise.resolve(bad('The server id is not a Discord id'));
-  return roleRequest(o, `/guilds/${guildId}/roles`, 'POST', { name, permissions: '0', mentionable: true, hoist: false }, `guild-roles:${guildId}`, signal, oneRole);
+  return roleRequest(o, `/guilds/${guildId}/roles`, 'POST', { name: work, permissions: '0', mentionable: true, hoist: false }, `guild-roles:${guildId}`, signal, json => {
+    const r = guildRoleSchema([work]).safeParse(json);
+    return r.success ? { value: r.data } : null;
+  });
 }
 
 export function validateWebhook(value: string): boolean {

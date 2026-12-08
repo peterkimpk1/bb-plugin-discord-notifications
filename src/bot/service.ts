@@ -36,6 +36,7 @@ import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
+import { knownWork } from './role-names.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
 
@@ -106,7 +107,12 @@ export function createBot(
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
   const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
-  const directory = createDirectory(intake.db, intake.seal);
+  // A role's name is reduced as it arrives to the work key it equals, of the registry's and every
+  // recorded work type (`role-names.ts`); the directory never keeps the name.
+  const directory = createDirectory(intake.db, intake.seal, () => {
+    const reg = intake.registry();
+    return knownWork(intake.db, reg && !(reg instanceof RegistryError) ? Object.keys(reg.work) : []);
+  });
   /** One mentionable role per registry work type in each server, created once (`roles.ts`). */
   /** Only goes forward: when the role keeper looks next. */
   const mono = deps.mono ?? (() => performance.now());

@@ -369,6 +369,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       deliver = host.harness.behavior.runService('deliver');
       return async () => { for (const s of dead) { s.controller.abort(); await s.done; } };
     }, setChannel, saveChannel, setPerson, status, online, logs,
+    /** Runs one of the plugin's CLI commands as `bb` does, and gives what it printed. */
+    cli: async (argv: string[]) => { const r = await host.harness.behavior.runCli(argv); return `${r.stdout}${r.stderr ?? ''}`; },
     /** A BB thread event for a thread the fake BB holds, as the host delivers it. */
     async emit(type: 'thread.created' | 'thread.idle' | 'thread.failed' | 'interaction.pending', threadId: string, rest: Record<string, unknown> = {}) {
       const t = bbWorld.threads.find(x => x.id === threadId)!;
