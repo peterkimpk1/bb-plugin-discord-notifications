@@ -124,7 +124,11 @@ function SeatsTab({ state, onSaved }: { state: [SeatsState, Dispatch<SetStateAct
 }
 
 function Shell({ children }: { children: React.ReactNode }) {
-  return <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-4 py-5 text-foreground sm:px-6">{children}</div>;
+  return (
+    <div className="h-full min-h-0 overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-4 py-5 text-foreground sm:px-6">{children}</div>
+    </div>
+  );
 }
 
 function Tab({ current, onClick, children }: { current: boolean; onClick: () => void; children: React.ReactNode }) {
