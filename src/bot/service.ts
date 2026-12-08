@@ -196,7 +196,7 @@ export function createBot(
     return place.channel ? { id, parent: place.channel.discordChannelId } : null;
   }
   const directoryChanges = new EventTarget();
-  type Connection = { enrollment?: Promise<void>; rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string; checkpoints: ReturnType<typeof createHistory> };
+  type Connection = { rest: ReturnType<typeof createRest>; signal: AbortSignal; token: string; checkpoints: ReturnType<typeof createHistory> };
   let connection: Connection | null = null;
   const currentConnection = () => connection && !connection.signal.aborted && connection.token === settings.current().token ? connection : null;
 
@@ -273,6 +273,10 @@ export function createBot(
     });
   }
 
+  /** Messages the Gateway delivered live, not replayed or recovered, until the worker takes them. */
+  const delivered = new Set<string>();
+  /** Aborted when another message is admitted while the worker handles one (`kinds.of`'s `serverErrors`). */
+  let waiting: AbortController | null = null;
   /** The running service's stop signal; null while the service is not running. */
   let running: AbortSignal | null = null;
   let working = false;
@@ -303,13 +307,18 @@ export function createBot(
           handler.endUnended();
           if (!next) return;
           const taken = store.begin(next.id);
+          const liveDelivery = delivered.delete(next.id);
           if (taken === null) continue;
           if (taken === 'gave-up') { handler.endUnended(); bb.log.warn(`discord message ${next.id}: failed (handling was cut off too many times)`); continue; }
           // Given back in the same turn the stop arrives, while the database is certainly still open.
           const giveBack = () => { try { store.release(next.id, taken.claim); } catch { /* the next load requeues it */ } };
           signal.addEventListener('abort', giveBack, { once: true });
           try {
-            const h = await handler.handle(next, taken.claim, signal, taken.liveDelivery);
+            // A live message retries a 5xx lookup only while no other message waits behind it.
+            const alone = new AbortController();
+            if (store.queued(Date.now(), 1).length) alone.abort();
+            waiting = alone;
+            const h = await handler.handle(next, taken.claim, signal, liveDelivery ? alone.signal : undefined).finally(() => { waiting = null; });
             bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
           } catch (error) {
             if (signal.aborted) return;
@@ -447,14 +456,17 @@ export function createBot(
       history.freeze([place]);
       if (!history.canReplay(place.id, parsed.data.id)) return;
     }
-    admitMessage(parsed.data, !replaying, place);
-    if (place) history?.observe(place.id, parsed.data.id);
+    admitMessage(parsed.data, place, !replaying);
+    if (place) history?.observe(place.id, parsed.data.id, replaying ? 'recovery' : 'live');
   }
-  function admitMessage(message: DiscordMessage, liveDelivery: boolean, place = trackedPlace(message.channel_id)) {
-    const result = handler.admit(message, liveDelivery);
+  function admitMessage(message: DiscordMessage, place = trackedPlace(message.channel_id), live = false) {
+    const result = handler.admit(message);
     if (place && result.kind === 'skip') history?.skip(message.id);
-    if (result.kind === 'admitted') { fetchMore(); kick(); }
-    else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
+    if (result.kind === 'admitted') {
+      if (live) delivered.add(message.id);
+      waiting?.abort();
+      fetchMore(); kick();
+    } else if (result.kind === 'settled') bb.log.info(line(`discord message ${message.id}: ${result.state} (${result.why})`));
   }
 
   bb.background.service('discord-bot', {
@@ -521,8 +533,7 @@ export function createBot(
                 if (channel) return { guild: guild.id, readable: !channel.missing.some(p => p === 'Read Message History' || p === 'View Channel') };
               }
             };
-            void checkpoints.scan(frozen, options, socket, permission, m => admitMessage(m, false), {
-              enrollment: currentConnection()?.enrollment,
+            void checkpoints.scan(frozen, options, socket, permission, admitMessage, {
               current: p => trackedPlace(p.id)?.parent === p.parent,
               async waitDirectory(parent, signal) {
                 while (!signal.aborted) {
@@ -541,7 +552,7 @@ export function createBot(
             if (s.kind === 'ready') {
               self = s.user;
               const active = currentConnection();
-              if (active) active.enrollment = anchorHistory(active, places().map(p => p.id));
+              if (active) void anchorHistory(active, places().map(p => p.id));
             }
           },
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),

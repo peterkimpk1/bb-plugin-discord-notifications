@@ -7,7 +7,11 @@ import { bounded } from '../lifecycle.ts';
 /** Register inside the membership transaction, then start the background clock probe after commit. */
 export type RegisterEnrollment = (places: string[]) => () => void;
 export interface HistoryPlace { id: string; parent: string }
-type Row = { enrollment: number; upgrade_baseline: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null; scan_before: string | null };
+// Two bounds per place. `lower_bound` and `pending` are main's: they decide how far a reconnect
+// pages, so catch-up never asks Discord for more than main does. `proof_bound` and `unproven`
+// decide coverage: only a returned message strictly older than a verified boundary proves it, and
+// a live checkpoint never stands in for an unknown one (NM-3700).
+type Row = { enrollment: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null; proof_bound: string | null };
 const key = (id: string) => id.padStart(20, '0');
 
 const NO_PROOF = 'no older message to confirm';
@@ -15,15 +19,15 @@ const NO_PROOF = 'no older message to confirm';
 // Without a usable token, the saved directory identifies the last bot. The directory
 // retains only one token's rows, including when its socket stops or settings are cleared.
 export function historyProblems(db: Db, hash: string | null, places?: HistoryPlace[]) {
-  const rows = db.prepare(`SELECT h.place,h.pending,h.window_start,h.problem,count(u.message_id) AS uncertain
+  const rows = db.prepare(`SELECT h.place,h.unproven,h.window_start,h.problem,count(u.message_id) AS uncertain
     FROM bot_history h LEFT JOIN bot_history_uncertain u ON h.enrollment=u.enrollment
       AND NOT EXISTS (SELECT 1 FROM bot_messages WHERE id=ltrim(u.message_id,'0'))
       AND NOT EXISTS (SELECT 1 FROM bot_history_skips WHERE token_hash=h.token_hash AND message_id=ltrim(u.message_id,'0'))
     WHERE h.token_hash=coalesce(?, (SELECT token_hash FROM bot_directory LIMIT 1))
     GROUP BY h.enrollment
-    ORDER BY h.place`).all(hash) as { place: string; pending: number; window_start: string | null; problem: string | null; uncertain: number }[];
+    ORDER BY h.place`).all(hash) as { place: string; unproven: number; window_start: string | null; problem: string | null; uncertain: number }[];
   const reasons = new Map(rows.map(r => [r.place, [
-    r.problem, r.pending && NO_PROOF, r.pending && r.window_start === null && 'enrollment start unknown',
+    r.unproven && r.problem, r.unproven && NO_PROOF, r.unproven && r.window_start === null && 'enrollment start unknown',
     r.uncertain && `${r.uncertain} message${r.uncertain === 1 ? '' : 's'} in the enrollment window`,
   ].filter(Boolean).join('; ')]));
   return (places?.map(p => p.id) ?? [...reasons.keys()]).flatMap(place => {
@@ -34,29 +38,29 @@ export function historyProblems(db: Db, hash: string | null, places?: HistoryPla
 
 /** The frozen lower bound survives newer live writes, partial scans and process restarts. */
 export function createHistory(db: Db, hash: string) {
-  const row = (id: string) => db.prepare('SELECT enrollment,upgrade_baseline,window_start,enrolled_from,pending,lower_bound,scan_before FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
+  const row = (id: string) => db.prepare('SELECT enrollment,window_start,enrolled_from,pending,lower_bound,proof_bound FROM bot_history WHERE token_hash=? AND place=?').get(hash, id) as Row | undefined;
   function unanchored(place: string, preCommitId?: string) {
     // Reserve the first scan down to the start of membership, even if live intake advances
     // latest before the first reconnect. A missing sample leaves the lower edge unknown.
     const known = row(place);
     if (known) return known.enrolled_from === null ? known.enrollment : null;
     const start = preCommitId === undefined ? null : key(preCommitId);
-    const inserted = db.prepare(`INSERT INTO bot_history(token_hash,place,window_start,lower_bound)
-      VALUES(?,?,?,?)`).run(hash, place, start, start);
+    const inserted = db.prepare(`INSERT INTO bot_history(token_hash,place,window_start,lower_bound,proof_bound)
+      VALUES(?,?,?,?,?)`).run(hash, place, start, start, start);
     return Number(inserted.lastInsertRowid);
   }
   function anchor(enrollment: number, upperId: string) {
     const upper = key(upperId);
-    const anchored = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=?,
+    // An unknown start is proven against the verified end, never a live ID. A place carried over
+    // from before PR #16 also starts its window at that end, once.
+    const baseline = db.prepare(`UPDATE bot_history SET enrolled_from=?, latest=?,
       window_start=CASE WHEN upgrade_baseline=1 THEN ? ELSE window_start END,
-      lower_bound=CASE WHEN upgrade_baseline=1 THEN ? ELSE lower_bound END
+      proof_bound=coalesce(proof_bound,?)
       WHERE token_hash=? AND enrollment=? AND enrolled_from IS NULL AND (window_start IS NULL OR window_start<=?)
-      RETURNING upgrade_baseline`).pluck().get(upper, upper, upper, upper, hash, enrollment, upper);
-    if (anchored !== undefined) {
-      // A legacy baseline excludes the entire old window. For a new enrollment, retain
-      // uncertain messages below the verified end as evidence of its save window.
-      db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND (?=1 OR message_id>=?)')
-        .run(enrollment, anchored, upper);
+      RETURNING upgrade_baseline`).pluck().get(upper, upper, upper, upper, hash, enrollment, upper) as number | undefined;
+    if (baseline !== undefined) {
+      // While the upper sample was outstanding the window was open-ended. A baseline drops the old window.
+      db.prepare('DELETE FROM bot_history_uncertain WHERE enrollment=? AND (?=1 OR message_id>=?)').run(enrollment, baseline, upper);
     }
   }
   const processed = db.prepare(`SELECT 1 FROM bot_messages WHERE id=?
@@ -75,10 +79,11 @@ export function createHistory(db: Db, hash: string) {
     const window = row(place);
     return !!window && canRecover(window, id);
   }
-  function observe(place: string, id: string) {
+  function observe(place: string, id: string, source: 'live' | 'recovery') {
     const value = key(id);
-    db.prepare(`UPDATE bot_history SET latest=max(latest,?)
-      WHERE token_hash=? AND place=? AND enrolled_from<=?`).run(value, hash, place, value);
+    db.prepare(`UPDATE bot_history SET latest=max(latest,?),
+      live_checkpoint=CASE WHEN ? THEN max(coalesce(live_checkpoint,''),?) ELSE live_checkpoint END
+      WHERE token_hash=? AND place=? AND enrolled_from<=?`).run(value, Number(source === 'live'), value, hash, place, value);
   }
   // Only the ID is needed to preserve a skip. It never enters the intake ledger or outbox.
   const skip = (id: string) => db.prepare('INSERT OR IGNORE INTO bot_history_skips VALUES(?,?)').run(hash, id);
@@ -87,18 +92,17 @@ export function createHistory(db: Db, hash: string) {
     db.transaction(() => {
       for (const { id } of places) {
         unanchored(id);
-        db.prepare(`UPDATE bot_history SET pending=1,lower_bound=CASE
-          WHEN window_start IS NULL THEN NULL
-          WHEN pending=0 THEN coalesce(latest,window_start)
-          ELSE lower_bound
-          END WHERE token_hash=? AND place=?`).run(hash, id);
+        db.prepare(`UPDATE bot_history SET pending=1,lower_bound=CASE WHEN pending=0 THEN coalesce(latest,window_start)
+          ELSE coalesce(lower_bound,live_checkpoint) END,
+          unproven=1,proof_bound=CASE WHEN unproven=0 THEN coalesce(latest,window_start) ELSE proof_bound END
+          WHERE token_hash=? AND place=?`).run(hash, id);
       }
     })();
   }
   async function scan(places: HistoryPlace[], http: BotRequestOptions, socket: AbortSignal,
     permissions: (parent: string) => { readable: boolean; guild: string } | undefined,
     admit: (message: DiscordMessage) => void,
-    connection?: { enrollment?: Promise<void>; current(place: HistoryPlace): boolean; waitDirectory(parent: string, signal: AbortSignal): Promise<void> }) {
+    connection?: { current(place: HistoryPlace): boolean; waitDirectory(parent: string, signal: AbortSignal): Promise<void> }) {
     const signal = AbortSignal.any([socket, AbortSignal.timeout(120_000)]);
     const end = performance.now() + 120_000;
     let pages = 0;
@@ -112,40 +116,28 @@ export function createHistory(db: Db, hash: string) {
       const { id, parent } = place;
       if (socket.aborted) return;
       if (connection && !connection.current(place)) continue;
-      let checkpoint = row(id);
-      if (!checkpoint?.pending) continue;
-      if (checkpoint.upgrade_baseline && !checkpoint.enrolled_from && connection?.enrollment) {
-        // Fetch after the handshake's clock probe, so the first page can prove this baseline.
-        await bounded(connection.enrollment, signal, end - performance.now()).catch(() => undefined);
-        if (socket.aborted) return;
-        const anchored = row(id);
-        if (!connection.current(place) || !anchored?.pending || anchored.enrollment !== checkpoint.enrollment) continue;
-        checkpoint = anchored;
-      }
-      const frozen = checkpoint;
+      const frozen = row(id);
+      if (!frozen?.pending) continue;
       // Record only requests that leave the shared limiter, including interrupted GETs.
       const transport: BotRequestOptions = { ...http, fetch: (url, init) => {
         markFetch.run(hash, hash, frozen.enrollment);
         return (http.fetch ?? fetch)(url, init);
       } };
       const current = () => (!connection || connection.current(place)) && row(id)?.enrollment === frozen.enrollment;
-      // Compare the exact snowflake for proof. Retain overlapping messages from the
-      // checkpoint millisecond on the returned page for message-ID deduplication.
+      // Main's bound ends the pages; the proof bound alone admits and proves. Compare the exact
+      // snowflake for proof. Retain overlapping messages from the proof bound's millisecond on the
+      // returned page for message-ID deduplication.
       const boundary = frozen.lower_bound === null ? null : BigInt(frozen.lower_bound);
-      const floor = boundary === null ? null : (boundary >> 22n) << 22n;
-      // An unknown start can consume one request per connection. Its cursor only
-      // resumes pagination and never serves as evidence of coverage.
-      const requestLimit = boundary === null ? 1 : 5;
-      let nextCursor = boundary === null ? frozen.scan_before : null;
-      let before: string | null = nextCursor;
+      const proof = frozen.proof_bound === null ? null : BigInt(frozen.proof_bound);
+      const floor = proof === null ? null : (proof >> 22n) << 22n;
+      let before: string | null = null;
       const batch: DiscordMessage[] = [];
-      let foundOlder = false;
+      let foundOlder = false, provedOlder = false, admittedAll = false;
       let pageGuild: string | null = null;
-      const pageLimitProblem = boundary === null ? null : 'Five-page limit';
-      let problem: string | null = pageLimitProblem;
+      let problem: string | null = 'Five-page limit';
       try {
         let requests = 0;
-        while (requests < requestLimit) {
+        while (requests < 5) {
           if (!current() || !row(id)?.pending) break;
           if (pages >= 50) { problem = 'Fifty-page total limit'; break; }
           if (performance.now() >= end || signal.aborted) { problem = 'Time limit'; break; }
@@ -170,12 +162,12 @@ export function createHistory(db: Db, hash: string) {
           if (page.ok || !page.held) { requests++; pages++; }
           if (!page.ok) {
             problem = page.reason;
-            if (page.retryMs === null || requests >= requestLimit || pages >= 50) break;
+            if (page.retryMs === null || requests >= 5 || pages >= 50) break;
             if (page.retryMs >= end - performance.now()) { problem = 'Rate limit exceeds the remaining catch-up time'; break; }
             await sleep(Math.max(1, page.retryMs), undefined, { signal });
             continue;
           }
-          problem = pageLimitProblem;
+          problem = 'Five-page limit';
           if (!current()) break;
           pageGuild = access.guild;
           const window = row(id)!;
@@ -187,6 +179,7 @@ export function createHistory(db: Db, hash: string) {
               canRecover(window, m.id);
               const snowflake = BigInt(m.id);
               if (boundary !== null && snowflake < boundary) foundOlder = true;
+              if (proof !== null && snowflake < proof) provedOlder = true;
               if (floor === null || snowflake >= floor) batch.push(m);
             }
           })();
@@ -204,23 +197,23 @@ export function createHistory(db: Db, hash: string) {
           problem = 'Current guild or Read Message History unverified';
         } else if (context) {
           const window = row(id)!;
+          if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
+          admittedAll = !!window.enrolled_from;
           for (const m of batch.reverse()) {
-            if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; break; }
+            if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; admittedAll = false; break; }
             if (!canRecover(window, m.id)) continue;
             admit({ ...m, guild_id: context.guild });
-            observe(id, m.id);
+            observe(id, m.id, 'recovery');
           }
-          if (boundary === null && problem === null) {
-            nextCursor = batch.length ? before : null;
-          }
-          if (!window.enrolled_from && problem === null) problem = 'Enrollment end unverified';
         }
-      } catch { problem = signal.aborted ? 'Time limit' : 'History read or intake write failed'; }
+      } catch { problem = signal.aborted ? 'Time limit' : 'History read or intake write failed'; admittedAll = false; }
       if (socket.aborted) return;
-      if (signal.aborted || performance.now() >= end) problem = 'Time limit';
+      if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; admittedAll = false; }
       const complete = foundOlder && problem === null;
-      db.prepare('UPDATE bot_history SET pending=?,problem=?,scan_before=? WHERE token_hash=? AND enrollment=? AND pending=1')
-        .run(complete ? 0 : 1, problem, nextCursor, hash, frozen.enrollment);
+      // Pages main reads past the proving page cannot undo it; a failed admission can.
+      const covered = provedOlder && admittedAll;
+      db.prepare('UPDATE bot_history SET pending=?,problem=?,unproven=? WHERE token_hash=? AND enrollment=? AND pending=1')
+        .run(complete ? 0 : 1, problem, covered ? 0 : 1, hash, frozen.enrollment);
     }
   }
   return { unanchored, anchor, canReplay, skip, observe, freeze, scan, problems: () => historyProblems(db, hash) };

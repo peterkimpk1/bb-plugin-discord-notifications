@@ -21,9 +21,13 @@ export type Kinds = ReturnType<typeof createKinds>;
 export function createKinds(current: () => (BotRequestOptions & { lifetime: AbortSignal }) | null) {
   const known = new Map<string, ChannelKind>();
 
+  /**
+   * `serverErrors`, with `waitForLimit`: until it aborts, a 5xx answer is asked again a second later
+   * inside the same 30 s budget, instead of ending the lookup at once (NM-3707).
+   */
   function of(id: string, signal: AbortSignal): Promise<Answer>;
-  function of(id: string, signal: AbortSignal, waitForLimit: boolean): Promise<Answer | 'rate-limited'>;
-  async function of(id: string, signal: AbortSignal, waitForLimit = false): Promise<Answer | 'rate-limited'> {
+  function of(id: string, signal: AbortSignal, waitForLimit: boolean, serverErrors?: AbortSignal): Promise<Answer | 'rate-limited'>;
+  async function of(id: string, signal: AbortSignal, waitForLimit = false, serverErrors?: AbortSignal): Promise<Answer | 'rate-limited'> {
     const cached = known.get(id);
     if (cached) return cached;
     const bot = current();
@@ -45,8 +49,9 @@ export function createKinds(current: () => (BotRequestOptions & { lifetime: Abor
           return r.kind;
         }
         if (r.held || r.status === 429) limited = true;
-        else if (waitForLimit && r.status !== null && r.status >= 500 && r.status < 600) {
-          await sleep(1000, undefined, { signal: request });
+        else if (deadline && serverErrors && !serverErrors.aborted && r.status !== null && r.status >= 500) {
+          await sleep(1000, undefined, { signal: AbortSignal.any([request, serverErrors]) }).catch(() => undefined);
+          if (serverErrors.aborted) return null;
           continue;
         } else if (r.status !== null) return r.status >= 400 && r.status < 500 ? 'unseen' : null;
         if (!waitForLimit || !limited || r.retryMs === null) return null;

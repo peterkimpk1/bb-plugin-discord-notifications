@@ -127,7 +127,7 @@ export function createBotStore(db: Db, seal: Sealer) {
      * Stores an admitted message, sealed, to be handled. True only the first time a message id is
      * recorded, across duplicates, resumes and restarts.
      */
-    admit(given: Envelope, now = Date.now(), liveDelivery = false): boolean {
+    admit(given: Envelope, now = Date.now()): boolean {
       const e = open(seal.data(given));
       // The one moment both texts are in hand. Whether they differ is kept, and the typed one is not:
       // a message the seal changed starts no run (`unchanged`), so the stored text is the typed text
@@ -135,9 +135,9 @@ export function createBotStore(db: Db, seal: Sealer) {
       const changed = e.text === given.text ? 0 : 1;
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
-      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned,live_delivery)
-        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?,?,?)
-        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed, e.mentioned === true ? 1 : 0, Number(liveDelivery)).changes === 1;
+      return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned)
+        VALUES(?,?,?,'queued',?,?,?,(SELECT seq FROM bot_start_windows WHERE closed_at IS NULL),?,?)
+        ON CONFLICT(id) DO NOTHING`).run(e.id, e.channelId, e.authorId, JSON.stringify(e), now, now, changed, e.mentioned === true ? 1 : 0).changes === 1;
     },
     /**
      * Whether the message's stored text is the text its sender typed: the seal changed nothing in
@@ -183,12 +183,12 @@ export function createBotStore(db: Db, seal: Sealer) {
      * message (a reload took it over) can no longer change it. A message taken too many times without
      * ever committing is settled as failed instead.
      */
-    begin(id: string, now = Date.now()): { claim: string; liveDelivery: boolean } | 'gave-up' | null {
+    begin(id: string, now = Date.now()): { claim: string } | 'gave-up' | null {
       const claim = randomUUID();
       const taken = db.prepare("UPDATE bot_messages SET state='handling', attempts=attempts+1, claim=?, updated_at=? WHERE id=? AND state='queued'").run(claim, now, id).changes === 1;
       if (!taken) return null;
-      const { attempts, live_delivery } = db.prepare('SELECT attempts,live_delivery FROM bot_messages WHERE id=?').get(id) as { attempts: number; live_delivery: number };
-      if (attempts <= MAX_HANDLING_ATTEMPTS) return { claim, liveDelivery: live_delivery === 1 };
+      const { attempts } = db.prepare('SELECT attempts FROM bot_messages WHERE id=?').get(id) as { attempts: number };
+      if (attempts <= MAX_HANDLING_ATTEMPTS) return { claim };
       db.prepare("UPDATE bot_messages SET state='failed', detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=?")
         .run(`handling was cut off ${MAX_HANDLING_ATTEMPTS} times; it is not tried again`, now, id);
       return 'gave-up';

@@ -50,15 +50,16 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE bot_history_uncertain (enrollment INTEGER NOT NULL REFERENCES bot_history(enrollment) ON DELETE CASCADE,
      message_id TEXT NOT NULL, PRIMARY KEY(enrollment,message_id));
    CREATE TABLE bot_history_skips (token_hash TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(token_hash,message_id))`,
-  // Only unknown-start enrollments present at upgrade get a baseline. PR #15 may have
-  // substituted a later live ID, so rebuild their lower bound from the original verified end.
-  `ALTER TABLE bot_history ADD COLUMN upgrade_baseline INTEGER NOT NULL DEFAULT 0;
-   UPDATE bot_history SET upgrade_baseline=1, window_start=enrolled_from, lower_bound=enrolled_from, pending=1
+  // Coverage moves to its own bound, so main's paging bound is left as PR #15 wrote it. A place
+  // whose start was unknown at upgrade gets its verified end as a one-time baseline: the window
+  // before it is dropped, and only a message strictly older than the end proves coverage.
+  `ALTER TABLE bot_history ADD COLUMN proof_bound TEXT;
+   ALTER TABLE bot_history ADD COLUMN unproven INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE bot_history ADD COLUMN upgrade_baseline INTEGER NOT NULL DEFAULT 0;
+   UPDATE bot_history SET proof_bound=lower_bound, unproven=pending WHERE window_start IS NOT NULL;
+   UPDATE bot_history SET upgrade_baseline=1, window_start=enrolled_from, proof_bound=enrolled_from, unproven=pending
      WHERE window_start IS NULL;
-   DELETE FROM bot_history_uncertain WHERE EXISTS (SELECT 1 FROM bot_history h
-     WHERE h.enrollment=bot_history_uncertain.enrollment AND h.upgrade_baseline=1 AND message_id<h.enrolled_from)`,
-  `ALTER TABLE bot_history ADD COLUMN scan_before TEXT;
-   ALTER TABLE bot_messages ADD COLUMN live_delivery INTEGER NOT NULL DEFAULT 0`,
+   DELETE FROM bot_history_uncertain WHERE enrollment IN (SELECT enrollment FROM bot_history WHERE upgrade_baseline=1)`,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
