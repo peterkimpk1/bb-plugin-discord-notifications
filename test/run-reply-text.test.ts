@@ -120,18 +120,26 @@ const FORMATTED: [string, string][] = [
   ['a Kubernetes name and value pair', `env:\n  - name: DB_PASS\n    value: "${PW}"`],
   ['a command-line flag with a space', `mysql --password ${PW} -h db`],
   ['an XML element', `<password>${PW}</password>`],
+  ['a unicode arrow', `DB_PASS → ${PW}`],
+  ['an em dash after a bold key', `* **DB_PASS** — \`${PW}\``],
+  ['a spaced hyphen', `DB_PASS - ${PW}`],
+  ['set the ... to ... in prose', `I set the DB_PASS to ${PW} today.`],
+  ['is and a backticked value', `The password is \`${PW}\`.`],
+  ['a YAML block scalar', `DB_PASS: |\n  ${PW}\n  second line`],
 ];
 for (const [name, text] of FORMATTED) {
   test(`run text: a secret-named key's value in ${name} never reaches Discord (review read 3)`, async () => {
     const content = await posted(`Done:\n\n${text}\n\nThat is all.`);
     assert.ok(!content.includes(PW), `the value went out: ${content}`);
-    assert.match(content, /PASS|password/i, `the key stays: ${content}`);
+    // The formatter drops HTML tags, so an XML element's name does not reach Discord either.
+    assert.match(content, name === 'an XML element' ? /\[redacted\]/ : /PASS|password/i, `the key stays: ${content}`);
     assert.match(content, /That is all\./);
   });
 }
 
 const FORMATTED_KEPT: [string, string][] = [
   ['a table header whose first column is Key', '| Key | Description |\n|---|---|\n| a | b |'],
+  ['a check results table', '| Check | Result | Time |\n|---|---|---|\n| Build | pass | 2m |\n| pass | 584 | 3m |'],
   ['a type word in a backticked value', '- `DB_PASS`: `string`'],
   ['a variable reference in a hash entry', "'password' => '${DB_PASS}',"],
   ['bold emphasis that closes after a redacted value', 'DB_PASS: **x9y8z7**'],
@@ -142,6 +150,7 @@ for (const [name, text] of FORMATTED_KEPT) {
     if (name.startsWith('bold emphasis')) assert.ok(content.includes('DB_PASS: **[redacted]**'), content);
     // The formatter draws a table as aligned columns in a code block, so the header's words are what stay.
     else if (name.startsWith('a table header')) assert.match(content, /Key +Description/, content);
+    else if (name.startsWith('a check results')) assert.match(content, /Build +pass +2m\npass +584 +3m/, content);
     else assert.ok(content.includes(text), `it was changed: ${content}`);
   });
 }

@@ -784,12 +784,25 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
   - Tokens carried in links go: user info of any link, Slack, Teams,
     Office 365, Zapier and IFTTT webhook paths, Telegram bot tokens and Hugging
     Face tokens.
-  - The value of any `KEY=value` or `KEY: value` goes when the key ends in
+  - A secret-named key's value goes. A key is secret-named when it ends in
     KEY, PASS, PWD, PASSPHRASE, PASSWORD, PASSWD, SALT, DSN, SECRET, TOKEN or
-    CREDENTIAL(S). This applies in any case, quoted or not, in a code fence or
-    not. A type or literal word (`string`, `true`, `null`) and a `$VAR`
-    reference stay. Prose and code with such a key lose the value too
-    (`secret: Slack`, `token: s.token`).
+    CREDENTIAL(S), in any case. These forms are caught:
+    - `KEY` then `=`, `:`, `:=`, `=>`, `->`, `→`, an em or en dash, or ` - `,
+      then the value
+    - `KEY is` or `KEY was`, then a quoted or backticked value
+    - `set|change|update|rotate [the] KEY to|as value`
+    - `--key value`
+    - a Kubernetes `name: KEY` with `value:` on the next line
+    - a Markdown table row whose first cell is the key (not a header row, and
+      not a cell of just `pass`)
+    - `<key>value</key>`
+
+    Quotes and Markdown (backticks, `*`, `_`) may wrap the key, the separator
+    or the value, in a code fence or not. A value is a quoted or backticked
+    string, a YAML block scalar, or else up to the next space; emphasis opened
+    before it still closes after it. A type or literal word (`string`, `true`,
+    `null`) and a `$VAR` reference stay. Prose and code with such a key lose
+    the value too (`secret: Slack`, `token: s.token`).
   - Base64 or base64url of 32 or more characters that mixes upper case, lower
     case and digits and reads as random goes. Random means its pieces
     (`Thread`, `UUID`, `2`, `x`) average under three characters.
@@ -801,7 +814,11 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
     (`sha-<SHA>`) stays.
   - Not caught: a short secret with no naming key (`hunter2`), random text
     with no upper case or no digits (lowercase base36), runs under 32
-    characters with no prefix, and a secret split by spaces. The reply is then cut to one
+    characters with no prefix, a secret split by spaces, and a named key's
+    value written without one of the forms above (`the password is x`
+    unquoted, the key on one line and the value on the next, `ENV KEY x`,
+    `setx KEY x`, `KEY (x)`, `[KEY]: x`, tab- or comma-separated, `-px`,
+    `gh secret set KEY --body x`). The reply is then cut to one
   Discord message with `…the reply continues in BB.` when it is longer, with a
   `Pull request:` line when the run's environment has a pull request on
   github.com (any other address is left out). It carries no BB link (the
