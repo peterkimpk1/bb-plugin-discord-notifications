@@ -58,14 +58,14 @@ test('a GitHub login follows GitHub\'s login syntax and is kept in lowercase', (
   assert.equal(personInputSchema.safeParse(base).success, true, 'a record without the field still parses');
 });
 
-test('the login is stored in its own appended column; leaving it out keeps it and null clears it', () => {
+test('the login is stored by its own appended step; leaving it out keeps it and null clears it', () => {
   const db = new Database(':memory:');
   for (const sql of MIGRATIONS) db.exec(sql);
-  assert.match(MIGRATIONS.at(-1)!, /^ALTER TABLE intake_people ADD COLUMN github_login TEXT$/);
+  assert.match(MIGRATIONS.at(-1)!, /^CREATE TABLE IF NOT EXISTS intake_people_github \(/);
   const people = createPeopleStore(db as never);
   assert.equal(people.save({ ...base, githubLogin: 'Octo-Cat' }).githubLogin, 'octo-cat');
-  const row = db.prepare('SELECT body, github_login FROM intake_people WHERE id=?').get(AK) as { body: string; github_login: string };
-  assert.equal(row.github_login, 'octo-cat');
+  const row = db.prepare('SELECT p.body, g.login FROM intake_people p JOIN intake_people_github g ON g.discord_user_id=p.id WHERE p.id=?').get(AK) as { body: string; login: string };
+  assert.equal(row.login, 'octo-cat');
   assert.equal('githubLogin' in JSON.parse(row.body), false, 'the body keeps the fields it had');
   assert.equal(people.save({ ...base, name: 'AK two' }).githubLogin, 'octo-cat', 'a save without the field keeps the login');
   assert.equal(people.save({ ...base, githubLogin: null }).githubLogin, null);
