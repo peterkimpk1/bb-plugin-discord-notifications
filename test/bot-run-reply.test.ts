@@ -1,0 +1,242 @@
+/**
+ * FV-40 (NM-3737): when a run Claudia started from Discord finishes, its final reply goes to that
+ * run's Discord thread, once, redacted, capped and unable to ping. Driven through the fake BB and
+ * the fake Discord HTTP side: nothing here reaches Discord or BB.
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Database from 'better-sqlite3';
+import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { MIGRATIONS } from '../src/db.ts';
+import { RUN_REPLY_MIGRATIONS } from '../src/bot/run-replies.ts';
+import { BOT_TOKEN, hostSetup, until, type Host } from './fakes/host.ts';
+
+const setup = hostSetup(createFakePluginHost as never);
+const live = (settings: Record<string, string | number | boolean> = {}, channel = {}, repliesMs = 15) =>
+  setup({ discordStarts: true, appUrl: 'https://peter.getbb.app', ...settings }, channel, { live: true, repliesMs });
+const ticks = () => new Promise(resolve => setTimeout(resolve, 120));
+
+async function start(t: Host) {
+  const id = t.send({ content: 'Fix the marketing test #chore' });
+  await until(() => t.repliesIn(id).length > 0);
+  assert.match(t.repliesIn(id)[0]!, /Started/);
+  await until(() => t.rows('SELECT 1 FROM bot_run_archives WHERE discord_id=? AND run_id IS NOT NULL', id).length === 1);
+  return { id, run: t.world.bb.threads[0]! };
+}
+const finalReplies = (t: Host, id: string) => t.http.replies().filter(r => r.thread === id).slice(1);
+
+test('a finished run posts its final reply once in its own Discord thread, redacted and unable to ping', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 0, 'nothing while the run works');
+    run.status = 'idle';
+    run.output = [
+      'The triage answer is **yes**: the flaky test is the date fixture.',
+      `Token ${BOT_TOKEN} and file /Users/peterkim/secret/notes.md.`,
+      'Thanks <@111111111111111111> and @everyone, see https://peter.getbb.app/projects/p/threads/thr_x for more.',
+    ].join('\n\n');
+    await until(() => finalReplies(t, id).length === 1);
+    const reply = finalReplies(t, id)[0]!;
+    assert.match(reply.content, /the flaky test is the date fixture/);
+    assert.ok(!reply.content.includes(BOT_TOKEN), 'the bot token is redacted');
+    assert.ok(!reply.content.includes('/Users/peterkim'), 'the home path is redacted');
+    assert.ok(!reply.content.includes('getbb.app'), 'no BB link');
+    assert.ok(!/<@!?\d+>/.test(reply.content), 'no user mention');
+    assert.ok(!reply.content.includes('@everyone'), 'no @everyone');
+    assert.deepEqual(reply.body.allowed_mentions, { parse: [], users: [] });
+    assert.equal(reply.files.length, 0);
+    // Another sweep, another idle event and a restart add nothing.
+    await t.emit('thread.idle', run.id);
+    await ticks();
+    await t.restart();
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 1);
+    assert.equal(t.rows('SELECT 1 FROM notices WHERE id LIKE ?', `bot:${id}~run#%`).length > 0, true);
+  } finally { await t.stop(); }
+});
+
+test('a long reply is capped to one Discord message with a plain note that it continues in BB', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    run.status = 'idle';
+    run.output = Array.from({ length: 120 }, (_, i) => `Paragraph ${i}: the investigation found another detail worth writing down.`).join('\n\n');
+    await until(() => finalReplies(t, id).length === 1);
+    await ticks();
+    const replies = finalReplies(t, id);
+    assert.equal(replies.length, 1, 'one message, not several parts');
+    assert.ok(replies[0]!.content.length <= 2000);
+    assert.equal(replies[0]!.files.length, 0, 'no attached file');
+    assert.match(replies[0]!.content, /Paragraph 0:/);
+    assert.match(replies[0]!.content, /continues in BB/);
+    assert.ok(!/https?:\/\//.test(replies[0]!.content), 'the note carries no link');
+  } finally { await t.stop(); }
+});
+
+test('the reply carries the run\'s pull request link, and only a GitHub pull request link', async () => {
+  const t = await live({}, { runsAtOnce: 2 });
+  try {
+    const { id, run } = await start(t);
+    run.pullRequest = 'https://github.com/peterkimpk1/example/pull/42';
+    run.status = 'idle';
+    run.output = 'Opened the fix.';
+    await until(() => finalReplies(t, id).length === 1);
+    assert.match(finalReplies(t, id)[0]!.content, /https:\/\/github\.com\/peterkimpk1\/example\/pull\/42/);
+
+    const second = t.send({ content: 'Fix the other test #chore' });
+    await until(() => t.repliesIn(second).length > 0 && t.world.bb.threads.length === 2);
+    const other = t.world.bb.threads[1]!;
+    other.pullRequest = 'https://evil.example/peterkimpk1/example/pull/43?token=abc';
+    other.status = 'idle';
+    other.output = 'Done.';
+    await until(() => finalReplies(t, second).length === 1);
+    assert.ok(!finalReplies(t, second)[0]!.content.includes('evil.example'));
+  } finally { await t.stop(); }
+});
+
+test('a failed run posts a short failure line, never its text', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    run.status = 'error';
+    run.output = 'Stack trace with private detail: ECONNREFUSED at db.internal';
+    await until(() => finalReplies(t, id).length === 1);
+    const reply = finalReplies(t, id)[0]!;
+    assert.ok(!reply.content.includes('ECONNREFUSED'));
+    assert.ok(!reply.content.includes('private detail'));
+    assert.match(reply.content, /failed|error/i);
+    assert.ok(reply.content.length < 300, 'a short line');
+  } finally { await t.stop(); }
+});
+
+test('a run at rest with no final reply yet posts nothing', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    run.status = 'idle';
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 0);
+    run.output = 'Now there is an answer.';
+    await until(() => finalReplies(t, id).length === 1);
+  } finally { await t.stop(); }
+});
+
+test('a restart after the reply was queued and before it went out posts it once', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await t.stopService('deliver');
+    run.status = 'idle';
+    run.output = 'The answer, queued before the restart.';
+    await until(() => t.rows('SELECT 1 FROM notices WHERE id LIKE ?', `bot:${id}~run#%`).length > 0);
+    await t.restart();
+    await until(() => finalReplies(t, id).length === 1);
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a restart while the run still works, then its finish, posts once', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await t.restart();
+    await ticks();
+    run.status = 'idle';
+    run.output = 'Finished after the restart.';
+    await until(() => finalReplies(t, id).length === 1);
+    await t.restart();
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 1);
+  } finally { await t.stop(); }
+});
+
+test('the thread.idle event posts without waiting for the next sweep', async () => {
+  const t = await live({}, {}, 600_000);
+  try {
+    const { id, run } = await start(t);
+    run.output = 'Answered right away.';
+    await t.emit('thread.idle', run.id);
+    await until(() => finalReplies(t, id).length === 1);
+  } finally { await t.stop(); }
+});
+
+test('with the setting off nothing is posted, and turning it on later does not post a run that finished while it was off', async () => {
+  const t = await live({ discordRunReplies: false });
+  try {
+    const { id, run } = await start(t);
+    run.status = 'idle';
+    run.output = 'Finished while replies were off.';
+    await until(() => t.rows('SELECT 1 FROM bot_run_replies WHERE run_id=?', run.id).length === 1);
+    await t.harness.behavior.setSettings({ discordRunReplies: true });
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 0);
+  } finally { await t.stop(); }
+});
+
+test('a summary-only channel gets a fixed line, not the run\'s text', async () => {
+  const t = await live({}, { level: 'summary' });
+  try {
+    const { id, run } = await start(t);
+    run.status = 'idle';
+    run.output = 'Words the run wrote that a summary channel never shows.';
+    await until(() => finalReplies(t, id).length === 1);
+    const reply = finalReplies(t, id)[0]!;
+    assert.ok(!reply.content.includes('Words the run wrote'));
+    assert.match(reply.content, /Finished/);
+  } finally { await t.stop(); }
+});
+
+test('nothing is posted once the channel is no longer configured for that Discord channel', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await t.setChannel({ discordChannelId: '' });
+    run.status = 'idle';
+    run.output = 'An answer for a channel that is gone.';
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 0);
+  } finally { await t.stop(); }
+});
+
+test('a reply queued before the bot token was removed is never sent', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await t.stopService('deliver');
+    run.status = 'idle';
+    run.output = 'Queued, then the token went.';
+    await until(() => t.rows('SELECT 1 FROM notices WHERE id LIKE ?', `bot:${id}~run#%`).length > 0);
+    await t.harness.behavior.setSettings({ discordBotToken: '' });
+    await t.restart();
+    await until(() => t.rows("SELECT 1 FROM notices WHERE id LIKE ? AND status IN ('pending','sending')", `bot:${id}~run#%`).length === 0);
+    assert.equal(finalReplies(t, id).length, 0);
+  } finally { await t.stop(); }
+});
+
+test('a deleted BB thread posts nothing and is not read again', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    t.world.bb.threads.splice(0, 1);
+    await until(() => t.rows("SELECT 1 FROM bot_run_replies WHERE run_id=? AND outcome='gone'", run.id).length === 1);
+    assert.equal(finalReplies(t, id).length, 0);
+  } finally { await t.stop(); }
+});
+
+test('the migration is replay-safe and marks runs that predate it, so an upgrade posts nothing old', () => {
+  const db = new Database(':memory:');
+  const first = MIGRATIONS.indexOf(RUN_REPLY_MIGRATIONS[0]!);
+  assert.ok(first > 0, 'appended to the one migration list');
+  assert.deepEqual(MIGRATIONS.slice(first), RUN_REPLY_MIGRATIONS, 'at its end');
+  for (const sql of MIGRATIONS.slice(0, first)) db.exec(sql);
+  db.prepare('INSERT INTO bot_run_archives(discord_id, run_id) VALUES(?,?)').run('1500000000000000001', 'thr_old');
+  db.prepare('INSERT INTO bot_run_archives(discord_id, run_id) VALUES(?,?)').run('1500000000000000002', null);
+  for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
+  // Replayed whole, it changes nothing and throws nothing.
+  for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
+  assert.deepEqual(db.prepare('SELECT run_id, outcome FROM bot_run_replies').all(), [{ run_id: 'thr_old', outcome: 'predates' }]);
+  assert.ok(!RUN_REPLY_MIGRATIONS.some(sql => /^\s*ALTER\b/i.test(sql)), 'no bare ALTER');
+});

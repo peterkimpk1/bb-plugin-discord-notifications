@@ -55,6 +55,10 @@ export interface FakeThread {
   archived?: boolean;
   /** BB's status for the thread; unset is `active`. A test sets `idle` or `error` when the run's work is over. */
   status?: string;
+  /** The thread's last assistant text, as `threads.output` gives it; unset is none. */
+  output?: string | null;
+  /** The pull request on the thread's environment, as `environments.pullRequest` gives it; unset is none. */
+  pullRequest?: string;
 }
 /** A BB Tasks task. `liveStatus` is what BB Tasks recorded about an attachment, which may lag BB's own state for the thread. */
 export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[] }
@@ -164,7 +168,7 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; spawnMs?: number; rolesTickMs?: number };
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
@@ -212,6 +216,14 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     hosts: {
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
+    },
+    // The pull request on an environment's branch, as BB's environment view reports it.
+    environments: {
+      pullRequest: async ({ environmentId }: { environmentId: string }) => {
+        const t = bbWorld.threads.find(x => x.environmentId === environmentId);
+        if (!t?.pullRequest) return { outcome: 'absent' as const };
+        return { outcome: 'available' as const, pullRequest: { url: t.pullRequest, number: Number(/(\d+)$/.exec(t.pullRequest)?.[1] ?? 0), title: 'A pull request', state: 'open' } };
+      },
     },
     // The models BB reports per provider, for the Seats page (NM-3670).
     providers: bbWorld.providers.area,
@@ -266,6 +278,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         return { ...thread, status: t.status ?? 'active', archivedAt: archived ? t.updatedAt : null, deletedAt: null };
       },
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
+      // The thread's last assistant text, as GET /threads/:id/output assembles it.
+      output: async ({ threadId }: { threadId: string }) => {
+        const t = bbWorld.threads.find(x => x.id === threadId);
+        if (world.dead.threads || bbWorld.getDown.has(threadId)) throw new Error('BB is not answering for that thread');
+        if (!t) throw Object.assign(new Error('HTTP 404: Thread not found'), { name: 'BbHttpError', status: 404, code: 'thread_not_found', body: { code: 'thread_not_found', message: 'Thread not found' } });
+        return { output: t.output ?? null };
+      },
       stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); throw new Error('the bot must never stop a thread'); },
       send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
     },
