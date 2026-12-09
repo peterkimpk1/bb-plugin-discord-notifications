@@ -8,8 +8,8 @@
  * The thread must still sit under the channel its channel record points at now. A row here is
  * written in the same transaction that queues the reply's outbox rows, so a run is posted at most
  * once, across a restart or a crash: before the commit nothing was queued, and after it the outbox
- * sends each row at most once. Runs that predate this table are marked when it is made, so an upgrade
- * posts nothing old.
+ * sends each row at most once. Every request and thread the plugin knew when the table was made is
+ * marked then, so an upgrade posts nothing old, even a start BB confirms only afterwards.
  *
  * When: BB shows the run at rest (`AT_REST`, the test the archive sweep uses) with nothing queued
  * behind it. An idle run waits until it has a final reply (`threads.output`, the text BB's
@@ -19,9 +19,11 @@
  * meanwhile posts once the pause ends.
  *
  * What: the reply goes through the plugin's redaction before it is cut, so a cut never splits a
- * secret out of the sealer's sight. Every web link in it then loses its query and fragment: the
- * sealer does not know a signed link (`?X-Amz-Signature=…`, `?hdnts=…~hmac=…`), and main kept them
- * out of Discord only by never posting what a run wrote (read 3, finding 1). It is then capped to one Discord message with a plain note that it
+ * secret out of the sealer's sight. Tokens carried in links are taken out next
+ * (`redactLinkTokens`: user info, Slack, Teams, Zapier and IFTTT webhook paths, Telegram and Hugging
+ * Face tokens), and every web link loses its user info, query and fragment: the sealer does not know
+ * a signed link (`?X-Amz-Signature=…`, `?hdnts=…~hmac=…`) or a bare token as user info, and main kept
+ * them out of Discord only by never posting what a run wrote (read 3, finding 1). It is then capped to one Discord message with a plain note that it
  * continues in BB, and gets the run's pull request link when its environment has one on GitHub. The
  * formatter seals it again, neutralizes mentions and sends it with `allowed_mentions` empty, so it
  * can ping no one. The sealer turns any BB link into a label. A summary-only channel gets a fixed line.
@@ -35,7 +37,7 @@ import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import { LIMITS } from '../discord/limits.ts';
-import { gitHubPullUrl } from '../discord/safety.ts';
+import { gitHubPullUrl, redactLinkTokens } from '../discord/safety.ts';
 import type { DiscordPayload } from '../discord/types.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded } from '../lifecycle.ts';
@@ -44,13 +46,21 @@ import { BOT, replyLane, replyPayloads, runReplyEventId } from './seam.ts';
 import { AT_REST, isGone } from './starts.ts';
 
 /**
- * Appended after every other list in `db.ts`. Each statement can run again and change nothing. The
- * second marks every run already known, so the first sweep after an upgrade posts no old run.
- * `outcome` is `predates`, `reply`, `failure`, `off` or `gone`.
+ * Appended after every other list in `db.ts`. Each statement can run again and change nothing.
+ * `bot_run_replies` holds one row per run looked at (`outcome`: `reply`, `failure`, `off` or `gone`).
+ * `bot_run_replies_before` holds every Discord request and thread the plugin knew when the table was
+ * made: every start (confirmed or not, its started reply sent or still queued), every thread bound
+ * and every thread created. A run of one of them is never posted, whenever BB shows it, so an upgrade
+ * posts nothing old. The marker is filled once (`bot_run_replies_marked`), so a replay adds nothing.
  */
 export const RUN_REPLY_MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS bot_run_replies (run_id TEXT PRIMARY KEY, discord_id TEXT NOT NULL, outcome TEXT NOT NULL, at INTEGER)`,
-  `INSERT OR IGNORE INTO bot_run_replies(run_id, discord_id, outcome) SELECT run_id, discord_id, 'predates' FROM bot_run_archives WHERE run_id IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS bot_run_replies_before (discord_id TEXT PRIMARY KEY)`,
+  `CREATE TABLE IF NOT EXISTS bot_run_replies_marked (id INTEGER PRIMARY KEY CHECK(id=1))`,
+  `INSERT OR IGNORE INTO bot_run_replies_before(discord_id)
+    SELECT id FROM (SELECT request_id AS id FROM bot_starts UNION SELECT discord_thread_id FROM bot_threads UNION SELECT discord_id FROM bot_run_archives)
+    WHERE NOT EXISTS (SELECT 1 FROM bot_run_replies_marked)`,
+  `INSERT OR IGNORE INTO bot_run_replies_marked(id) VALUES(1)`,
 ];
 
 type Outcome = 'reply' | 'failure' | 'off' | 'gone';
@@ -79,14 +89,14 @@ const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.ob
 /** A web link as the run wrote it, up to the first character no link holds. */
 const WEB_LINK = /\bhttps?:\/\/[^\s<>()[\]{}"'`|\\^]+/gi;
 /**
- * Every web link with its query and fragment taken off, the parts where a signed link keeps its
- * signature. A link that does not parse is dropped whole. The pull request link is added after, from BB.
+ * Every web link with its user info, query and fragment taken off, the parts where a token or a
+ * signed link's signature rides. A link that does not parse is dropped whole. The pull request link is added after, from BB.
  */
 function withoutQueries(text: string): string {
   return text.replace(WEB_LINK, link => {
     try {
       const url = new URL(link);
-      if (!url.search && !url.hash) return link;
+      if (!url.search && !url.hash && !url.username && !url.password) return link;
       url.search = '';
       url.hash = '';
       url.username = '';
@@ -122,7 +132,7 @@ function cut(text: string, room: number): string {
  * file: the text is cut shorter until the formatter fits it in one.
  */
 function runReplyPayloads(output: string, pullRequest: string | null, threadId: string, at: number, seal: Sealer): DiscordPayload[] {
-  const text = withoutQueries(seal.redact(output)).trim();
+  const text = withoutQueries(redactLinkTokens(seal.redact(output))).trim();
   const tail = pullRequest ? `\n\nPull request: ${pullRequest}` : '';
   const build = (body: string, more: boolean) => replyPayloads(runFinished(`${HEAD}\n${body}${more ? `\n\n${CONTINUES}` : ''}${tail}`), at, { threadId, under: null }, seal);
   const one = (payloads: DiscordPayload[]) => {
@@ -199,6 +209,7 @@ export function createRunReplies(d: {
     const rows = d.db.prepare(`SELECT a.discord_id, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id
       FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id AND t.origin_message_id=a.discord_id
       WHERE a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM bot_run_replies r WHERE r.run_id=a.run_id)
+        AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)
       ORDER BY a.rowid`).all() as Row[];
     for (const row of rows) {
       if (signal.aborted || !current() || d.paused()) return;

@@ -757,8 +757,10 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
 
 - Which runs: a run this plugin started whose Discord thread Discord confirmed
   the bot created (`bot_run_archives`), under the channel its channel record
-  points at now. Nothing goes to any other thread or channel. Runs started
-  before the upgrade are marked when the table is made and never posted.
+  points at now. Nothing goes to any other thread or channel. Every request
+  and thread the plugin knew at the upgrade (each start, confirmed or not,
+  each bound and each created thread) is marked then, and its run is never
+  posted, even when BB shows it only afterwards.
 - When: BB shows the run's thread at rest (`idle` or `error`, the archive
   sweep's test) with nothing queued behind it. An idle run waits until BB has
   a final reply for it (`threads.output`). BB's `thread.idle` and
@@ -770,7 +772,13 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
   marked and never posted later; a deleted BB thread is marked and never read
   again. While intake is paused nothing is read or queued, and a run that
   finished meanwhile posts once the pause ends.
-- What: the reply is redacted by the sealer before it is cut, then cut to one
+- What: the reply is redacted by the sealer before it is cut. Tokens carried
+  in links go next (`redactLinkTokens` in `src/discord/safety.ts`: user info of
+  any link, Slack, Teams, Office 365, Zapier and IFTTT webhook paths, Telegram
+  bot tokens and Hugging Face tokens, also behind `%XX` escapes), and every web
+  link loses its user info, query and fragment, where a signed link keeps its
+  signature. These rules apply to a run's reply only; intake reads messages as
+  before. A secret in an arbitrary path is not caught. It is then cut to one
   Discord message with `…the reply continues in BB.` when it is longer, with a
   `Pull request:` line when the run's environment has a pull request on
   github.com (any other address is left out). It carries no BB link (the

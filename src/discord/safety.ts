@@ -7,8 +7,9 @@
 
 export const REDACTED = '[redacted]';
 
-/** Each pattern replaces its whole match, or only group `value` when it has one. */
-const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]) => string }[] = [
+/** Each pattern replaces its whole match, or what `keep` makes of it and its groups. */
+type Rule = { pattern: RegExp; keep?: (match: string, ...groups: string[]) => string };
+const CREDENTIALS: Rule[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
   // A URL is matched whatever its spelling: any case, user info, a trailing dot on the host, an explicit port.
   { pattern: /\bhttps?:\/\/(?:[^\s/@]*@)?(?:ptb\.|canary\.)?(?:discord|discordapp)\.com\.?(?::\d*)?\/api(?:\/v\d+)?\/webhooks\/\S+/gi },
@@ -42,16 +43,51 @@ const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]
 /** `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become `~`. */
 const HOME_PATH = /(?:\/Users|\/home)\/(?!Shared\b)[^/\s'"`)\]<>]+|\b[A-Za-z]:\\Users\\[^\\\s'"`)\]<>]+/g;
 
-export function redact(text: string): string {
+function applyRules(text: string, rules: readonly Rule[]): string {
   let out = text;
-  for (const { pattern, keep } of CREDENTIALS) {
+  for (const { pattern, keep } of rules) {
     out = out.replace(pattern, (...args) => {
       if (!keep) return REDACTED;
       const groups = args.slice(1, -2).map(g => (typeof g === 'string' ? g : ''));
       return keep(args[0] as string, ...groups);
     });
   }
-  return out.replace(HOME_PATH, '~');
+  return out;
+}
+
+export function redact(text: string): string {
+  return applyRules(text, CREDENTIALS).replace(HOME_PATH, '~');
+}
+
+/** What a link's path may hold, up to the first character that ends a link in text or Markdown. */
+const PATH = String.raw`[^\s<>"'\x60()[\]]+`;
+/** A host's own spelling: any case, a trailing dot, an explicit port. */
+const at = (host: string) => new RegExp(String.raw`\b(https?:\/\/${host}\.?(?::\d*)?\/)${PATH}`, 'gi');
+const keepBase = (_m: string, base: string) => `${base}${REDACTED}`;
+/**
+ * Tokens that ride in a link, for text an agent wrote that goes to Discord: a run's final reply
+ * (`src/bot/run-replies.ts`). Separate from `CREDENTIALS`, so intake reads and stores every message
+ * as before. A secret in an arbitrary path is not one of these and is not caught.
+ */
+const LINK_TOKENS: Rule[] = [
+  // User info of any shape, a bare token included (`https://<token>@github.com/...`): it goes whole.
+  { pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#<>"'`()[\]]+@/gi, keep: (_m, scheme) => scheme },
+  // Webhooks whose path is the secret: Slack, Microsoft Teams and Office 365 connectors, Zapier, IFTTT.
+  { pattern: at(String.raw`hooks\.slack(?:-gov)?\.com`), keep: keepBase },
+  { pattern: at(String.raw`[a-z0-9-]+(?:\.[a-z0-9-]+)*\.webhook\.office\.com`), keep: keepBase },
+  { pattern: at(String.raw`outlook\.office(?:365)?\.com\/webhook`), keep: keepBase },
+  { pattern: at(String.raw`hooks\.zapier\.com`), keep: keepBase },
+  { pattern: at(String.raw`maker\.ifttt\.com`), keep: keepBase },
+  // A Telegram bot token, in the bot API's path (`/bot<id>:<token>/`, `/file/bot…`) or alone.
+  { pattern: /\bbot\d{3,}:[A-Za-z0-9_-]{20,}/g, keep: () => `bot${REDACTED}` },
+  { pattern: /\b\d{6,}:AA[A-Za-z0-9_-]{30,}\b/g },
+  // A Hugging Face token, in user info or alone.
+  { pattern: /\bhf_[A-Za-z0-9]{30,}\b/g },
+];
+
+/** Tokens carried in links (`LINK_TOKENS`), in literal text and behind `%XX` escapes or HTML entities. */
+export function redactLinkTokens(text: string): string {
+  return throughEscapes(text, s => applyRules(s, LINK_TOKENS));
 }
 
 /**
