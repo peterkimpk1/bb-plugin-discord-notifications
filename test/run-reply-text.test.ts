@@ -93,6 +93,59 @@ for (const [key, line] of KEYS) {
   }
 }
 
+// Review read 3: a secret-named key's value, however the reply formats the pair in Markdown, as a
+// hash entry, a table row, or a common way a model writes key and value (the sweep after read 3).
+const PW = 'Hunter2xyz9';
+const FORMATTED: [string, string][] = [
+  ['a list item with a backticked key and value', `- \`DB_PASS\`: \`${PW}\``],
+  ['a backticked value after =', `DB_PASS = \`${PW}\``],
+  ['a bold key before the colon', `**DB_PASS**: ${PW}`],
+  ['a bold key with the colon inside', `**Password:** ${PW}`],
+  ['a PHP or Ruby hash entry, single-quoted', `'password' => '${PW}',`],
+  ['a hash entry, double-quoted', `"DB_PASS" => "${PW}"`],
+  ['a Markdown table row', `| Name | Value |\n|---|---|\n| DB_PASS | ${PW} |`],
+  ['a table row with a backticked key and value', `| \`DB_PASS\` | \`${PW}\` |`],
+  ['double underscore emphasis', `__DB_PASS__: ${PW}`],
+  ['single asterisk emphasis', `*DB_PASS*: ${PW}`],
+  ['single underscore emphasis', `_DB_PASS_: ${PW}`],
+  ['bold code around the key', `**\`DB_PASS\`**: ${PW}`],
+  ['a bold value', `DB_PASS: **${PW}**`],
+  ['bold code around the value', `DB_PASS: **\`${PW}\`**`],
+  ['a backticked value with a space in it', `DB_PASS: \`${PW} 77\``],
+  ['a YAML list item', `env:\n  - DB_PASS: ${PW}`],
+  ['a compose environment list item', `environment:\n  - DB_PASS=${PW}`],
+  ['an arrow separator', `DB_PASS -> ${PW}`],
+  ['set ... to ... in prose', `I set \`DB_PASS\` to \`${PW}\` in the vault.`],
+  ['updated ... to ... in prose', `Updated SMTP_PASS to ${PW} for the mailer.`],
+  ['a Kubernetes name and value pair', `env:\n  - name: DB_PASS\n    value: "${PW}"`],
+  ['a command-line flag with a space', `mysql --password ${PW} -h db`],
+  ['an XML element', `<password>${PW}</password>`],
+];
+for (const [name, text] of FORMATTED) {
+  test(`run text: a secret-named key's value in ${name} never reaches Discord (review read 3)`, async () => {
+    const content = await posted(`Done:\n\n${text}\n\nThat is all.`);
+    assert.ok(!content.includes(PW), `the value went out: ${content}`);
+    assert.match(content, /PASS|password/i, `the key stays: ${content}`);
+    assert.match(content, /That is all\./);
+  });
+}
+
+const FORMATTED_KEPT: [string, string][] = [
+  ['a table header whose first column is Key', '| Key | Description |\n|---|---|\n| a | b |'],
+  ['a type word in a backticked value', '- `DB_PASS`: `string`'],
+  ['a variable reference in a hash entry', "'password' => '${DB_PASS}',"],
+  ['bold emphasis that closes after a redacted value', 'DB_PASS: **x9y8z7**'],
+];
+for (const [name, text] of FORMATTED_KEPT) {
+  test(`run text: ${name} stays readable (review read 3)`, async () => {
+    const content = await posted(`Done:\n\n${text}\n\nThat is all.`);
+    if (name.startsWith('bold emphasis')) assert.ok(content.includes('DB_PASS: **[redacted]**'), content);
+    // The formatter draws a table as aligned columns in a code block, so the header's words are what stay.
+    else if (name.startsWith('a table header')) assert.match(content, /Key +Description/, content);
+    else assert.ok(content.includes(text), `it was changed: ${content}`);
+  });
+}
+
 /** A fake token built at run time, so a secret scanner reading the source sees no token. */
 const fake = (...parts: string[]) => parts.join('');
 
