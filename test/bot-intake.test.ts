@@ -1249,6 +1249,8 @@ async function asDeployedByPr15(t: Host, row: Record<string, string | number | n
   await t.stopService('deliver');
   const db = t.database();
   for (const column of ['proof_bound', 'unproven', 'upgrade_baseline']) db.exec(`ALTER TABLE bot_history DROP COLUMN ${column}`);
+  // PR #15's People table had no GitHub login column (NM-3730).
+  if ((db.prepare('PRAGMA table_info(intake_people)').all() as { name: string }[]).some(c => c.name === 'github_login')) db.exec('ALTER TABLE intake_people DROP COLUMN github_login');
   db.prepare('DELETE FROM _bb_migrations WHERE id>?').run(MIGRATIONS.findIndex(sql => sql.startsWith('CREATE TABLE bot_history (')));
   const set = Object.keys(row).map(k => `${k}=?`).join(',');
   db.prepare(`UPDATE bot_history SET ${set} WHERE place=?`).run(...Object.values(row), CH);

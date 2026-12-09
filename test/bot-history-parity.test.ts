@@ -172,7 +172,8 @@ async function asDeployedByPr15(t: Host, row: Record<string, string | number | n
   await t.stopService('discord-bot');
   const db = t.database();
   const pr15 = ['enrollment', 'token_hash', 'place', 'window_start', 'enrolled_from', 'latest', 'live_checkpoint', 'last_fetch', 'pending', 'lower_bound', 'problem'];
-  for (const [table, keep] of [['bot_history', pr15], ['bot_messages', null]] as const) {
+  // PR #15's People table had no GitHub login column (NM-3730); on main this drops nothing.
+  for (const [table, keep] of [['bot_history', pr15], ['bot_messages', null], ['intake_people', ['id', 'body', 'updated_at'] as string[]]] as const) {
     for (const { name } of db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]) {
       if (keep ? !keep.includes(name) : name === 'live_delivery') db.exec(`ALTER TABLE ${table} DROP COLUMN ${name}`);
     }

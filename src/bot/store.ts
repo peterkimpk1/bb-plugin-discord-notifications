@@ -86,7 +86,7 @@ export interface BoundThread {
  */
 export interface OpenChoice { options: string[]; request: string; messageId: string }
 const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/) });
-const toChoice = (stored: string | null): OpenChoice | null => {
+export const toChoice = (stored: string | null): OpenChoice | null => {
   if (!stored) return null;
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
 };

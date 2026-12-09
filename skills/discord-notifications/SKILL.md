@@ -725,6 +725,27 @@ stays out. Nothing else about the start, and no text from Discord, is in the
 answer. Cursor Sidebar reads it to show the
 Discord mark and `#factory-test` on the run's row (NM-3625).
 
+Factory's Contributors view reads two more RPCs (NM-3730). Both read only the
+plugin's own database and the bot's guild directory, and both answer
+`{ "available": false, "reason": "…" }` when the bot has no token or the store
+cannot be read, never an empty list.
+
+- `contributors.threads({ sinceMs?, limit? })` answers
+  `{ "available": true, "threads": [...] }`, newest first: the threads the bot
+  opened under other people's requests since `sinceMs` (default 30 days ago),
+  at most `limit` (default 200, at most 500). The owner's own threads are left
+  out. Each has `threadId`, `guildId` (the server the bot's directory lists the
+  thread's channel in, or null), `channelId`, `authorId`, `authorName` (the
+  People record's name, or null), `githubLogin`, `request` (the stored text,
+  sealed again and cut to 280 characters), `state` (the request's settled state:
+  `replied`, `asked`, `refused`, `started`, `failed`, with "Not confirmed" as
+  `started` and anything else `open`), `openQuestion` (`Pick one: a, b` while
+  a choice is open), `runThreadId` and `taskKey` (from the request's start
+  record) and `createdAt`.
+- `starts.authors({ runThreadIds })` takes up to 500 BB thread ids and answers
+  `{ "thr_…": { "authorId", "authorName", "githubLogin" } }` for each run this
+  plugin started and still has a start record of, the owner's included.
+
 ### Message grammar
 
 ```text
@@ -909,6 +930,10 @@ Each Discord sender who may use intake gets a People record on the **People**
 tab: their own BB machine, the projects they may use and a ceiling. A person's
 ceiling and projects narrow each channel's. A dry run names the machine a run
 would use, or says the sender has none; it never names anyone else's.
+
+A record can also carry the person's GitHub login, which only the owner types
+on the People tab. It must be a valid GitHub login and is kept in lowercase. It
+is never guessed from a name, and only Factory's Contributors view reads it.
 
 ### What the bot reads, and what it does with it
 

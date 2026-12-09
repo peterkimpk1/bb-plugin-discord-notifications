@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react';
-import { blankPerson, type PersonInput } from '../intake/people.ts';
+import { blankPerson, GITHUB_LOGIN, GITHUB_LOGIN_RULE, type PersonInput } from '../intake/people.ts';
 import type { Overview, PersonView } from '../rpc.ts';
 import { useApi } from './api.ts';
 import { PERMISSION, PR_LIMIT, SeatPicker } from './ChannelsPage.tsx';
 import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast } from './kit.tsx';
 
 const toInput = (p: PersonView): PersonInput => ({
-  discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling,
+  discordUserId: p.discordUserId, name: p.name, hostId: p.hostId, projectIds: p.projectIds, ceiling: p.ceiling, githubLogin: p.githubLogin,
 });
+/** The login as it is saved: trimmed and lowercase, and an empty box is no login. */
+const loginOf = (typed: string | null | undefined) => typed?.trim().toLowerCase() || null;
 const hostName = (o: Overview, id: string | null) => (id ? o.hosts.find(h => h.id === id)?.name ?? id : null);
 
 /**
@@ -99,14 +101,18 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
   const [confirm, setConfirm] = useState(false);
   // Reset only when the stored record changes, never on an unrelated re-render.
   useEffect(() => { setDraft(JSON.parse(savedKey) as PersonInput); setProblems([]); }, [savedKey]);
-  const dirty = (['name', 'hostId', 'projectIds', 'ceiling'] as const).filter(k => JSON.stringify(draft[k]) !== JSON.stringify(saved[k])).length;
+  const dirty = (['name', 'hostId', 'projectIds', 'ceiling'] as const).filter(k => JSON.stringify(draft[k]) !== JSON.stringify(saved[k])).length
+    + (loginOf(draft.githubLogin) !== loginOf(saved.githubLogin) ? 1 : 0);
+  const login = loginOf(draft.githubLogin);
+  const loginInvalid = login !== null && !GITHUB_LOGIN.test(login);
   const set = <K extends keyof PersonInput>(k: K, v: PersonInput[K]) => setDraft(d => ({ ...d, [k]: v }));
   const c = draft.ceiling;
   const host = overview.hosts.find(h => h.id === draft.hostId);
 
   const save = async () => {
+    if (loginInvalid) return;
     setSaving(true);
-    const r = await api.call('people.save', { person: draft, expectedUpdatedAt: person.updatedAt });
+    const r = await api.call('people.save', { person: { ...draft, githubLogin: login }, expectedUpdatedAt: person.updatedAt });
     setSaving(false);
     if (!r.ok) { setProblems(r.problems); return; }
     onSaved(r.person);
@@ -139,6 +145,10 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
               options={[{ value: 'none', label: 'None: nothing of theirs runs' }, ...overview.hosts.map(h => ({ value: h.id, label: h.name, detail: h.status === 'connected' ? 'Online' : 'Offline' }))]}
               onChange={v => set('hostId', v === 'none' ? null : v)}
             />
+          </Field>
+          <Field label="GitHub login" hint="Only you enter it. Factory's Contributors view uses it to match their pull requests and issues." error={loginInvalid ? GITHUB_LOGIN_RULE : undefined}>
+            <TextInput aria-label="GitHub login" className="font-mono" autoComplete="off" spellCheck={false} maxLength={60} placeholder="octocat"
+              value={draft.githubLogin ?? ''} invalid={loginInvalid} onChange={e => set('githubLogin', e.target.value)} />
           </Field>
           <Field label="Projects they may use" wide hint="A channel's project must also be one of these">
             <div role="group" aria-label="Projects" className="flex flex-wrap gap-1.5">

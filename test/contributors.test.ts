@@ -90,10 +90,10 @@ test('people.save and people.list carry the login, and an invalid login is refus
     const peter = (await t.rpc<{ people: { discordUserId: string; githubLogin: string | null }[] }>('people.list')).people.find(p => p.discordUserId === PETER)!;
     assert.equal(peter.githubLogin, null);
     const stamp = (await t.rpc<{ people: { discordUserId: string; updatedAt: number }[] }>('people.list')).people.find(p => p.discordUserId === AK)!.updatedAt;
-    const bad = await t.rpc<{ ok: boolean; problems?: string[] }>('people.save', { person: { ...base, githubLogin: '-nope' }, expectedUpdatedAt: stamp })
-      .catch((e: Error) => ({ ok: false, problems: [e.message] }));
-    assert.equal(bad.ok, false);
-    assert.match(bad.problems!.join('; '), /githubLogin/);
+    // The RPC's input schema refuses it before anything is saved, as it does any other invalid field.
+    await assert.rejects(t.rpc('people.save', { person: { ...base, githubLogin: '-nope' }, expectedUpdatedAt: stamp }));
+    const after = (await t.rpc<{ people: { discordUserId: string; githubLogin: string | null; updatedAt: number }[] }>('people.list')).people.find(p => p.discordUserId === AK)!;
+    assert.deepEqual([after.githubLogin, after.updatedAt], ['ak-dev', stamp], 'nothing was saved');
   } finally { await t.stop(); }
 });
 
@@ -145,8 +145,9 @@ test('an author without a People record has no name or login, and a thread whose
 test('the request is trimmed to 280 characters and sealed again as it leaves', async () => {
   const t = await setup();
   try {
-    seedThread(t, { id: '820000000000000001', author: AK, state: 'replied', request: `token ${BOT_TOKEN} ${'y'.repeat(400)}` });
-    seedThread(t, { id: '820000000000000002', author: AK, state: 'replied', request: `${'é'.repeat(279)}😀😀`, createdAt: Date.now() - 1 });
+    const now = Date.now();
+    seedThread(t, { id: '820000000000000001', author: AK, state: 'replied', request: `token ${BOT_TOKEN} ${'y'.repeat(400)}`, createdAt: now });
+    seedThread(t, { id: '820000000000000002', author: AK, state: 'replied', request: `${'é'.repeat(279)}😀😀`, createdAt: now - 1000 });
     const [secret, emoji] = await listed(t);
     assert.ok(!secret!.request.includes(BOT_TOKEN), 'no secret leaves');
     assert.ok([...secret!.request].length <= 280);

@@ -6,7 +6,7 @@ import { IMAGE_MIGRATIONS } from './intake/images.ts';
 import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
 import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
 import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
-import { PEOPLE_MIGRATIONS } from './intake/people.ts';
+import { GITHUB_LOGIN_MIGRATIONS, PEOPLE_MIGRATIONS } from './intake/people.ts';
 import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
@@ -60,6 +60,7 @@ export const MIGRATIONS: string[] = [
    UPDATE bot_history SET proof_bound=lower_bound, unproven=pending WHERE window_start IS NOT NULL;
    UPDATE bot_history SET upgrade_baseline=1, proof_bound=enrolled_from, unproven=pending WHERE window_start IS NULL;
    DELETE FROM bot_history_uncertain WHERE enrollment IN (SELECT enrollment FROM bot_history WHERE upgrade_baseline=1)`,
+  ...GITHUB_LOGIN_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
