@@ -1,6 +1,7 @@
 /**
  * The one gate in. Whether the bot reads a Discord message is decided here and nowhere else, from
- * gateway fields and current settings only, never from the message's text. The gateway calls it when
+ * gateway fields and current settings only, never from the message's text, with one exception: the
+ * owner's pasted `@<bot name>` at the very start stands for the mention it names (`namedBy`). The gateway calls it when
  * a message arrives, before its resume cursor moves past the message, and the answer is recorded
  * then: a message that arrived while intake was paused, or from someone not allowed, is settled for
  * good and cannot be picked up later. The handler calls `allowed` once more when it commits, so a
@@ -63,6 +64,8 @@ export interface GateView {
   owner: string | null;
   /** The bot's own Discord user id, from the gateway; null before the first READY. */
   self: string | null;
+  /** The bot's own username, from the gateway: the name a pasted `@<name>` must give (`namedBy`). */
+  selfName?: string | null;
   channelByDiscordId(id: string): Channel | null;
   channel(id: string): Channel | null;
   thread(discordThreadId: string): BoundThread | null;
@@ -163,6 +166,20 @@ export function withoutMention(content: string, self: string | null): string {
   return content.replace(new RegExp(`^[ \\t]*<@!?${self}>[ \\t]*`), '');
 }
 
+/**
+ * The owner's pasted mention of the bot: `@` and the bot's username at the very start of the text,
+ * in any case, after optional whitespace and followed by whitespace or the end, with the spaces after
+ * it. Pasted, a mention is plain text and Discord sends no mention data with it. Only the owner's
+ * counts: anyone else's, and the name anywhere else, is part of what they wrote.
+ */
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const namePrefix = (name: string) => new RegExp(`^\\s*@${literal(name)}(?=\\s|$)[ \\t]*`, 'i');
+function namedBy(m: Pick<DiscordMessage, 'author' | 'content'>, view: Pick<GateView, 'owner' | 'selfName'>): RegExp | null {
+  if (!view.selfName || !view.owner || m.author.id !== view.owner) return null;
+  const prefix = namePrefix(view.selfName);
+  return prefix.test(m.content) ? prefix : null;
+}
+
 /** The work-type roles a message mentions that count now, by id (`mention_roles`). Undefined when none. */
 export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'>, view: Pick<GateView, 'workRole'>): RoleMentions | undefined {
   if (!m.guild_id || !view.workRole) return undefined;
@@ -180,9 +197,10 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
   // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
-  const mentioned = mentions(m, view.self);
+  const named = namedBy(m, view);
+  const mentioned = mentions(m, view.self) || !!named;
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
-  const content = withoutMention(m.content, view.self);
+  const content = named ? m.content.replace(named, '') : withoutMention(m.content, view.self);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });
   const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned }, view);
