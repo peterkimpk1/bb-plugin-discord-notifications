@@ -178,8 +178,9 @@ Intake reads a Discord request and replies with the seat the routing registry
 would give it. With the `discordStarts` setting off (the default) every reply
 is a dry run and says so: **the bot starts nothing**. With it on, the owner's
 own typed message can start one BB thread (see **Starting runs**). The bot
-says once which thread it started and follows the run no further. It never
-sends into a BB thread, and nothing a run writes is posted to Discord.
+says once which thread it started, and once more when the run finishes, with
+the run's final reply (see **A finished run's reply**). It never sends into a
+BB thread, and nothing else a run writes is posted to Discord.
 
 With no `discordBotToken` the bot is off: it reads no Discord message and posts
 nothing, and `classify` only prints the `bb thread spawn` command and the brief.
@@ -749,6 +750,91 @@ change is answered as null, and a stored id of any other shape is not shown.
   `{ "thr_…": { "authorId", "authorName", "githubLogin" } }` for each run this
   plugin started and still has a start record of, the owner's included.
 
+### A finished run's reply
+
+`discordRunReplies` (on by default) posts a run's final reply once in the
+Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
+
+- Which runs: a run this plugin started whose Discord thread Discord confirmed
+  the bot created (`bot_run_archives`), under the channel its channel record
+  points at now. Nothing goes to any other thread or channel. Every request
+  and thread the plugin knew at the upgrade (each start, confirmed or not,
+  each bound and each created thread) is marked then, and its run is never
+  posted, even when BB shows it only afterwards.
+- When: BB shows the run's thread at rest (`idle` or `error`, the archive
+  sweep's test) with nothing queued behind it. An idle run waits until BB has
+  a final reply for it (`threads.output`). BB's `thread.idle` and
+  `thread.failed` events look at once; a sweep every minute while the bot runs
+  catches a run that came to rest while the plugin was down.
+- Once: the run's row in `bot_run_replies` is written in the same transaction
+  that queues the reply in the outbox, so a restart before or after posting
+  never posts twice. A run that comes to rest while the setting is off is
+  marked and never posted later; a deleted BB thread is marked and never read
+  again. While intake is paused nothing is read or queued, and a run that
+  finished meanwhile posts once the pause ends.
+- What: the reply is redacted by the sealer before it is cut. Then
+  `redactRunText` in `src/discord/safety.ts` runs, in literal text and behind
+  `%XX` escapes or HTML entities. These rules apply to a run's reply only;
+  intake reads messages as before.
+  - Every link loses its query and fragment: from where the link starts
+    (`scheme://`, JSON-escaped `https:\/\/`, or a scheme-less
+    `host.tld/path`), everything from the first `?` or `#` to the next space
+    goes, whatever the path holds. Up to four closing marks stay, so Markdown
+    still closes.
+  - Tokens carried in links go: user info of any link, Slack, Teams,
+    Office 365, Zapier and IFTTT webhook paths, Telegram bot tokens and Hugging
+    Face tokens.
+  - A secret-named key's value goes. A key is secret-named when it ends in
+    KEY, PASS, PWD, PASSPHRASE, PASSWORD, PASSWD, SALT, DSN, SECRET, TOKEN or
+    CREDENTIAL(S), in any case. These forms are caught:
+    - `KEY` then `=`, `:`, `:=`, `=>`, `->`, `→`, an em or en dash, or ` - `,
+      then the value
+    - `KEY is` or `KEY was`, then a quoted or backticked value
+    - `set|change|update|rotate [the] KEY to|as value`
+    - `--key value`
+    - a Kubernetes `name: KEY` with `value:` on the next line
+    - a Markdown table row whose first cell is the key (not a header row, and
+      not a cell of just `pass`)
+    - `<key>value</key>`
+
+    Quotes and Markdown (backticks, `*`, `_`) may wrap the key, the separator
+    or the value, in a code fence or not. A value is a quoted or backticked
+    string, a YAML block scalar, or else up to the next space; emphasis opened
+    before it still closes after it. A type or literal word (`string`, `true`,
+    `null`) and a `$VAR` reference stay. Prose and code with such a key lose
+    the value too (`secret: Slack`, `token: s.token`).
+  - Base64 or base64url of 32 or more characters that mixes upper case, lower
+    case and digits and reads as random goes. Random means its pieces
+    (`Thread`, `UUID`, `2`, `x`) average under three characters.
+  - Hex of 32 or more characters goes, unless it is lowercase and no longer
+    than 40, so a git SHA stays.
+  - A lowercase prefix of up to two words before a random-looking run of 16
+    or more letters and digits loses the run and keeps the prefix
+    (`shpat_[redacted]`). A lowercase-hex run of up to 40 after a hyphen
+    (`sha-<SHA>`) stays.
+  - Not caught: a short secret with no naming key (`hunter2`), random text
+    with no upper case or no digits (lowercase base36), runs under 32
+    characters with no prefix, a secret split by spaces, and a named key's
+    value written without one of the forms above (`the password is x`
+    unquoted, the key on one line and the value on the next, `ENV KEY x`,
+    `setx KEY x`, `KEY (x)`, `[KEY]: x`, tab- or comma-separated, `-px`,
+    `gh secret set KEY --body x`). The reply is then cut to one
+  Discord message with `…the reply continues in BB.` when it is longer, with a
+  `Pull request:` line when the run's environment has a pull request on
+  github.com (any other address is left out). It carries no BB link (the
+  sealer makes one a label), its mentions are neutralized and it goes with
+  `allowed_mentions` empty, so it pings no one. A run that ended in an error
+  gets `**Failed.** The run stopped with an error. What happened is in BB.`,
+  never its text. A summary-only channel gets a fixed line in place of the
+  text.
+- How: an ordinary bot row (`bot:<request>~run`), sent by the delivery service
+  through the shared limiter with the bot's current token, and checked by
+  `sendable` like any reply: a pause, a removed token or a channel record that
+  no longer allows the request stops it.
+
+With the setting on, the started reply says the final reply will follow in the
+thread; with it off, it says what it always said.
+
 ### Message grammar
 
 ```text
@@ -1091,7 +1177,8 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
 (default off), `startsPerDay` (5), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
-**Starting runs**. Channels and their webhooks are managed on
+**Starting runs**, and `discordRunReplies` (default on) under **A finished
+run's reply**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.

@@ -61,7 +61,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
     assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\./);
     assert.match(reply, new RegExp(`BB thread: Discord chore #factory ${m.slice(-6)} \\(\`?thr_run1\`?\\)`));
     assert.match(reply, /ordinary BB thread with the accept-edits permission mode/);
-    assert.match(reply, /Nothing more is posted here: follow the run in BB\./);
+    assert.match(reply, /When the run finishes, its final reply is posted here; until then, follow the run in BB\./);
     assert.doesNotMatch(reply, /Task:/, 'no task was tagged');
     assert.doesNotMatch(reply, /https?:\/\//, 'no BB link');
     assert.equal(stateOf(t, m)!.state, 'started');
@@ -434,8 +434,12 @@ test('a run from Discord never raises a legacy webhook alert, even when its spaw
     await t.emit('thread.idle', run, { lastAssistantText: 'Moved the save button inside the card. Draft PR #12 is open.' });
     await t.emit('thread.failed', run, { error: 'provider exited' });
     await t.drain();
+    await until(() => t.repliesIn(m).length === 2);
     assert.equal(legacyAlerts(t).length, alerts, 'no legacy alert, no ping, no BB link');
-    assert.deepEqual(t.repliesIn(m), [reply], 'the one reply, and nothing after it');
+    // FV-40: the run failed, so its thread gets the fixed failure line and nothing the run wrote.
+    assert.deepEqual(t.repliesIn(m).slice(0, 1), [reply], 'the started reply');
+    assert.equal(t.repliesIn(m).length, 2, 'and one line after it');
+    assert.match(t.repliesIn(m)[1]!, /^\*\*Failed\.\*\* The run stopped with an error\. What happened is in BB\.$/);
     const after = JSON.stringify(t.http.calls.slice(before).map(c => c.body));
     assert.doesNotMatch(after, /Keep the old button style|Moved the save button|provider exited|bb\.example\.com|555555555555555555/, 'nothing the run wrote reaches Discord');
     assert.equal(t.rows('SELECT id FROM notices WHERE id LIKE ?', `%${run}%`).length, 0);

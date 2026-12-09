@@ -7,8 +7,16 @@
 
 export const REDACTED = '[redacted]';
 
-/** Each pattern replaces its whole match, or only group `value` when it has one. */
-const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]) => string }[] = [
+/**
+ * Each pattern replaces its whole match, or what `keep` makes of it and its numbered groups, or what
+ * `named` makes of its named groups.
+ */
+type Rule = {
+  pattern: RegExp;
+  keep?: (match: string, ...groups: string[]) => string;
+  named?: (match: string, groups: Record<string, string | undefined>) => string;
+};
+const CREDENTIALS: Rule[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
   // A URL is matched whatever its spelling: any case, user info, a trailing dot on the host, an explicit port.
   { pattern: /\bhttps?:\/\/(?:[^\s/@]*@)?(?:ptb\.|canary\.)?(?:discord|discordapp)\.com\.?(?::\d*)?\/api(?:\/v\d+)?\/webhooks\/\S+/gi },
@@ -42,16 +50,191 @@ const CREDENTIALS: { pattern: RegExp; keep?: (match: string, ...groups: string[]
 /** `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become `~`. */
 const HOME_PATH = /(?:\/Users|\/home)\/(?!Shared\b)[^/\s'"`)\]<>]+|\b[A-Za-z]:\\Users\\[^\\\s'"`)\]<>]+/g;
 
-export function redact(text: string): string {
+function applyRules(text: string, rules: readonly Rule[]): string {
   let out = text;
-  for (const { pattern, keep } of CREDENTIALS) {
+  for (const { pattern, keep, named } of rules) {
     out = out.replace(pattern, (...args) => {
+      const last = args.at(-1);
+      if (named) return named(args[0] as string, typeof last === 'object' && last ? last as Record<string, string | undefined> : {});
       if (!keep) return REDACTED;
       const groups = args.slice(1, -2).map(g => (typeof g === 'string' ? g : ''));
       return keep(args[0] as string, ...groups);
     });
   }
-  return out.replace(HOME_PATH, '~');
+  return out;
+}
+
+export function redact(text: string): string {
+  return applyRules(text, CREDENTIALS).replace(HOME_PATH, '~');
+}
+
+/** What a link's path may hold, up to the first character that ends a link in text or Markdown. */
+const PATH = String.raw`[^\s<>"'\x60()[\]]+`;
+/** A host's own spelling: any case, a trailing dot, an explicit port. */
+const at = (host: string) => new RegExp(String.raw`\b(https?:\/\/${host}\.?(?::\d*)?\/)${PATH}`, 'gi');
+const keepBase = (_m: string, base: string) => `${base}${REDACTED}`;
+/**
+ * Rules for text an agent wrote that goes to Discord: a run's final reply (`src/bot/run-replies.ts`).
+ * They are kept apart from `CREDENTIALS`, so intake reads and stores every message as before.
+ * Tokens that ride in a link come first.
+ */
+const LINK_TOKENS: Rule[] = [
+  // User info of any shape, a bare token included (`https://<token>@github.com/...`), JSON-escaped too: it goes whole.
+  { pattern: /\b([a-z][a-z0-9+.-]*:(?:\\?\/){2})[^\s/@?#]+@/gi, keep: (_m, scheme) => scheme },
+  // Webhooks whose path is the secret: Slack, Microsoft Teams and Office 365 connectors, Zapier, IFTTT.
+  { pattern: at(String.raw`hooks\.slack(?:-gov)?\.com`), keep: keepBase },
+  { pattern: at(String.raw`[a-z0-9-]+(?:\.[a-z0-9-]+)*\.webhook\.office\.com`), keep: keepBase },
+  { pattern: at(String.raw`outlook\.office(?:365)?\.com\/webhook`), keep: keepBase },
+  { pattern: at(String.raw`hooks\.zapier\.com`), keep: keepBase },
+  { pattern: at(String.raw`maker\.ifttt\.com`), keep: keepBase },
+  // A Telegram bot token, in the bot API's path (`/bot<id>:<token>/`, `/file/bot…`) or alone.
+  { pattern: /\bbot\d{3,}:[A-Za-z0-9_-]{20,}/g, keep: () => `bot${REDACTED}` },
+  { pattern: /\b\d{6,}:AA[A-Za-z0-9_-]{30,}\b/g },
+  // A Hugging Face token, in user info or alone.
+  { pattern: /\bhf_[A-Za-z0-9]{30,}\b/g },
+];
+
+/**
+ * Where a link starts: a scheme and two slashes, JSON-escaped (`https:\/\/`) or not, or, with no
+ * scheme, a host name followed by a path (`acct.blob.core.windows.net/c/b`).
+ */
+const LINK_START = /\b[a-z][a-z0-9+.-]*:(?:\\?\/){2}|(?<![\w@./\\-])(?:[a-z0-9-]+\.)+[a-z]{2,}\.?(?::\d+)?(?=\\?\/)/i;
+
+/**
+ * Every link loses its query and fragment, where a signed link's signature or a token rides. From
+ * the link's start, everything from the first `?` or `#` to the end of its whitespace-delimited run
+ * goes, whatever characters the path holds; up to four closing marks at the end of the run stay, so
+ * Markdown around the link still closes.
+ */
+function withoutQueries(text: string): string {
+  return text.replace(/\S+/g, run => {
+    const start = LINK_START.exec(run);
+    if (!start) return run;
+    const mark = run.slice(start.index).search(/[?#]/);
+    if (mark < 0) return run;
+    const end = start.index + mark;
+    return run.slice(0, end) + /[)\]}>"'`*_.,;:!]{0,4}$/.exec(run.slice(end + 1))![0];
+  });
+}
+
+/** A key that names a secret by its last word, any case: `APP_KEY`, `DB_PASS`, `"client_secret"`. */
+const SECRET_KEY = String.raw`[A-Za-z0-9_.-]*(?:KEY|PASS|PWD|PASSPHRASE|PASSWORD|PASSWD|SALT|DSN|SECRET|TOKEN|CREDENTIAL|CREDENTIALS)`;
+/** Markdown around a key or a separator: backticks, `*` and `_` (two of each makes six). */
+const WRAP = String.raw`[*_\x60]{0,6}`;
+/** The key, quoted or not, with any Markdown around it. */
+const KEY = String.raw`${WRAP}(?<q>["']?)${SECRET_KEY}\k<q>${WRAP}`;
+/** A quoted or backticked string. */
+const QUOTED = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60[^\x60\n]+\x60`;
+/** A YAML block scalar: `|` or `>`, then the indented lines under it. */
+const BLOCK = String.raw`[|>][-+]?[ \t]*\r?\n(?:[ \t]+\S[^\n]*(?:\r?\n|$))+`;
+/**
+ * A value: a quoted or backticked string, a YAML block scalar, or else up to the next space or
+ * quote. Emphasis just before it (`**`, `_`) is not part of it.
+ */
+const VALUE = String.raw`(?<value>${QUOTED}|${BLOCK}|[^\s"'\x60]+)`;
+/** `=`, `:`, `:=`, `=>`, `->`, `→`, an em or en dash, or a hyphen with space on both sides; not `==` or `::`. */
+const SEPARATOR = String.raw`(?:[ \t]*(?::=|=>|->|→|[—–]|[:=](?![=:]))|[ \t]+-(?=[ \t]))`;
+const BEFORE_VALUE = String.raw`[ \t]*(?<open>[*_]{0,2})[ \t]*`;
+const STARTS = String.raw`(?<![\w.-])`;
+
+/**
+ * Every way a reply pairs a secret-named key with its value, each ending in the value:
+ * - the key, a `SEPARATOR` and the value, with Markdown around the key, the separator or the value
+ *   (`` - `DB_PASS`: `x` ``, `**Password:** x`, `'password' => 'x'`, `` **DB_PASS** — `x` ``)
+ * - `KEY is` or `KEY was` and a quoted or backticked value
+ * - prose that sets one: `set|sets|setting|change(d)|update(d)|rotate(d) [the] KEY to|as value`
+ * - a command-line flag and its next word: `--password x`
+ * - a Kubernetes pair: `name: KEY` with `value: x` on the next line
+ */
+const SECRET_PAIRS = [
+  String.raw`(?<head>${STARTS}${KEY}${SEPARATOR}${BEFORE_VALUE})${VALUE}`,
+  String.raw`(?<head>${STARTS}${KEY}[ \t]+(?:is|was)${BEFORE_VALUE})(?<value>${QUOTED})`,
+  String.raw`(?<head>(?<![\w-])(?:set|sets|setting|changed?|changing|updated?|updating|rotated?|rotating)[ \t]+(?:(?:the|my|your|its|our|a|an)[ \t]+)?${KEY}[ \t]+(?:to|as)${BEFORE_VALUE})${VALUE}`,
+  String.raw`(?<head>(?<![\w-])--${SECRET_KEY}[ \t]+${BEFORE_VALUE})(?!-)${VALUE}`,
+  String.raw`(?<head>${STARTS}name:[ \t]*${KEY}[ \t]*\r?\n[ \t]*-?[ \t]*value:${BEFORE_VALUE})${VALUE}`,
+].map(source => new RegExp(source, 'gi'));
+/** A type or literal word (`string`, `true`, `null`) or a variable reference (`$DB_PASS`, `${DB_PASS}`) is not a secret. */
+const NOT_SECRET = /^(?:string|number|boolean|true|false|null|undefined|none|\$\{?[A-Za-z_][\w.]*\}?)[,;)\]}]*$/i;
+
+/**
+ * The value redacted, its quotes or backticks kept. Emphasis opened just before an unquoted value
+ * (`**x**`) still closes after it.
+ */
+function redactValue(head: string, open: string, value: string): string {
+  if (/^[|>]/.test(value) && value.includes('\n')) return `${head}${REDACTED}${value.endsWith('\n') ? '\n' : ''}`;
+  const bare = value.replace(/^(["'\x60])([\s\S]*)\1$/, '$2');
+  if (NOT_SECRET.test(bare)) return `${head}${value}`;
+  if (bare !== value) return `${head}${value[0]}${REDACTED}${value[0]}`;
+  const close = [...open].reverse().join('');
+  return close && value.length > close.length && value.endsWith(close) ? `${head}${REDACTED}${close}` : `${head}${REDACTED}`;
+}
+
+const SECRET_KEYS: Rule[] = [
+  ...SECRET_PAIRS.map((pattern): Rule => ({
+    pattern,
+    named: (_m, g) => redactValue(g.head ?? '', g.open ?? '', g.value ?? ''),
+  })),
+  // A Markdown table row whose first cell is a secret-named key: the next cell goes, unless the row
+  // is a header (the next line is the `|---|` delimiter row). A first cell of just `pass` is a test
+  // result, not a key.
+  {
+    pattern: new RegExp(String.raw`(?<head>^[ \t]*\|[ \t]*(?![*_\x60"']*pass[*_\x60"']*[ \t]*\|)${KEY}[ \t]*\|[ \t]*)(?<cell>[^|\n]*?)(?=[ \t]*(?:\||$))(?![^\n]*\n[ \t]*\|?[ \t]*:?-{3,})`, 'gim'),
+    named: (match, { head, cell }) => (!cell || NOT_SECRET.test(cell.replace(/^\x60(.*)\x60$/, '$1')) ? match : `${head}${REDACTED}`),
+  },
+  // An XML element named for a secret: `<password>x</password>`.
+  {
+    pattern: new RegExp(String.raw`(<(${SECRET_KEY})>)([^<\n]+)(?=</\2>)`, 'gi'),
+    keep: (match, open, _name, value) => (NOT_SECRET.test(value) ? match : `${open}${REDACTED}`),
+  },
+];
+
+/**
+ * True when a run reads as random rather than as words: split the way a reader splits it (`Thread`,
+ * `UUID`, `2`, `x`), its pieces average under three characters. Identifiers, paths and slugs read as
+ * words; base64 and random hex do not.
+ */
+function randomLooking(run: string): boolean {
+  const pieces = run.match(/[A-Z]{2,}(?![a-z])|[A-Z]?[a-z]+|[A-Z]|\d+/g) ?? [];
+  const chars = pieces.reduce((n, piece) => n + piece.length, 0);
+  return pieces.length > 0 && chars / pieces.length < 3;
+}
+const mixed = (run: string) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /\d/.test(run);
+/**
+ * A catch-all for tokens no rule names. A git SHA (lowercase hex of up to 40 characters) stays
+ * readable.
+ */
+const BARE_TOKENS: Rule[] = [
+  // A prefixed key (`shpat_…`, `lin_api_…`, `pypi-…`, `dop_v1_…`): a lowercase prefix of up to two
+  // words, then a random-looking run of at least 16 letters and digits. The prefix stays.
+  {
+    pattern: /(?<![A-Za-z0-9_-])([a-z][a-z0-9]{1,9}(?:[_-][a-z0-9]{1,8})?[_-])([A-Za-z0-9_-]{20,})/g,
+    keep: (match, prefix, tail) => {
+      const longest = tail.split(/[_-]/).reduce((a, b) => (b.length > a.length ? b : a), '');
+      const sha = prefix.endsWith('-') && /^[0-9a-f]{1,40}$/.test(tail);
+      return longest.length >= 16 && /[a-z]/i.test(longest) && /\d/.test(longest) && randomLooking(longest) && !sha ? `${prefix}${REDACTED}` : match;
+    },
+  },
+  // Hex of 32 or more characters, unless it is lowercase and no longer than a SHA-1.
+  {
+    pattern: /(?<![A-Za-z0-9])[0-9A-Fa-f]{32,}(?![A-Za-z0-9])/g,
+    keep: match => (/[a-f]/i.test(match) && /\d/.test(match) && !/^[0-9a-f]{1,40}$/.test(match) ? REDACTED : match),
+  },
+  // Base64 or base64url of 32 or more characters that mixes upper case, lower case and digits and reads as random.
+  {
+    pattern: /(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])/g,
+    keep: match => (mixed(match) && randomLooking(match) ? REDACTED : match),
+  },
+];
+
+const RUN_TEXT: Rule[] = [...LINK_TOKENS, ...SECRET_KEYS, ...BARE_TOKENS];
+
+/**
+ * What a run's final reply still needs after the sealer, in literal text and behind `%XX` escapes or
+ * HTML entities: every link loses its query and fragment, tokens carried in links go, the value of
+ * any key that names a secret goes, and so does any long random-looking run.
+ */
+export function redactRunText(text: string): string {
+  return throughEscapes(text, s => applyRules(withoutQueries(s), RUN_TEXT));
 }
 
 /**

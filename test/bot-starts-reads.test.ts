@@ -390,10 +390,13 @@ test('nothing of a request and nothing a run writes is ever sent to Discord: eve
     await t.emit('thread.idle', run, { lastAssistantText: `Fixed it. Before: ${link} zebra-marker` });
     await t.emit('thread.failed', run, { error: `could not read ${link} zebra-marker` });
     await t.drain();
+    // FV-40: the failed run's thread gets its fixed line; it is in what is checked below.
+    await until(() => t.repliesIn(m).length === 2);
     const out = toDiscord(t);
     assert.ok(out.includes('Started.'), 'the Discord calls were read');
     for (const part of [signature, 'hdnts', 'media.example.test', 'zebra-marker']) assert.ok(!out.includes(part), `Discord was sent "${part}"`);
-    assert.equal(t.repliesIn(m).length, 1, 'the one reply');
+    // FV-40: the started reply, then the fixed line for the failed run, never its text.
+    assert.match(t.repliesIn(m)[1]!, /^\*\*Failed\.\*\* The run stopped with an error\. What happened is in BB\.$/);
     // The owner's own run has the request as typed.
     assert.ok(spawned(t)[0]!.input[0]!.text!.includes(`> Fix the layout shown in ${link} zebra-marker #chore\n`));
     assert.equal(spawned(t).length, 1);

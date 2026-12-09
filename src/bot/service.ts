@@ -7,9 +7,10 @@
  * gate as it arrives (`intake.ts`, `gate.ts`); admitted ones are handled one at a time and answered
  * through the outbox. With starting runs off (the default) every answer is the route a message would
  * take, and the bot starts no BB thread. With it on, the owner's own message can start one
- * (`starts.ts`), and the bot says once which thread that is. It follows the run no further and never
- * sends into a BB thread. A token change restarts the gateway; a fatal close stops it until the token
- * changes. Discord refusing the Message Content intent (close 4014) is one of those.
+ * (`starts.ts`), and the bot says once which thread that is. When that run finishes, its final reply
+ * is posted once in the same Discord thread (`run-replies.ts`). It never sends into a BB thread. A
+ * token change restarts the gateway; a fatal close stops it until the token changes. Discord
+ * refusing the Message Content intent (close 4014) is one of those.
  *
  * Stopping never waits on work in progress. `start` returns as soon as its signal aborts: the
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
@@ -38,6 +39,7 @@ import { placeOf } from './gate.ts';
 import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
+import { createRunReplies, type RunSource } from './run-replies.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
 import { knownWork } from './role-names.ts';
@@ -61,11 +63,15 @@ export interface LiveDeps {
   /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
   logins: LoginSource;
   tasks: TaskSource;
+  /** What a finished run's reply is read from (`run-replies.ts`). Without it no run reply is posted. */
+  runs?: RunSource;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
 export interface BotDeps {
   sweepMs?: number;
+  /** How often runs are looked at for a final reply to post; an idle event looks at once. */
+  repliesMs?: number;
   socket?: SocketFactory;
   fetch?: typeof fetch;
   random?: () => number;
@@ -110,6 +116,12 @@ export function createBot(
   const store = createBotStore(intake.db, intake.seal);
   const starts = createStartStore(intake.db, intake.seal);
   const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
+  const runReplies = live?.runs && createRunReplies({
+    db: intake.db, seal: intake.seal, runs: live.runs, channels: intake.channels, delivery: outbox.delivery,
+    on: () => settings.current().starts.replies, paused: () => settings.current().paused, queued: () => outbox.wake?.(),
+  });
+  /** Looks at the runs for a final reply now, while the bot runs; null while it does not. */
+  let checkReplies: (() => void) | null = null;
   // A role's name is reduced as it arrives to the work key it equals, of the registry's and every
   // recorded work type (`role-names.ts`); the directory never keeps the name.
   const directory = createDirectory(intake.db, intake.seal, () => {
@@ -503,6 +515,15 @@ export function createBot(
         };
         checkArchives();
         const archiveTimer = setInterval(checkArchives, deps.sweepMs ?? 60 * 60_000);
+        // A run's final reply is looked for with this run's token only: a token removed or replaced ends it.
+        const lookForReplies = () => {
+          void runReplies?.(() => !run.signal.aborted && settings.current().token === token, run.signal).catch(error => {
+            if (!run.signal.aborted) bb.log.warn(line(`discord run replies: ${safeReason(error)}`));
+          });
+        };
+        checkReplies = lookForReplies;
+        lookForReplies();
+        const repliesTimer = setInterval(lookForReplies, deps.repliesMs ?? 60_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: signal => rest.gatewayBot(signal),
@@ -547,6 +568,8 @@ export function createBot(
           ...(deps.random ? { random: deps.random } : {}), ...(deps.backoff ? { backoff: deps.backoff } : {}),
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
+        clearInterval(repliesTimer);
+        if (checkReplies === lookForReplies) checkReplies = null;
         connection = null;
         history = null;
         run.abort();
@@ -616,6 +639,8 @@ export function createBot(
       }
       return sender.transport;
     },
+    /** A thread this plugin started came to rest: its final reply is looked for now (`run-replies.ts`). */
+    runRested() { checkReplies?.(); },
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);

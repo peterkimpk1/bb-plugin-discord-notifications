@@ -165,7 +165,7 @@ test('a summary channel\'s replies carry the state, the route and the task key, 
     const m = t.send({ content: 'Fix the save button in src/ui/SaveButton.tsx task:NM-9 #ui-small' });
     await until(() => t.repliesIn(m).length === 1);
     const started = t.repliesIn(m)[0]!;
-    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\nNothing more is posted here: follow the run in BB\.$/);
+    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\nWhen the run finishes, its final reply is posted here; until then, follow the run in BB\.$/);
 
     const r = t.send({ content: 'Rework the pricing math in src/pricing.ts #complex-backend' });
     await until(() => t.repliesIn(r).length === 1);
