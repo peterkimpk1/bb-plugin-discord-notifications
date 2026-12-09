@@ -1,0 +1,229 @@
+/**
+ * A finished run's final reply in its Discord thread (FV-40, NM-3737). When a run this plugin
+ * started from Discord finishes, the run's last assistant reply is posted once in the Discord thread
+ * the plugin created for it.
+ *
+ * Which runs: each run whose Discord thread Discord confirmed the bot created (`bot_run_archives`,
+ * written by `archive.ts` when the started reply opened the thread), and that has no row here yet.
+ * The thread must still sit under the channel its channel record points at now. A row here is
+ * written in the same transaction that queues the reply's outbox rows, so a run is posted at most
+ * once, across a restart or a crash: before the commit nothing was queued, and after it the outbox
+ * sends each row at most once. Runs that predate this table are marked when it is made, so an upgrade
+ * posts nothing old.
+ *
+ * When: BB shows the run at rest (`AT_REST`, the test the archive sweep uses) with nothing queued
+ * behind it. An idle run waits until it has a final reply (`threads.output`, the text BB's
+ * `thread.idle` event carries); a run in error posts a fixed failure line, never its text. A run that
+ * comes to rest while the setting is off is marked and never posted later. A deleted BB thread is
+ * marked and never read again. While intake is paused nothing is read or queued: a run that finished
+ * meanwhile posts once the pause ends.
+ *
+ * What: the reply goes through the plugin's redaction before it is cut, so a cut never splits a
+ * secret out of the sealer's sight. Every web link in it then loses its query and fragment: the
+ * sealer does not know a signed link (`?X-Amz-Signature=…`, `?hdnts=…~hmac=…`), and main kept them
+ * out of Discord only by never posting what a run wrote (read 3, finding 1). It is then capped to one Discord message with a plain note that it
+ * continues in BB, and gets the run's pull request link when its environment has one on GitHub. The
+ * formatter seals it again, neutralizes mentions and sends it with `allowed_mentions` empty, so it
+ * can ping no one. The sealer turns any BB link into a label. A summary-only channel gets a fixed line.
+ *
+ * Every write is an ordinary bot row in the outbox: the delivery service sends it through the
+ * shared limiter with the token the bot has when it goes, and `sendable` checks it like any reply
+ * (the channel record, the pause, the request's own thread).
+ */
+import { z } from 'zod';
+import type { Db } from '../db.ts';
+import type { Sealer } from '../egress.ts';
+import type { DiscordDelivery } from '../discord/delivery.ts';
+import { LIMITS } from '../discord/limits.ts';
+import { gitHubPullUrl } from '../discord/safety.ts';
+import type { DiscordPayload } from '../discord/types.ts';
+import type { Intake } from '../intake/service.ts';
+import { bounded } from '../lifecycle.ts';
+import { runFailed, runFinished } from './replies.ts';
+import { BOT, replyLane, replyPayloads, runReplyEventId } from './seam.ts';
+import { AT_REST, isGone } from './starts.ts';
+
+/**
+ * Appended after every other list in `db.ts`. Each statement can run again and change nothing. The
+ * second marks every run already known, so the first sweep after an upgrade posts no old run.
+ * `outcome` is `predates`, `reply`, `failure`, `off` or `gone`.
+ */
+export const RUN_REPLY_MIGRATIONS: string[] = [
+  `CREATE TABLE IF NOT EXISTS bot_run_replies (run_id TEXT PRIMARY KEY, discord_id TEXT NOT NULL, outcome TEXT NOT NULL, at INTEGER)`,
+  `INSERT OR IGNORE INTO bot_run_replies(run_id, discord_id, outcome) SELECT run_id, discord_id, 'predates' FROM bot_run_archives WHERE run_id IS NOT NULL`,
+];
+
+type Outcome = 'reply' | 'failure' | 'off' | 'gone';
+
+/** What the plugin reads of BB for a run's reply, each read only when called. */
+export interface RunSource {
+  /** One BB thread as BB has it now (`threads.get`). */
+  get(input: { threadId: string }): Promise<unknown>;
+  /** The thread's last assistant text (`threads.output`), assembled as `thread.idle` assembles it. */
+  output(input: { threadId: string }): Promise<{ output: string | null }>;
+  /** The pull request on an environment's branch (`environments.pullRequest`). */
+  pullRequest(input: { environmentId: string }): Promise<unknown>;
+}
+
+/** The longest one read of BB may take. */
+const HOST_MS = 10_000;
+const HEAD = '**Finished.**';
+const CONTINUES = '…the reply continues in BB.';
+
+const threadSchema = z.object({
+  id: z.string(), status: z.string(), deletedAt: z.number().nullish(),
+  queuedMessageCount: z.number().optional(), environmentId: z.string().nullish(),
+}).passthrough();
+const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
+
+/** A web link as the run wrote it, up to the first character no link holds. */
+const WEB_LINK = /\bhttps?:\/\/[^\s<>()[\]{}"'`|\\^]+/gi;
+/**
+ * Every web link with its query and fragment taken off, the parts where a signed link keeps its
+ * signature. A link that does not parse is dropped whole. The pull request link is added after, from BB.
+ */
+function withoutQueries(text: string): string {
+  return text.replace(WEB_LINK, link => {
+    try {
+      const url = new URL(link);
+      if (!url.search && !url.hash) return link;
+      url.search = '';
+      url.hash = '';
+      url.username = '';
+      url.password = '';
+      return url.href;
+    } catch { return '(link)'; }
+  });
+}
+
+/**
+ * Text cut to at most `room` characters, at a paragraph, line or word break when one is near the end,
+ * never inside a surrogate pair. A code fence the cut left open is closed, so the note after it is
+ * not read as code.
+ */
+function cut(text: string, room: number): string {
+  let kept = text.slice(0, Math.max(0, room));
+  if (/[\uD800-\uDBFF]$/.test(kept)) kept = kept.slice(0, -1);
+  const at = [kept.lastIndexOf('\n\n'), kept.lastIndexOf('\n'), kept.lastIndexOf(' ')].find(i => i >= room * 0.6);
+  if (at !== undefined) kept = kept.slice(0, at);
+  kept = kept.trimEnd();
+  let open: string | null = null;
+  for (const line of kept.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!fence) continue;
+    if (open === null) open = fence;
+    else if (fence[0] === open[0] && fence.length >= open.length) open = null;
+  }
+  return open ? `${kept}\n${open}` : kept;
+}
+
+/**
+ * The reply's payloads, both forms, with the full form in exactly one message and no attached
+ * file: the text is cut shorter until the formatter fits it in one.
+ */
+function runReplyPayloads(output: string, pullRequest: string | null, threadId: string, at: number, seal: Sealer): DiscordPayload[] {
+  const text = withoutQueries(seal.redact(output)).trim();
+  const tail = pullRequest ? `\n\nPull request: ${pullRequest}` : '';
+  const build = (body: string, more: boolean) => replyPayloads(runFinished(`${HEAD}\n${body}${more ? `\n\n${CONTINUES}` : ''}${tail}`), at, { threadId, under: null }, seal);
+  const one = (payloads: DiscordPayload[]) => {
+    const full = payloads.filter(p => p.shows === 'full');
+    return full.length === 1 && full[0]!.files.length === 0;
+  };
+  let room = LIMITS.content - HEAD.length - CONTINUES.length - tail.length - 32;
+  if (text.length <= room) {
+    const whole = build(text, false);
+    if (one(whole)) return whole;
+  }
+  for (; room >= 50; room = Math.floor(room * 0.8)) {
+    const payloads = build(cut(text, room), true);
+    if (one(payloads)) return payloads;
+  }
+  return build('', true);
+}
+
+const failurePayloads = (threadId: string, at: number, seal: Sealer) => replyPayloads(runFailed(), at, { threadId, under: null }, seal);
+
+export function createRunReplies(d: {
+  db: Db; seal: Sealer; runs: RunSource; channels: Pick<Intake['channels'], 'get'>;
+  delivery: Pick<DiscordDelivery, 'postPayloads'>;
+  /** The setting, read when a run is found at rest. */
+  on(): boolean;
+  /** Intake is paused: nothing is read, recorded or queued, so a run that finished meanwhile posts when the pause ends. */
+  paused(): boolean;
+  /** Called after reply rows were committed, so the delivery service sends them now. */
+  queued(): void;
+  now?: () => number;
+}) {
+  const now = d.now ?? (() => Date.now());
+  type Row = { discord_id: string; run_id: string; archive: string | null; channel: string; parent_channel_id: string };
+  type Decided = { outcome: Outcome; payloads: DiscordPayload[] | null };
+
+  /** What to do with a run now, or null to look again later: it works, or BB could not be read. */
+  async function decide(row: Row, signal: AbortSignal): Promise<Decided | null> {
+    let read: unknown;
+    try { read = await bounded(d.runs.get({ threadId: row.run_id }), signal, HOST_MS); }
+    catch (error) { return isGone(error) ? { outcome: 'gone', payloads: null } : null; }
+    const thread = threadSchema.safeParse(read);
+    if (!thread.success || thread.data.id !== row.run_id) return null;
+    if (thread.data.deletedAt) return { outcome: 'gone', payloads: null };
+    if (!AT_REST.has(thread.data.status) || (thread.data.queuedMessageCount ?? 0) > 0) return null;
+    if (!d.on()) return { outcome: 'off', payloads: null };
+    if (thread.data.status === 'error') return { outcome: 'failure', payloads: failurePayloads(row.discord_id, now(), d.seal) };
+    const output = (await bounded(d.runs.output({ threadId: row.run_id }), signal, HOST_MS)).output;
+    if (typeof output !== 'string' || !output.trim()) return null;
+    const pr = thread.data.environmentId ? await pullRequestOf(thread.data.environmentId, signal) : null;
+    return { outcome: 'reply', payloads: runReplyPayloads(output, pr, row.discord_id, now(), d.seal) };
+  }
+
+  /** The environment's pull request link on GitHub, or null. A failed read never holds up the reply. */
+  async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
+    try {
+      const pr = pullSchema.safeParse(await bounded(d.runs.pullRequest({ environmentId }), signal, HOST_MS));
+      return pr.success ? gitHubPullUrl(pr.data.pullRequest.url) : null;
+    } catch { return null; }
+  }
+
+  /** Records the outcome and queues its rows in one transaction; a run already recorded queues nothing. */
+  function commit(row: Row, decided: Decided) {
+    const added = d.db.transaction(() => {
+      const fresh = d.db.prepare('INSERT INTO bot_run_replies(run_id, discord_id, outcome, at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO NOTHING')
+        .run(row.run_id, row.discord_id, decided.outcome, now()).changes === 1;
+      if (fresh && decided.payloads) d.delivery.postPayloads(runReplyEventId(row.discord_id), replyLane(row.discord_id), BOT, decided.payloads, new Map());
+      return fresh;
+    })();
+    if (added && decided.payloads) d.queued();
+  }
+
+  async function pass(current: () => boolean, signal: AbortSignal) {
+    // The thread under a request has the request's id: only such a thread, opened for this run, is posted to.
+    const rows = d.db.prepare(`SELECT a.discord_id, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id
+      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id AND t.origin_message_id=a.discord_id
+      WHERE a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM bot_run_replies r WHERE r.run_id=a.run_id)
+      ORDER BY a.rowid`).all() as Row[];
+    for (const row of rows) {
+      if (signal.aborted || !current() || d.paused()) return;
+      const inScope = () => d.channels.get(row.channel)?.discordChannelId === row.parent_channel_id;
+      if (!inScope()) continue;
+      const decided = row.archive === 'gone' ? { outcome: 'gone' as const, payloads: null } : await decide(row, signal).catch(() => null);
+      // Everything read again after the last wait: the bot's token, the stop, a pause, the channel record.
+      if (!decided || signal.aborted || !current() || d.paused() || !inScope()) continue;
+      commit(row, decided);
+    }
+  }
+
+  let busy = false;
+  let again = false;
+  /**
+   * One pass over the runs with no reply recorded. Single-flight: a call while one runs makes that
+   * one look once more when it ends, so an idle event never waits for the next tick. `current` says
+   * the bot still runs with the token the pass started on.
+   */
+  return async function sweep(current: () => boolean, signal: AbortSignal) {
+    if (busy) { again = true; return; }
+    busy = true;
+    try {
+      do { again = false; await pass(current, signal); } while (again && !signal.aborted && current());
+    } finally { busy = false; }
+  };
+}
+export type RunReplies = ReturnType<typeof createRunReplies>;

@@ -182,6 +182,8 @@ export interface StartSettings {
   atOnce: number;
   /** Each project's environment command, or an Error when the setting cannot be read. */
   environments: ProjectEnvironments | Error;
+  /** A finished run's final reply is posted in its Discord thread (FV-40, `run-replies.ts`). On by default. */
+  replies: boolean;
 }
 
 /**

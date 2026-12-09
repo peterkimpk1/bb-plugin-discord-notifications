@@ -84,9 +84,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
     // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
     discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
-      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), within the channel\'s ceiling and the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and posts nothing of the run after that. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
+      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), within the channel\'s ceiling and the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and, when "Post a finished run\'s reply" is on, once more with the run\'s final reply when it finishes. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
     startsPerDay: { type: 'number', label: 'Runs from Discord a day, across channels', default: 5,
       experimental_schema: z.number().int().min(0).max(100) },
+    discordRunReplies: { type: 'boolean', label: 'Post a finished run\'s reply in its Discord thread', default: true,
+      description: 'When a run started from Discord finishes, its final reply is posted once in the Discord thread the bot opened for it: redacted, cut to one Discord message with a note that it continues in BB, with the run\'s pull request link and no mention. A run that fails gets a short failure line instead. A run that finishes while this is off is never posted later.' },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
       description: 'A run counts as going while BB shows its thread working. A start BB never confirmed counts until BB shows its thread or you clear it.',
       experimental_schema: z.number().int().min(0).max(20) },
@@ -103,7 +105,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments) },
+    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies },
     imageMaxMiB: s.intakeImageMaxMiB,
   });
   /**
@@ -165,6 +167,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     },
     logins: providerLoginSource(bb),
     tasks: bbTaskSource(bb),
+    // A finished run's reply is read through BB's thread API: the thread, its output and its environment's pull request.
+    runs: {
+      get: args => bb.sdk.threads.get(args),
+      output: args => bb.sdk.threads.output(args),
+      pullRequest: args => bb.sdk.environments.pullRequest(args),
+    },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
   // A project with an environment command gets its worktree from that command, on the run's machine (`workspace.ts`).
@@ -260,8 +268,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       stopped: 'The thread stopped. Open BB to continue.', completed: 'The thread finished its turn.' };
     enqueue(thread, kind, descriptions[kind], `terminal:${thread.id}:${runSeq}`);
   }
-  bb.events.on('thread.idle', ({ thread }) => terminal(thread, false));
-  bb.events.on('thread.failed', ({ thread }) => terminal(thread, true));
+  // A run the bot started that came to rest: its final reply is looked for now, not at the next tick.
+  const rested = (thread: Thread) => { if (thread.originPluginId === BOT_PLUGIN_ID) bot.runRested(); };
+  bb.events.on('thread.idle', ({ thread }) => { rested(thread); return terminal(thread, false); });
+  bb.events.on('thread.failed', ({ thread }) => { rested(thread); return terminal(thread, true); });
 
   bb.background.service('deliver', { async start(signal) {
     while (!signal.aborted) {

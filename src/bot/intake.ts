@@ -783,7 +783,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (r.state === 'confirmed' && r.runThreadId) {
       return {
         state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
-        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest }),
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest, replies: d.starts!.settings().replies }),
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
@@ -877,6 +877,10 @@ export function createBotIntake(d: BotIntakeDeps) {
    * will not be answered stops looking as if it were being read. It goes whatever the settings are
    * now, and only if the 👀 may be on the message: a 👀 no request was ever made for needs no taking off.
    *
+   * The final reply of the run a request started (`~run`, `run-replies.ts`) is a reply like any
+   * other here: into the thread under the request, under the same checks, except that a pause that
+   * has already ended does not stop it.
+   *
    * `skip` settles a row nothing needs now, with no request. Which form of a reply goes is decided
    * here, once, when its first part is about to be posted (`levelOf`). And the mark for
    * how a request was answered goes only when its reply was delivered; otherwise `warned` goes.
@@ -892,7 +896,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     const origin = d.store.origin(r.messageId);
     if (!origin) return no('The message this reply answers is not recorded');
     const withdraws = r.kind === 'reaction' && write?.kind === 'reaction' && !write.add;
-    const refused = withdraws ? null : allowed(origin, v);
+    // A pause that has ended stops nothing of a run's final reply: the request was answered long ago,
+    // and what counts for the run's reply is whether intake is paused now.
+    const refused = withdraws ? null : allowed(origin, r.kind === 'run' ? { ...v, pausedSince: () => false } : v);
     if (refused) return no(`Not sent: ${refused.why}`);
     if (write && !aimsAtOrigin(write, origin, r.kind === 'reaction')) return no(ELSEWHERE);
     // A request outside the bot's own threads is a new request in a channel: Discord's word for that id.

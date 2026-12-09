@@ -94,6 +94,9 @@ const FIXED = {
   'not-started': `**Not started.** ${REASON_IN_BB}`,
   started: '**Started.**',
   'follow-in-bb': 'Nothing more is posted here: follow the run in BB.',
+  'reply-here': 'When the run finishes, its final reply is posted here; until then, follow the run in BB.',
+  'run-finished': '**Finished.** This channel shows summaries only, so the run\'s final reply is in BB.',
+  'run-failed': '**Failed.** The run stopped with an error. What happened is in BB.',
   'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It will not be started again. It counts as a run going, and holds its task, until BB shows its thread or you clear it; waiting does not free it.',
   'bb-refused': '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.',
   'setup-off': `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`,
@@ -348,7 +351,11 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
  * runs it with. The pull-request limit is said to be what it is: a line in the brief. The machine,
  * the thread's name and its id are full-only.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit }): Reply {
+/**
+ * `replies`: the run's final reply will be posted in this thread when it finishes (FV-40,
+ * `run-replies.ts`). Without it the reply says, as on main, that nothing more is posted.
+ */
+export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit; replies?: boolean }): Reply {
   return join(
     { full: [`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
     taskLine(s.task),
@@ -356,9 +363,18 @@ export function started(s: { work: string; seat: string; model: string; effort: 
       `BB thread: ${s.title} (${shownId(s.threadId)})`,
       `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
     ),
-    fixed('follow-in-bb'),
+    fixed(s.replies ? 'reply-here' : 'follow-in-bb'),
   );
 }
+
+/**
+ * A finished run's final reply (FV-40). The full form is the run's own text, already redacted,
+ * capped and given its pull request line by `run-replies.ts`; a summary channel, which shows nothing
+ * anyone wrote, gets a fixed line in its place.
+ */
+export const runFinished = (markdown: string): Reply => ({ full: [markdown], summary: [{ say: 'run-finished' }] });
+/** A run that ended in an error: a fixed line in both forms, never the run's text. */
+export const runFailed = (): Reply => fixed('run-failed');
 
 /**
  * BB did not answer the start, and reading BB did not show the thread. `check` is the seat of a

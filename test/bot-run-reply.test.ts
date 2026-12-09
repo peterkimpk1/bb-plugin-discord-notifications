@@ -57,6 +57,25 @@ test('a finished run posts its final reply once in its own Discord thread, redac
   } finally { await t.stop(); }
 });
 
+test('a signed link in the run\'s reply keeps no query, fragment or signature', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    const signature = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0';
+    run.status = 'idle';
+    run.output = [
+      `Clip: https://media.example.test/v/clip.mp4?hdnts=exp=1767225600~acl=/v/*~hmac=${signature}`,
+      'Shot: [screenshot](https://bucket.s3.amazonaws.com/x.png?X-Amz-Signature=abcdef0123456789&X-Amz-Credential=AKIAEXAMPLE#frag)',
+      'Docs: https://example.com/guide',
+    ].join('\n\n');
+    await until(() => finalReplies(t, id).length === 1);
+    const content = finalReplies(t, id)[0]!.content;
+    for (const part of [signature, 'hdnts', 'hmac', 'X-Amz', 'AKIAEXAMPLE', '#frag', '?']) assert.ok(!content.includes(part), `Discord was sent "${part}"`);
+    assert.match(content, /https:\/\/media\.example\.test\/v\/clip\.mp4/);
+    assert.match(content, /https:\/\/example\.com\/guide/);
+  } finally { await t.stop(); }
+});
+
 test('a long reply is capped to one Discord message with a plain note that it continues in BB', async () => {
   const t = await live();
   try {
@@ -167,12 +186,28 @@ test('with the setting off nothing is posted, and turning it on later does not p
   const t = await live({ discordRunReplies: false });
   try {
     const { id, run } = await start(t);
+    assert.match(t.repliesIn(id)[0]!, /Nothing more is posted here: follow the run in BB\./, 'the started reply says what main says');
     run.status = 'idle';
     run.output = 'Finished while replies were off.';
     await until(() => t.rows('SELECT 1 FROM bot_run_replies WHERE run_id=?', run.id).length === 1);
     await t.harness.behavior.setSettings({ discordRunReplies: true });
     await ticks();
     assert.equal(finalReplies(t, id).length, 0);
+  } finally { await t.stop(); }
+});
+
+test('a run that finishes while intake is paused posts once the pause ends', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await t.harness.behavior.setSettings({ intakePaused: true });
+    run.status = 'idle';
+    run.output = 'Finished during the pause.';
+    await ticks();
+    assert.equal(finalReplies(t, id).length, 0);
+    assert.equal(t.rows('SELECT 1 FROM bot_run_replies WHERE run_id=?', run.id).length, 0, 'nothing recorded while paused');
+    await t.harness.behavior.setSettings({ intakePaused: false });
+    await until(() => finalReplies(t, id).length === 1);
   } finally { await t.stop(); }
 });
 

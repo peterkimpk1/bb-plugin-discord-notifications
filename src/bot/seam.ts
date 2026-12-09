@@ -37,12 +37,21 @@ export const replyEventId = (messageId: string) => `bot:${messageId}`;
  * them apart from the message's reply rows (`bot:<id>#<part>`).
  */
 export const reactionEventId = (messageId: string, step: 'seen' | 'answered') => `bot:${messageId}~${step}`;
+/**
+ * The final reply of the run a request started (FV-40), one per request. `~run` keeps it apart from
+ * the request's own reply rows and reactions; it is sent and checked like a reply (`sendable`).
+ */
+export const runReplyEventId = (messageId: string) => `bot:${messageId}~run`;
 /** Replies in one Discord thread go out in the order they were queued, and so do the reactions on its messages. */
 export const replyLane = (threadId: string) => `bot:${threadId}`;
-/** What a queued row is, from its id: a reply to a Discord message or a reaction on one; and that message's id. */
-export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | 'reaction'; step?: 'seen' | 'answered' } | null {
-  const m = /^bot:(\d{1,20})(?:~(seen|answered))?#\d+$/.exec(rowId);
+/**
+ * What a queued row is, from its id: a reply to a Discord message, a reaction on one, or the final
+ * reply of the run it started; and that message's id.
+ */
+export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | 'reaction' | 'run'; step?: 'seen' | 'answered' } | null {
+  const m = /^bot:(\d{1,20})(?:~(seen|answered|run))?#\d+$/.exec(rowId);
   if (!m) return null;
+  if (m[2] === 'run') return { messageId: m[1]!, kind: 'run' };
   return m[2] ? { messageId: m[1]!, kind: 'reaction', step: m[2] as 'seen' | 'answered' } : { messageId: m[1]!, kind: 'reply' };
 }
 

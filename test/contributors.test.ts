@@ -10,6 +10,9 @@ import Database from 'better-sqlite3';
 import { AK, BOT_TOKEN, CH, hostSetup, NO_RECORD, PETER, until, type Host } from './fakes/host.ts';
 import { BOT_USER } from './fakes/discord.ts';
 import { MIGRATIONS } from '../src/db.ts';
+
+/** The login's own step, found by its text: steps appended after it (FV-40) move it from the end. */
+const LOGIN_STEP = MIGRATIONS.findIndex(sql => /^CREATE TABLE IF NOT EXISTS intake_people_github \(/.test(sql));
 import { createPeopleStore, personInputSchema, type PersonInput } from '../src/intake/people.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -61,7 +64,7 @@ test('a GitHub login follows GitHub\'s login syntax and is kept in lowercase', (
 test('the login is stored by its own appended step; leaving it out keeps it and null clears it', () => {
   const db = new Database(':memory:');
   for (const sql of MIGRATIONS) db.exec(sql);
-  assert.match(MIGRATIONS.at(-1)!, /^CREATE TABLE IF NOT EXISTS intake_people_github \(/);
+  assert.ok(LOGIN_STEP > 0, 'the login has its own appended step');
   const people = createPeopleStore(db as never);
   assert.equal(people.save({ ...base, githubLogin: 'Octo-Cat' }).githubLogin, 'octo-cat');
   const row = db.prepare('SELECT p.body, g.login FROM intake_people p JOIN intake_people_github g ON g.discord_user_id=p.id WHERE p.id=?').get(AK) as { body: string; login: string };
@@ -74,9 +77,9 @@ test('the login is stored by its own appended step; leaving it out keeps it and 
 
 test('a People record saved before this version reads with no login and is otherwise unchanged', () => {
   const db = new Database(':memory:');
-  for (const sql of MIGRATIONS.slice(0, -1)) db.exec(sql);
+  for (const sql of MIGRATIONS.slice(0, LOGIN_STEP)) db.exec(sql);
   db.prepare('INSERT INTO intake_people(id,body,updated_at) VALUES(?,?,?)').run(AK, JSON.stringify(base), 5);
-  db.exec(MIGRATIONS.at(-1)!);
+  db.exec(MIGRATIONS[LOGIN_STEP]!);
   const before = createPeopleStore(db as never).get(AK)!;
   assert.deepEqual(before, { ...base, githubLogin: null, updatedAt: 5 });
 });

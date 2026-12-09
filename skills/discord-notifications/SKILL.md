@@ -178,8 +178,9 @@ Intake reads a Discord request and replies with the seat the routing registry
 would give it. With the `discordStarts` setting off (the default) every reply
 is a dry run and says so: **the bot starts nothing**. With it on, the owner's
 own typed message can start one BB thread (see **Starting runs**). The bot
-says once which thread it started and follows the run no further. It never
-sends into a BB thread, and nothing a run writes is posted to Discord.
+says once which thread it started, and once more when the run finishes, with
+the run's final reply (see **A finished run's reply**). It never sends into a
+BB thread, and nothing else a run writes is posted to Discord.
 
 With no `discordBotToken` the bot is off: it reads no Discord message and posts
 nothing, and `classify` only prints the `bb thread spawn` command and the brief.
@@ -749,6 +750,43 @@ change is answered as null, and a stored id of any other shape is not shown.
   `{ "thr_…": { "authorId", "authorName", "githubLogin" } }` for each run this
   plugin started and still has a start record of, the owner's included.
 
+### A finished run's reply
+
+`discordRunReplies` (on by default) posts a run's final reply once in the
+Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
+
+- Which runs: a run this plugin started whose Discord thread Discord confirmed
+  the bot created (`bot_run_archives`), under the channel its channel record
+  points at now. Nothing goes to any other thread or channel. Runs started
+  before the upgrade are marked when the table is made and never posted.
+- When: BB shows the run's thread at rest (`idle` or `error`, the archive
+  sweep's test) with nothing queued behind it. An idle run waits until BB has
+  a final reply for it (`threads.output`). BB's `thread.idle` and
+  `thread.failed` events look at once; a sweep every minute while the bot runs
+  catches a run that came to rest while the plugin was down.
+- Once: the run's row in `bot_run_replies` is written in the same transaction
+  that queues the reply in the outbox, so a restart before or after posting
+  never posts twice. A run that comes to rest while the setting is off is
+  marked and never posted later; a deleted BB thread is marked and never read
+  again. While intake is paused nothing is read or queued, and a run that
+  finished meanwhile posts once the pause ends.
+- What: the reply is redacted by the sealer before it is cut, then cut to one
+  Discord message with `…the reply continues in BB.` when it is longer, with a
+  `Pull request:` line when the run's environment has a pull request on
+  github.com (any other address is left out). It carries no BB link (the
+  sealer makes one a label), its mentions are neutralized and it goes with
+  `allowed_mentions` empty, so it pings no one. A run that ended in an error
+  gets `**Failed.** The run stopped with an error. What happened is in BB.`,
+  never its text. A summary-only channel gets a fixed line in place of the
+  text.
+- How: an ordinary bot row (`bot:<request>~run`), sent by the delivery service
+  through the shared limiter with the bot's current token, and checked by
+  `sendable` like any reply: a pause, a removed token or a channel record that
+  no longer allows the request stops it.
+
+With the setting on, the started reply says the final reply will follow in the
+thread; with it off, it says what it always said.
+
 ### Message grammar
 
 ```text
@@ -1091,7 +1129,8 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
 (default off), `startsPerDay` (5), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
-**Starting runs**. Channels and their webhooks are managed on
+**Starting runs**, and `discordRunReplies` (default on) under **A finished
+run's reply**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.

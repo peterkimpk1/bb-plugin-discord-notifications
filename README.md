@@ -120,7 +120,11 @@ the routing registry, including ones added later: channels separate concerns
 (area, project, keywords), not work types. "Runs going at once" set to 0 is the
 one per-channel switch that starts nothing. The bot replies once with the route and the
 BB thread, in fixed words over ids and registry keys, never a name or title BB
-or anyone else wrote, and posts nothing of the run after that. No start is
+or anyone else wrote. When the run finishes, it posts the run's final reply
+once in the same Discord thread (`discordRunReplies`, on by default,
+`src/bot/run-replies.ts`): redacted, cut to one message with a plain note that
+it continues in BB, with the run's GitHub pull request link and no mention; a
+failed run gets a short failure line instead of its text. No start is
 decided by the machine's wall clock: a message's time and its start window's
 are both Discord's. Each clock lookup uses a unique URL. The plugin accepts a Date
 only when the CDN reports an origin response, Age is absent, and the Date's second
