@@ -573,7 +573,7 @@ export function createBot(
     if (!s.token || !isBotToken(s.token)) return { available: false, reason: 'The Discord bot is off: no bot token is set' };
     const hash = tokenHash(s.token);
     try {
-      return read({ db: intake.db, seal: intake.seal, owner: s.owner || null, person: id => intake.people.get(id), guildsOf: ids => directory.guildsOf(hash, ids) });
+      return read({ db: intake.db, seal: intake.seal, person: id => intake.people.get(id), guildsOf: ids => directory.guildsOf(hash, ids) });
     } catch {
       return { available: false, reason: 'The Discord plugin could not read its store' };
     }
@@ -659,7 +659,10 @@ export function createBot(
     },
     /** The bot's threads under other people's requests, for Factory's Contributors view (`contributors.ts`). */
     contributorThreads(input: { sinceMs?: number; limit?: number }) {
-      return readForFactory(sources => ({ available: true as const, threads: contributorThreads(sources, input) }));
+      // The owner's own requests are left out by the owner's id. Without one, nothing could be left out.
+      const owner = settings.current().owner;
+      if (!owner) return { available: false as const, reason: 'No owner is set: set the owner\'s Discord user ID in the plugin settings' };
+      return readForFactory(sources => ({ available: true as const, threads: contributorThreads(sources, owner, input) }));
     },
     /** Who started each listed run this plugin started, the owner included (`contributors.ts`). */
     startAuthors(runThreadIds: readonly string[]) {

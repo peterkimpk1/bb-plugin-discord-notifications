@@ -4,7 +4,7 @@ import { recordOf } from './own.ts';
 import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS } from './intake/channels.ts';
 import { GENERATED_NAME, IMAGE_MIMES } from './intake/images.ts';
 import { personInputSchema } from './intake/people.ts';
-import { AUTHORS_MAX_IDS, CONTRIBUTOR_STATES, THREADS_MAX_LIMIT } from './bot/contributors.ts';
+import { AUTHORS_MAX_IDS, CONTRIBUTOR_STATES, RUN_THREAD_ID, THREADS_MAX_LIMIT } from './bot/contributors.ts';
 
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
 /** `effort` null: the seat runs at its model's default (`effortMode`). */
@@ -216,7 +216,7 @@ const seatsSaveResult = z.discriminatedUnion('ok', [
  * Factory's Contributors view (NM-3730, the shared contract with Amendment 1). Each read answers
  * `{ available: false, reason }` when the bot is off or the store cannot be read, never an empty list.
  */
-const threadIdSchema = z.string().regex(/^thr_[a-z0-9_-]{1,64}$/);
+const threadIdSchema = z.string().regex(RUN_THREAD_ID);
 const unavailableSchema = z.object({ available: z.literal(false), reason: z.string() }).strict();
 const authorSchema = z.object({ authorId: z.string(), authorName: z.string().nullable(), githubLogin: z.string().nullable() }).strict();
 export const contributorThreadSchema = z.object({

@@ -16,11 +16,12 @@ export const PEOPLE_MIGRATIONS: string[] = [
 
 /**
  * Appended after every other statement (`src/db.ts`). The person's GitHub login, which only the owner
- * enters on the People page and Factory's Contributors view reads (NM-3730). It is kept in its own
- * column, never in the body, so a record saved before it is unchanged and reads with none.
+ * enters on the People page and Factory's Contributors view reads (NM-3730). It is kept in a table of
+ * its own, never in the body, so a record saved before it is unchanged and reads with none. The step
+ * holds when it runs again: SQLite has no "add column if missing", and a table can say "if not exists".
  */
 export const GITHUB_LOGIN_MIGRATIONS: string[] = [
-  `ALTER TABLE intake_people ADD COLUMN github_login TEXT`,
+  `CREATE TABLE IF NOT EXISTS intake_people_github (discord_user_id TEXT PRIMARY KEY, login TEXT NOT NULL)`,
 ];
 
 /** GitHub's login syntax: 1 to 39 letters, digits or single hyphens, with no hyphen first or last. */
@@ -54,6 +55,14 @@ export function channelFor(channel: Channel, person: Person | null): Channel {
 }
 
 export function createPeopleStore(db: Db) {
+  /**
+   * Whether the login table is there. Looked up on each use, so a database the step has not reached
+   * (a main-schema one) reads every person with no login instead of failing.
+   */
+  const hasLogins = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_people_github'").get();
+  const select = (where: string) => `SELECT p.body, p.updated_at,
+    ${hasLogins() ? '(SELECT g.login FROM intake_people_github g WHERE g.discord_user_id=p.id)' : 'NULL'} AS github_login
+    FROM intake_people p ${where}`;
   const read = (row: unknown): Person => {
     const r = z.object({ body: z.string(), updated_at: z.number(), github_login: z.string().nullable() }).parse(row);
     const { githubLogin: _unused, ...body } = personInputSchema.parse(JSON.parse(r.body));
@@ -61,11 +70,11 @@ export function createPeopleStore(db: Db) {
   };
   const store = {
     list(): Person[] {
-      return db.prepare('SELECT body, updated_at, github_login FROM intake_people ORDER BY id').all().map(read)
+      return db.prepare(select('ORDER BY p.id')).all().map(read)
         .sort((a, b) => a.name.localeCompare(b.name));
     },
     get(discordUserId: string): Person | null {
-      const row = db.prepare('SELECT body, updated_at, github_login FROM intake_people WHERE id=?').get(discordUserId);
+      const row = db.prepare(select('WHERE p.id=?')).get(discordUserId);
       return row ? read(row) : null;
     },
     save(input: PersonInput, options: { expectedUpdatedAt?: number | null; now?: number } = {}): Person {
@@ -79,12 +88,21 @@ export function createPeopleStore(db: Db) {
         const at = Math.max(now, (current?.updated_at ?? 0) + 1);
         db.prepare('INSERT INTO intake_people(id,body,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at')
           .run(body.discordUserId, JSON.stringify(body), at);
-        if (githubLogin !== undefined) db.prepare('UPDATE intake_people SET github_login=? WHERE id=?').run(githubLogin, body.discordUserId);
+        if (githubLogin === null && hasLogins()) db.prepare('DELETE FROM intake_people_github WHERE discord_user_id=?').run(body.discordUserId);
+        if (githubLogin) {
+          if (!hasLogins()) throw new Error('GitHub logins cannot be saved until the plugin\'s storage is upgraded. Reload the plugin.');
+          db.prepare('INSERT INTO intake_people_github(discord_user_id,login) VALUES(?,?) ON CONFLICT(discord_user_id) DO UPDATE SET login=excluded.login')
+            .run(body.discordUserId, githubLogin);
+        }
       })();
       return store.get(body.discordUserId)!;
     },
+    /** Removes the record and its login together. */
     remove(discordUserId: string): boolean {
-      return db.prepare('DELETE FROM intake_people WHERE id=?').run(discordUserId).changes > 0;
+      return db.transaction(() => {
+        if (hasLogins()) db.prepare('DELETE FROM intake_people_github WHERE discord_user_id=?').run(discordUserId);
+        return db.prepare('DELETE FROM intake_people WHERE id=?').run(discordUserId).changes > 0;
+      })();
     },
   };
   return store;

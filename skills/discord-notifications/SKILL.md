@@ -728,7 +728,10 @@ Discord mark and `#factory-test` on the run's row (NM-3625).
 Factory's Contributors view reads two more RPCs (NM-3730). Both read only the
 plugin's own database and the bot's guild directory, and both answer
 `{ "available": false, "reason": "…" }` when the bot has no token or the store
-cannot be read, never an empty list.
+cannot be read, never an empty list. `contributors.threads` is also unavailable
+while no owner is set, since the owner's own threads could not be left out.
+Names are sealed like any text that leaves; a GitHub login the seal would
+change is answered as null, and a stored id of any other shape is not shown.
 
 - `contributors.threads({ sinceMs?, limit? })` answers
   `{ "available": true, "threads": [...] }`, newest first: the threads the bot
@@ -932,8 +935,9 @@ ceiling and projects narrow each channel's. A dry run names the machine a run
 would use, or says the sender has none; it never names anyone else's.
 
 A record can also carry the person's GitHub login, which only the owner types
-on the People tab. It must be a valid GitHub login and is kept in lowercase. It
-is never guessed from a name, and only Factory's Contributors view reads it.
+on the People tab. It must be a valid GitHub login and is kept in lowercase, in
+a table of its own (`intake_people_github`). It is never guessed from a name,
+and only Factory's Contributors view reads it.
 
 ### What the bot reads, and what it does with it
 
