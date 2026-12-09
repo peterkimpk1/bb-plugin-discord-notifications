@@ -19,14 +19,15 @@
  * meanwhile posts once the pause ends.
  *
  * What: the reply goes through the plugin's redaction before it is cut, so a cut never splits a
- * secret out of the sealer's sight. Tokens carried in links are taken out next
- * (`redactLinkTokens`: user info, Slack, Teams, Zapier and IFTTT webhook paths, Telegram and Hugging
- * Face tokens), and every web link loses its user info, query and fragment: the sealer does not know
- * a signed link (`?X-Amz-Signature=…`, `?hdnts=…~hmac=…`) or a bare token as user info, and main kept
- * them out of Discord only by never posting what a run wrote (read 3, finding 1). It is then capped to one Discord message with a plain note that it
- * continues in BB, and gets the run's pull request link when its environment has one on GitHub. The
- * formatter seals it again, neutralizes mentions and sends it with `allowed_mentions` empty, so it
- * can ping no one. The sealer turns any BB link into a label. A summary-only channel gets a fixed line.
+ * secret out of the sealer's sight. `redactRunText` runs next. Every link loses its query and
+ * fragment, wherever a link pattern would have stopped. Tokens carried in links go, and so does
+ * the value of any key that names a secret (`APP_KEY=…`, `DB_PASS: …`). So does a long
+ * random-looking run that no rule names. Main kept these out of Discord only by never posting
+ * what a run wrote (read 3, finding 1); the sealer knows none of these shapes. It is then capped
+ * to one Discord message with a plain note that it continues in BB, and gets the run's pull
+ * request link when its environment has one on GitHub. The formatter seals it again, neutralizes
+ * mentions and sends it with `allowed_mentions` empty, so it can ping no one. The sealer turns any
+ * BB link into a label. A summary-only channel gets a fixed line.
  *
  * Every write is an ordinary bot row in the outbox: the delivery service sends it through the
  * shared limiter with the token the bot has when it goes, and `sendable` checks it like any reply
@@ -37,7 +38,7 @@ import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import { LIMITS } from '../discord/limits.ts';
-import { gitHubPullUrl, redactLinkTokens } from '../discord/safety.ts';
+import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
 import type { DiscordPayload } from '../discord/types.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded } from '../lifecycle.ts';
@@ -86,26 +87,6 @@ const threadSchema = z.object({
 }).passthrough();
 const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
 
-/** A web link as the run wrote it, up to the first character no link holds. */
-const WEB_LINK = /\bhttps?:\/\/[^\s<>()[\]{}"'`|\\^]+/gi;
-/**
- * Every web link with its user info, query and fragment taken off, the parts where a token or a
- * signed link's signature rides. A link that does not parse is dropped whole. The pull request link is added after, from BB.
- */
-function withoutQueries(text: string): string {
-  return text.replace(WEB_LINK, link => {
-    try {
-      const url = new URL(link);
-      if (!url.search && !url.hash && !url.username && !url.password) return link;
-      url.search = '';
-      url.hash = '';
-      url.username = '';
-      url.password = '';
-      return url.href;
-    } catch { return '(link)'; }
-  });
-}
-
 /**
  * Text cut to at most `room` characters, at a paragraph, line or word break when one is near the end,
  * never inside a surrogate pair. A code fence the cut left open is closed, so the note after it is
@@ -132,7 +113,7 @@ function cut(text: string, room: number): string {
  * file: the text is cut shorter until the formatter fits it in one.
  */
 function runReplyPayloads(output: string, pullRequest: string | null, threadId: string, at: number, seal: Sealer): DiscordPayload[] {
-  const text = withoutQueries(redactLinkTokens(seal.redact(output))).trim();
+  const text = redactRunText(seal.redact(output)).trim();
   const tail = pullRequest ? `\n\nPull request: ${pullRequest}` : '';
   const build = (body: string, more: boolean) => replyPayloads(runFinished(`${HEAD}\n${body}${more ? `\n\n${CONTINUES}` : ''}${tail}`), at, { threadId, under: null }, seal);
   const one = (payloads: DiscordPayload[]) => {

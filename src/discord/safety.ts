@@ -65,13 +65,13 @@ const PATH = String.raw`[^\s<>"'\x60()[\]]+`;
 const at = (host: string) => new RegExp(String.raw`\b(https?:\/\/${host}\.?(?::\d*)?\/)${PATH}`, 'gi');
 const keepBase = (_m: string, base: string) => `${base}${REDACTED}`;
 /**
- * Tokens that ride in a link, for text an agent wrote that goes to Discord: a run's final reply
- * (`src/bot/run-replies.ts`). Separate from `CREDENTIALS`, so intake reads and stores every message
- * as before. A secret in an arbitrary path is not one of these and is not caught.
+ * Rules for text an agent wrote that goes to Discord: a run's final reply (`src/bot/run-replies.ts`).
+ * They are kept apart from `CREDENTIALS`, so intake reads and stores every message as before.
+ * Tokens that ride in a link come first.
  */
 const LINK_TOKENS: Rule[] = [
-  // User info of any shape, a bare token included (`https://<token>@github.com/...`): it goes whole.
-  { pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#<>"'`()[\]]+@/gi, keep: (_m, scheme) => scheme },
+  // User info of any shape, a bare token included (`https://<token>@github.com/...`), JSON-escaped too: it goes whole.
+  { pattern: /\b([a-z][a-z0-9+.-]*:(?:\\?\/){2})[^\s/@?#]+@/gi, keep: (_m, scheme) => scheme },
   // Webhooks whose path is the secret: Slack, Microsoft Teams and Office 365 connectors, Zapier, IFTTT.
   { pattern: at(String.raw`hooks\.slack(?:-gov)?\.com`), keep: keepBase },
   { pattern: at(String.raw`[a-z0-9-]+(?:\.[a-z0-9-]+)*\.webhook\.office\.com`), keep: keepBase },
@@ -85,9 +85,94 @@ const LINK_TOKENS: Rule[] = [
   { pattern: /\bhf_[A-Za-z0-9]{30,}\b/g },
 ];
 
-/** Tokens carried in links (`LINK_TOKENS`), in literal text and behind `%XX` escapes or HTML entities. */
-export function redactLinkTokens(text: string): string {
-  return throughEscapes(text, s => applyRules(s, LINK_TOKENS));
+/**
+ * Where a link starts: a scheme and two slashes, JSON-escaped (`https:\/\/`) or not, or, with no
+ * scheme, a host name followed by a path (`acct.blob.core.windows.net/c/b`).
+ */
+const LINK_START = /\b[a-z][a-z0-9+.-]*:(?:\\?\/){2}|(?<![\w@./\\-])(?:[a-z0-9-]+\.)+[a-z]{2,}\.?(?::\d+)?(?=\\?\/)/i;
+
+/**
+ * Every link loses its query and fragment, where a signed link's signature or a token rides. From
+ * the link's start, everything from the first `?` or `#` to the end of its whitespace-delimited run
+ * goes, whatever characters the path holds; up to four closing marks at the end of the run stay, so
+ * Markdown around the link still closes.
+ */
+function withoutQueries(text: string): string {
+  return text.replace(/\S+/g, run => {
+    const start = LINK_START.exec(run);
+    if (!start) return run;
+    const mark = run.slice(start.index).search(/[?#]/);
+    if (mark < 0) return run;
+    const end = start.index + mark;
+    return run.slice(0, end) + /[)\]}>"'`*_.,;:!]{0,4}$/.exec(run.slice(end + 1))![0];
+  });
+}
+
+/** A key that names a secret by its last word, any case: `APP_KEY`, `DB_PASS`, `"client_secret"`. */
+const SECRET_KEY = String.raw`[A-Za-z0-9_.-]*(?:KEY|PASS|PWD|PASSPHRASE|PASSWORD|PASSWD|SALT|DSN|SECRET|TOKEN|CREDENTIAL|CREDENTIALS)`;
+/**
+ * The value of `KEY=value` or `KEY: value` when the key names a secret, quoted or not, in a code
+ * fence or not: a quoted string, or else up to the next space or quote. Keys inside a JSON value are
+ * matched one by one. `==`, `=>` and `::` are not assignments. A type or literal word (`string`,
+ * `true`, `null`) and a variable reference (`$DB_PASS`, `${DB_PASS}`) are not secrets and stay.
+ */
+const SECRET_VALUE = new RegExp(String.raw`(?<![\w.-])(["']?)(${SECRET_KEY})\1([ \t]*(?::=|[:=](?![=>:]))[ \t]*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s"'\x60]+)`, 'gi');
+const NOT_SECRET = /^(?:string|number|boolean|true|false|null|undefined|none|\$\{?[A-Za-z_][\w.]*\}?)[,;)\]}]*$/i;
+const SECRET_KEYS: Rule[] = [{
+  pattern: SECRET_VALUE,
+  keep: (match, quote, key, sep, value) => {
+    if (NOT_SECRET.test(value)) return match;
+    return `${quote}${key}${quote}${sep}${/^["']/.test(value) ? `${value[0]}${REDACTED}${value[0]}` : REDACTED}`;
+  },
+}];
+
+/**
+ * True when a run reads as random rather than as words: split the way a reader splits it (`Thread`,
+ * `UUID`, `2`, `x`), its pieces average under three characters. Identifiers, paths and slugs read as
+ * words; base64 and random hex do not.
+ */
+function randomLooking(run: string): boolean {
+  const pieces = run.match(/[A-Z]{2,}(?![a-z])|[A-Z]?[a-z]+|[A-Z]|\d+/g) ?? [];
+  const chars = pieces.reduce((n, piece) => n + piece.length, 0);
+  return pieces.length > 0 && chars / pieces.length < 3;
+}
+const mixed = (run: string) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /\d/.test(run);
+/**
+ * A catch-all for tokens no rule names. A git SHA (lowercase hex of up to 40 characters) stays
+ * readable.
+ */
+const BARE_TOKENS: Rule[] = [
+  // A prefixed key (`shpat_…`, `lin_api_…`, `pypi-…`, `dop_v1_…`): a lowercase prefix of up to two
+  // words, then a random-looking run of at least 16 letters and digits. The prefix stays.
+  {
+    pattern: /(?<![A-Za-z0-9_-])([a-z][a-z0-9]{1,9}(?:[_-][a-z0-9]{1,8})?[_-])([A-Za-z0-9_-]{20,})/g,
+    keep: (match, prefix, tail) => {
+      const longest = tail.split(/[_-]/).reduce((a, b) => (b.length > a.length ? b : a), '');
+      const sha = prefix.endsWith('-') && /^[0-9a-f]{1,40}$/.test(tail);
+      return longest.length >= 16 && /[a-z]/i.test(longest) && /\d/.test(longest) && randomLooking(longest) && !sha ? `${prefix}${REDACTED}` : match;
+    },
+  },
+  // Hex of 32 or more characters, unless it is lowercase and no longer than a SHA-1.
+  {
+    pattern: /(?<![A-Za-z0-9])[0-9A-Fa-f]{32,}(?![A-Za-z0-9])/g,
+    keep: match => (/[a-f]/i.test(match) && /\d/.test(match) && !/^[0-9a-f]{1,40}$/.test(match) ? REDACTED : match),
+  },
+  // Base64 or base64url of 32 or more characters that mixes upper case, lower case and digits and reads as random.
+  {
+    pattern: /(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])/g,
+    keep: match => (mixed(match) && randomLooking(match) ? REDACTED : match),
+  },
+];
+
+const RUN_TEXT: Rule[] = [...LINK_TOKENS, ...SECRET_KEYS, ...BARE_TOKENS];
+
+/**
+ * What a run's final reply still needs after the sealer, in literal text and behind `%XX` escapes or
+ * HTML entities: every link loses its query and fragment, tokens carried in links go, the value of
+ * any key that names a secret goes, and so does any long random-looking run.
+ */
+export function redactRunText(text: string): string {
+  return throughEscapes(text, s => applyRules(withoutQueries(s), RUN_TEXT));
 }
 
 /**

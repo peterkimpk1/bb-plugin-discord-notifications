@@ -772,13 +772,36 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
   marked and never posted later; a deleted BB thread is marked and never read
   again. While intake is paused nothing is read or queued, and a run that
   finished meanwhile posts once the pause ends.
-- What: the reply is redacted by the sealer before it is cut. Tokens carried
-  in links go next (`redactLinkTokens` in `src/discord/safety.ts`: user info of
-  any link, Slack, Teams, Office 365, Zapier and IFTTT webhook paths, Telegram
-  bot tokens and Hugging Face tokens, also behind `%XX` escapes), and every web
-  link loses its user info, query and fragment, where a signed link keeps its
-  signature. These rules apply to a run's reply only; intake reads messages as
-  before. A secret in an arbitrary path is not caught. It is then cut to one
+- What: the reply is redacted by the sealer before it is cut. Then
+  `redactRunText` in `src/discord/safety.ts` runs, in literal text and behind
+  `%XX` escapes or HTML entities. These rules apply to a run's reply only;
+  intake reads messages as before.
+  - Every link loses its query and fragment: from where the link starts
+    (`scheme://`, JSON-escaped `https:\/\/`, or a scheme-less
+    `host.tld/path`), everything from the first `?` or `#` to the next space
+    goes, whatever the path holds. Up to four closing marks stay, so Markdown
+    still closes.
+  - Tokens carried in links go: user info of any link, Slack, Teams,
+    Office 365, Zapier and IFTTT webhook paths, Telegram bot tokens and Hugging
+    Face tokens.
+  - The value of any `KEY=value` or `KEY: value` goes when the key ends in
+    KEY, PASS, PWD, PASSPHRASE, PASSWORD, PASSWD, SALT, DSN, SECRET, TOKEN or
+    CREDENTIAL(S). This applies in any case, quoted or not, in a code fence or
+    not. A type or literal word (`string`, `true`, `null`) and a `$VAR`
+    reference stay. Prose and code with such a key lose the value too
+    (`secret: Slack`, `token: s.token`).
+  - Base64 or base64url of 32 or more characters that mixes upper case, lower
+    case and digits and reads as random goes. Random means its pieces
+    (`Thread`, `UUID`, `2`, `x`) average under three characters.
+  - Hex of 32 or more characters goes, unless it is lowercase and no longer
+    than 40, so a git SHA stays.
+  - A lowercase prefix of up to two words before a random-looking run of 16
+    or more letters and digits loses the run and keeps the prefix
+    (`shpat_[redacted]`). A lowercase-hex run of up to 40 after a hyphen
+    (`sha-<SHA>`) stays.
+  - Not caught: a short secret with no naming key (`hunter2`), random text
+    with no upper case or no digits (lowercase base36), runs under 32
+    characters with no prefix, and a secret split by spaces. The reply is then cut to one
   Discord message with `…the reply continues in BB.` when it is longer, with a
   `Pull request:` line when the run's environment has a pull request on
   github.com (any other address is left out). It carries no BB link (the
