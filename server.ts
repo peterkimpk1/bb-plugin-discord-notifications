@@ -167,11 +167,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     },
     logins: providerLoginSource(bb),
     tasks: bbTaskSource(bb),
-    // A finished run's reply is read through BB's thread API: the thread, its output and its environment's pull request.
+    // A finished run's reply is read through BB's thread API (the thread and its output), and its
+    // environment's pull request from the GitHub PR Status plugin, BB's source for it now.
     runs: {
       get: args => bb.sdk.threads.get(args),
       output: args => bb.sdk.threads.output(args),
-      pullRequest: args => bb.sdk.environments.pullRequest(args),
+      pullRequest: async ({ environmentId }) => {
+        const rows = await bb.sdk.plugins.callRpc({
+          pluginId: 'bb--github-pr-status', method: 'pullRequests', input: { keys: [environmentId] } as never, outputSchema: z.record(z.string(), z.unknown()),
+        });
+        return rows[environmentId];
+      },
     },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);

@@ -57,7 +57,7 @@ export interface FakeThread {
   status?: string;
   /** The thread's last assistant text, as `threads.output` gives it; unset is none. */
   output?: string | null;
-  /** The pull request on the thread's environment, as `environments.pullRequest` gives it; unset is none. */
+  /** The pull request on the thread's environment, as the GitHub PR Status plugin's `pullRequests` gives it; unset is none. */
   pullRequest?: string;
 }
 /** A BB Tasks task. `liveStatus` is what BB Tasks recorded about an attachment, which may lag BB's own state for the thread. */
@@ -205,6 +205,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     if (method === 'listTaskThreads') return { taskThreads: task?.threads ?? [] };
     throw new Error(`no tasks method ${method}`);
   };
+  /** The GitHub PR Status plugin's keyed read: one row per environment id, for the pull request on its branch. */
+  const pullRequests = (input: Record<string, unknown>) => Object.fromEntries((input.keys as string[]).map(environmentId => {
+    const t = bbWorld.threads.find(x => x.environmentId === environmentId);
+    return [environmentId, t?.pullRequest
+      ? { outcome: 'available', pullRequest: { url: t.pullRequest, number: Number(/(\d+)$/.exec(t.pullRequest)?.[1] ?? 0), title: 'A pull request', state: 'open' } }
+      : { outcome: 'absent' }];
+  }));
   const sdk = {
     projects: {
       list: () => {
@@ -216,14 +223,6 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     hosts: {
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
-    },
-    // The pull request on an environment's branch, as BB's environment view reports it.
-    environments: {
-      pullRequest: async ({ environmentId }: { environmentId: string }) => {
-        const t = bbWorld.threads.find(x => x.environmentId === environmentId);
-        if (!t?.pullRequest) return { outcome: 'absent' as const };
-        return { outcome: 'available' as const, pullRequest: { url: t.pullRequest, number: Number(/(\d+)$/.exec(t.pullRequest)?.[1] ?? 0), title: 'A pull request', state: 'open' } };
-      },
     },
     // The models BB reports per provider, for the Seats page (NM-3670).
     providers: bbWorld.providers.area,
@@ -241,7 +240,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
         if (pluginId === 'tasks' && method === 'getTaskByKey' && bbWorld.tasksHold) await bbWorld.tasksHold;
-        const out = pluginId === 'tasks' ? tasksRpc(method, input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
+        const out = pluginId === 'tasks' ? tasksRpc(method, input) : pluginId === 'bb--github-pr-status' && method === 'pullRequests' ? pullRequests(input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
         return outputSchema ? outputSchema.parse(out) : out;
       },
     },

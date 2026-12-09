@@ -61,7 +61,7 @@ export interface RunSource {
   get(input: { threadId: string }): Promise<unknown>;
   /** The thread's last assistant text (`threads.output`), assembled as `thread.idle` assembles it. */
   output(input: { threadId: string }): Promise<{ output: string | null }>;
-  /** The pull request on an environment's branch (`environments.pullRequest`). */
+  /** The pull request on an environment's branch: its row from the GitHub PR Status plugin's `pullRequests`. */
   pullRequest(input: { environmentId: string }): Promise<unknown>;
 }
 
