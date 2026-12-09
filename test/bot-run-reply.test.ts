@@ -8,8 +8,11 @@ import { test } from 'node:test';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { MIGRATIONS } from '../src/db.ts';
-import { RUN_REPLY_MIGRATIONS } from '../src/bot/run-replies.ts';
-import { BOT_TOKEN, hostSetup, until, type Host } from './fakes/host.ts';
+import { createSealer } from '../src/egress.ts';
+import { recordCreatedRunThread } from '../src/bot/archive.ts';
+import { createRunReplies, RUN_REPLY_MIGRATIONS } from '../src/bot/run-replies.ts';
+import { createStartStore } from '../src/bot/starts.ts';
+import { BOT_TOKEN, CH, PETER, hostSetup, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, channel = {}, repliesMs = 15) =>
@@ -72,6 +75,46 @@ test('a signed link in the run\'s reply keeps no query, fragment or signature', 
     const content = finalReplies(t, id)[0]!.content;
     for (const part of [signature, 'hdnts', 'hmac', 'X-Amz', 'AKIAEXAMPLE', '#frag', '?']) assert.ok(!content.includes(part), `Discord was sent "${part}"`);
     assert.match(content, /https:\/\/media\.example\.test\/v\/clip\.mp4/);
+    assert.match(content, /https:\/\/example\.com\/guide/);
+  } finally { await t.stop(); }
+});
+
+test('a token in a link\'s user info or in a known token-bearing path never reaches Discord (review read 1, P1 1)', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    const secrets = {
+      githubUserInfo: 'abcdef0123456789abcdef0123456789abcdef01',
+      hfUserInfo: 'hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+      basicUser: 'deploy-robot-user',
+      slack: 'aBcDeFgHiJkLmNoPqRsTuVwX',
+      slackTeam: 'T0123ABCD',
+      telegram: 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw',
+      teams: 'abcdef0123456789abcdef0123456789',
+      zapier: 'z9y8x7w',
+      ifttt: 'dKeyAbc123XYZ456qrs',
+      escaped: 'escapedSlackSecret123',
+      hfBare: 'hf_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210',
+    };
+    run.status = 'idle';
+    run.output = [
+      `Pushed with git push https://${secrets.githubUserInfo}@github.com/o/r.git main`,
+      `Dataset: https://${secrets.hfUserInfo}@huggingface.co/datasets/o/d`,
+      `Mirror: https://${secrets.basicUser}@example.com/repo`,
+      `Slack: https://hooks.slack.com/services/${secrets.slackTeam}/B0123ABCD/${secrets.slack}`,
+      `Telegram: https://api.telegram.org/bot123456789:${secrets.telegram}/sendMessage`,
+      `Teams: https://contoso.webhook.office.com/webhookb2/1111-2222@3333-4444/IncomingWebhook/${secrets.teams}/5555-6666`,
+      `Zapier: https://hooks.zapier.com/hooks/catch/123456/${secrets.zapier}/`,
+      `IFTTT: https://maker.ifttt.com/trigger/deploy/with/key/${secrets.ifttt}`,
+      `Escaped: https%3A%2F%2Fhooks.slack.com%2Fservices%2FT0123%2FB0123%2F${secrets.escaped}`,
+      `Logged in with ${secrets.hfBare} on the box.`,
+      'Docs: https://example.com/guide',
+    ].join('\n\n');
+    await until(() => finalReplies(t, id).length === 1);
+    const content = finalReplies(t, id)[0]!.content;
+    for (const [name, secret] of Object.entries(secrets)) assert.ok(!content.includes(secret), `Discord was sent the ${name} token`);
+    assert.ok(!content.includes('@github.com') && !content.includes('@huggingface.co') && !content.includes('@example.com'), 'no user info is left');
+    assert.match(content, /https:\/\/github\.com\/o\/r\.git/, 'the link itself stays');
     assert.match(content, /https:\/\/example\.com\/guide/);
   } finally { await t.stop(); }
 });
@@ -261,17 +304,61 @@ test('a deleted BB thread posts nothing and is not read again', async () => {
   } finally { await t.stop(); }
 });
 
-test('the migration is replay-safe and marks runs that predate it, so an upgrade posts nothing old', () => {
+/** One sweep over a bare database, every run idle with an answer: the events it queued. */
+async function sweepPosts(db: Database.Database): Promise<string[]> {
+  const posted: string[] = [];
+  const sweep = createRunReplies({
+    db: db as never, seal: createSealer(() => ({ secrets: [], bbHosts: [] })),
+    runs: {
+      get: async ({ threadId }) => ({ id: threadId, status: 'idle', deletedAt: null, queuedMessageCount: 0, environmentId: null }),
+      output: async () => ({ output: 'An answer.' }),
+      pullRequest: async () => ({ outcome: 'absent' }),
+    },
+    channels: { get: () => ({ discordChannelId: CH }) as never },
+    delivery: { postPayloads: (event: string) => { posted.push(event); return true; } } as never,
+    on: () => true, paused: () => false, queued: () => undefined,
+  });
+  await sweep(() => true, new AbortController().signal);
+  return posted;
+}
+const startRow = (db: Database.Database, id: string, state: string, runThreadId: string | null) => db.prepare(`INSERT INTO bot_starts(request_id,channel,author_id,state,
+  project_id,host_id,seat,work,provider,model,effort,permission_mode,pull_request,workspace,title,sent_at,run_thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+  .run(id, 'factory', PETER, state, 'proj_npi', 'host_peter', 'chores-reviews', 'chore', 'codex', 'gpt-6.2-sol', 'high', 'accept-edits', 'ready', 'bb-worktree', 'title', 0, runThreadId);
+const threadRow = (db: Database.Database, id: string) => db.prepare(`INSERT INTO bot_threads(discord_thread_id,origin_message_id,channel,parent_channel_id,author_id,request,created_at)
+  VALUES(?,?,?,?,?,?,?)`).run(id, id, 'factory', CH, PETER, 'request', 0);
+
+test('an upgrade posts no run whose start or thread existed before it, even one BB confirms afterwards (review read 1, P1 2)', async () => {
   const db = new Database(':memory:');
   const first = MIGRATIONS.indexOf(RUN_REPLY_MIGRATIONS[0]!);
   assert.ok(first > 0, 'appended to the one migration list');
   assert.deepEqual(MIGRATIONS.slice(first), RUN_REPLY_MIGRATIONS, 'at its end');
+  assert.ok(!RUN_REPLY_MIGRATIONS.some(sql => /^\s*ALTER\b/i.test(sql)), 'no bare ALTER');
   for (const sql of MIGRATIONS.slice(0, first)) db.exec(sql);
-  db.prepare('INSERT INTO bot_run_archives(discord_id, run_id) VALUES(?,?)').run('1500000000000000001', 'thr_old');
-  db.prepare('INSERT INTO bot_run_archives(discord_id, run_id) VALUES(?,?)').run('1500000000000000002', null);
+  // On main: a start BB never confirmed, whose "Not confirmed" reply opened its thread (run_id NULL).
+  const unconfirmed = '1500000000000000001';
+  startRow(db, unconfirmed, 'unknown', null);
+  threadRow(db, unconfirmed);
+  recordCreatedRunThread(db as never, unconfirmed);
+  // A confirmed start whose started reply is still in the outbox: bound, its thread not yet created.
+  const queued = '1500000000000000002';
+  startRow(db, queued, 'confirmed', 'thr_queued');
+  threadRow(db, queued);
+  // A run confirmed long ago whose start record was pruned: only its thread and archive row are left.
+  const pruned = '1500000000000000003';
+  threadRow(db, pruned);
+  db.prepare('INSERT INTO bot_run_archives(discord_id, run_id) VALUES(?,?)').run(pruned, 'thr_pruned');
   for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
   // Replayed whole, it changes nothing and throws nothing.
   for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
-  assert.deepEqual(db.prepare('SELECT run_id, outcome FROM bot_run_replies').all(), [{ run_id: 'thr_old', outcome: 'predates' }]);
-  assert.ok(!RUN_REPLY_MIGRATIONS.some(sql => /^\s*ALTER\b/i.test(sql)), 'no bare ALTER');
+  // After the upgrade BB shows the unconfirmed run (`settleUnshown`), and the queued started reply opens its thread.
+  assert.equal(createStartStore(db as never, createSealer(() => ({ secrets: [], bbHosts: [] }))).confirm(unconfirmed, 'thr_unconfirmed', Date.now()), true);
+  recordCreatedRunThread(db as never, queued);
+  assert.equal(db.prepare('SELECT count(*) FROM bot_run_archives WHERE run_id IS NOT NULL').pluck().get(), 3, 'all three now look like runs with threads');
+  assert.deepEqual(await sweepPosts(db), [], 'none of them is posted');
+  // A start made after the upgrade is posted.
+  const fresh = '1500000000000000004';
+  startRow(db, fresh, 'confirmed', 'thr_fresh');
+  threadRow(db, fresh);
+  recordCreatedRunThread(db as never, fresh);
+  assert.deepEqual(await sweepPosts(db), [`bot:${fresh}~run`]);
 });
