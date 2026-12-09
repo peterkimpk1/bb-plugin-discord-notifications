@@ -44,9 +44,9 @@ const overview: Overview = {
 
 let people: PersonView[] = [
   { discordUserId: OWNER, name: 'Owner', hostId: 'host_mini', projectIds: ['proj_shop', 'proj_ops', 'proj_tools'],
-    ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light', 'lead'], permissionMode: 'accept-edits', pullRequest: 'ready' }, updatedAt: NOW - 30 * HOUR, isOwner: true },
+    ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light', 'lead'], permissionMode: 'accept-edits', pullRequest: 'ready' }, githubLogin: 'owner-gh', updatedAt: NOW - 30 * HOUR, isOwner: true },
   { discordUserId: ANA, name: 'Ana', hostId: 'host_ana', projectIds: ['proj_shop'],
-    ceiling: { seats: ['ui-author', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' }, updatedAt: NOW - 20 * HOUR, isOwner: false },
+    ceiling: { seats: ['ui-author', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' }, githubLogin: null, updatedAt: NOW - 20 * HOUR, isOwner: false },
 ];
 
 let channels: ChannelView[] = [
@@ -321,7 +321,8 @@ const api: Api = {
         const existing = people.find(x => x.discordUserId === p.discordUserId);
         if (existing && i.expectedUpdatedAt !== existing.updatedAt) return { ok: false, problems: ['Someone saved this person since you opened it. Reload to see their change.'] };
         if (!/^\d{17,20}$/.test(p.discordUserId)) return { ok: false, problems: ['A Discord user ID is 17 to 20 digits'] };
-        const view: PersonView = { ...p, updatedAt: Date.now(), isOwner: p.discordUserId === OWNER };
+        const githubLogin = p.githubLogin === undefined ? existing?.githubLogin ?? null : p.githubLogin?.trim().toLowerCase() || null;
+        const view: PersonView = { ...p, githubLogin, updatedAt: Date.now(), isOwner: p.discordUserId === OWNER };
         people = existing ? people.map(x => (x.discordUserId === p.discordUserId ? view : x)) : [...people, view];
         return { ok: true, person: view };
       }

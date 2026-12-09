@@ -24,6 +24,7 @@ import { botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
+import { contributorThreads, startAuthors, type ContributorSources } from './contributors.ts';
 import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type GatewayState, type SocketFactory, type SocketLike } from './gateway.ts';
 import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
@@ -563,6 +564,21 @@ export function createBot(
     },
   });
 
+  /**
+   * A read for Factory, or why there is none: the bot is off, or the store could not be read. Never an
+   * empty answer in their place, and the reason names nothing of the store or a secret.
+   */
+  function readForFactory<T>(read: (sources: ContributorSources) => T): T | { available: false; reason: string } {
+    const s = settings.current();
+    if (!s.token || !isBotToken(s.token)) return { available: false, reason: 'The Discord bot is off: no bot token is set' };
+    const hash = tokenHash(s.token);
+    try {
+      return read({ db: intake.db, seal: intake.seal, person: id => intake.people.get(id), guildsOf: ids => directory.guildsOf(hash, ids) });
+    } catch {
+      return { available: false, reason: 'The Discord plugin could not read its store' };
+    }
+  }
+
   let sender: { token: string; transport: DiscordTransport } | null = null;
 
   return {
@@ -640,6 +656,17 @@ export function createBot(
     /** The channel record each listed BB thread was started from, for threads this plugin started. */
     threadChannels(threadIds: readonly string[]): Record<string, string> {
       return Object.fromEntries(starts.channelsOf([...new Set(threadIds)]));
+    },
+    /** The bot's threads under other people's requests, for Factory's Contributors view (`contributors.ts`). */
+    contributorThreads(input: { sinceMs?: number; limit?: number }) {
+      // The owner's own requests are left out by the owner's id. Without one, nothing could be left out.
+      const owner = settings.current().owner;
+      if (!owner) return { available: false as const, reason: 'No owner is set: set the owner\'s Discord user ID in the plugin settings' };
+      return readForFactory(sources => ({ available: true as const, threads: contributorThreads(sources, owner, input) }));
+    },
+    /** Who started each listed run this plugin started, the owner included (`contributors.ts`). */
+    startAuthors(runThreadIds: readonly string[]) {
+      return readForFactory(sources => startAuthors(sources, runThreadIds));
     },
     prepareEnrollment,
     channelPlaces: (id: string) => places().filter(p => p.parent === id).map(p => p.id),

@@ -31,7 +31,7 @@ function channel(overrides: Partial<Channel> = {}): Channel {
 
 const ALL_SEATS = { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light', 'lead'], permissionMode: 'full', pullRequest: 'ready' } as const;
 function person(id: string, name: string, overrides: Partial<Person> = {}): Person {
-  return { discordUserId: id, name, hostId: `${name.toLowerCase()}-mini`, projectIds: ['proj_npi', 'proj_plugins'], ceiling: { ...ALL_SEATS, seats: [...ALL_SEATS.seats] }, updatedAt: 1, ...overrides };
+  return { discordUserId: id, name, hostId: `${name.toLowerCase()}-mini`, projectIds: ['proj_npi', 'proj_plugins'], ceiling: { ...ALL_SEATS, seats: [...ALL_SEATS.seats] }, githubLogin: null, updatedAt: 1, ...overrides };
 }
 const PETER_PERSON = person(PETER, 'Peter');
 

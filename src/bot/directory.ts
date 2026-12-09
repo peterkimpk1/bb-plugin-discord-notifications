@@ -325,6 +325,24 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
     },
 
     /**
+     * The server each of `discordChannelIds` is in, from every server row kept for this token, for
+     * those a row lists. A channel never moves to another server, so a row kept by an earlier session
+     * still answers this.
+     */
+    guildsOf(hash: string, discordChannelIds: readonly string[]): Map<string, string> {
+      const want = new Set(discordChannelIds);
+      const found = new Map<string, string>();
+      if (want.size === 0) return found;
+      for (const r of db.prepare("SELECT body FROM bot_directory WHERE token_hash=? AND key LIKE 'guild:%'").all(hash) as { body: string }[]) {
+        let parsed;
+        try { parsed = storedSchema.safeParse(JSON.parse(r.body)); } catch { continue; }
+        if (!parsed.success) continue;
+        for (const id of Object.keys(parsed.data.channels)) if (want.has(id)) found.set(id, parsed.data.id);
+      }
+      return found;
+    },
+
+    /**
      * The servers this session sent that hold one of `discordChannelIds`, with the bot's permissions
      * across each: where the role keeper works (`roles.ts`). A server not current in this session is
      * left out: what was kept for it may be out of date.

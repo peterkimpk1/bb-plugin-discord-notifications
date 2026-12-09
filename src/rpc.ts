@@ -4,6 +4,7 @@ import { recordOf } from './own.ts';
 import { channelInputSchema, PERMISSION_MODES, PULL_REQUEST_LIMITS } from './intake/channels.ts';
 import { GENERATED_NAME, IMAGE_MIMES } from './intake/images.ts';
 import { personInputSchema } from './intake/people.ts';
+import { AUTHORS_MAX_IDS, CONTRIBUTOR_STATES, RUN_THREAD_ID, THREADS_MAX_LIMIT } from './bot/contributors.ts';
 
 /** The data plane for the Channels and Learning pages. Secrets never cross it: webhooks go in, never out. */
 /** `effort` null: the seat runs at its model's default (`effortMode`). */
@@ -90,7 +91,7 @@ const saveResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(false), problems: z.array(z.string()) }),
 ]);
 
-export const personViewSchema = personInputSchema.extend({ updatedAt: z.number(), isOwner: z.boolean() });
+export const personViewSchema = personInputSchema.extend({ githubLogin: z.string().nullable(), updatedAt: z.number(), isOwner: z.boolean() });
 export type PersonView = z.infer<typeof personViewSchema>;
 const personResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), person: personViewSchema }),
@@ -211,6 +212,20 @@ const seatsSaveResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(false), stale: z.boolean(), problems: z.array(z.string()) }),
 ]);
 
+/**
+ * Factory's Contributors view (NM-3730, the shared contract with Amendment 1). Each read answers
+ * `{ available: false, reason }` when the bot is off or the store cannot be read, never an empty list.
+ */
+const threadIdSchema = z.string().regex(RUN_THREAD_ID);
+const unavailableSchema = z.object({ available: z.literal(false), reason: z.string() }).strict();
+const authorSchema = z.object({ authorId: z.string(), authorName: z.string().nullable(), githubLogin: z.string().nullable() }).strict();
+export const contributorThreadSchema = z.object({
+  threadId: z.string(), guildId: z.string().nullable(), channelId: z.string(), authorId: z.string(), authorName: z.string().nullable(), githubLogin: z.string().nullable(),
+  request: z.string(), state: z.enum(CONTRIBUTOR_STATES), openQuestion: z.string().nullable(), runThreadId: z.string().nullable(), taskKey: z.string().nullable(), createdAt: z.number(),
+}).strict();
+const contributorThreadsResult = z.union([z.object({ available: z.literal(true), threads: z.array(contributorThreadSchema) }).strict(), unavailableSchema]);
+const startAuthorsResult = z.union([unavailableSchema, z.record(threadIdSchema, authorSchema)]);
+
 export const rpcContract = defineRpcContract({
   overview: { input: z.null(), output: overviewSchema },
   'channels.list': { input: z.null(), output: z.object({ channels: z.array(channelViewSchema) }) },
@@ -229,6 +244,16 @@ export const rpcContract = defineRpcContract({
   'threads.channels': {
     input: z.object({ threadIds: z.array(z.string().regex(/^thr_[a-z0-9_-]{1,64}$/)).min(1).max(200) }).strict(),
     output: z.object({ channels: z.record(z.string(), z.string()) }),
+  },
+  /** The bot's threads under other people's requests, newest first; the owner's are left out. `sinceMs` defaults to 30 days ago, `limit` to 200. */
+  'contributors.threads': {
+    input: z.object({ sinceMs: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(THREADS_MAX_LIMIT).optional() }).strict(),
+    output: contributorThreadsResult,
+  },
+  /** Who started each listed run, for runs this plugin started; the owner included. Others are left out. */
+  'starts.authors': {
+    input: z.object({ runThreadIds: z.array(threadIdSchema).max(AUTHORS_MAX_IDS) }).strict(),
+    output: startAuthorsResult,
   },
   'seats.get': { input: z.null(), output: seatsViewSchema },
   /** Rewrites the routing registry's seats; refused when the path names another file than `token`, or the file changed since. */
