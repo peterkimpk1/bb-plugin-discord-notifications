@@ -150,3 +150,14 @@ test('in both reply styles, with starting on and off, the read 5 repros name the
     } finally { await t.stop(); }
   }
 });
+
+test('when a Codex option is dropped before a seat on a provider BB added, the refusal still names the added seat', () => {
+  // Main's fixture, floor high, with chores-reviews on Google Neon; the ceiling allows it and the Codex hard-backend.
+  const raw = JSON.parse(readFileSync(new URL('./fixtures/registry.json', import.meta.url), 'utf8'));
+  raw.pools['google-neon'] = 'Google Neon usage';
+  raw.seats['chores-reviews'] = { provider: GOOGLE, model: 'gemini-neon-2', effort: 'ultra', pool: 'google-neon', subagents: false };
+  const o = routeOf(parseRegistry(raw), `${REPRO} effort:low`, ['hard-backend', 'chores-reviews']) as Extract<Outcome, { kind: 'refused' }>;
+  assert.equal(o.kind, 'refused');
+  assert.deepEqual(o.route, { work: 'review', seats: ['chores-reviews'] });
+  assert.match(o.why.at(-1)!, /^seat chores-reviews runs at effort ultra for review work; effort low is not one/);
+});
