@@ -1,0 +1,624 @@
+/**
+ * Steering a run from its Discord thread (FV-16, NM-3459). Off until `discordSteering` is on; with
+ * it off nothing here reads BB, writes to Discord or answers a press, and a reply in a run's thread
+ * gets the dry reply it always did.
+ *
+ * With it on, each run this plugin started from Discord, while it is going, has one card in the
+ * Discord thread the bot opened for it (`card.ts`): its state, its task's GitHub issue, its pull
+ * request, the question it waits on with an option per button, and Stop. The card is one message,
+ * edited in place, and an edit goes out only when what it shows changed: a burst of changes waits
+ * `debounceMs` after the last one and becomes one edit, and a newer card replaces an edit still
+ * waiting (a rate limit included, which the outbox waits out through `limiter.ts`). A run that
+ * finished before it had a card never gets one. The owner is mentioned once when the run first needs
+ * them and once when it is ready, each a message of its own; nothing else pings anyone.
+ *
+ * Only the owner acts, and only on a run the owner started, in its thread, with intake not paused,
+ * the channel record still pointing where the thread is and the owner still on its list
+ * (`allowed`, read again from the settings of that moment right before every call to BB):
+ * - The owner's typed reply in the thread goes to the run as their next message
+ *   (`threads.send`, `steer-if-active`), or answers the question it waits on when that takes text.
+ *   Anyone else's reply, an edit and a reply to a finished run send nothing (`gate.ts` and `reply`).
+ * - Stop ends the run, once, and the card says who stopped it. A pick answers the question once;
+ *   the buttons lock and name who answered. Anyone else pressing gets a line only they see.
+ * - A reply asking to merge, deploy, approve or touch production, and any approval the run waits
+ *   on, stay in BB: nothing is sent and the reply says to do it in BB.
+ *
+ * A press is answered within Discord's three seconds, before any call to BB: a deferred update, or
+ * the private refusal. A press whose answer Discord did not take does nothing, and a press while
+ * intake is paused gets no answer at all. Each call to BB is claimed before it is made
+ * (`discord_claims`), so a press or a reply handled again never repeats one.
+ */
+import { z } from 'zod';
+import type { Db } from '../db.ts';
+import type { Sealer } from '../egress.ts';
+import type { DiscordDelivery } from '../discord/delivery.ts';
+import type { OutgoingRow } from '../discord/queue.ts';
+import type { DiscordPayload, RunStatus } from '../discord/types.ts';
+import type { InteractionAnswer } from '../discord/webhook.ts';
+import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
+import type { Intake } from '../intake/service.ts';
+import { bounded, Stopped } from '../lifecycle.ts';
+import { asksApproval, cardBody, decodeButton, encodeButton, MAX_OPTIONS, type CardOption, type CardView } from './card.ts';
+import { allowed, type Envelope, type GateView } from './gate.ts';
+import * as say from './replies.ts';
+import { BOT, replyLane } from './seam.ts';
+import { AT_REST, isGone, type StartStore } from './starts.ts';
+import type { BotStore, BoundThread, Settled } from './store.ts';
+
+/** What steering calls in BB, each only when called. */
+export interface SteerSource {
+  get(input: { threadId: string }): Promise<unknown>;
+  interactions(input: { threadId: string }): Promise<unknown>;
+  resolve(input: { threadId: string; interactionId: string; resolution: { kind: 'user_answer'; answers: Record<string, { selected: string[]; freeText?: string }> } }): Promise<unknown>;
+  send(input: { threadId: string; input: { type: 'text'; text: string; mentions: [] }[]; mode: 'steer-if-active' }): Promise<unknown>;
+  stop(input: { threadId: string }): Promise<unknown>;
+  /** The pull request on an environment's branch: its row from the GitHub PR Status plugin. */
+  pullRequest(input: { environmentId: string }): Promise<unknown>;
+}
+
+export interface SteerDeps {
+  db: Db;
+  seal: Sealer;
+  store: Pick<BotStore, 'thread'>;
+  starts: Pick<StartStore, 'get'>;
+  channels: Pick<Intake['channels'], 'get'>;
+  people: Pick<Intake['people'], 'get'>;
+  delivery: Pick<DiscordDelivery, 'postPayloads' | 'postOnce' | 'status' | 'queue'>;
+  bb: SteerSource;
+  /** The gate's view of the settings now (`gate.ts`), read at every check. */
+  view(): GateView;
+  /** `discordSteering`, read at every check. */
+  on(): boolean;
+  /** The GitHub issue the tracker mirror made for a task key, or null (`mirrorIssues`). */
+  issueFor(taskKey: string | null): string | null;
+  /** Answers one press (`botInteractionAnswer`); true only when Discord took the answer. */
+  answer(interaction: { id: string; token: string }, answer: InteractionAnswer, signal: AbortSignal): Promise<boolean>;
+  /** Called after rows were queued, so the delivery service sends them now. */
+  queued(): void;
+  warn(line: string): void;
+  now?: () => number;
+  mono?: () => number;
+  /** How long a card waits after the last change before it is edited. */
+  debounceMs?: number;
+}
+
+/** What a reply in a run's thread came to: how the message settles and what it is told. */
+export interface Steered { state: Settled; why: string; reply: say.Reply | null }
+/** What `reply` needs from intake about the message. */
+export interface ReplyFacts {
+  /** The gate's check on the message with the settings of this moment; null when it may still be answered. */
+  check(): { state: Settled; why: string } | null;
+  /** Images the message carried that were kept. None of them reaches the run. */
+  images: number;
+  /** The sealer changed nothing in the stored text (`BotStore.unchanged`). */
+  unchanged: boolean;
+}
+
+/** The longest one call to BB may take. */
+const HOST_MS = 10_000;
+const DEBOUNCE_MS = 2_000;
+/** A run's card is edited at the latest this long after the first of a stream of changes. */
+const DEBOUNCE_MAX = 4;
+
+const SNOWFLAKE = z.string().regex(/^\d{1,20}$/);
+const pressSchema = z.object({
+  id: SNOWFLAKE, type: z.literal(3), token: z.string().min(1).max(512), channel_id: SNOWFLAKE,
+  member: z.object({ user: z.object({ id: SNOWFLAKE }).passthrough() }).passthrough().optional(),
+  user: z.object({ id: SNOWFLAKE }).passthrough().optional(),
+  message: z.object({ id: SNOWFLAKE }).passthrough(),
+  data: z.object({ custom_id: z.string().max(100), component_type: z.literal(2) }).passthrough(),
+}).passthrough();
+const threadSchema = z.object({
+  id: z.string(), status: z.string(), deletedAt: z.number().nullish(),
+  queuedMessageCount: z.number().optional(), environmentId: z.string().nullish(),
+}).passthrough();
+const pendingSchema = z.array(z.object({ id: z.string(), status: z.string(), payload: z.unknown().optional() }).passthrough());
+const questionSchema = z.object({
+  kind: z.literal('user_question'),
+  questions: z.array(z.object({
+    id: z.string(), prompt: z.string(), multiSelect: z.boolean().optional(), allowFreeText: z.boolean().optional(),
+    options: z.array(z.object({ label: z.string(), value: z.string() }).passthrough()).optional(),
+  }).passthrough()).min(1),
+}).passthrough();
+const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
+
+/** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
+const PRIVATE = {
+  notCard: 'This button is not on a run\'s card that the bot keeps, so nothing was done.',
+  owner: 'Only the person who started this run can use these buttons.',
+  off: 'Steering from Discord is off, so nothing was done. Use BB.',
+  blocked: 'This run cannot be steered from Discord right now, so nothing was done. Use BB.',
+  stale: 'This card is out of date, so nothing was done. Use the newest card in this thread, or BB.',
+  noRun: 'This thread has no run to steer, so nothing was done.',
+  stopped: 'This run was already stopped.',
+  answered: 'This question was already answered.',
+} as const;
+
+/** One pending interaction as the card and a reply read it. */
+type Waiting =
+  | { kind: 'question'; interactionId: string; questionId: string; prompt: string; options: { label: string; value: string }[]; buttons: boolean; freeText: boolean; why: 'approval' | 'several' | null }
+  | { kind: 'approval'; interactionId: string }
+  | { kind: 'other'; interactionId: string };
+
+/** The run as BB has it now, with what this plugin did to it. */
+interface RunRead {
+  gone: boolean;
+  status: string;
+  environmentId: string | null;
+  queued: number;
+  waiting: Waiting[];
+}
+
+/** What a question that was answered from Discord showed, kept while the card still shows it. */
+interface Answered { interactionId: string; prompt: string; options: string[]; picked: number | null; by: string }
+
+const stopKey = (runId: string) => `steer:stop:${runId}`;
+const answerKey = (runId: string, interactionId: string) => `steer:answer:${runId}:${interactionId}`;
+const sendKey = (messageId: string) => `steer:send:${messageId}`;
+const finalKey = (discordId: string) => `steer:final:${discordId}`;
+const cardRunId = (discordId: string) => `card:${discordId}`;
+/** A steering row's id: the run's card, or one of its two pings, in the run's Discord thread. */
+const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs|ready)#\d{3}$/;
+
+/** A People name as a card shows it, or a plain word when it is not shaped like a name. */
+function nameOf(person: { name: string } | null): string {
+  const name = person?.name.trim() ?? '';
+  return /^[\p{L}\p{N}][\p{L}\p{N} .'_-]{0,39}$/u.test(name) ? name : 'the owner';
+}
+
+/** A question's options as buttons: one question, one pick, at most `MAX_OPTIONS`, and nothing about approvals. */
+function waitingOf(raw: { id: string; payload?: unknown }): Waiting {
+  const q = questionSchema.safeParse(raw.payload);
+  if (!q.success) {
+    const kind = (raw.payload as { kind?: unknown } | undefined)?.kind;
+    return kind === 'approval' ? { kind: 'approval', interactionId: raw.id } : { kind: 'other', interactionId: raw.id };
+  }
+  const first = q.data.questions[0]!;
+  const options = (first.options ?? []).map(o => ({ label: o.label, value: o.value }));
+  const several = q.data.questions.length > 1;
+  const approval = asksApproval(first.prompt) || options.some(o => asksApproval(o.label));
+  const buttons = !several && !approval && first.multiSelect !== true && options.length > 0 && options.length <= MAX_OPTIONS
+    && options.every((_, i) => encodeButton({ kind: 'pick', interactionId: raw.id, option: i }) !== null);
+  return {
+    kind: 'question', interactionId: raw.id, questionId: first.id, prompt: first.prompt, options, buttons,
+    freeText: !several && !approval && first.allowFreeText === true, why: approval ? 'approval' : several ? 'several' : null,
+  };
+}
+
+export function createSteering(d: SteerDeps) {
+  const now = d.now ?? (() => Date.now());
+  const mono = d.mono ?? (() => performance.now());
+  const queue = d.delivery.queue;
+  /** The last card queued for each run, and its event, so an unchanged card is not sent again. */
+  const last = new Map<string, { shown: string; eventId: string }>();
+  /** Questions answered from Discord, by the run's Discord thread. */
+  const answered = new Map<string, Answered>();
+  /** Calls to BB made from a press right now, by claim key: a second press while one is out does nothing. */
+  const busy = new Set<string>();
+  /** Presses already handled, by interaction id: a delivery repeated by the gateway is not answered twice. */
+  const pressed = new Set<string>();
+  let seq = 0;
+
+  /** The gateway run cards are kept for, while there is one. */
+  let active: { current: () => boolean; signal: AbortSignal } | null = null;
+  const live = (a: typeof active): a is NonNullable<typeof active> => !!a && !a.signal.aborted && a.current();
+
+  /**
+   * Whether the owner may act on the run in Discord thread `threadId` now: steering is on, intake is
+   * not paused, the thread is one the bot opened for a request of the owner's, under the channel its
+   * record points at now, with the owner on its list. `who` is the person acting.
+   */
+  function authorized(threadId: string, who: string): { bound: BoundThread; why: null } | { bound: BoundThread | null; why: keyof typeof PRIVATE } {
+    const bound = d.store.thread(threadId);
+    if (!bound || bound.originMessageId !== threadId) return { bound: null, why: 'notCard' };
+    const view = d.view();
+    if (!view.owner || who !== view.owner || bound.authorId !== view.owner) return { bound, why: 'owner' };
+    if (!d.on()) return { bound, why: 'off' };
+    // A press is aimed at the bot whatever the channel's trigger, and is handled now or never.
+    if (allowed({ id: threadId, channelId: threadId, authorId: who, mentioned: true }, { ...view, pausedSince: () => false })) return { bound, why: 'blocked' };
+    return { bound, why: null };
+  }
+
+  /** The run as BB has it now. Rejects when BB could not be read; a thread BB no longer has is `gone`. */
+  async function readRun(runId: string, signal: AbortSignal): Promise<RunRead> {
+    let read: unknown;
+    try { read = await bounded(d.bb.get({ threadId: runId }), signal, HOST_MS); }
+    catch (error) {
+      if (isGone(error)) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
+      throw error;
+    }
+    const thread = threadSchema.safeParse(read);
+    if (!thread.success || thread.data.id !== runId) throw new Error('BB answered with another thread');
+    if (thread.data.deletedAt) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
+    const listed = pendingSchema.safeParse(await bounded(d.bb.interactions({ threadId: runId }), signal, HOST_MS));
+    if (!listed.success) throw new Error('BB answered with no interactions');
+    const waiting = listed.data.filter(i => i.status === 'pending').map(waitingOf);
+    return { gone: false, status: thread.data.status, environmentId: thread.data.environmentId ?? null, queued: thread.data.queuedMessageCount ?? 0, waiting };
+  }
+
+  /** How a stop asked from Discord stands for a run: asked and not yet answered by BB, done, or none. */
+  function stopOf(runId: string): { state: 'stopping' | 'stopped'; by: string } | null {
+    const claim = queue.claimed(stopKey(runId));
+    const m = claim && /^(stopping|stopped):(\d{1,20})$/.exec(claim.eventId);
+    return m ? { state: m[1] as 'stopping' | 'stopped', by: m[2]! } : null;
+  }
+
+  const finishedRun = (run: RunRead, stop: ReturnType<typeof stopOf>) =>
+    run.gone || run.status === 'error' || stop?.state === 'stopped' || (AT_REST.has(run.status) && run.waiting.length === 0 && run.queued === 0);
+
+  // ---- The card --------------------------------------------------------------------------------
+
+  type Row = { discord_id: string; run_id: string; channel: string; parent_channel_id: string; author_id: string };
+  interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean }
+
+  /** What the card shows now, from BB and from what was done here. */
+  async function decide(row: Row, level: 'full' | 'summary', signal: AbortSignal): Promise<Decided | null> {
+    const record = d.starts.get(row.discord_id);
+    if (!record || record.runThreadId !== row.run_id) return null;
+    const run = await readRun(row.run_id, signal);
+    const stop = stopOf(row.run_id);
+    const finished = finishedRun(run, stop);
+    const full = level === 'full';
+    const notes: string[] = [];
+    let status: RunStatus;
+    let pullRequest: string | null = null;
+    if (run.gone) { status = 'stopped'; notes.push('This run is no longer in BB.'); }
+    else if (stop?.state === 'stopped' || (stop && finished)) { status = 'stopped'; notes.push(full ? `Stopped by ${nameOf(d.people.get(stop.by))}.` : 'Stopped from Discord.'); }
+    else if (run.status === 'error') status = 'failed';
+    else if (run.waiting.length > 0) status = 'needs_input';
+    else if (finished) {
+      pullRequest = run.environmentId ? await pullRequestOf(run.environmentId, signal) : null;
+      status = pullRequest ? 'pr_ready' : 'done';
+    } else status = 'working';
+    if (!finished && (stop?.state === 'stopping' || run.status === 'stopping')) notes.push('Stopping.');
+
+    let prompt: string | null = null;
+    let options: CardOption[] = [];
+    let open = false;
+    const first = finished ? undefined : run.waiting[0];
+    // An answer stays on the card until the run asks something else.
+    if (first) answered.delete(row.discord_id);
+    if (first?.kind === 'approval') notes.push('This run is waiting on an approval. Give it in BB.');
+    else if (first?.kind === 'other') notes.push('This run is waiting on something in BB. Answer it there.');
+    else if (first?.kind === 'question') {
+      prompt = first.prompt;
+      if (first.buttons) {
+        options = first.options.map((o, i) => ({ label: o.label, customId: encodeButton({ kind: 'pick', interactionId: first.interactionId, option: i })!, picked: false }));
+        open = true;
+      }
+      notes.push(!full ? (first.freeText ? 'A question is waiting. Reply in this thread to answer it, or answer it in BB.' : 'A question is waiting. Answer it in BB.')
+        : first.why === 'approval' ? 'This question is about merging, deploying or production. Answer it in BB.'
+          : first.why === 'several' ? 'This run asked more than one question. Answer them in BB.'
+            : first.buttons && first.freeText ? 'Pick an option, or reply in this thread to answer.'
+              : first.buttons ? 'Pick an option.'
+                : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
+    } else if (!finished) {
+      const done = answered.get(row.discord_id);
+      if (done) {
+        prompt = done.prompt;
+        options = done.options.map((label, i) => ({ label, customId: encodeButton({ kind: 'pick', interactionId: done.interactionId, option: i })!, picked: i === done.picked }));
+        const label = done.picked === null ? null : done.options[done.picked];
+        notes.push(!full ? 'Answered from Discord.' : label ? `Answered by ${done.by}: ${redactRunText(d.seal.redact(label))}.` : `Answered by ${done.by}.`);
+      }
+    }
+    const view: CardView = {
+      title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
+      options: full ? options : [], open, stop: !finished && stop === null, level, at: record.sentAt,
+    };
+    return { view, finished, needs: status === 'needs_input', ready: status === 'pr_ready' || status === 'done' };
+  }
+
+  async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
+    try {
+      const pr = pullSchema.safeParse(await bounded(d.bb.pullRequest({ environmentId }), signal, HOST_MS));
+      return pr.success ? gitHubPullUrl(pr.data.pullRequest.url) : null;
+    } catch { return null; }
+  }
+
+  /** The card's write: the first one creates it in the run's thread, every later one edits it there. */
+  const cardPayload = (discordId: string, view: CardView): DiscordPayload => ({
+    part: 0, write: { kind: 'run-root', runId: cardRunId(discordId), threadName: 'Run', threadId: discordId },
+    body: cardBody(view, d.seal), files: [], rootReaction: null, shows: view.level,
+  });
+  /** A ping of the owner, the one kind of message that names anyone. */
+  const pingPayload = (discordId: string, owner: string, words: string): DiscordPayload => ({
+    part: 0, write: { kind: 'thread', threadId: discordId, under: null },
+    body: { content: `<@${owner}> ${words}`, allowed_mentions: { parse: [], users: [owner] } }, files: [], rootReaction: null,
+  });
+
+  /** The card's root as the outbox has it: confirmed, sent and never confirmed, or not made. */
+  function cardRoot(discordId: string): { messageId: string } | 'unconfirmed' | null {
+    const row = d.db.prepare('SELECT message_id FROM discord_runs WHERE run_id=?').get(cardRunId(discordId)) as { message_id: string } | undefined;
+    if (!row) return null;
+    return row.message_id ? { messageId: row.message_id } : 'unconfirmed';
+  }
+
+  /** Queues what changed for one run, in one transaction. True when anything was queued. */
+  function commit(row: Row, decided: Decided): boolean {
+    const id = row.discord_id;
+    const lane = replyLane(id);
+    return d.db.transaction(() => {
+      const root = cardRoot(id);
+      // A run that finished before it had a card gets none, and is never looked at again.
+      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); return false; }
+      // Discord may show a card the outbox never heard back about: it is not posted again, and nothing
+      // can edit it, so the run is left as it is.
+      if (root === 'unconfirmed') { if (decided.finished) queue.claim(finalKey(id), 'unconfirmed', now()); return false; }
+      let added = false;
+      const payload = cardPayload(id, decided.view);
+      const shown = JSON.stringify(payload.body);
+      const before = last.get(id);
+      // The same card again is not sent again: not while it waits or after it went, and not after
+      // Discord refused it either, since asking again would be refused again. A change, or new
+      // settings (`refresh`), sends it.
+      const standing = before?.shown === shown && d.delivery.status(before.eventId).some(r => r.status !== 'skipped');
+      if (!standing) {
+        const eventId = `steer:${id}~card${now()}-${++seq}`;
+        queue.supersede(`steer:${id}~card`, 'Not needed: a newer card replaced it');
+        added = d.delivery.postPayloads(eventId, lane, BOT, [payload], new Map()) || added;
+        last.set(id, { shown, eventId });
+      }
+      if (decided.needs) added = d.delivery.postOnce(`steer:needs:${id}`, false, null, `steer:${id}~needs`, lane, BOT, [pingPayload(id, row.author_id, 'This run needs you. See the card above.')], new Map()).queued || added;
+      if (decided.finished && decided.ready) added = d.delivery.postOnce(`steer:ready:${id}`, false, null, `steer:${id}~ready`, lane, BOT, [pingPayload(id, row.author_id, 'This run is ready. See the card above.')], new Map()).queued || added;
+      if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); }
+      return added;
+    })();
+  }
+
+  /** One look at every going run started from Discord. */
+  async function pass(current: () => boolean, signal: AbortSignal) {
+    if (!d.on()) return;
+    // The thread under a request has the request's id: only such a thread, opened for this run, gets a card.
+    const rows = d.db.prepare(`SELECT a.discord_id, a.run_id, t.channel, t.parent_channel_id, t.author_id
+      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id AND t.origin_message_id=a.discord_id
+      WHERE a.run_id IS NOT NULL AND a.outcome IS NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)
+        AND NOT EXISTS (SELECT 1 FROM discord_claims c WHERE c.key='steer:final:' || a.discord_id)
+      ORDER BY a.rowid`).all() as Row[];
+    let added = false;
+    for (const row of rows) {
+      const ok = () => !signal.aborted && current() && d.on() && !d.view().paused;
+      if (!ok()) break;
+      const level = () => {
+        const channel = d.channels.get(row.channel);
+        return channel?.discordChannelId === row.parent_channel_id ? channel.level : null;
+      };
+      // Nothing is shown or said for a run its owner could not act on now (`authorized`).
+      const may = () => level() !== null && authorized(row.discord_id, row.author_id).why === null;
+      if (!may()) continue;
+      const decided = await decide(row, level()!, signal).catch(error => {
+        if (!signal.aborted) d.warn(`discord steering: run ${row.run_id} not read: ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+      });
+      // Everything read again after the wait.
+      if (!decided || !ok() || !may() || level() !== decided.view.level) continue;
+      added = commit(row, decided) || added;
+    }
+    if (added) d.queued();
+  }
+
+  let running = false;
+  let again = false;
+  /** One pass, single-flight: a call while one runs makes it look once more when it ends. */
+  async function sweep() {
+    const a = active;
+    if (!live(a)) return;
+    if (running) { again = true; return; }
+    running = true;
+    try {
+      do { again = false; await pass(a.current, a.signal); } while (again && live(a));
+    } finally { running = false; }
+  }
+  const look = () => { void sweep().catch(error => d.warn(`discord steering: ${error instanceof Error ? error.message : String(error)}`)); };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let firstChange = 0;
+  /**
+   * Something a card shows may have changed. The cards are looked at `debounceMs` after the last such
+   * change, and never later than a few of those after the first, so a burst is one edit.
+   */
+  function changed() {
+    if (!live(active) || !d.on()) return;
+    const wait = d.debounceMs ?? DEBOUNCE_MS;
+    if (timer) clearTimeout(timer);
+    else firstChange = mono();
+    timer = setTimeout(() => { timer = null; look(); }, Math.max(0, Math.min(wait, firstChange + wait * DEBOUNCE_MAX - mono())));
+    timer.unref?.();
+  }
+
+  // ---- A press ---------------------------------------------------------------------------------
+
+  /**
+   * A gateway INTERACTION_CREATE. Anything that is not a press of one of this plugin's buttons is
+   * left alone. Synchronous to the gateway: what it does with BB happens after the answer to Discord.
+   */
+  function press(raw: unknown) {
+    const p = pressSchema.safeParse(raw);
+    if (!p.success) return;
+    const button = decodeButton(p.data.data.custom_id);
+    const a = active;
+    if (!button || !live(a)) return;
+    if (pressed.has(p.data.id)) return;
+    pressed.add(p.data.id);
+    if (pressed.size > 1000) pressed.delete(pressed.values().next().value!);
+    // A paused bot answers nothing, not even a press.
+    if (d.view().paused) return;
+    const who = p.data.member?.user.id ?? p.data.user?.id;
+    if (!who) return;
+    void act(p.data, button, who, a.signal).catch(error => { if (!a.signal.aborted) d.warn(`discord steering: a press failed: ${error instanceof Error ? error.message : String(error)}`); });
+  }
+
+  async function act(p: z.infer<typeof pressSchema>, button: NonNullable<ReturnType<typeof decodeButton>>, who: string, signal: AbortSignal) {
+    const interaction = { id: p.id, token: p.token };
+    const refuse = (why: keyof typeof PRIVATE) => d.answer(interaction, { type: 4, data: { content: PRIVATE[why], flags: 64, allowed_mentions: { parse: [] } } }, signal);
+    const at = authorized(p.channel_id, who);
+    if (at.why) { await refuse(at.why); return; }
+    const root = cardRoot(p.channel_id);
+    if (!root || root === 'unconfirmed' || root.messageId !== p.message.id) { await refuse('stale'); return; }
+    const runId = d.starts.get(at.bound.originMessageId)?.runThreadId;
+    if (!runId) { await refuse('noRun'); return; }
+    const key = button.kind === 'stop' ? stopKey(runId) : answerKey(runId, button.interactionId);
+    if (queue.claimed(key) || busy.has(key)) { await refuse(button.kind === 'stop' ? 'stopped' : 'answered'); return; }
+    busy.add(key);
+    try {
+      // Acknowledged before BB is called; a press Discord did not take does nothing.
+      if (!await d.answer(interaction, { type: 6 }, signal)) return;
+      if (button.kind === 'stop') await stop(p.channel_id, runId, who, signal);
+      else await pick(p.channel_id, runId, button, who, signal);
+    } finally { busy.delete(key); }
+  }
+
+  async function stop(threadId: string, runId: string, who: string, signal: AbortSignal) {
+    const key = stopKey(runId);
+    const asked = `stopping:${who}`;
+    // Read again at the moment of the call.
+    if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
+    changed();
+    try {
+      await bounded(d.bb.stop({ threadId: runId }), signal, HOST_MS);
+      queue.reclaim(key, asked, `stopped:${who}`);
+    } catch (error) {
+      queue.release(key, asked);
+      if (!signal.aborted) d.warn(`discord steering: run ${runId} not stopped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    changed();
+  }
+
+  async function pick(threadId: string, runId: string, button: Extract<NonNullable<ReturnType<typeof decodeButton>>, { kind: 'pick' }>, who: string, signal: AbortSignal) {
+    const run = await readRun(runId, signal).catch(() => null);
+    const q = run?.waiting.find(w => w.interactionId === button.interactionId);
+    const option = q?.kind === 'question' && q.buttons ? q.options[button.option] : undefined;
+    if (!q || q.kind !== 'question' || !option) { changed(); return; }
+    const key = answerKey(runId, q.interactionId);
+    const asked = `answering:${who}`;
+    if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
+    try {
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [option.value] } } } }), signal, HOST_MS);
+      queue.reclaim(key, asked, `answered:${who}`);
+      answered.set(threadId, { interactionId: q.interactionId, prompt: q.prompt, options: q.options.map(o => o.label), picked: button.option, by: nameOf(d.people.get(who)) });
+    } catch (error) {
+      queue.release(key, asked);
+      if (!signal.aborted) d.warn(`discord steering: question on run ${runId} not answered: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    changed();
+  }
+
+  // ---- A reply ---------------------------------------------------------------------------------
+
+  /**
+   * The owner's reply in their run's thread, when steering is on: it goes to the run, answers the
+   * question the run waits on, or is refused with a line that says why. Null when steering is off or
+   * the thread has no run, so intake handles it as it always did. Rejects only when `signal` aborts.
+   */
+  async function reply(e: Envelope, bound: BoundThread, facts: ReplyFacts, signal: AbortSignal): Promise<Steered | null> {
+    if (!d.on()) return null;
+    const runId = d.starts.get(bound.originMessageId)?.runThreadId;
+    if (!runId) return null;
+    const out = (state: Settled, why: string, key: say.Steered): Steered => ({ state, why, reply: say.steered(key) });
+    /** The settings of this moment, read again after every wait and right before every call to BB. */
+    const blocked = (): Steered | null => {
+      const no = facts.check();
+      if (no) return { state: no.state, why: no.why, reply: null };
+      return d.on() ? null : { state: 'ignored', why: 'steering from Discord was turned off', reply: null };
+    };
+    let run: RunRead;
+    try { run = await readRun(runId, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return blocked() ?? out('failed', 'BB could not be read', 'steer-unread');
+    }
+    const no = blocked();
+    if (no) return no;
+    if (finishedRun(run, stopOf(runId))) return out('refused', 'the run has finished', 'steer-finished');
+    if (asksApproval(e.text)) return out('refused', 'it asks to merge, deploy, approve or touch production', 'steer-approval');
+    if (run.waiting.some(w => w.kind === 'approval')) return out('refused', 'the run waits on an approval', 'steer-approval-waiting');
+    if (!facts.unchanged) return out('refused', 'the sealer changed the text', 'steer-redacted');
+    const text = e.text.trim();
+    if (!text) return out('refused', 'it has no text, and images do not reach a run', 'steer-images');
+    if (run.waiting.length > 0) {
+      const only = run.waiting.length === 1 ? run.waiting[0]! : null;
+      if (only?.kind !== 'question' || !only.freeText) return out('refused', 'the run waits on a question a reply cannot answer', 'steer-question');
+      return answerWith(only, runId, e, text, blocked, signal);
+    }
+    const key = sendKey(e.id);
+    if (queue.claimed(key)) return out('unconfirmed', 'an earlier pass may have sent it', 'steer-unknown');
+    const late = blocked();
+    if (late) return late;
+    queue.claim(key, 'sending', now());
+    try { await bounded(d.bb.send({ threadId: runId, input: [{ type: 'text', text, mentions: [] }], mode: 'steer-if-active' }), signal, HOST_MS); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return error instanceof Stopped ? out('unconfirmed', 'BB did not answer the send in time', 'steer-unknown') : out('failed', 'BB refused the send', 'steer-refused');
+    }
+    queue.reclaim(key, 'sending', 'sent');
+    changed();
+    return out('replied', 'sent to the run', facts.images > 0 ? 'steer-sent-text' : 'steer-sent');
+  }
+
+  async function answerWith(q: Extract<Waiting, { kind: 'question' }>, runId: string, e: Envelope, text: string, blocked: () => Steered | null, signal: AbortSignal): Promise<Steered> {
+    const out = (state: Settled, why: string, key: say.Steered): Steered => ({ state, why, reply: say.steered(key) });
+    const key = answerKey(runId, q.interactionId);
+    if (queue.claimed(key) || busy.has(key)) return out('refused', 'the question was already answered', 'steer-question');
+    const late = blocked();
+    if (late) return late;
+    const asked = `answering:${e.authorId}`;
+    if (!queue.claim(key, asked, now())) return out('refused', 'the question was already answered', 'steer-question');
+    try {
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [], freeText: text } } } }), signal, HOST_MS);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (error instanceof Stopped) return out('unconfirmed', 'BB did not answer in time', 'steer-unknown');
+      queue.release(key, asked);
+      return out('failed', 'BB refused the answer', 'steer-refused');
+    }
+    queue.reclaim(key, asked, `answered:${e.authorId}`);
+    answered.set(e.channelId, { interactionId: q.interactionId, prompt: q.prompt, options: [], picked: null, by: nameOf(d.people.get(e.authorId)) });
+    changed();
+    return out('replied', 'answered the run\'s question', 'steer-answered');
+  }
+
+  // ---- Sending ---------------------------------------------------------------------------------
+
+  /**
+   * Asked when a steering row is about to be sent: null sends it. It goes only into the run's own
+   * Discord thread, while steering is on and the owner may act there now; a card written for a
+   * channel that shows everything is not sent once the channel shows summaries only.
+   */
+  function sendable(row: OutgoingRow): { refuse: string } | { skip: string } | null {
+    const m = STEER_ROW.exec(row.id);
+    if (!m) return { refuse: 'Not sent: not a steering message' };
+    const id = m[1]!;
+    if (!d.on()) return { refuse: 'Not sent: steering from Discord is off' };
+    const at = authorized(id, d.view().owner ?? '');
+    if (at.why) return { refuse: `Not sent: ${PRIVATE[at.why]}` };
+    const card = m[2]!.startsWith('card');
+    const aims = card
+      ? row.write.kind === 'run-root' && row.write.runId === cardRunId(id) && row.write.threadId === id
+      : row.write.kind === 'thread' && row.write.threadId === id && row.write.under === null;
+    if (!aims) return { refuse: 'Not sent: it is aimed somewhere other than the run\'s own thread' };
+    if (card && row.shows === 'full' && d.channels.get(at.bound.channel)?.level === 'summary') return { skip: 'Not sent in full: this channel shows summaries only' };
+    return null;
+  }
+
+  return {
+    /** Keeps cards for one gateway run; its signal ends it. */
+    attach(current: () => boolean, signal: AbortSignal) {
+      active = { current, signal };
+      signal.addEventListener('abort', () => {
+        if (active?.signal !== signal) return;
+        active = null;
+        if (timer) { clearTimeout(timer); timer = null; }
+      }, { once: true });
+      look();
+    },
+    /** Looks at every card now: the periodic tick. */
+    look,
+    /** The settings changed: every card is looked at now, and one Discord refused before is sent again. */
+    refresh() { last.clear(); look(); },
+    changed,
+    press,
+    reply,
+    sendable,
+  };
+}
+export type Steering = ReturnType<typeof createSteering>;

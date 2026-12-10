@@ -75,6 +75,7 @@ import type { UsageSource } from './logins.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { findRun, isGone, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
+import type { Steering } from './steer.ts';
 
 /** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
 export interface StartDeps {
@@ -114,6 +115,11 @@ export interface BotIntakeDeps {
   /** The registry work type a role is a tag for now (`GateView.workRole`), or null. Without it no role is a tag. */
   workRole?(guildId: string, roleId: string): string | null;
   starts?: StartDeps;
+  /**
+   * Steering a run from its Discord thread (`steer.ts`). It decides the owner's reply in their run's
+   * thread while `discordSteering` is on; without it, or with that off, the reply gets the dry reply.
+   */
+  steer?: Pick<Steering, 'reply'>;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
   now?: () => number;
@@ -469,6 +475,13 @@ export function createBotIntake(d: BotIntakeDeps) {
     const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
+    // The owner's reply in their run's thread, while steering is on: it goes to the run, or is told
+    // why not (`steer.ts`). Nothing classifies it, and the gate's check is read again before each call.
+    if (bound && !open && d.steer && e.authorId === (d.current().owner || null)) {
+      const facts = { check: () => allowed(askedOf(e), view()), images: keptCount(d.intake.images.of(e.id)), unchanged: d.store.unchanged(e.id) };
+      const steered = await d.steer.reply(e, bound, facts, signal);
+      if (steered) return { ...steered, label: none, row: null };
+    }
     const words = e.text.trim();
     const number = /^\d{1,3}[.)]?$/.test(words) ? Number(words.replace(/[.)]$/, '')) : null;
     const pick = open && number !== null ? open.options[number - 1] : undefined;
@@ -1109,6 +1122,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     return write.threadId === origin.id && (write.under === null || write.under.channelId === origin.channelId);
   }
 
-  return { admit, fetch, handle, interrupt, sendable, anchor, endUnended };
+  return { admit, fetch, handle, interrupt, sendable, anchor, endUnended, view };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

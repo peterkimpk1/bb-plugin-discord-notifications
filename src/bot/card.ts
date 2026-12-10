@@ -1,0 +1,173 @@
+/**
+ * The pure parts of steering a run from Discord (FV-16, NM-3459): the link a run's card may carry
+ * for its task's GitHub issue, the words that keep a reply out of a run, what a button's id can
+ * name, and the card itself. Nothing here reads BB or writes to Discord (`steer.ts` does).
+ *
+ * The card is one message in the run's Discord thread, edited in place: the run's state, its task,
+ * the task's GitHub issue and the run's pull request, the question it waits on with an option per
+ * button, and Stop. Every string a run or BB wrote goes through the run-text redaction and the
+ * formatter's last pass, so it can name no secret, link no BB page and mention no one. A channel
+ * that shows summaries only gets fixed words and typed values: no title, no question, no names.
+ */
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { z } from 'zod';
+import type { Sealer } from '../egress.ts';
+import { fitEmbeds, plainField, statusCard } from '../discord/format.ts';
+import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
+import type { ActionRowBody, Embed, RunStatus, WebhookBody } from '../discord/types.ts';
+import { own } from '../own.ts';
+
+/**
+ * The issue's own page on github.com, with nothing that can carry a token: no query, fragment, user
+ * info or port. Null for anything else, a BB link and a pull request included.
+ */
+export function gitHubIssueUrl(target: string): string | null {
+  try {
+    const url = new URL(target);
+    const m = /^\/([\w.-]+)\/([\w.-]+)\/issues\/([1-9]\d{0,9})\/?$/.exec(url.pathname);
+    return url.protocol === 'https:' && url.hostname === 'github.com' && !url.port && m ? `https://github.com/${m[1]}/${m[2]}/issues/${m[3]}` : null;
+  } catch { return null; }
+}
+
+/**
+ * A reply that asks to merge, deploy, approve or touch production. Such a reply never reaches a run
+ * from Discord: the owner does it in BB. Whole words only, so `emerge` and `product` pass.
+ */
+const APPROVAL = /\b(?:merg(?:e|es|ed|ing)|deploy\w*|production|prod|approv\w*)\b/i;
+export const asksApproval = (text: string): boolean => APPROVAL.test(text);
+
+/** A task key as BB Tasks writes it. */
+const TASK_KEY = /^[A-Z][A-Z0-9]{0,9}-\d{1,7}$/;
+const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+/** The largest mirror cache read. */
+const MIRROR_MAX_BYTES = 8 * 1024 * 1024;
+const mirrorSchema = z.object({ items: z.record(z.string(), z.unknown()) }).passthrough();
+const itemSchema = z.object({ issue: z.number().int().positive().max(9_999_999_999) }).passthrough();
+
+/**
+ * The GitHub issue the tracker mirror made for a task, read from the mirror's cache file
+ * (`trackerMirrorCache`, an absolute path) for the repository in `githubIssueRepo`. The file is read
+ * again only when it changed. A missing, unreadable or malformed file, a repository not shaped
+ * `owner/repo`, a key not shaped like a task key and an issue that is not a positive number all give
+ * no link.
+ */
+export function mirrorIssues(config: () => { path: string; repo: string }) {
+  let cached: { path: string; stamp: string; items: Record<string, unknown> | null } | null = null;
+  function items(path: string): Record<string, unknown> | null {
+    let stamp: string;
+    try {
+      const stat = statSync(path);
+      if (!stat.isFile() || stat.size > MIRROR_MAX_BYTES) return null;
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch { return null; }
+    if (cached?.path === path && cached.stamp === stamp) return cached.items;
+    let read: Record<string, unknown> | null = null;
+    try {
+      const parsed = mirrorSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+      read = parsed.success ? parsed.data.items : null;
+    } catch { read = null; }
+    cached = { path, stamp, items: read };
+    return read;
+  }
+  return {
+    issueFor(key: string | null): string | null {
+      const { path, repo } = config();
+      if (!key || !TASK_KEY.test(key) || !REPO.test(repo) || !path || !isAbsolute(path)) return null;
+      const item = itemSchema.safeParse(own(items(path) ?? undefined, key));
+      return item.success ? gitHubIssueUrl(`https://github.com/${repo}/issues/${item.data.issue}`) : null;
+    },
+  };
+}
+
+/** What a card's button names: Stop, or one option of one pending BB question. */
+export type Button = { kind: 'stop' } | { kind: 'pick'; interactionId: string; option: number };
+export const BUTTON_PREFIX = 'bbsteer:';
+/** Discord shows at most five rows of five buttons; Stop has a row of its own. */
+export const MAX_OPTIONS = 20;
+const INTERACTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const STOP_ID = `${BUTTON_PREFIX}stop`;
+const PICK_ID = new RegExp(`^${BUTTON_PREFIX}pick:([A-Za-z0-9_-]{1,64}):(\\d{1,2})$`);
+
+/** A button's `custom_id`, at most Discord's 100 characters, or null when the interaction id cannot be one. */
+export function encodeButton(button: { kind: 'stop' }): string;
+export function encodeButton(button: Button): string | null;
+export function encodeButton(button: Button): string | null {
+  if (button.kind === 'stop') return STOP_ID;
+  if (!INTERACTION_ID.test(button.interactionId) || !Number.isInteger(button.option) || button.option < 0 || button.option >= MAX_OPTIONS) return null;
+  const id = `${BUTTON_PREFIX}pick:${button.interactionId}:${button.option}`;
+  return id.length <= 100 ? id : null;
+}
+
+/** What a pressed button's `custom_id` names, or null for anything this plugin did not make. */
+export function decodeButton(customId: string): Button | null {
+  if (customId === STOP_ID) return { kind: 'stop' };
+  const m = PICK_ID.exec(customId);
+  if (!m) return null;
+  const option = Number(m[2]);
+  return option < MAX_OPTIONS && String(option) === m[2] ? { kind: 'pick', interactionId: m[1]!, option } : null;
+}
+
+/** One option of the question on a card. `picked` marks the answer once the buttons are locked. */
+export interface CardOption { label: string; customId: string; picked: boolean }
+
+/** What one render of a run's card shows. */
+export interface CardView {
+  /** The run's title from its start record. Shown only where the channel shows everything. */
+  title: string;
+  taskKey: string | null;
+  status: RunStatus;
+  /** Validated by `gitHubIssueUrl`. */
+  issue: string | null;
+  /** The run's pull request; kept only when `gitHubPullUrl` keeps it. */
+  pullRequest: string | null;
+  /** The question's text, as the run wrote it. Shown only where the channel shows everything. */
+  prompt: string | null;
+  /** Lines the plugin wrote, each a fixed sentence or one with a People name in it. */
+  notes: string[];
+  /** The question's options. Empty where the channel shows summaries only. */
+  options: CardOption[];
+  /** Whether the options can still be pressed. */
+  open: boolean;
+  /** Whether Stop is shown. */
+  stop: boolean;
+  level: 'full' | 'summary';
+  /** When the run was asked for: the card's timestamp, so the same state renders the same card. */
+  at: number;
+}
+
+type ButtonComponent = ActionRowBody['components'][number];
+/** A card as it is sent: `components` is always there, so an edit that has none takes every button off. */
+export type CardBody = WebhookBody & { embeds: Embed[]; components: ActionRowBody[] };
+
+const PULL_NUMBER = /\/pull\/(\d+)$/;
+/** Discord's Button structure: a label is at most 80 characters. */
+const BUTTON_LABEL = 80;
+
+/** The card's message: one embed, its buttons, and no mention of anyone. */
+export function cardBody(view: CardView, seal: Sealer): CardBody {
+  const full = view.level === 'full';
+  const pr = view.pullRequest ? gitHubPullUrl(view.pullRequest) : null;
+  // Agent text loses tokens in links and values of keys that name a secret before the formatter
+  // parses it; the formatter then seals it, makes BB links labels and neutralizes mentions.
+  const prompt = full && view.prompt ? redactRunText(seal.redact(view.prompt)).trim() : '';
+  // The plugin's own lines first: the card keeps what fits, and a long question is what gets cut.
+  const summary = [...view.notes, prompt].filter(Boolean).join('\n\n') || null;
+  const embed = statusCard({
+    kind: 'run.status', at: view.at, checks: null, status: view.status, summary,
+    run: { id: 'card', title: full ? view.title : '', taskKey: view.taskKey, seat: null },
+    pullRequest: pr ? { number: Number(PULL_NUMBER.exec(pr)?.[1] ?? 0), url: pr, title: null } : null,
+  }, { seal });
+  if (!full) embed.title = 'Run';
+  const issue = view.issue ? gitHubIssueUrl(view.issue) : null;
+  if (issue) (embed.fields ??= []).push({ name: 'Issue', value: `[#${issue.slice(issue.lastIndexOf('/') + 1)}](${issue})`, inline: true });
+  const inline = { seal };
+  const options: ButtonComponent[] = full ? view.options.slice(0, MAX_OPTIONS).map((o, i) => ({
+    type: 2, style: o.picked ? 3 : 1, label: plainField(o.label, BUTTON_LABEL, inline) || `Option ${i + 1}`, custom_id: o.customId,
+    ...(view.open ? {} : { disabled: true }),
+  })) : [];
+  const rows: ActionRowBody[] = [];
+  for (let i = 0; i < options.length; i += 5) rows.push({ type: 1, components: options.slice(i, i + 5) });
+  if (view.stop) rows.push({ type: 1, components: [{ type: 2, style: 4, label: 'Stop', custom_id: STOP_ID }] });
+  return { embeds: fitEmbeds([embed]), components: rows, allowed_mentions: { parse: [], users: [] } };
+}

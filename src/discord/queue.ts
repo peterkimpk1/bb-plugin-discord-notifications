@@ -23,7 +23,9 @@ export const DISCORD_MIGRATIONS = [
 /**
  * Appended last in `src/db.ts`. A claim is the record that something which may be queued only once
  * was queued. It is written in the transaction that queues it, and nothing deletes it: `notices` and
- * `discord_runs` are pruned by age, and a claim has to outlive both.
+ * `discord_runs` are pruned by age, and a claim has to outlive both. Steering (`src/bot/steer.ts`)
+ * also claims each call it makes to BB before it makes it, so a press or a reply handled again never
+ * repeats one; it gives a claim back only when BB definitely refused that call.
  */
 export const CLAIM_MIGRATIONS = [
   `CREATE TABLE discord_claims (key TEXT PRIMARY KEY, event_id TEXT NOT NULL, at INTEGER NOT NULL)`,
@@ -50,7 +52,7 @@ const fileSchema = z.object({
 const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('post') }),
   z.object({ kind: z.literal('post-in-run'), runId: z.string() }),
-  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional() }),
+  z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional(), threadId: z.string().optional() }),
   z.object({ kind: z.literal('thread'), threadId: z.string(), under: z.object({ channelId: z.string(), name: z.string() }).nullable() }),
   z.object({ kind: z.literal('reaction'), channelId: z.string(), messageId: z.string(), emoji: z.string(), add: z.boolean() }),
 ]);
@@ -247,6 +249,33 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       }
       prune(now());
       return sent.result;
+    },
+
+    /** The claim under `key`, or null. */
+    claimed: claimOf,
+
+    /** Writes the claim under `key` unless there is one. True when this call wrote it. */
+    claim(key: string, eventId: string, now = Date.now()): boolean {
+      return db.prepare('INSERT INTO discord_claims(key,event_id,at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING').run(key, eventId, now).changes === 1;
+    },
+
+    /** Moves the claim under `key` from `from` to `to`; false when it is not `from`'s. */
+    reclaim(key: string, from: string, to: string): boolean {
+      return db.prepare('UPDATE discord_claims SET event_id=? WHERE key=? AND event_id=?').run(to, key, from).changes === 1;
+    },
+
+    /** Gives back the claim under `key` while it is still `eventId`'s: the call it stood for was definitely refused. */
+    release(key: string, eventId: string) {
+      db.prepare('DELETE FROM discord_claims WHERE key=? AND event_id=?').run(key, eventId);
+    },
+
+    /**
+     * Settles every pending row whose id starts with `prefix` as skipped: a newer message replaces
+     * them (a run's card, `src/bot/steer.ts`). A row being sent is left to finish.
+     */
+    supersede(prefix: string, reason: string): number {
+      return db.prepare("UPDATE notices SET status='skipped', error=? WHERE lane IS NOT NULL AND status='pending' AND id LIKE ? ESCAPE '\\'")
+        .run(reason, `${prefix.replace(/[\\%_]/g, c => `\\${c}`)}%`).changes;
     },
 
     /** Fails a pending row whose destination refuses to send it. It was never sent. */
@@ -455,7 +484,7 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       saveRun(write.runId, root, now());
     } else {
       if (!claimCreate(write.runId, write.threadName, now())) return no('Another send is creating the run\'s root', 1000);
-      result = await to.create(seal.data({ ...outgoing(), threadId: null, threadName: write.threadName }, keep), signal);
+      result = await to.create(seal.data({ ...outgoing(), threadId: write.threadId ?? null, threadName: write.threadName }, keep), signal);
       if (!result.ok) {
         // A definite failure posted nothing, so a retry may create. An unknown outcome keeps the claim:
         // Discord may already show the root, so the run gets no other.
@@ -464,10 +493,12 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
         return { result, repeatable: false };
       }
       const forum = to.capabilities.runRoot === 'forum-post';
-      // A forum post's starter message shares its id with the post's thread.
+      // A forum post's starter message shares its id with the post's thread. A root created in a
+      // thread is edited in that thread.
+      const inThread = write.threadId ?? (forum ? result.message.channelId : null);
       saveRun(write.runId, {
         messageId: result.message.id, channelId: result.message.channelId,
-        threadId: forum ? result.message.channelId : null, rootThreadId: forum ? result.message.channelId : null,
+        threadId: inThread, rootThreadId: inThread,
         threadName: write.threadName,
       }, now());
     }

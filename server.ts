@@ -102,6 +102,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       experimental_schema: z.number().int().min(0).max(100) },
     discordRunReplies: { type: 'boolean', label: 'Post a finished run\'s reply in its Discord thread', default: true,
       description: 'When a run started from Discord finishes, its final reply is posted once in the Discord thread the bot opened for it: redacted, cut to one Discord message with a note that it continues in BB, with the run\'s pull request link and no mention. A run that fails gets a short failure line instead. A run that finishes while this is off is never posted later.' },
+    // Steering a run from its Discord thread (FV-16). Off: a reply in a run's thread gets the dry reply, as before.
+    discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: false,
+      description: 'Each run started from Discord gets a card in its Discord thread with its state, its task\'s GitHub issue, its pull request, the question it waits on as buttons, and Stop. Only the owner\'s typed reply in the thread reaches the run, as their next message or as the answer to its question; only the owner\'s presses count. A reply asking to merge, deploy or touch production, and any approval, is refused: do those in BB. The owner is mentioned once when a run needs them and once when it is ready.' },
+    trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
+      description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
+    githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
+      description: 'owner/repo, the repository the tracker mirror opens issues in.',
+      experimental_schema: z.string().regex(/^(?:[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})?$/, 'Enter owner/repo or leave blank') },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
       description: 'A run counts as going while BB shows its thread working. A start BB never confirmed counts until BB shows its thread or you clear it.',
       experimental_schema: z.number().int().min(0).max(20) },
@@ -126,6 +134,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
     starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies },
     imageMaxMiB: s.intakeImageMaxMiB,
+    steering: s.discordSteering,
+    mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
   });
   /**
    * What the sealer removes and relabels, from the current settings: every secret this plugin holds
@@ -175,6 +185,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }),
     set: patch => settings.experimental_set(patch),
   }, seal);
+  /** The pull request on an environment's branch, from the GitHub PR Status plugin, BB's source for it now. */
+  const pullRequest = async ({ environmentId }: { environmentId: string }) => {
+    const rows = await bb.sdk.plugins.callRpc({
+      pluginId: 'bb--github-pr-status', method: 'pullRequests', input: { keys: [environmentId] } as never, outputSchema: z.record(z.string(), z.unknown()),
+    });
+    return rows[environmentId];
+  };
   // BB is read only when a member is called: the host's SDK is not ready while the plugin loads.
   const live: LiveDeps = {
     threads: {
@@ -201,12 +218,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     runs: {
       get: args => bb.sdk.threads.get(args),
       output: args => bb.sdk.threads.output(args),
-      pullRequest: async ({ environmentId }) => {
-        const rows = await bb.sdk.plugins.callRpc({
-          pluginId: 'bb--github-pr-status', method: 'pullRequests', input: { keys: [environmentId] } as never, outputSchema: z.record(z.string(), z.unknown()),
-        });
-        return rows[environmentId];
-      },
+      pullRequest,
+    },
+    // Steering (FV-16): the owner's reply as the run's next message, an answer to its question, Stop.
+    // Called only while `discordSteering` is on, each right after the gate's check (`steer.ts`).
+    steer: {
+      get: args => bb.sdk.threads.get(args),
+      interactions: args => bb.sdk.threads.interactions.list(args),
+      resolve: args => bb.sdk.threads.interactions.resolve(args as never),
+      send: args => bb.sdk.threads.send(args as never),
+      stop: args => bb.sdk.threads.stop(args),
+      pullRequest,
     },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
@@ -265,6 +287,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }
 
   bb.events.on('interaction.pending', ({ thread, interaction }) => {
+    // A run the bot started asks something: its card in Discord shows it (`steer.ts`).
+    if (thread.originPluginId === BOT_PLUGIN_ID) bot.runChanged();
     if (!current.notifyQuestions) return;
     const detail = questionDetail(interaction);
     if (detail === null) return;
