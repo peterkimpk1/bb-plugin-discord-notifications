@@ -112,11 +112,19 @@ test('ordinary Discord links and pages about webhooks stay as they are', () => {
     'https://github.com/o/r/blob/main/src/api/webhooks/1/handler.ts',
     'https://notdiscord.com/api/webhooks/1/handler',
     'Webhooks are set in Server Settings, then Integrations, then Webhooks.',
+    'https://discord.com/channels/1/2/webhooks-notes/discord.com/channels/3',
   ];
   for (const link of links) {
     assert.equal(seal.text(`see ${link} now`), `see ${link} now`, link);
     assert.equal(runText(`see ${link} now`), `see ${link} now`, link);
   }
+});
+
+test('a run naming so many Discord hosts that reading each path would cost too much is sealed whole', () => {
+  const run = `${'discord.com/'.repeat(17)}api/webhooks/1/many-hosts-tail`;
+  assert.equal(seal.text(`see ${run} now`), 'see [redacted] now');
+  // Under the cap each host's path is read, and the one that reaches the webhook API is sealed from its own start.
+  assert.equal(seal.text(`see https://discord.com/channels/1/2,https://discord.com/api/./webhooks/1/few-hosts-tail now`), 'see https://discord.com/channels/1/2,[redacted] now');
 });
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -136,17 +144,19 @@ test('every spelling is sealed in the Jev request, the ledger and the reply, and
   const t = await live();
   try {
     t.http.control.respond = call => (call.path === '/v1/systemone' ? jev() : undefined);
-    for (const { name, url } of cases) {
-      const m = t.send({ content: `Fix the cron that posts to ${url} #chore` });
+    // Each request in its own words: Jev keeps an answer for a request it was asked about already.
+    const request = (i: number, url: string) => `Fix cron job ${i + 1} that posts to ${url} #chore`;
+    for (const [i, { name, url }] of cases.entries()) {
+      const m = t.send({ content: request(i, url) });
       await until(() => t.repliesIn(m).length === 1, 8000).catch(() => assert.fail(`${name}: no reply`));
       assert.match(t.repliesIn(m)[0]!, /has a link or text the bot redacts, so it cannot start a run/, `${name}: the sealer changed it, so it starts nothing`);
       await until(() => t.rows('SELECT 1 FROM intake_messages WHERE id=?', `discord:${m}`).length === 1).catch(() => assert.fail(`${name}: not in the ledger`));
       const [row] = t.rows<{ text: string }>('SELECT text FROM intake_messages WHERE id=?', `discord:${m}`);
-      assert.equal(row?.text, 'Fix the cron that posts to [redacted] #chore', `${name}: the ledger keeps the request with the URL sealed`);
+      assert.equal(row?.text, request(i, '[redacted]'), `${name}: the ledger keeps the request with the URL sealed`);
     }
-    const asked = t.http.calls.filter(c => c.path === '/v1/systemone').map(c => JSON.stringify(c.body));
-    assert.equal(asked.length, cases.length, 'Jev was asked about every message');
-    for (const body of asked) assert.match(body, /Fix the cron that posts to \[redacted\] #chore/);
+    // Jev is sent the request without its tag.
+    const asked = t.http.calls.filter(c => c.path === '/v1/systemone').map(c => (c.body as { state: { message: string } }).state.message);
+    assert.deepEqual(asked, cases.map((_, i) => request(i, '[redacted]').replace(/ #chore$/, '')), 'Jev was asked once about each request, with its URL sealed');
     const all = everything(t);
     for (const { name, token } of cases) assert.ok(!all.includes(token), `${name}: the token was sent or kept`);
     assert.equal(t.world.spawns.length, 0, 'no run was started');
