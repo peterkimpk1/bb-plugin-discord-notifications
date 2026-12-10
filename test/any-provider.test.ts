@@ -78,16 +78,16 @@ const tieredCatalog = () => {
 /** The tiers a seat on Google Neon may have stored: none, and three names, `fast` and `priority` among them. */
 const STORED_TIERS = [undefined, 'default', 'fast', 'priority'] as const;
 
-test('a start on a provider BB added sends the seat\'s stored tier exactly as stored, or none, and never asks BB for its providers (read 2, findings 2 and 3)', async () => {
+test('a start on a provider BB added sends the seat\'s stored tier exactly as stored, or none; the dry run never asks BB for its providers, and the start asks only whether the provider is on and lists the model (read 2, findings 2 and 3; FV-42)', async () => {
   for (const stored of STORED_TIERS) {
     const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle(stored ? { serviceTier: stored } : {})) }, {}, { live: true });
     try {
       installGoogle(t);
-      // BB's provider list never answers here: a start or a dry run that waited on it would never finish.
-      t.world.bb.providers.beforeList = () => new Promise<void>(() => {});
-      const calls = t.world.bb.providers.listCalls;
       const label = stored ?? 'no tier';
       const s = await startOne(t, 'Fix the dated marketing test #chore');
+      // From here BB's provider list never answers: a dry run that waited on it would never finish.
+      t.world.bb.providers.beforeList = () => new Promise<void>(() => {});
+      const calls = t.world.bb.providers.listCalls;
       assert.deepEqual([s.providerId, s.model, s.reasoningLevel], [GOOGLE, 'gemini-neon-2', 'ultra'], 'an effort the registry does not order starts as the seat names it');
       assert.equal(s.serviceTier, stored, label);
       assert.equal('serviceTier' in s, stored !== undefined, `${label}: no tier field at all without one`);
@@ -97,7 +97,7 @@ test('a start on a provider BB added sends the seat\'s stored tier exactly as st
       const [command] = (await t.rpc<{ commands: string[] }>('channels.try', { id: 'factory', text: 'Fix the dated marketing test #chore', user: '' })).commands;
       assert.ok(command, label);
       assert.equal(/--service-tier (\S+)/.exec(command)?.[1], stored, `the dry command, ${label}: ${command}`);
-      assert.equal(t.world.bb.providers.listCalls, calls, `${label}: the start and the dry run read no provider list`);
+      assert.equal(t.world.bb.providers.listCalls, calls, `${label}: the dry run reads no provider list`);
     } finally { await t.stop(); }
   }
 });
@@ -668,9 +668,11 @@ test('a start refused for a new provider\'s login says BB\'s name for it in Disc
   const t = await setup({ discordStarts: true, registryPath: registryAt(onGoogle()) }, {}, { live: true });
   try {
     installGoogle(t, 'unauthenticated');
+    // Every other provider signed out too: with one signed in, the last resort would start it there (FV-42).
+    Object.assign(t.world.bb.logins.host_peter!, { codex: 'unauthenticated', 'claude-code': 'unauthenticated' });
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
     assert.equal(t.world.spawns.length, 0);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* This needs a Google Neon login on your BB machine: chore work runs on the chores-reviews seat, which uses Google Neon\. Your machine is `host_peter`\./);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* This needs a Google Neon login on your BB machine: chore work runs on the chores-reviews seat, which uses Google Neon\. No fallback and no other provider BB lists could run it\. Your machine is `host_peter`\./);
   } finally { await t.stop(); }
 });

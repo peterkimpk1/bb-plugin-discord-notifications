@@ -71,8 +71,8 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
     // A task held by one of the bot's own runs: named by the thread's id.
     await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a run this bot started, BB thread `thr_run1`, which BB shows working\./);
     // A login the seat needs: the provider and its command in the plugin's own words, the machine by its id.
-    t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
-    await refused(t, 'Tidy the old fixtures #chore', /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\. Your machine is `host_peter`\.\n/);
+    t.world.bb.logins.host_peter = { codex: 'unauthenticated', 'claude-code': 'unauthenticated' };
+    await refused(t, 'Tidy the old fixtures #chore', /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\. No fallback and no other provider BB lists could run it\. Your machine is `host_peter`\.\n/);
     // The dry run and the question name the machine by its id too.
     assert.match((await reply(t, 'Tidy the old fixtures #chore #dry')).text, /\nMachine: `host_peter`\nLogin: This needs a Codex login on your BB machine: /);
     t.world.bb.logins.host_peter = {};

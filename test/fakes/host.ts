@@ -115,6 +115,15 @@ export interface FakeBb {
   providers: Providers;
   /** The providers each machine's provider states list: id, display name and login command. A test adds one. */
   providerStates: [string, string, string][];
+  /**
+   * Each provider's usage on a machine, as `system.usageLimits` reports it: by host id, then provider
+   * id, the used percent of its one window. Unset is no answer for that provider. While `usageDown`
+   * is set the read fails.
+   */
+  usage: Record<string, Record<string, number>>;
+  usageDown: boolean;
+  /** The status a thread BB creates starts in; unset is `active`. A test sets `starting` and moves it on. */
+  spawnStatus: string | null;
   /** What the host entry's `runCommand` answers. */
   runCommand: (input: { command: string; cwd: string; env: Record<string, string> }) => { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
 }
@@ -168,7 +177,7 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number };
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
@@ -179,7 +188,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
-    providers: fakeProviders(), providerStates: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']],
+    providers: fakeProviders(), providerStates: [['codex', 'Codex', 'codex login'], ['claude-code', 'Claude Code', 'claude /login']], usage: {}, usageDown: false, spawnStatus: null,
     runCommand: () => ({ exitCode: 1, stdout: '', stderr: 'no command stub', timedOut: false }),
   };
   const world: World = { spawns: [], sends: [], dead: { projects: false, hosts: false, interactions: false }, bb: bbWorld };
@@ -236,6 +245,13 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
           accountEmail: null, canInstall: false, canUpdate: false, installedVersion: '1.0.0', minimumSupportedVersion: null, planLabel: null, statusMessage: null,
         })) };
       },
+      // BB's usage per provider on a machine: one window each, with the account's email as BB reports it.
+      usageLimits: async ({ hostId }: { hostId?: string } = {}) => {
+        if (bbWorld.usageDown) throw new Error('usage limits are not answering');
+        return Object.fromEntries(Object.entries(bbWorld.usage[hostId ?? ''] ?? {}).map(([providerId, usedPercent]) => [providerId, {
+          status: 'ok', accountEmail: `someone${planted()}@example.test`, planLabel: null, windows: [{ label: 'Weekly', resetsAt: null, usedPercent }],
+        }]));
+      },
     },
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
@@ -256,6 +272,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         const t: FakeThread = {
           id: `thr_run${n}`, projectId: args.projectId, title: args.title, createdAt: Date.now(), updatedAt: Date.now(), environmentId: `env_run${n}`,
           originPluginId: 'discord-notifications', visibility: 'visible', metadata: { ...(args.pluginMetadata ?? {}) },
+          ...(bbWorld.spawnStatus ? { status: bbWorld.spawnStatus } : {}),
         };
         bbWorld.threads.push(t);
         if (mode === 'lost') throw new Error('socket hang up');

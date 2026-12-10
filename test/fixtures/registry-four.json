@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "source": "Peter 2026-12-10, thr_jrxma7n5hn; FV-42 NM-3756: four work types, Neon with fallbacks, no effort floor",
+  "effortOrder": ["low", "medium", "high", "xhigh", "max"],
+  "pools": {
+    "claude": "Claude subscription",
+    "codex": "Codex monthly usage",
+    "acp-antigravity": "Google Antigravity (agy) plan usage"
+  },
+  "seats": {
+    "ui-author": {
+      "provider": "claude-code",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "pool": "claude",
+      "subagents": false
+    },
+    "hard-backend": {
+      "provider": "acp-antigravity",
+      "model": "gemini-4-neon-high",
+      "effort": "medium",
+      "effortMode": "model-default",
+      "pool": "acp-antigravity",
+      "subagents": false,
+      "fallbacks": [
+        { "provider": "claude-code", "model": "claude-opus-5-5", "effort": "high" }
+      ]
+    },
+    "lead": {
+      "provider": "acp-antigravity",
+      "model": "gemini-4-neon-high",
+      "effort": "medium",
+      "effortMode": "model-default",
+      "pool": "acp-antigravity",
+      "subagents": false,
+      "fallbacks": [
+        { "provider": "claude-code", "model": "claude-fable-5-2", "effort": "high", "subagents": { "model": "claude-opus-5-5", "effort": "high" } }
+      ]
+    },
+    "general": {
+      "provider": "claude-code",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "pool": "claude",
+      "subagents": false
+    }
+  },
+  "work": {
+    "ui": ["ui-author"],
+    "complex-backend": ["hard-backend"],
+    "long-horizon": ["lead"],
+    "general": ["general"]
+  },
+  "questionWork": "general"
+}

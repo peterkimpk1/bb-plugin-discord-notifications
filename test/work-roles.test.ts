@@ -1076,3 +1076,22 @@ test('fresh history waits for the guild snapshot before admitting a misplaced ro
     assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }
 });
+
+test('the four-bucket registry swap (FV-42): Claudia makes general\'s role, keeps every retired role in Discord and on record, and status names the retired ones for Peter to delete by hand', async () => {
+  const registry = registryCopy();
+  const t = await setup({ registryPath: registry }, {}, { rolesTickMs: 20 });
+  try {
+    const g = server(t);
+    await allMade(t);
+    const before = new Map(g.ours().map(r => [r.name, r.id]));
+    const four = JSON.parse(readFileSync(new URL('./fixtures/registry-four.json', import.meta.url), 'utf8')) as Record<string, unknown>;
+    writeFileSync(registry, JSON.stringify(four));
+    const retired = WORK.filter(w => !['ui', 'complex-backend', 'long-horizon'].includes(w)).sort();
+    await until(async () => (await rolesStatus(t)).servers[0]?.orphaned.length === retired.length && g.ours().some(r => r.name === 'general'), 8000);
+    assert.deepEqual((await rolesStatus(t)).servers[0]!.orphaned.map(o => o.work).sort(), retired);
+    for (const w of retired) assert.ok(g.roles.some(r => r.id === before.get(w)), `${w} stays in Discord`);
+    for (const w of ['ui', 'complex-backend', 'long-horizon']) assert.equal(g.roleOf(w).id, before.get(w), `${w} keeps its role`);
+    // Only creates: one per old work type, then general's.
+    assert.deepEqual(g.writes.map(w => `${w.method} ${w.path}`), Array(WORK.length + 1).fill(`POST /guilds/${GUILD}/roles`));
+  } finally { await t.stop(); }
+});
