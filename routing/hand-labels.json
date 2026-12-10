@@ -1,6 +1,18 @@
 {
   "note": "Hand labels for the Phase A accuracy report. Each label was read from the message text alone, against the work table in routing/work-criteria.json, without seeing Jev's answer or the model the thread ran on. Sample 1: the first 60 seeds of a fixed shuffle (seed 42), less the six AE-1 test-set threads. Sample 2: the next 45 seeds whose title and opening do not read as a review, added so the smaller work types get some coverage. Messages that fit two work types were skipped rather than guessed.",
   "labelledAt": "2026-12-01",
+  "buckets": {
+    "ui": "ui",
+    "ui-small": "ui",
+    "ui-revamp-pair": "ui",
+    "complex-backend": "complex-backend",
+    "long-horizon": "long-horizon",
+    "review": "general",
+    "chore": "general",
+    "planning": "general",
+    "triage": "general"
+  },
+  "bucketsNote": "FV-42 (NM-3756, Peter 2026-12-10): each label above, as labelled against the nine-type table, folds into one of the four work types by this table. The labels are kept as they were read; `scripts/intake.ts label` applies a label's bucket when the registry no longer has the label itself.",
   "labels": {
     "thr_h2pp8uibuh": "long-horizon",
     "thr_44cprrh79p": "review",

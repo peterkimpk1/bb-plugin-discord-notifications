@@ -128,13 +128,14 @@ test('the machine, its logins, the tagged task and the runs going are read twice
   try {
     // A first message fills the plugin's short cache of the machine list, so only the start's own reads are held.
     await t.drain();
-    // 1. The login expires while the first reading's machine list is held for 100 ms.
+    // 1. The login expires while the first reading's machine list is held for 100 ms. Claude Code is
+    // signed out too, so no other model can take the start (FV-42 fallbacks).
     let reads = t.world.bb.loginReads.length;
     let gate = release();
     t.world.bb.hostsHold = gate.p;
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.world.bb.loginReads.length >= reads + 2);
-    t.world.bb.logins.host_peter = { codex: 'expired' };
+    t.world.bb.logins.host_peter = { codex: 'expired', 'claude-code': 'expired' };
     await pause(100);
     gate.open();
     t.world.bb.hostsHold = null;

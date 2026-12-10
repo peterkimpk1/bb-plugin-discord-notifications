@@ -107,7 +107,11 @@ whose outcome is unknown is never retried on its own: status lists it as
 unconfirmed, with its attempt number, until the owner chooses Create again on
 the Intake page for that attempt; a create still in flight cannot be cleared. Without
 Manage Roles nothing is asked of Discord, and status and the Intake page say
-the permission is missing. A channel can instead
+the permission is missing. A work type that leaves the registry keeps its role:
+status lists it as orphaned, and Claudia never deletes it. Delete a retired
+role by hand in Discord's server settings (Roles) once nothing uses it; after
+the four-bucket registry swap (FV-42) those are `ui-small`, `ui-revamp-pair`,
+`review`, `chore`, `planning` and `triage`. A channel can instead
 answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
 Without a TypeSafe key, a plain request gets the registry's kinds of work that
@@ -268,6 +272,48 @@ committed save always answers with the token of the bytes written, even when
 the plugin stops before it answers; reading the seats again afterwards can fail
 on its own without undoing it. The next start
 reads the new file; a run already started keeps its model.
+
+### Four work types, fallbacks and efforts (FV-42)
+
+The routing registry decides the work types. With the four-bucket registry
+(`test/fixtures/registry-four.json`): `ui` (any screen work), `complex-backend`
+(migrations with RLS or privileged functions, ledger and costing math, sync,
+METRC, concurrency, and performance: slow pages, p95, "make X faster"),
+`long-horizon` (an epic or multi-PR delivery) and `general` (everything else).
+`routing/work-criteria.json` describes them to Jev, with keyword hints that
+tell Jev performance words usually mean `complex-backend`; it keeps the older
+nine types' descriptions under `retired` for a registry that still names them.
+
+- **Unsure goes to general.** Below the threshold, a request routes to the
+  `general` work type when the registry has one and its seat fits the channel's
+  ceiling, instead of asking which kind of work it is. Without one, the person
+  picks, as before. The production, merge and deploy refusals, the chatter rule
+  and an explicit tag are unchanged. A question goes to the registry's
+  `questionWork`, else the criteria's.
+- **Fallbacks.** A seat may list `fallbacks`: `{provider, model, effort}` or
+  `{provider, model, effortMode: "model-default"}` entries, tried in order. A
+  start runs on the seat when its provider is on in BB, BB lists its model at
+  that effort, the provider is signed in on the sender's machine
+  (`system.providerStates`) and is not at a usage limit there
+  (`system.usageLimits`, a window at 100%). Otherwise it tries each fallback,
+  then the last resort: the first model BB lists, provider by provider in the
+  order `claude-code`, `codex`, `acp-antigravity`, then any other provider BB
+  has (`src/intake/fallback.ts`). The Started reply names the seat, the model
+  that ran and why, in one line. A typed `model:` is never moved, and neither
+  is a seat set to an effort its own listed model does not take: that is a
+  registry mistake, refused as before. When nothing is available the start is
+  refused. The Seats page edits each seat's list from
+  every model BB lists, on any provider it has on.
+- **Antigravity spawns are spaced.** A spawn on `acp-antigravity` waits until
+  the thread the plugin last spawned there has started, for at most 30 seconds,
+  then goes out anyway. It never falls back for this.
+- **Every effort.** With no `effortFloor` in the registry, every effort BB lists
+  for a model can be saved on the Seats page and started. A registry with a
+  floor keeps the floor rules.
+
+`node scripts/replay-buckets.ts --ledger <ledger.db>` scores the fold into four
+types with the learning replay on the hand-labelled seeds, from the Jev answers
+the ledger recorded; it asks Jev nothing.
 
 `scripts/intake.ts` runs the same code outside BB against a local ledger in
 `.intake/` to seed from history and measure accuracy:

@@ -10,6 +10,7 @@ import { blankChannel, type Channel } from '../src/intake/channels.ts';
 import { BASE_CRITERIA, buildQuestions, buildState, criteriaHints, type JevAnswers } from '../src/intake/jev.ts';
 import { foldAnswer, BUCKETS, bucketOf } from '../src/intake/buckets.ts';
 import { pickRun, LAST_RESORT_PROVIDERS } from '../src/intake/fallback.ts';
+import type { LoginStatus } from '../src/bot/logins.ts';
 import { parseMessage } from '../src/intake/parse.ts';
 import type { Person } from '../src/intake/people.ts';
 import { checkDispatch, parseRegistry, RegistryError, type Registry } from '../src/intake/registry.ts';
@@ -78,7 +79,7 @@ test('a fallback is validated as a seat is: its effort or model default, the flo
   };
   assert.match(refusalOf(withFallback(FOUR_RAW, { provider: 'claude-code', model: 'claude-opus-5-5', effortMode: 'model-default' }))!, /seat ui-author: fallback 1: effortMode model-default is only for a provider other than Claude Code and Codex/);
   assert.match(refusalOf(withFallback(FOUR_RAW, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', subagents: { model: 'gpt-6.2-sol', effort: 'high' } }))!, /seat ui-author: fallback 1: a Codex fallback cannot run subagents/);
-  assert.match(refusalOf(withFallback(FOUR_RAW, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', effortMode: 'model-default' }))!, /expected shape/, 'an effort or the model default, not both');
+  assert.match(refusalOf(withFallback(FOUR_RAW, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', effortMode: 'model-default' }))!, /seat ui-author: fallback 1: effortMode model-default is only for a provider other than Claude Code and Codex/);
   assert.match(refusalOf(withFallback(FOUR_RAW, { provider: 'codex', model: 'gpt-6.2-sol' }))!, /expected shape/, 'one of them');
   // No floor in the registry: any effort stands. A floor in the registry applies to fallbacks too.
   assert.equal(refusalOf(withFallback(FOUR_RAW, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'low' })), null);
@@ -213,7 +214,7 @@ test('a seat\'s fallback list is saved from the catalog: any provider BB has on,
   assert.equal(offline.ok, true, offline.ok ? '' : offline.problems.join('; '));
 });
 
-const ready = (...providers: string[]) => new Map(providers.map(p => [p, { status: 'ready' as const }]));
+const ready = (...providers: string[]): Map<string, { status: LoginStatus }> => new Map(providers.map(p => [p, { status: 'ready' }]));
 const fullCatalog = async () => {
   const a = withAntigravity();
   return catalogFrom(fakeProviders(a.catalog, [], a.infos).area);

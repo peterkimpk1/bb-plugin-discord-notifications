@@ -15,7 +15,13 @@ type Seat = SeatsView['seats'][number];
  * Claude Code and Codex it is never sent, as they stay on main's tier. `newPool` is the owner naming
  * a new pool: `pool` is then that name, offered or typed, and never a registry pool.
  */
-export interface SeatDraft { provider: string; model: string; effort: string | null; pool: string; serviceTier: string | null; newPool?: true }
+export interface SeatDraft { provider: string; model: string; effort: string | null; pool: string; serviceTier: string | null; newPool?: true; /** Absent: the seat's list as the registry has it. */ fallbacks?: FallbackDraft[] }
+/**
+ * One entry of the seat's fallback list (FV-42), in order: any model BB lists on any provider it has
+ * on, at an effort the model takes, or its model default. `subagents` is carried as the registry has
+ * it; the page never edits it.
+ */
+export interface FallbackDraft { provider: string; model: string; effort: string | null; serviceTier: string | null; subagents: { model: string; effort: string } | null }
 export interface ModelOption { value: string; label: string; group: string; detail: string }
 
 const providerIn = (view: SeatsView, id: string) => view.providers.find(p => p.id === id);
@@ -28,7 +34,9 @@ export const fromModelKey = (key: string) => {
   return { provider, model };
 };
 
-export const draftOf = (seat: Seat): SeatDraft => ({ provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool, serviceTier: seat.serviceTier });
+export const draftOf = (seat: Seat): SeatDraft => ({
+  provider: seat.provider, model: seat.model, effort: seat.effort, pool: seat.pool, serviceTier: seat.serviceTier,
+});
 
 /**
  * The tiers a seat on a provider can pick: those BB reports for it now. None on Claude Code and Codex,
@@ -157,12 +165,53 @@ export function retarget(view: SeatsView, seat: Seat, draft: SeatDraft, key: str
   const pool = provider === draft.provider ? draft.pool : provider === seat.provider ? seat.pool : providerIn(view, provider)?.seatPool ?? '';
   // The tier stays while the provider does; back on its own provider the seat's own; else none until the owner picks one.
   const serviceTier = provider === draft.provider ? draft.serviceTier : provider === seat.provider ? seat.serviceTier : null;
-  return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool, serviceTier, ...(provider === draft.provider && draft.newPool ? { newPool: true as const } : {}) };
+  return { provider, model, effort: fitEffort(view, seat, provider, model, draft.effort), pool, serviceTier, ...(draft.fallbacks ? { fallbacks: draft.fallbacks } : {}), ...(provider === draft.provider && draft.newPool ? { newPool: true as const } : {}) };
 }
 
-const same = (a: SeatDraft, b: SeatDraft) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.pool === b.pool && a.serviceTier === b.serviceTier
+/** Every model BB lists on a provider it has on, for a fallback: the entry's own stays on the list, marked, while BB does not list it. */
+export function fallbackModelOptions(view: SeatsView, held: { provider: string; model: string } | null): ModelOption[] {
+  const out: ModelOption[] = view.providers.flatMap(p => p.models.map(m => ({ value: modelKey(p.id, m.model), label: m.label, group: p.label, detail: m.model })));
+  if (held && !out.some(o => o.value === modelKey(held.provider, held.model))) out.unshift({ value: modelKey(held.provider, held.model), label: held.model, group: providerLabel(view, held.provider), detail: 'BB does not list it now' });
+  return out;
+}
+
+/** The efforts a fallback can take with its model: as for the seat, at or above the seat's floor when the registry sets one. */
+export const fallbackEffortOptions = (view: SeatsView, seat: Seat, f: Pick<FallbackDraft, 'provider' | 'model'>) => effortOptions(view, seat, f.provider, f.model);
+
+/** A fallback on another model: the effort kept when the model takes it, else the nearest above, else the highest it takes. The tier goes with a provider change. */
+export function retargetFallback(view: SeatsView, seat: Seat, f: FallbackDraft, key: string): FallbackDraft {
+  const { provider, model } = fromModelKey(key);
+  return { ...f, provider, model, effort: fitEffort(view, seat, provider, model, f.effort), serviceTier: provider === f.provider ? f.serviceTier : null, subagents: provider === f.provider ? f.subagents : null };
+}
+
+/** The draft with a new fallback at the end: the first model BB lists, at the seat's effort when it takes it. Unchanged when BB lists none. */
+export function addFallback(view: SeatsView, seat: Seat, d: SeatDraft): SeatDraft {
+  const first = view.providers.find(p => p.models.length > 0);
+  if (!first) return d;
+  const model = first.models[0]!.model;
+  return { ...d, fallbacks: [...fallbacksOf(seat, d), { provider: first.id, model, effort: fitEffort(view, seat, first.id, model, d.effort ?? 'high'), serviceTier: null, subagents: null }] };
+}
+/** The draft with fallback `i` (0-based) one place earlier. */
+export const raiseFallback = (seat: Seat, d: SeatDraft, i: number): SeatDraft => {
+  const list = [...fallbacksOf(seat, d)];
+  if (i <= 0 || i >= list.length) return d;
+  [list[i - 1], list[i]] = [list[i]!, list[i - 1]!];
+  return { ...d, fallbacks: list };
+};
+export const removeFallback = (seat: Seat, d: SeatDraft, i: number): SeatDraft => ({ ...d, fallbacks: fallbacksOf(seat, d).filter((_, j) => j !== i) });
+
+/** Whether a fallback can be saved: a model BB lists now, an effort it takes, and a tier BB reports or none. */
+export function fallbackValid(view: SeatsView, seat: Seat, f: FallbackDraft): boolean {
+  return listed(view, f.provider, f.model) && fallbackEffortOptions(view, seat, f).includes(f.effort)
+    && (f.serviceTier === null || (!FIRST_PROVIDERS.has(f.provider) && tierOptions(view, f.provider).includes(f.serviceTier)));
+}
+
+const sameFallbacks = (a: readonly FallbackDraft[], b: readonly FallbackDraft[]) => JSON.stringify(a) === JSON.stringify(b);
+/** The draft's fallback list: its own, or the seat's as the registry has it. */
+export const fallbacksOf = (seat: Seat, d: SeatDraft): FallbackDraft[] => d.fallbacks ?? seat.fallbacks.map(f => ({ ...f }));
+const sameSeat = (a: SeatDraft, b: SeatDraft) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.pool === b.pool && a.serviceTier === b.serviceTier
   && !!a.newPool === !!b.newPool;
-export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
+export const edited = (seat: Seat, d: SeatDraft) => !sameSeat(draftOf(seat), d) || !sameFallbacks(fallbacksOf(seat, draftOf(seat)), fallbacksOf(seat, d));
 
 /**
  * The change one seat's Save sends, or null unless the draft differs from the file and is valid in
@@ -174,12 +223,23 @@ export const edited = (seat: Seat, d: SeatDraft) => !same(draftOf(seat), d);
  */
 export function seatChange(view: SeatsView, seat: Seat, d: SeatDraft) {
   const fresh = !!d.newPool && newPoolAllowed(view, seat, d.provider) && newPoolProblem(view, d) === null;
-  const valid = listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (fresh || (!d.newPool && view.pools.includes(d.pool)))
-    && tierValid(view, d) && routeBlockers(view, seat, d).length === 0;
-  if (!valid || !edited(seat, d)) return null;
+  // A draft that keeps the seat's own fields changes only its fallbacks: the seat's own model need not be one BB lists now (FV-42).
+  const keeps = sameSeat(draftOf(seat), d);
+  const valid = keeps || (listed(view, d.provider, d.model) && effortOptions(view, seat, d.provider, d.model).includes(d.effort) && (fresh || (!d.newPool && view.pools.includes(d.pool)))
+    && tierValid(view, d) && routeBlockers(view, seat, d).length === 0);
+  const list = fallbacksOf(seat, d);
+  const fallbacksChanged = !sameFallbacks(fallbacksOf(seat, draftOf(seat)), list);
+  if (!valid || !edited(seat, d) || (fallbacksChanged && !list.every(f => fallbackValid(view, seat, f)))) return null;
   const tier = FIRST_PROVIDERS.has(d.provider) ? null : d.serviceTier;
   const effort = d.effort === null ? { effortMode: 'model-default' as const } : { effort: d.effort };
-  return { seat: seat.name, provider: d.provider, model: d.model, ...effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}), ...(tier !== null ? { serviceTier: tier } : {}) };
+  const fallbacks = list.map(f => ({
+    provider: f.provider, model: f.model, ...(f.effort === null ? { effortMode: 'model-default' as const } : { effort: f.effort }),
+    ...(f.serviceTier !== null ? { serviceTier: f.serviceTier } : {}), ...(f.subagents ? { subagents: f.subagents } : {}),
+  }));
+  return {
+    seat: seat.name, provider: d.provider, model: d.model, ...effort, pool: d.pool, ...(fresh ? { newPool: true as const } : {}), ...(tier !== null ? { serviceTier: tier } : {}),
+    ...(fallbacksChanged ? { fallbacks } : {}),
+  };
 }
 
 type Token = NonNullable<SeatsView['token']>;

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { own, recordOf, table } from '../own.ts';
+import { phraseIn } from './parse.ts';
 import { secretValue } from './secrets.ts';
 import baseCriteria from '../../routing/work-criteria.json' with { type: 'json' };
 
@@ -18,8 +19,26 @@ export const MESSAGE_LIMIT = 6000;
 export const EXAMPLE_LIMIT = 240;
 
 export interface CriteriaEntry { what: string; not_for?: string; examples: string[] }
-export interface WorkCriteria { questionWork: string; work: Record<string, CriteriaEntry> }
+/**
+ * `work`: the four work types (FV-42). `retired`: the nine-type table's other work types, read only
+ * while a registry still names them. `hints`: words that usually mean a work type, sent to Jev as
+ * keyword hints (`criteriaHints`).
+ */
+export interface WorkCriteria { questionWork: string; work: Record<string, CriteriaEntry>; retired?: Record<string, CriteriaEntry>; hints?: Record<string, string[]> }
 export const BASE_CRITERIA: WorkCriteria = baseCriteria;
+
+/** A work type's description: the four-bucket table's, else the retired table's. */
+export const criteriaFor = (criteria: WorkCriteria, work: string): CriteriaEntry | undefined => own(criteria.work, work) ?? own(criteria.retired, work);
+
+/**
+ * The criteria's own keyword hints this text holds, for the registry's work types only: performance
+ * words for complex-backend (FV-42, Peter: "criteria plus keyword hints"). They go to Jev with the
+ * channel's keyword hits and decide nothing themselves. They are not keyword hits: a channel that
+ * reads every message still answers only a hashtag, a channel keyword or a mention.
+ */
+export function criteriaHints(criteria: WorkCriteria, workKeys: readonly string[], text: string): { word: string; work: string }[] {
+  return workKeys.flatMap(work => (own(criteria.hints, work) ?? []).filter(word => phraseIn(word, text)).map(word => ({ word, work })));
+}
 
 export const INTENTS = ['request', 'question', 'chatter'] as const;
 export type Intent = typeof INTENTS[number];
@@ -70,7 +89,7 @@ export function buildState(text: string, channel: { name: string; area: string }
 export function workCriteria(workKeys: string[], criteria: WorkCriteria, learnedExamples: Record<string, string[]> = {}) {
   const out = table<{ what: string; not_for?: string; examples: string[] } | null>();
   for (const key of workKeys) {
-    const base = own(criteria.work, key);
+    const base = criteriaFor(criteria, key);
     const learned = (own(learnedExamples, key) ?? []).map(e => e.slice(0, EXAMPLE_LIMIT));
     if (!base && learned.length === 0) { out[key] = null; continue; }
     out[key] = { what: base?.what ?? key, ...(base?.not_for ? { not_for: base.not_for } : {}), examples: [...(base?.examples ?? []), ...learned] };

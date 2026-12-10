@@ -3,7 +3,7 @@ import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
 import type { Sealer } from '../egress.ts';
 import type { Channel, ChannelStore } from './channels.ts';
 import { keptCount, type MessageImage } from './images.ts';
-import { buildQuestions, buildState, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
+import { buildQuestions, buildState, criteriaHints, JevError, ranked, type JevAnswers, type JevClient, type WorkCriteria } from './jev.ts';
 import type { Learned, Ledger, MessageRecord } from './ledger.ts';
 import type { Predictor } from './learn.ts';
 import { parseMessage, type Parsed } from './parse.ts';
@@ -120,7 +120,7 @@ export async function classify(ctx: IntakeContext, input: {
   const images = input.images ?? 0;
   if (ctx.jev && parsed.problems.length === 0 && parsed.text.trim()) {
     try {
-      const state = buildState(parsed.text, channel, parsed.keywordHits, images);
+      const state = buildState(parsed.text, channel, hintsFor(ctx, parsed), images);
       const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
       const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), input.signal);
       jev = answers;
@@ -191,7 +191,7 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
     if (rule) return { work: rule.work, p: rule.precision };
     if (!ctx.jev) return null;
     const channel = channelFor(message.channel);
-    const state = buildState(message.parsed.text, channel, message.parsed.keywordHits, keptCount(ctx.images(message.id)));
+    const state = buildState(message.parsed.text, channel, hintsFor(ctx, message.parsed), keptCount(ctx.images(message.id)));
     const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(learned), 'work');
     try {
       const answers = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
@@ -205,6 +205,10 @@ export function createPredictor(ctx: IntakeContext, channelFor: (id: string) => 
 }
 
 const pct = (p: number) => `${Math.round(p * 100)}%`;
+
+/** What Jev is told usually means a work type: the channel's keyword hits, then the criteria's own hints (`criteriaHints`). */
+const hintsFor = (ctx: Pick<IntakeContext, 'criteria' | 'registry'>, parsed: Pick<Parsed, 'text' | 'keywordHits'>) =>
+  [...parsed.keywordHits, ...criteriaHints(ctx.criteria, Object.keys(ctx.registry.work), parsed.text)];
 
 export function formatClassification(c: Classification, registry: Registry): string {
   const lines: string[] = [];

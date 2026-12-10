@@ -42,6 +42,8 @@ export const ak: PersonInput = { discordUserId: AK, name: 'AK', hostId: 'host_ak
  */
 export interface World {
   spawns: unknown[]; sends: unknown[];
+  /** When each spawn call was made (`performance.now()`), in the order of `spawns`. */
+  spawnedAt?: number[];
   /** While set, that BB call never returns. */
   dead: { projects: boolean; hosts: boolean; interactions: boolean; threads?: boolean };
   bb: FakeBb;
@@ -264,6 +266,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       interactions: { list: ({ threadId }: { threadId: string }) => (world.dead.interactions ? never() : Promise.resolve(bbWorld.interactions[threadId] ?? [])) },
       spawn: async (args: { projectId: string; title: string; pluginMetadata?: Record<string, unknown> }) => {
         world.spawns.push(args);
+        (world.spawnedAt ??= []).push(performance.now());
         if (!extra.live) throw new Error('the bot must never start a thread');
         if (bbWorld.hold) await bbWorld.hold;
         const mode = bbWorld.spawn;

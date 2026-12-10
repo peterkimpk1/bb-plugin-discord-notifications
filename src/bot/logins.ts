@@ -56,6 +56,30 @@ export function providerLoginSource(bb: Pick<BbPluginApi, 'sdk'>): LoginSource {
 }
 
 /**
+ * The providers at a usage limit on a machine, or null when BB could not say. BB's
+ * `system.usageLimits({ hostId })` reports each provider's usage windows; a provider with a window at
+ * 100% used or more is at its limit (FV-42). A provider BB reports no windows for, or an error for,
+ * is not. Only the provider ids are kept: never the account or plan BB names with them.
+ */
+export type UsageSource = (hostId: string, signal: AbortSignal) => Promise<ReadonlySet<string> | null>;
+
+export function providerUsageSource(bb: Pick<BbPluginApi, 'sdk'>): UsageSource {
+  return async (hostId, signal) => {
+    try {
+      const usage = await bounded(bb.sdk.system.usageLimits({ hostId, signal }), signal, HOST_MS);
+      const out = new Set<string>();
+      for (const [providerId, u] of Object.entries(usage ?? {})) {
+        if (u?.status === 'ok' && Array.isArray(u.windows) && u.windows.some(w => typeof w?.usedPercent === 'number' && w.usedPercent >= 100)) out.add(providerId);
+      }
+      return out;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+  };
+}
+
+/**
  * What stops this seat on the sender's machine, in words the owner can act on: the seat, the work
  * and the login it needs. Null when its provider is signed in there. Fixed words over registry keys,
  * and the provider as `providerName` names it: the machine is named by whoever calls this, by its id.

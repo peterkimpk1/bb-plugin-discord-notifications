@@ -143,6 +143,8 @@ test('an effort BB reports for a model on a provider BB added, once the Seats sa
   const t = await setup({ discordStarts: true, registryPath: path }, {}, { live: true });
   try {
     installGoogle(t);
+    // BB lists the model the seat was saved on, as it did for the save: a start checks it is still listed (FV-42).
+    (t.world.bb.providers.catalog[GOOGLE] as unknown[]).push(acp);
     const s = await startOne(t, 'Fix the dated marketing test #chore');
     assert.deepEqual([s.providerId, s.model, s.reasoningLevel], [GOOGLE, 'neon-acp', 'deep']);
   } finally { await t.stop(); }

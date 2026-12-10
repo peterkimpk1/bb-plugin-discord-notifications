@@ -4,8 +4,8 @@ import { useApi } from './api.ts';
 import { effortShown } from '../intake/seat-rules.ts';
 import { Badge, Button, Card, Field, Icon, Listbox, Problems, TextInput, useToast } from './kit.tsx';
 import {
-  draftOf, edited, effortFromKey, effortKey, effortOptions, listed, modelKey, modelOptions, NEW_POOL, newPoolProblem, poolKey, otherFile, pickPool, poolChoices, providerLabel, retarget, routeBlockers,
-  seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState,
+  addFallback, draftOf, fallbacksOf, edited, effortFromKey, effortKey, effortOptions, fallbackEffortOptions, fallbackModelOptions, listed, modelKey, modelOptions, NEW_POOL, newPoolProblem, poolKey, otherFile, pickPool,
+  poolChoices, providerLabel, raiseFallback, removeFallback, retarget, retargetFallback, routeBlockers, seatChange, showsTier, tierOptions, tierValid, type SeatDraft, type SeatsState,
 } from './seats.ts';
 
 /** A tier choice's value: the tier, or null for none, so no tier name can stand for "none". */
@@ -174,6 +174,33 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
                   </Button>
                 </div>
               </div>
+              <div className="mt-3 grid gap-2 sm:pl-[13rem]">
+                <span className="text-xs font-medium text-muted-foreground">Fallbacks</span>
+                {fallbacksOf(seat, d).length === 0 && <p className="text-xs text-muted-foreground">None. When this seat cannot run, a start takes the first model BB lists for a provider you are signed in to.</p>}
+                {fallbacksOf(seat, d).map((f, i) => {
+                  const n = i + 1;
+                  const fEfforts = fallbackEffortOptions(view, seat, f);
+                  return (
+                    <div key={i} className="grid gap-2 sm:grid-cols-[2rem_minmax(0,1fr)_minmax(0,8rem)_auto] sm:items-center">
+                      <span className="text-xs text-muted-foreground">{n}.</span>
+                      <Listbox label={`${seat.name} fallback ${n} model`} disabled={locked} value={modelKey(f.provider, f.model)} options={fallbackModelOptions(view, f)}
+                        onChange={key => set({ ...d, fallbacks: fallbacksOf(seat, d).map((x, j) => (j === i ? retargetFallback(view, seat, x, key) : x)) })} />
+                      <Listbox label={`${seat.name} fallback ${n} effort`} disabled={locked} value={fEfforts.includes(f.effort) ? effortKey(f.effort) : ''} invalid={!fEfforts.includes(f.effort)}
+                        options={fEfforts.map(e => ({ value: effortKey(e), label: effortShown(e) }))}
+                        onChange={key => set({ ...d, fallbacks: fallbacksOf(seat, d).map((x, j) => (j === i ? { ...x, effort: effortFromKey(key) } : x)) })} />
+                      <div className="flex items-center gap-1">
+                        <Button size="sm" variant="ghost" aria-label={`Move ${seat.name} fallback ${n} up`} disabled={locked || i === 0} onClick={() => set(raiseFallback(seat, d, i))}>Up</Button>
+                        <Button size="sm" variant="ghost" aria-label={`Remove ${seat.name} fallback ${n}`} disabled={locked} onClick={() => set(removeFallback(seat, d, i))}>Remove</Button>
+                      </div>
+                      {!listed(view, f.provider, f.model) && <p className="text-xs text-destructive sm:col-start-2">BB does not list this model now. Pick another model</p>}
+                      {f.subagents && <p className="text-xs text-muted-foreground sm:col-start-2">Fallback {n}: subagents {f.subagents.model} · {f.subagents.effort}</p>}
+                    </div>
+                  );
+                })}
+                <div>
+                  <Button size="sm" variant="outline" aria-label={`Add a fallback to ${seat.name}`} disabled={locked || !view.providers.some(p => p.models.length > 0)} onClick={() => set(addFallback(view, seat, d))}>Add fallback</Button>
+                </div>
+              </div>
               {blocked.length > 0 && <div className="mt-3"><Problems problems={blocked} /></div>}
               {mine && state.refused && <div className="mt-3"><Problems problems={state.refused.problems} /></div>}
             </li>
@@ -181,7 +208,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
         })}
       </ul>
       <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
-        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A Claude Code or Codex seat runs on its standard service tier; a seat on another provider runs on the tier picked here from BB's, or none, and BB is not asked again when it starts.
+        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. A start tries the seat, then its fallbacks in order, then the first model BB lists for a provider you are signed in to. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A Claude Code or Codex seat runs on its standard service tier; a seat on another provider runs on the tier picked here from BB's, or none, and BB is not asked again when it starts.
       </p>
     </Card>
   );

@@ -62,7 +62,9 @@ import { bounded } from '../lifecycle.ts';
 import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
-import { checkDispatch, defaultEffort, isEffort, type Registry } from '../intake/registry.ts';
+import { checkDispatch, defaultEffort, floorFor, isEffort, type Registry } from '../intake/registry.ts';
+import { movedWhy, pickRun, seatEffortProblem } from '../intake/fallback.ts';
+import type { Catalog } from '../intake/seats.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
 import { effortShown, FIRST_PROVIDERS } from '../intake/seat-rules.ts';
@@ -101,6 +103,15 @@ export const START_MIGRATIONS: string[] = [
  * thread, in the same step as the start's confirmation, and kept after the start record is pruned:
  * it is how a sidebar marks the run's row. The second statement copies in the runs already confirmed.
  */
+/**
+ * Appended after every other list in `db.ts`. Why a start ran on another provider or model than its
+ * seat's (FV-42, `StartPlan.moved`), one row per such start; a start with no row ran on its seat, as
+ * did every start before it. A table of its own, so the statement can run again and change nothing.
+ */
+export const START_MOVED_MIGRATIONS: string[] = [
+  `CREATE TABLE IF NOT EXISTS bot_start_moves (request_id TEXT PRIMARY KEY, moved TEXT NOT NULL)`,
+];
+
 export const RUN_CHANNEL_MIGRATIONS: string[] = [
   `CREATE TABLE bot_run_channels (thread_id TEXT PRIMARY KEY, channel TEXT NOT NULL)`,
   `INSERT OR IGNORE INTO bot_run_channels(thread_id, channel) SELECT run_thread_id, channel FROM bot_starts WHERE run_thread_id IS NOT NULL`,
@@ -148,6 +159,12 @@ export interface StartPlan {
   effort: string | null;
   /** The tier the seat starts on, or null for one that names none (`startTier`). */
   serviceTier: string | null;
+  /**
+   * Why the start runs on another provider or model than the seat's own (FV-42, `fallback.ts`), in
+   * the words the Started reply uses after "moved to <model> (<effort>)"; null when it runs on the
+   * seat. `provider`, `model` and `effort` are then what runs; `seat` stays the seat routed to.
+   */
+  moved: string | null;
   permissionMode: PermissionMode;
   /** What the brief asks about pull requests. Only asked: nothing enforces it. */
   pullRequest: PullRequestLimit;
@@ -233,6 +250,17 @@ export interface StartFacts {
   projects: { id: string; name: string }[] | null;
   /** The providers signed in on the sender's machine, read now; `logins` is null when BB could not say. */
   logins: { hostId: string; logins: Logins | null } | null;
+  /**
+   * BB's providers with their models, read now (`catalogFrom`): whether the seat's provider is on and
+   * lists its model, and what a fallback or the last resort can run on (FV-42). Null when BB's
+   * provider list could not be read.
+   */
+  catalog: Catalog | null;
+  /**
+   * The providers BB reports at a usage limit on the sender's machine (`system.usageLimits`). A read
+   * that failed, or a provider BB says nothing about, is no limit.
+   */
+  overLimit: readonly string[];
   /** The threads this plugin started that BB shows working now, or null when BB could not be read to the end. */
   working: readonly Working[] | null;
   /** These facts are not the ones read just before them: something changed while BB was being read. */
@@ -418,7 +446,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // An effort the registry orders. On a provider other than Claude Code and Codex, also the one the
   // registry names for this seat and work: a model's own name the order leaves out, which the Seats
   // save took from BB's names for the model (NM-3681). `checkDispatch` applies the floor to ranked names only.
-  const ordered = route.effort !== null && isEffort(reg, route.effort);
+  // With no floor, the effort the registry gives the seat for this work stands, ordered or not: any BB lists (FV-42).
+  const ordered = route.effort !== null && (isEffort(reg, route.effort) || (floorFor(reg, o.work) === null && route.effort === defaultEffort(reg, route.seat, o.work)));
   if (!ordered && (FIRST_PROVIDERS.has(seat.provider) || route.effort !== defaultEffort(reg, route.seat, o.work))) {
     return no(`effort ${effortShown(route.effort)} is no longer in the registry`);
   }
@@ -427,10 +456,29 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (FIRST_PROVIDERS.has(seat.provider) && (route.effort === null || !REASONING.includes(route.effort))) return no(`effort ${effortShown(route.effort)} is not a BB reasoning level`);
   const seen = channelFor(channel, person);
   if (!seen.ceiling.seats.includes(route.seat)) return no(`the ceiling no longer allows ${route.seat}`);
-  // The seat's provider, signed in on that machine as of this read. No other seat or provider is tried.
   if (facts.logins?.hostId !== host.id) return no('your People record named another machine while this waited');
-  const login = loginProblem(facts.logins.logins, { provider: route.provider, seat: route.seat, work: o.work });
-  if (login) return no(`${login} Your machine is ${shownId(host.id)}`);
+  const at = { provider: route.provider, seat: route.seat, work: o.work };
+  if (!facts.logins.logins) return no(`${loginProblem(null, at)} Your machine is ${shownId(host.id)}`);
+  if (!facts.catalog) return no('BB\'s providers and their models could not be read, so it cannot be told what can run this; nothing was started');
+  // Where it runs (FV-42): the seat while its provider is on, lists its model, is signed in on that
+  // machine and is not at a usage limit; else each of its fallbacks; else the first model BB lists in
+  // a fixed provider order. A typed model: is the owner's choice, so nothing else is tried for it.
+  // An effort the seat's own model does not take is the registry's mistake: refused, nothing else tried.
+  const rules = { order: reg.effortOrder, floor: floorFor(reg, o.work) };
+  const misset = seatEffortProblem(facts.catalog, { provider: route.provider, model: route.model, effort: route.effort }, rules);
+  if (misset) return no(route.effort !== null && isEffort(reg, route.effort) ? `the ${route.seat} seat cannot run: ${misset}` : `effort ${effortShown(route.effort)} is no longer in the registry`);
+  const typedModel = read.spec.model !== undefined;
+  const pick = pickRun(seat, route.effort, { catalog: facts.catalog, logins: facts.logins.logins, overLimit: new Set(facts.overLimit) }, rules, { seatOnly: typedModel });
+  if (!pick.ok) {
+    const first = pick.skipped[0];
+    const signedOut = !first || first.why.endsWith('is not signed in on your machine');
+    const reason = signedOut ? loginProblem(facts.logins.logins, at) ?? `${route.seat} cannot run.` : `the ${route.seat} seat cannot run: ${first.why}.`;
+    const rest = typedModel ? 'model: names a model, so nothing else is tried.' : 'No fallback and no other provider BB lists could run it.';
+    return no(`${reason} ${rest} Your machine is ${shownId(host.id)}`);
+  }
+  const run = pick.run;
+  if (FIRST_PROVIDERS.has(run.provider) && (run.effort === null || !REASONING.includes(run.effort))) return no(`effort ${effortShown(run.effort)} is not a BB reasoning level`);
+  const moved = movedWhy(pick);
 
   // Every fact above was read twice, and the gate decided on the second reading. If the two differ,
   // or the second took too long, what it showed may already be untrue. The caller measures the
@@ -452,13 +500,13 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
-      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: route.provider, model: route.model, effort: route.effort,
-      serviceTier: startTier(seat),
+      projectId, hostId: host.id, seat: route.seat, work: o.work, provider: run.provider, model: run.model, effort: run.effort,
+      serviceTier: run.serviceTier, moved,
       permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
       brief: buildBrief({
-        channel: seen, seat: route, work: o.work, why: o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
+        channel: seen, seat: { seat: route.seat, shape: route.shape, provider: run.provider, model: run.model, effort: run.effort }, work: o.work, why: moved ? [...o.why, `moved to ${run.model} (${effortShown(run.effort)}) ${moved}`] : o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
         collaborator: false, request: ask.classified.text, startedFromDiscord: true, whole: true,
       }),
     },
@@ -510,7 +558,7 @@ const recordRow = z.object({
   state: z.enum(['sent', 'confirmed', 'unknown', 'cleared']), project_id: z.string(), host_id: z.string(),
   seat: z.string(), work: z.string(), provider: z.string(), model: z.string(), effort: z.string(), permission_mode: z.enum(PERMISSION_MODES),
   pull_request: z.enum(PULL_REQUEST_LIMITS), workspace: z.enum(WORKSPACES), task: z.string().nullable(), task_id: z.string().nullable(), title: z.string(), run_thread_id: z.string().nullable(),
-  detail: z.string().nullable(), sent_at: z.number(), confirmed_at: z.number().nullable(),
+  detail: z.string().nullable(), sent_at: z.number(), confirmed_at: z.number().nullable(), moved: z.string().nullable(),
 });
 const toRecord = (row: unknown): StartRecord => {
   const r = recordRow.parse(row);
@@ -518,11 +566,14 @@ const toRecord = (row: unknown): StartRecord => {
     requestId: r.request_id, channel: r.channel, authorId: r.author_id, state: r.state, projectId: r.project_id, hostId: r.host_id,
     seat: r.seat, work: r.work, provider: r.provider, model: r.model, effort: r.effort, permissionMode: r.permission_mode, pullRequest: r.pull_request,
     workspace: r.workspace, task: r.task, taskId: r.task_id, title: r.title, runThreadId: r.run_thread_id, detail: r.detail, sentAt: r.sent_at, confirmedAt: r.confirmed_at,
+    moved: r.moved,
   };
 };
 
 /** A start BB has not shown: it may still appear, so it counts as a run going and holds its task. */
 const UNSHOWN = `state IN ('sent','unknown')`;
+/** Each start with why it moved, if it did. */
+const RECORDS = 'SELECT bot_starts.*, bot_start_moves.moved FROM bot_starts LEFT JOIN bot_start_moves USING(request_id)';
 
 export function createStartStore(db: Db, seal: Sealer) {
   const one = (sql: string, ...args: unknown[]) => { const row = db.prepare(sql).get(...args); return row ? toRecord(row) : null; };
@@ -541,7 +592,10 @@ export function createStartStore(db: Db, seal: Sealer) {
             permission_mode,pull_request,workspace,task,task_id,title,sent_at) VALUES(?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT(request_id) DO NOTHING`).run(plan.requestId, plan.channel, plan.authorId, plan.projectId, plan.hostId, plan.seat, plan.work,
           plan.provider, plan.model, effortShown(plan.effort), plan.permissionMode, plan.pullRequest, plan.workspace, plan.task, plan.taskId, plan.title, sentAt(plan.requestId)).changes === 1;
-        return added ? 'reserved' : 'exists';
+        if (!added) return 'exists';
+        db.prepare('DELETE FROM bot_start_moves WHERE request_id=?').run(plan.requestId);
+        if (plan.moved !== null) db.prepare('INSERT INTO bot_start_moves(request_id, moved) VALUES(?,?)').run(plan.requestId, plan.moved);
+        return 'reserved';
       })();
     },
     /**
@@ -550,9 +604,13 @@ export function createStartStore(db: Db, seal: Sealer) {
      * by the pass that made it, before it calls BB.
      */
     unreserve(requestId: string) {
-      db.prepare("DELETE FROM bot_starts WHERE request_id=? AND state='sent' AND run_thread_id IS NULL").run(requestId);
+      db.transaction(() => {
+        if (db.prepare("DELETE FROM bot_starts WHERE request_id=? AND state='sent' AND run_thread_id IS NULL").run(requestId).changes === 1) {
+          db.prepare('DELETE FROM bot_start_moves WHERE request_id=?').run(requestId);
+        }
+      })();
     },
-    get(requestId: string): StartRecord | null { return one('SELECT * FROM bot_starts WHERE request_id=?', requestId); },
+    get(requestId: string): StartRecord | null { return one(`${RECORDS} WHERE request_id=?`, requestId); },
     /**
      * BB named the thread. True when this changed the record: only a start BB had not shown is confirmed,
      * once. The run's channel is kept with it, past the start record's pruning.
@@ -583,7 +641,7 @@ export function createStartStore(db: Db, seal: Sealer) {
     },
     /** Starts BB has not shown, oldest first: each is looked for in BB before the next start is decided. */
     unshown(): StartRecord[] {
-      return db.prepare(`SELECT * FROM bot_starts WHERE ${UNSHOWN} ORDER BY sent_at`).all().map(toRecord);
+      return db.prepare(`${RECORDS} WHERE ${UNSHOWN} ORDER BY sent_at`).all().map(toRecord);
     },
     /**
      * The run of this plugin that holds the task with this BB Tasks id now: a start BB has not shown,
@@ -591,7 +649,7 @@ export function createStartStore(db: Db, seal: Sealer) {
      * start's record.
      */
     holder(taskId: string, working: readonly Working[]): { requestId: string; threadId: string | null } | null {
-      const unshown = one(`SELECT * FROM bot_starts WHERE task_id=? AND ${UNSHOWN} ORDER BY sent_at LIMIT 1`, taskId);
+      const unshown = one(`${RECORDS} WHERE task_id=? AND ${UNSHOWN} ORDER BY sent_at LIMIT 1`, taskId);
       if (unshown) return { requestId: unshown.requestId, threadId: null };
       const thread = working.find(w => w.taskId === taskId);
       return thread ? { requestId: thread.request ?? '', threadId: thread.threadId } : null;
@@ -633,7 +691,7 @@ export function createStartStore(db: Db, seal: Sealer) {
       return { delivery: worst, error: rows.find(x => x.status === worst)?.error ?? null };
     },
     /** The latest starts, newest first: what the end-to-end script follows. */
-    recent(limit: number): StartRecord[] { return db.prepare('SELECT * FROM bot_starts ORDER BY sent_at DESC, request_id DESC LIMIT ?').all(limit).map(toRecord); },
+    recent(limit: number): StartRecord[] { return db.prepare(`${RECORDS} ORDER BY sent_at DESC, request_id DESC LIMIT ?`).all(limit).map(toRecord); },
     /** Starts by state within `day`, for status. */
     counts(day: Day) {
       const rows = db.prepare('SELECT state, count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? GROUP BY state').all(day.from, day.to) as { state: string; n: number }[];
@@ -645,7 +703,10 @@ export function createStartStore(db: Db, seal: Sealer) {
      * owner clears it.
      */
     prune(latest: number) {
-      db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
+      db.transaction(() => {
+        db.prepare(`DELETE FROM bot_starts WHERE sent_at<? AND NOT ${UNSHOWN}`).run(latest - 30 * DAY);
+        db.prepare('DELETE FROM bot_start_moves WHERE request_id NOT IN (SELECT request_id FROM bot_starts)').run();
+      })();
     },
     /**
      * The channel record each of these BB threads was started from, for the runs this plugin started

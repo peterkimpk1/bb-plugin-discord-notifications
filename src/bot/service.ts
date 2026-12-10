@@ -30,7 +30,7 @@ import { createDirectory, NEEDED } from './directory.ts';
 import { runGateway, type GatewayState, type SocketFactory, type SocketLike } from './gateway.ts';
 import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
-import type { LoginSource } from './logins.ts';
+import type { LoginSource, UsageSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, dayOf, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
@@ -62,6 +62,10 @@ export interface LiveDeps {
   hosts: StartDeps['hosts'];
   /** Which providers are signed in on a machine: every reply naming a seat says the login it needs. */
   logins: LoginSource;
+  /** BB's providers and their models, asked when a start is decided (`catalogFrom`). */
+  catalog: StartDeps['catalog'];
+  /** Which providers are at a usage limit on a machine. */
+  usage?: UsageSource;
   tasks: TaskSource;
   /** What a finished run's reply is read from (`run-replies.ts`). Without it no run reply is posted. */
   runs?: RunSource;
@@ -80,6 +84,8 @@ export interface BotDeps {
   classifyMs?: number;
   /** How long BB gets to answer a spawn call. */
   spawnMs?: number;
+  /** The longest an Antigravity spawn waits for the one before it to start. */
+  spacingMs?: number;
   /** A clock that only goes forward, for how long a start's read of BB took. Production uses the runtime's. */
   mono?: () => number;
   /** How long one message's image downloads get together. */
@@ -168,7 +174,7 @@ export function createBot(
     prepareEnrollment,
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
-    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}),
+    ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.spacingMs ? { spacingMs: deps.spacingMs } : {}),
     ...(live ? { logins: live.logins } : {}),
     kinds,
     // A tag while Claudia recorded the role for this server, the gateway says it is still there, named
@@ -188,7 +194,8 @@ export function createBot(
       return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };
     },
     ...(live ? { starts: {
-      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks,
+      store: starts, settings: () => settings.current().starts, threads: live.threads, hosts: live.hosts, tasks: live.tasks, catalog: live.catalog,
+      ...(live.usage ? { usage: live.usage } : {}),
       discordTime: signal => discordTime(deps.fetch ?? globalThis.fetch, signal),
     } } : {}),
     // No bot token and no header of the bot's goes with it: an attachment link is signed on its own.

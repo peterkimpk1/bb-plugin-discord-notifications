@@ -13,7 +13,8 @@ import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/image
 import { LEARNING_MODES } from './src/intake/learn.ts';
 import { forgetChannelHistory } from './src/bot/history.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
-import { providerLoginSource } from './src/bot/logins.ts';
+import { providerLoginSource, providerUsageSource } from './src/bot/logins.ts';
+import { catalogFrom } from './src/intake/seats.ts';
 import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
 import { bbTaskSource } from './src/intake/tasks.ts';
@@ -166,6 +167,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       }
     },
     logins: providerLoginSource(bb),
+    usage: providerUsageSource(bb),
+    catalog: signal => catalogFrom(bb.sdk.providers, signal),
     tasks: bbTaskSource(bb),
     // A finished run's reply is read through BB's thread API (the thread and its output), and its
     // environment's pull request from the GitHub PR Status plugin, BB's source for it now.

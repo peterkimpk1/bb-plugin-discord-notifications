@@ -397,15 +397,15 @@ test('each seat shows its fallback list, which takes any model BB lists on any p
     // Lead's Fable fallback is shown with its subagents.
     assert.equal(page.shown('lead fallback 1 model'), 'Fable 5.2');
     assert.match(page.text(), /Fallback 1: subagents claude-opus-5-5 · high/);
-    await page.click(page.button('Add a fallback to general'));
+    await page.click(page.byLabel('Add a fallback to general'));
     await page.pick('general fallback 1 model', 'GPT-6.2 Sol');
     await page.pick('general fallback 1 effort', 'medium');
-    await page.click(page.button('Add a fallback to general'));
+    await page.click(page.byLabel('Add a fallback to general'));
     await page.pick('general fallback 2 model', 'Sonnet 5.5');
     await page.pick('general fallback 2 effort', 'low');
     await page.click(page.byLabel('Move general fallback 2 up'));
     assert.equal(page.shown('general fallback 1 model'), 'Sonnet 5.5');
-    await page.click(page.button('Add a fallback to general'));
+    await page.click(page.byLabel('Add a fallback to general'));
     await page.click(page.byLabel('Remove general fallback 3'));
     await page.click(page.save('general'));
     assert.deepEqual(page.saves.at(-1), [{

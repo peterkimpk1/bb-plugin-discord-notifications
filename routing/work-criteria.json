@@ -1,7 +1,62 @@
 {
-  "source": "Option descriptions from the 'Classify the work' table of the route-work skill draft (NM-3410, Peter's rules of 2026-12-01). Seats, models and efforts come only from registry.json.",
+  "source": "Four work types, Peter 2026-12-10 (FV-42, NM-3756, thr_jrxma7n5hn): ui, complex-backend, long-horizon and general, the catch-all. Option descriptions for Jev; seats, models and efforts come only from the routing registry.",
   "questionWork": "triage",
+  "questionWorkNote": "The work type a question goes to when the registry names none (the nine-type registry before FV-42). The four-bucket registry names its own: questionWork general.",
   "work": {
+    "ui": {
+      "what": "Any screen work, small or large: a control, column, filter or string on an existing screen, a new page, panel or table, a restructure, visual polish, design authorship, a mockup, an interactive demo, or a revamp of a heavily used surface.",
+      "not_for": "Backend-only work, slow pages and other performance work (complex-backend). An epic or multi-PR delivery (long-horizon).",
+      "examples": [
+        "Rename the 'Archive' button on the inventory row to 'Retire'.",
+        "Build a new Suppliers page with a list and a detail panel.",
+        "Redesign the receiving form into editable cards."
+      ]
+    },
+    "complex-backend": {
+      "what": "Complex backend: a database migration with RLS, grants or a privileged function, ledger or costing math, sync, METRC, concurrent writes, a change across several tables, and performance: a slow page or query, p95 or latency, or any request to make something faster.",
+      "not_for": "Routine backend, test repair, renames and refreshes (general). Screen work that does not ask for speed (ui).",
+      "examples": [
+        "Add a migration that splits the batch cost ledger by lot, with RLS on the new table.",
+        "Make the METRC package sync safe under concurrent writes.",
+        "The orders page takes 8 seconds to load; get its p95 under a second.",
+        "Make the inventory search faster."
+      ]
+    },
+    "long-horizon": {
+      "what": "Long-horizon delivery across several slices, pull requests or phases: an epic build, a lead coordinating several parts over days.",
+      "not_for": "One pull request or one slice of work.",
+      "examples": [
+        "Deliver Epic FV end to end: the plugin, the checks tab and the Discord feed.",
+        "Build the Factory views epic across its five pull requests."
+      ]
+    },
+    "general": {
+      "what": "Everything else: bugs, chores, tests and test repair, reviews of a pull request or change, planning and epics written before a build, docs, renames, refreshes, routine backend, triage, status readbacks and questions.",
+      "not_for": "Screen work (ui). Migrations with RLS or privileged functions, ledger or costing math, sync, METRC, concurrency or performance (complex-backend). An epic delivered across several pull requests (long-horizon).",
+      "examples": [
+        "Repair the flaky date test in the orders suite.",
+        "Review PR #4120 before it goes ready.",
+        "Write the epic for the Factory views and split it into tasks.",
+        "What is the status of NM-3163?"
+      ]
+    }
+  },
+  "hints": {
+    "complex-backend": [
+      "performance",
+      "slow",
+      "slower",
+      "slowness",
+      "faster",
+      "speed up",
+      "p95",
+      "p99",
+      "latency",
+      "load time"
+    ]
+  },
+  "hintsNote": "Performance words, which usually mean complex-backend (Peter 2026-12-10: \"criteria plus keyword hints (performance words → complex-backend)\"). Each one a message holds is sent to Jev as a keyword hint, only for a work type the registry has; Jev still decides. They never count as a channel keyword.",
+  "retired": {
     "ui-small": {
       "what": "A small UI change: add or adjust one control, column, filter or string on an existing screen, reusing its components, tokens and layout. No new surface, panel or state.",
       "not_for": "A new page, panel, table or restructure, visual polish across a screen, or a mockup (ui). Backend-only work.",
@@ -10,34 +65,11 @@
         "Add a Supplier column to the receiving list."
       ]
     },
-    "ui": {
-      "what": "UI work: a new surface, page, panel or table, a restructure, visual polish, design authorship, a mockup or an interactive demo of a screen.",
-      "not_for": "One control, column, filter or string on an existing screen (ui-small). A revamp the request asks two models to compete on (ui-revamp-pair).",
-      "examples": [
-        "Build a new Suppliers page with a list and a detail panel.",
-        "Redesign the receiving form into editable cards."
-      ]
-    },
     "ui-revamp-pair": {
       "what": "A UI revamp of a heavily used surface where the request asks for two competing takes, a comparison of directions from two models, or a pair that one author then consolidates.",
       "not_for": "UI work with one author (ui).",
       "examples": [
         "Have Opus and Astra each take a pass at the Orders workbench and compare."
-      ]
-    },
-    "long-horizon": {
-      "what": "Long-horizon delivery across several slices, pull requests or phases: an epic build, a lead coordinating several parts over days.",
-      "not_for": "One pull request or one slice of work.",
-      "examples": [
-        "Deliver Epic FV end to end: the plugin, the checks tab and the Discord feed."
-      ]
-    },
-    "complex-backend": {
-      "what": "Complex backend: a database migration with RLS, grants or a privileged function, ledger or costing math, concurrent writes, sync, METRC, a change across several tables, or a backend fix after review rounds kept finding defects.",
-      "not_for": "Routine backend, test repair, renames, refreshes (chore). UI.",
-      "examples": [
-        "Add a migration that splits the batch cost ledger by lot, with RLS on the new table.",
-        "Make the METRC package sync safe under concurrent writes."
       ]
     },
     "review": {
@@ -72,5 +104,6 @@
       ]
     }
   },
+  "retiredNote": "The nine-type table's descriptions for the work types FV-42 folds away, read only while a registry still names them (between the plugin rollout and the registry swap). Where each folds is in routing/hand-labels.json, buckets.",
   "testSetNote": "No example here may come from the AE-1 dry-read test set (NM-3410)."
 }

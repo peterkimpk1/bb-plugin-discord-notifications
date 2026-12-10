@@ -10,7 +10,7 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hostSetup, PETER, until, type Host } from './fakes/host.ts';
+import { hostSetup, peter, until, type Host } from './fakes/host.ts';
 import { ANTIGRAVITY, antigravityInfo, antigravityModels, NEON } from './fakes/models.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -36,7 +36,9 @@ async function four(o: { registry?: string; spacingMs?: number } = {}) {
   t.world.bb.providers.catalog[ANTIGRAVITY] = antigravityModels();
   t.world.bb.providers.infos[ANTIGRAVITY] = antigravityInfo();
   t.world.bb.providerStates.push([ANTIGRAVITY, 'Antigravity', 'agy login']);
-  await t.setPerson(PETER, { ceiling: { seats: SEATS, permissionMode: 'full', pullRequest: 'ready' } });
+  // The setup's People record names seats this registry does not have, so it was not saved: save it here.
+  const saved = await t.rpc<{ ok: boolean; problems?: string[] }>('people.save', { person: { ...peter, ceiling: { seats: SEATS, permissionMode: 'full', pullRequest: 'ready' } }, expectedUpdatedAt: null });
+  assert.equal(saved.ok, true, saved.problems?.join('; '));
   return t;
 }
 const said = async (t: Host, content: string) => {
@@ -44,7 +46,7 @@ const said = async (t: Host, content: string) => {
   await until(() => t.repliesIn(m).length === 1, 8000);
   return { m, reply: t.repliesIn(m)[0]! };
 };
-const startOf = (t: Host, id: string) => t.rows<{ seat: string; provider: string; model: string; effort: string; moved: string | null }>('SELECT seat, provider, model, effort, moved FROM bot_starts WHERE request_id=?', id)[0];
+const startOf = (t: Host, id: string) => t.rows<{ seat: string; provider: string; model: string; effort: string; moved: string | null }>('SELECT seat, provider, model, effort, moved FROM bot_starts LEFT JOIN bot_start_moves USING(request_id) WHERE request_id=?', id)[0];
 
 test('a Neon seat starts on Neon while BB lists it; with Antigravity off it starts on its fallback, and the Started reply names the seat, the model that ran and why, in one line', async () => {
   const t = await four();
@@ -157,9 +159,9 @@ test('the wait for a starting Antigravity thread is bounded: past it the next Ne
   try {
     t.world.bb.spawnStatus = 'starting';
     await said(t, 'Make the runway page faster #complex-backend');
-    const began = performance.now();
     const { reply } = await said(t, 'Make the orders page faster #complex-backend');
-    assert.ok(performance.now() - began >= 250, 'it waited for the bound');
+    const [firstAt, secondAt] = t.world.spawnedAt!;
+    assert.ok(secondAt! - firstAt! >= 290, 'the second spawn waited out the bound, counted from the first spawn');
     assert.match(reply, /^\*\*Started\.\*\* complex-backend → hard-backend \(gemini-4-neon-high, model default\)/);
     assert.deepEqual(spawned(t).map(s => s.providerId), [ANTIGRAVITY, ANTIGRAVITY]);
   } finally { await t.stop(); }

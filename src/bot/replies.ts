@@ -355,9 +355,16 @@ const PR_WORDS: Record<PullRequestLimit, string> = {
  * `replies`: the run's final reply will be posted in this thread when it finishes (FV-40,
  * `run-replies.ts`). Without it the reply says, as on main, that nothing more is posted.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit; replies?: boolean }): Reply {
+/**
+ * `moved`: why the run is on another provider or model than the seat's own (FV-42, `fallback.ts`):
+ * then the first line names the seat routed to, the model that runs and why, in one line.
+ */
+export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit; replies?: boolean; moved?: string | null }): Reply {
+  const first = s.moved
+    ? `**Started.** ${s.work} → ${s.seat}, moved to ${s.model} (${s.effort}) ${s.moved}, on your machine ${shownId(s.hostId)}.`
+    : `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`;
   return join(
-    { full: [`**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
+    { full: [first], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
     taskLine(s.task),
     fullOnly(
       `BB thread: ${s.title} (${shownId(s.threadId)})`,

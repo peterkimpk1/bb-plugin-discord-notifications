@@ -225,7 +225,7 @@ let seatsView: SeatsView = {
   pools: Object.keys(REG.pools),
   seats: Object.entries(REG.seats).map(([name, s]) => ({
     name, provider: s.provider, model: s.model, effort: s.effort, pool: s.pool,
-    subagents: s.subagents || null, floor: REG.effortFloor ?? null, work: Object.entries(REG.work).filter(([, x]) => x.includes(name)).map(([w]) => w),
+    subagents: s.subagents || null, fallbacks: [], floor: REG.effortFloor ?? null, work: Object.entries(REG.work).filter(([, x]) => x.includes(name)).map(([w]) => w),
     overrides: Object.entries(REG.work).filter(([w, x]) => x.includes(name) && REG.effortByWork?.[w] !== undefined)
       .map(([w]) => ({ work: w, effort: REG.effortByWork![w]!, floor: REG.effortFloor ?? null })),
     serviceTier: s.serviceTier ?? null,

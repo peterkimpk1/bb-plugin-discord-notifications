@@ -8,7 +8,11 @@
  * name for its default effort, kept only for a model BB lists with no efforts: a seat on it is saved
  * at its model default (`effortChoices`).
  */
-export interface CatalogModel { model: string; label: string; efforts: string[]; defaultEffort?: string }
+export interface CatalogModel {
+  model: string; label: string; efforts: string[]; defaultEffort?: string;
+  /** BB's default effort for the model, whatever else it lists: what a last-resort start runs at when the route's effort is not one it takes (`fallback.ts`). Never shown on the Seats page. */
+  bbDefault?: string;
+}
 
 /**
  * The providers seats used before any provider BB adds could take one (NM-3681). Their seats keep
@@ -46,12 +50,13 @@ export function passesFloor(provider: string, order: readonly string[], floor: s
 
 /**
  * The efforts a seat on `provider` can take with a model BB reports `supported` for. On Claude Code
- * and Codex, main's rule: the registry's order at or above the floor, and only those the model
- * takes. On any other provider: the names BB reports, in BB's order, that pass the floor
- * (`passesFloor`). `supported` null means BB did not say, so only the registry limits it.
+ * and Codex under a floor, main's rule: the registry's order at or above the floor, and only those
+ * the model takes. With no floor (FV-42, Peter: "Every reasoning level is allowed"), and on any
+ * other provider: the names BB reports, in BB's order, that pass the floor (`passesFloor`).
+ * `supported` null means BB did not say, so only the registry limits it.
  */
 export function allowedEfforts(provider: string, order: readonly string[], floor: string | null, supported: readonly string[] | null): string[] {
-  if (!supported || FIRST_PROVIDERS.has(provider)) {
+  if (!supported || (FIRST_PROVIDERS.has(provider) && floor !== null)) {
     const from = floor === null ? 0 : Math.max(0, order.indexOf(floor));
     return order.slice(from).filter(e => !supported || supported.includes(e));
   }
