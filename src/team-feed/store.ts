@@ -28,7 +28,7 @@ import { FEED_STATUSES, feedEvents, feedRunId, feedStatus, readRuns, transition,
  */
 export const TEAM_FEED_MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS team_feed_runs (root_id TEXT PRIMARY KEY, status TEXT, shown TEXT, pr_url TEXT,
-     events INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL);
+     events INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS team_feed_baseline (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
 
@@ -47,10 +47,12 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
     return { status: r.status, shown: r.shown, prUrl: r.pr_url, events: r.events };
   }
 
-  function save(rootId: string, s: FeedState, now: number) {
-    db.prepare(`INSERT INTO team_feed_runs(root_id, status, shown, pr_url, events, seen_at) VALUES(?,?,?,?,?,?)
+  /** Writes the run's state when it is new or changed; a read that changes nothing writes nothing. */
+  function save(rootId: string, prev: FeedState | null, s: FeedState) {
+    if (prev && prev.status === s.status && prev.shown === s.shown && prev.prUrl === s.prUrl && prev.events === s.events) return;
+    db.prepare(`INSERT INTO team_feed_runs(root_id, status, shown, pr_url, events) VALUES(?,?,?,?,?)
       ON CONFLICT(root_id) DO UPDATE SET status=excluded.status, shown=excluded.shown, pr_url=excluded.pr_url,
-      events=excluded.events, seen_at=excluded.seen_at`).run(rootId, s.status, s.shown, s.prUrl, s.events, now);
+      events=excluded.events`).run(rootId, s.status, s.shown, s.prUrl, s.events);
   }
 
   const queue = (eventId: string, event: FormatEvent, payloads: DiscordPayload[]) =>
@@ -83,11 +85,11 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
           const next = feedStatus(run, read.waiting);
           const prev = load(run.rootId);
           if (baseline === null) {
-            save(run.rootId, prev ? { ...prev, status: next } : transition(null, run, next, false).state, now);
+            save(run.rootId, prev, prev ? { ...prev, status: next } : transition(null, run, next, false).state);
             continue;
           }
           const { state, emit } = transition(prev, run, next, run.startedAt >= baseline);
-          save(run.rootId, state, now);
+          save(run.rootId, prev, state);
           if (emit) queued += enqueue(run, emit, at);
         }
         if (baseline === null) db.prepare('INSERT INTO team_feed_baseline(id, at) VALUES(1, ?)').run(at);
