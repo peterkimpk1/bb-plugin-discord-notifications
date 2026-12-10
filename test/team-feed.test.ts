@@ -375,6 +375,137 @@ test('a Trail outage holds a run waiting on a Trail gate, and posts no second "N
   } finally { await f.dispose(); }
 });
 
+/** The replies posted in run posts: each is one announcement. */
+const repliesOf = (f: { forum: { calls: Call[] } }) => f.forum.calls.filter(c => c.method === 'POST' && c.body.thread_name === undefined).map(c => String(c.body.content));
+/** The run waiting on you, with Factory's reason for it (bb-plugin-factory `src/view.ts`, `waitOnYou`). */
+const waitingOn = (statusReason: string, over: Json = {}) => run({ status: 'waiting', statusReason, ...over });
+
+for (const gate of ['Trail gate: approve the plan', 'A Trail gate in Build the team feed']) {
+  test(`a Trail gate ("${gate.split(':')[0]}") seen again after Trail stopped, unlisted, and restarted is not announced twice (review read 2, P1-1)`, async t => {
+    const f = await setup(t);
+    try {
+      f.feed.observe(factory([], [], T0), T0);
+      f.feed.observe(factory([run()]), T0 + 20_000);
+      f.feed.observe(factory([waitingOn(gate)]), T0 + 21_000);
+      // Trail stops: Factory empties its facts and does not list it, so the run reads as working.
+      f.feed.observe(factory([run()], [], T0 + 22_000, { unavailable: [] }), T0 + 22_000);
+      f.feed.observe(factory([waitingOn(gate)], [], T0 + 23_000), T0 + 23_000);
+      // And once more.
+      f.feed.observe(factory([run()], [], T0 + 24_000), T0 + 24_000);
+      f.feed.observe(factory([waitingOn(gate)], [], T0 + 25_000), T0 + 25_000);
+      await f.drain();
+      assert.deepEqual(repliesOf(f), ['Needs a decision.'], 'one announcement for the one gate');
+      assert.equal(f.forum.posts().length, 1);
+      // The gate's words are Factory's, not the feed's: they are never stored.
+      const stored = JSON.stringify(f.db.prepare('SELECT * FROM team_feed_runs').all());
+      assert.ok(!stored.includes('approve the plan') && !stored.includes('Trail gate'), stored);
+    } finally { await f.dispose(); }
+  });
+}
+
+test('a new Trail gate, a new decision and every question are still announced after a gate that is known (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const steps: Json[][] = [
+      [waitingOn('Trail gate: approve the plan')], [run()],
+      [waitingOn('Trail gate: approve the plan')], [run()],
+      [waitingOn('Trail gate: approve the release')], [run()],
+      [waitingOn('Decision NM-9002: Pick a name')], [run()],
+      [waitingOn('A question in Build the team feed')], [run()],
+      [waitingOn('A question in Build the team feed')], [run()],
+    ];
+    steps.forEach((runs, i) => {
+      const decisions = String(runs[0]!.statusReason ?? '').startsWith('Decision') ? [decision('thr_a1', 'NM-9002')] : [];
+      f.feed.observe(factory(runs, decisions, T0 + 21_000 + i), T0 + 21_000 + i);
+    });
+    await f.drain();
+    // The plan gate once, the release gate, the decision, and each of the two questions.
+    assert.equal(repliesOf(f).length, 5, repliesOf(f).join(' | '));
+  } finally { await f.dispose(); }
+});
+
+test('a question is announced even while the run\'s open decision is known (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const open = [decision('thr_a1')];
+    f.feed.observe(factory([waitingOn('Decision NM-9001: Pick a direction')], open, T0 + 21_000), T0 + 21_000);
+    // Tasks stops (unlisted): the decision drops out and the run reads as working.
+    f.feed.observe(factory([run()], [], T0 + 22_000), T0 + 22_000);
+    // Tasks is back with the same decision, and a question came: Factory gives the question first.
+    f.feed.observe(factory([waitingOn('A question in Build the team feed')], open, T0 + 23_000), T0 + 23_000);
+    await f.drain();
+    assert.equal(repliesOf(f).length, 2, 'the decision, then the question');
+  } finally { await f.dispose(); }
+});
+
+test('a gate the card already showed as waiting, behind an announced question, is not announced after Trail restarts (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    // A question is announced; once answered, the run still waits, on a gate.
+    f.feed.observe(factory([waitingOn('A question in Build the team feed')]), T0 + 21_000);
+    f.feed.observe(factory([waitingOn('Trail gate: approve the plan')]), T0 + 22_000);
+    // Trail stops (unlisted) and restarts.
+    f.feed.observe(factory([run()]), T0 + 23_000);
+    f.feed.observe(factory([waitingOn('Trail gate: approve the plan')]), T0 + 24_000);
+    await f.drain();
+    assert.equal(repliesOf(f).length, 1, 'the question only');
+  } finally { await f.dispose(); }
+});
+
+test('a run from before the baseline waiting on a Trail gate gets no post when Trail stops, unlisted, and restarts (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    const gated = waitingOn('Trail gate: approve the plan', { startedAt: T0 - 5_000 });
+    f.feed.observe(factory([gated], [], T0), T0);
+    f.feed.observe(factory([run({ startedAt: T0 - 5_000 })]), T0 + 20_000);
+    assert.equal(f.feed.observe(factory([gated], [], T0 + 30_000), T0 + 30_000).queued, 0);
+    // A new gate is a change, and makes the run's post.
+    f.feed.observe(factory([run({ startedAt: T0 - 5_000 })]), T0 + 40_000);
+    assert.ok(f.feed.observe(factory([waitingOn('Trail gate: approve the release', { startedAt: T0 - 5_000 })], [], T0 + 50_000), T0 + 50_000).queued > 0);
+    await f.drain();
+    assert.equal(f.forum.posts().length, 1);
+  } finally { await f.dispose(); }
+});
+
+test('a merge seen again after Pull requests stopped, unlisted, and restarted is not announced twice; a later pull request\'s merge is (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    const pr42 = { number: 42, url: `${PR_URL.slice(0, -2)}42` };
+    const steps: Json[] = [
+      run(), run({ pr: pr() }),
+      // Merged, with an agent still at work, so Factory reads the run as running.
+      run({ pr: pr({ state: 'merged' }) }),
+      // Pull requests stops: Factory empties its pull requests and does not list it.
+      run(), run({ pr: pr({ state: 'merged' }) }), run(), run({ pr: pr({ state: 'merged' }) }),
+      // A follow-up pull request on the same run is ready, then merged.
+      run({ pr: pr(pr42) }), run({ pr: pr({ ...pr42, state: 'merged' }) }),
+    ];
+    steps.forEach((r, i) => f.feed.observe(factory([r], [], T0 + 20_000 + i), T0 + 20_000 + i));
+    await f.drain();
+    assert.deepEqual(repliesOf(f).map(text => text.replace(/\(.*\)/, '')), ['Pull request ready: [#41]', 'Merged: [#41]', 'Pull request ready: [#42]', 'Merged: [#42]']);
+    assert.equal(f.forum.posts().length, 1);
+  } finally { await f.dispose(); }
+});
+
+test('a run merged before the baseline gets no post when Pull requests stops, unlisted, and restarts (review read 2, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    const merged = run({ startedAt: T0 - 5_000, status: 'complete', outcome: 'merged', pr: pr({ state: 'merged' }) });
+    f.feed.observe(factory([merged], [], T0), T0);
+    // Without its pull request, Factory reads the finished run as ended.
+    f.feed.observe(factory([run({ startedAt: T0 - 5_000, status: 'complete', outcome: 'ended' })]), T0 + 20_000);
+    assert.equal(f.feed.observe(factory([merged], [], T0 + 30_000), T0 + 30_000).queued, 0);
+    assert.equal(f.rows().length, 0);
+  } finally { await f.dispose(); }
+});
+
 test('a decision that drops out while Tasks is stopped, unlisted, and comes back is not announced twice; a new decision is (review read 1, P1-1)', async t => {
   const f = await setup(t);
   try {
