@@ -7,7 +7,7 @@ import { phraseIn } from './parse.ts';
 import { FIRST_PROVIDERS } from './seat-rules.ts';
 import type { Person } from './people.ts';
 import {
-  checkDispatch, defaultEffort, isEffort, resolveModel, seatsForModel, shapeOf, type Registry,
+  checkDispatch, defaultEffort, fallbackWork, isEffort, resolveModel, seatsForModel, shapeOf, type Registry,
 } from './registry.ts';
 
 export interface Rule { phrase: string; work: string; support: number; precision: number }
@@ -296,13 +296,15 @@ export function route(input: RouteInput): Outcome {
 
   const intents = ranked(jev.intent);
   const topIntent = intents[0];
+  // The registry's own question work, else the criteria's, as on main.
+  const questionWork = reg.questionWork ?? input.questionWork;
   if (topIntent?.option === 'chatter' && topIntent.p >= input.threshold) {
     return { kind: 'ignore', why: [`Jev reads chatter (${pct(topIntent.p)})`] };
   }
-  if (topIntent?.option === 'question' && topIntent.p >= input.threshold && own(reg.work, input.questionWork)) {
-    const c = withEffort(candidateFor(reg, input.questionWork, topIntent.p));
+  if (topIntent?.option === 'question' && topIntent.p >= input.threshold && own(reg.work, questionWork)) {
+    const c = withEffort(candidateFor(reg, questionWork, topIntent.p));
     if (c.refusals.length) return refusedFor(c.work, c.seats, c.refusals);
-    return finish('jev', input.questionWork, topIntent.p, c.seats, [`Jev reads a question (${pct(topIntent.p)}); questions go to ${input.questionWork}`]);
+    return finish('jev', questionWork, topIntent.p, c.seats, [`Jev reads a question (${pct(topIntent.p)}); questions go to ${questionWork}`]);
   }
 
   const works = ranked(jev.work).filter(r => own(reg.work, r.option));
@@ -315,13 +317,22 @@ export function route(input: RouteInput): Outcome {
     return finish('jev', top.option, top.p, c.seats, [`Jev reads ${top.option} (${pct(top.p)}), a request (${pct(requestP)})`, ...hintNote]);
   }
 
-  // 5. Below the threshold: never guess. Offer the two most likely routes this channel allows.
-  const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
-    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
-    .slice(0, 2);
   const low = top && top.p < input.threshold
     ? `Jev's best reading, ${top.option}, is ${pct(top.p)}, below ${pct(input.threshold)}`
     : `Jev is not sure this is a request (${pct(requestP)})`;
+  // 5. Below the threshold, with a fallback work type in the registry (FV-42): the request goes there
+  //    instead of asking, when its seats fit this channel. Its confidence is Jev's reading of it.
+  const fallback = fallbackWork(reg);
+  if (fallback) {
+    const c = withEffort(candidateFor(reg, fallback, own(jev.work?.probabilities, fallback) ?? 0));
+    if (c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0) {
+      return finish('jev', fallback, c.p, c.seats, [`${low}; unsure requests go to ${fallback}`, ...hintNote]);
+    }
+  }
+  // Without one, never guess, as on main: offer the two most likely routes this channel allows.
+  const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
+    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
+    .slice(0, 2);
   if (options.length === 0) return { kind: 'refused', why: [low, `no likely route fits #${channel.name}'s ceiling`] };
   return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [low, ...hintNote] };
 }

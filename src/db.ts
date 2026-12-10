@@ -7,7 +7,7 @@ import { LEDGER_MIGRATIONS } from './intake/ledger.ts';
 import { LIMITER_MIGRATIONS } from './discord/limiter.ts';
 import { CLAIM_MIGRATIONS, DISCORD_MIGRATIONS } from './discord/queue.ts';
 import { GITHUB_LOGIN_MIGRATIONS, PEOPLE_MIGRATIONS } from './intake/people.ts';
-import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS } from './bot/starts.ts';
+import { RUN_CHANNEL_MIGRATIONS, START_MIGRATIONS, START_MOVED_MIGRATIONS } from './bot/starts.ts';
 import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 import { ROLE_MIGRATIONS } from './bot/roles.ts';
@@ -63,6 +63,7 @@ export const MIGRATIONS: string[] = [
    DELETE FROM bot_history_uncertain WHERE enrollment IN (SELECT enrollment FROM bot_history WHERE upgrade_baseline=1)`,
   ...GITHUB_LOGIN_MIGRATIONS,
   ...RUN_REPLY_MIGRATIONS,
+  ...START_MOVED_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

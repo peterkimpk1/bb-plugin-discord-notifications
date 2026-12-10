@@ -17,7 +17,7 @@ import { bounded } from '../lifecycle.ts';
 import { own } from '../own.ts';
 import type { SeatsView } from '../rpc.ts';
 import { SERVICE_TIER } from './brief.ts';
-import { floorFor, parseRegistry, readRegistryFile, RegistryError, type Registry } from './registry.ts';
+import { floorFor, parseRegistry, readRegistryFile, RegistryError, seatFloorOf, type Registry } from './registry.ts';
 import { allowedEfforts, effortChoices, FIRST_PROVIDERS, newPoolNameProblem, passesFloor, routeProblems, type CatalogModel, type SeatRoutes } from './seat-rules.ts';
 
 /** A provider BB has, with its models and service tiers, or why it is unavailable. */
@@ -30,7 +30,13 @@ export type Catalog = Record<string, ProviderEntry>;
  * registry does not have is refused. A change names an `effort`, or `effortMode: "model-default"`
  * for a model BB lists with no effort control, never both (review read 4 of PR #18, finding 1).
  */
-export interface SeatChange { seat: string; provider: string; model: string; effort?: string; effortMode?: 'model-default'; pool: string; newPool?: true; serviceTier?: string }
+export interface SeatChange { seat: string; provider: string; model: string; effort?: string; effortMode?: 'model-default'; pool: string; newPool?: true; serviceTier?: string; fallbacks?: FallbackChange[] }
+/**
+ * One entry of the fallback list a change sets for its seat (FV-42), in order. Like a seat it names
+ * an effort or the model default, one of them. `subagents` is sent back as the view gave it: the page
+ * never edits it. A change without `fallbacks` leaves the seat's list as it is.
+ */
+export interface FallbackChange { provider: string; model: string; effort?: string; effortMode?: 'model-default'; serviceTier?: string; subagents?: false | { model: string; effort: string } }
 /** What the page read: the file's real path and its content hash. A save writes only that file with those bytes. */
 export interface SeatsToken { path: string; hash: string }
 
@@ -62,7 +68,8 @@ export async function catalogFrom(providers: Pick<BbPluginApi['sdk']['providers'
           const efforts = m.supportedReasoningEfforts.map(e => e.reasoningEffort);
           // BB's default is kept only for a model with no efforts: a seat on it runs at that default.
           const fallback = efforts.length === 0 && typeof m.defaultReasoningEffort === 'string' && m.defaultReasoningEffort ? { defaultEffort: m.defaultReasoningEffort } : {};
-          return { model: m.model, label: m.displayName || m.model, efforts, ...fallback };
+          const bbDefault = typeof m.defaultReasoningEffort === 'string' && m.defaultReasoningEffort ? { bbDefault: m.defaultReasoningEffort } : {};
+          return { model: m.model, label: m.displayName || m.model, efforts, ...fallback, ...bbDefault };
         }),
       }];
     } catch (e) {
@@ -80,12 +87,7 @@ export function seatPool(reg: Registry, provider: string): string | null {
 }
 
 /** The lowest effort a seat may take: the highest floor among the registry's and those of the work types it serves. */
-export function seatFloor(reg: Registry, seat: string): string | null {
-  const floors = [floorFor(reg), ...Object.entries(reg.work).filter(([, seats]) => seats.includes(seat)).map(([work]) => floorFor(reg, work))]
-    .filter((f): f is string => f !== null);
-  if (!floors.length) return null;
-  return floors.reduce((a, b) => (reg.effortOrder.indexOf(b) > reg.effortOrder.indexOf(a) ? b : a));
-}
+export const seatFloor = seatFloorOf;
 
 /** What routes to a seat besides its own effort and depends on its model: per-work efforts for its work types, and its subagents. */
 export function seatRoutes(reg: Registry, seat: string): SeatRoutes {
@@ -150,6 +152,58 @@ function newPoolProblem(reg: Registry, next: Record<string, any>, from: string, 
   return bad && `seat ${c.seat}: ${bad}`;
 }
 
+/** Whether a change names exactly the seat's own provider, model, effort, pool and tier. */
+function keepsSeat(seat: Registry['seats'][string], c: SeatChange): boolean {
+  const effort = c.effortMode === 'model-default' ? seat.effort === null : c.effort !== undefined && c.effort === seat.effort;
+  const tier = FIRST_PROVIDERS.has(c.provider) ? c.serviceTier === undefined : c.serviceTier === seat.serviceTier;
+  return c.provider === seat.provider && c.model === seat.model && effort && c.pool === seat.pool && !c.newPool && tier;
+}
+
+/**
+ * Why a seat's new fallback list cannot be saved: each entry is checked as a seat is, against what BB
+ * lists now. The provider is one BB has on, the model one BB lists for it, the effort one the model
+ * takes at or above the seat's floor when the registry sets one, or the model default for a model BB
+ * lists with no effort control, a tier BB reports for a provider other than Claude Code and Codex, and
+ * no Codex subagents.
+ */
+function fallbackListProblems(reg: Registry, seat: string, list: readonly FallbackChange[], catalog: Catalog): string[] {
+  const floor = seatFloorOf(reg, seat);
+  return list.flatMap((f, i): string[] => {
+    const at = `seat ${seat}: fallback ${i + 1}`;
+    const entry = available(catalog, f.provider);
+    if (!entry) {
+      const known = own(catalog, f.provider);
+      return [`${at}: ${known && 'error' in known ? known.error : unavailable(f.provider, 'BB does not have it')}`];
+    }
+    const listed = entry.models.find(m => m.model === f.model);
+    if (!listed) return [`${at}: ${f.model} is not a model BB lists for ${f.provider}`];
+    if ((f.effort === undefined) === (f.effortMode === undefined)) return [`${at}: name an effort or the model default, one of them`];
+    if (f.effort === undefined) {
+      if (!effortChoices(f.provider, reg.effortOrder, floor, listed).includes(null)) return [`${at}: BB lists effort settings for ${f.model}; pick one of them`];
+    } else {
+      if (!passesFloor(f.provider, reg.effortOrder, floor, f.effort)) return [`${at}: effort ${f.effort} is below its floor ${floor}`];
+      if (!allowedEfforts(f.provider, reg.effortOrder, floor, listed.efforts).includes(f.effort)) return [`${at}: ${f.model} does not take effort ${f.effort}`];
+    }
+    if (f.serviceTier !== undefined) {
+      if (FIRST_PROVIDERS.has(f.provider)) return [`${at}: ${f.provider} runs on its standard tier; a save names no tier for it`];
+      if (!entry.tiers.includes(f.serviceTier)) return [`${at}: BB reports no service tier ${f.serviceTier} for ${f.provider} (it reports ${entry.tiers.join(', ') || 'none'})`];
+    }
+    if (f.subagents && f.provider === 'codex') return [`${at}: a Codex fallback cannot run subagents`];
+    return [];
+  });
+}
+
+/** A checked fallback as the registry stores it: at the model default, `effort` keeps BB's name for it, as a seat's does. */
+function fallbackJson(f: FallbackChange, catalog: Catalog): Record<string, unknown> {
+  const listed = available(catalog, f.provider)!.models.find(m => m.model === f.model)!;
+  return {
+    provider: f.provider, model: f.model,
+    ...(f.effortMode ? { effort: listed.defaultEffort, effortMode: f.effortMode } : { effort: f.effort }),
+    ...(f.serviceTier !== undefined ? { serviceTier: f.serviceTier } : {}),
+    ...(f.subagents ? { subagents: f.subagents } : {}),
+  };
+}
+
 /**
  * Applies the changes to the registry's own JSON, keeping every key the reader does not know, and
  * re-reads the result with the starts path's reader. Each seat gets exactly the provider and model
@@ -169,6 +223,16 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
     seen.add(c.seat);
     const seat = own(reg.seats, c.seat);
     if (!seat) { problems.push(`seat ${c.seat} is not in the registry`); continue; }
+    if (c.fallbacks !== undefined) {
+      const why = fallbackListProblems(reg, c.seat, c.fallbacks, catalog);
+      if (why.length) { problems.push(...why); continue; }
+      const out = next.seats[c.seat] as Record<string, unknown>;
+      if (c.fallbacks.length) out.fallbacks = c.fallbacks.map(f => fallbackJson(f, catalog));
+      else delete out.fallbacks;
+      // A change that keeps the seat's own fields sets only its list: a seat whose provider BB has off
+      // can still be given somewhere to fall back to.
+      if (keepsSeat(seat, c)) continue;
+    }
     const entry = available(catalog, c.provider);
     if (!entry) {
       const known = own(catalog, c.provider);
@@ -185,8 +249,8 @@ export function applySeatChanges(raw: unknown, changes: readonly SeatChange[], c
       // A model with no effort control: its default, at any floor, only off Claude Code and Codex.
       if (FIRST_PROVIDERS.has(c.provider)) { problems.push(`seat ${c.seat}: ${c.provider} runs at an effort the registry orders; it has no model default`); continue; }
       if (!effortChoices(c.provider, reg.effortOrder, floor, listed).includes(null)) { problems.push(`seat ${c.seat}: BB lists effort settings for ${c.model}; pick one of them`); continue; }
-    } else if (FIRST_PROVIDERS.has(c.provider)) {
-      // Main's checks, in main's words.
+    } else if (FIRST_PROVIDERS.has(c.provider) && floor !== null) {
+      // Main's checks, in main's words. With no floor, any effort BB lists for the model (FV-42).
       if (rank(effort) < 0) { problems.push(`${effort} is not an effort in the registry (${reg.effortOrder.join(', ')})`); continue; }
       if (floor && rank(effort) < rank(floor)) { problems.push(`seat ${c.seat}: effort ${effort} is below its floor ${floor}`); continue; }
     } else {
@@ -298,13 +362,16 @@ export function seatsView(path: string, read: (ReturnType<typeof readRegistryFil
       subagents: s.subagents ? { model: s.subagents.model, effort: s.subagents.effort } : null,
       floor: seatFloor(reg, name), work: Object.entries(reg.work).filter(([, seats]) => seats.includes(name)).map(([work]) => work),
       overrides: seatRoutes(reg, name).overrides, serviceTier: s.serviceTier ?? null,
+      fallbacks: (s.fallbacks ?? []).map(f => ({
+        provider: f.provider, model: f.model, effort: f.effort, serviceTier: f.serviceTier ?? null, subagents: f.subagents ? { model: f.subagents.model, effort: f.subagents.effort } : null,
+      })),
     })),
     providers: ids.map(id => {
       const entry = own(catalog, id);
       const base = { id, seatPool: seatPool(reg, id) };
       if (!entry) return { ...base, label: id, error: `BB does not have provider ${id}; the seat keeps it until you move it`, models: [], tiers: [] };
       if ('error' in entry) return { ...base, label: entry.label, error: entry.error, models: [], tiers: [] };
-      return { ...base, label: entry.label, error: null, models: entry.models, tiers: entry.tiers };
+      return { ...base, label: entry.label, error: null, models: entry.models.map(({ bbDefault: _, ...m }) => m), tiers: entry.tiers };
     }),
   };
 }

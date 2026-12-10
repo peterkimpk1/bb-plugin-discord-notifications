@@ -293,22 +293,24 @@ test('an unsure reading asks the owner in plain words and starts nothing; no ans
   } finally { await u.stop(); }
 });
 
-test('a route whose seat\'s provider is not signed in on the owner\'s machine starts nothing, and the reply names the login it needs', async () => {
+test('a route whose seat\'s provider is not signed in on the owner\'s machine, with nothing else signed in, starts nothing, and the reply names the login it needs', async () => {
   const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5 });
   try {
-    t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
+    t.world.bb.logins.host_peter = { codex: 'unauthenticated', 'claude-code': 'unauthenticated' };
     const { m, reply } = await said(t, 'Fix the dated marketing test #chore');
-    assert.match(reply, /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\./);
-    assert.deepEqual(t.world.spawns, [], 'no other seat or provider is tried');
+    assert.match(reply, /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\. No fallback and no other provider BB lists could run it\./);
+    assert.deepEqual(t.world.spawns, [], 'nothing else could run it');
     assert.match(stateOf(t, m)!.detail, /needs a Codex login/);
-    // Only that provider is out: a Claude Code seat still starts.
-    assert.match((await said(t, 'Nudge the save button #ui-small')).reply, /^\*\*Started\.\*\* ui-small → ui-author/);
+    // Only Codex is out: a Claude Code seat starts on its own seat, and a Codex seat moves to BB's first available model (FV-42).
+    t.world.bb.logins.host_peter = { codex: 'unauthenticated' };
+    assert.match((await said(t, 'Nudge the save button #ui-small')).reply, /^\*\*Started\.\*\* ui-small → ui-author \(/);
+    assert.match((await said(t, 'Drop the dead helper #chore')).reply, /^\*\*Started\.\*\* chore → chores-reviews, moved to claude-opus-5-5 \(high\) as the first model available on your machine because codex is not signed in on your machine, /);
     // An expired login, and states BB cannot read, start nothing either.
-    t.world.bb.logins.host_peter = { codex: 'expired' };
+    t.world.bb.logins.host_peter = { codex: 'expired', 'claude-code': 'unauthenticated' };
     assert.match((await said(t, 'Tidy the old fixtures #chore')).reply, /The Codex login on your BB machine has expired, and chore work runs on the chores-reviews seat[^\n]*Your machine is `host_peter`\./);
     t.world.bb.loginsDown = true;
     assert.match((await said(t, 'Tidy the newer fixtures #chore')).reply, /BB could not say whether Codex is signed in on your BB machine[^\n]*Your machine is `host_peter`\./);
-    assert.equal(spawned(t).length, 1);
+    assert.equal(spawned(t).length, 2);
   } finally { await t.stop(); }
 });
 

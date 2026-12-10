@@ -54,7 +54,7 @@ import type { Channel, Level } from '../intake/channels.ts';
 import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
 import { classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
-import { JevError, type JevClient } from '../intake/jev.ts';
+import { criteriaFor, JevError, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
@@ -70,7 +70,10 @@ import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
 import { BOT, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
-import { findRun, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
+import type { Catalog } from '../intake/seats.ts';
+import type { UsageSource } from './logins.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { findRun, isGone, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 
 /** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
@@ -84,6 +87,10 @@ export interface StartDeps {
   tasks: TaskSource;
   /** Discord's own time, asked now; null when Discord did not give one (`rest.ts`). Never this machine's clock. */
   discordTime(signal: AbortSignal): Promise<number | null>;
+  /** BB's providers with their models, asked now (`catalogFrom`): rejects when BB's provider list cannot be read. */
+  catalog(signal: AbortSignal): Promise<Catalog>;
+  /** The providers at a usage limit on a machine, asked now; null when BB could not say (`providerUsageSource`). */
+  usage?: UsageSource;
 }
 
 export interface BotIntakeDeps {
@@ -116,9 +123,15 @@ export interface BotIntakeDeps {
   /** How long all of one message's downloads get together. */
   imagesMs?: number;
   spawnMs?: number;
+  /** The longest an Antigravity spawn waits for the one before it to start (`SPACING_MS`). */
+  spacingMs?: number;
 }
 
-export type Handled = { action: Settled; why: string };
+/**
+ * How a handled message settled. `waiting`: a start on a spaced provider waits for the thread spawned
+ * before it (`SPACED_PROVIDERS`); the message stays taken, and `later` settles it, off the worker.
+ */
+export type Handled = { action: Settled; why: string } | { action: 'waiting'; why: string; later: Promise<Handled> };
 
 const SETUP_UNAVAILABLE = 'the routing registry or the project list could not be read';
 const ELSEWHERE = 'Not sent: it is aimed somewhere other than the request\'s own channel and thread';
@@ -157,6 +170,19 @@ const TASKS_MS = 10_000;
  * forward.
  */
 export const FRESH_MS = 5_000;
+/**
+ * Providers whose spawns go out one at a time (FV-42; BB's guidance for Antigravity: never spawn two
+ * acp-antigravity threads at the same instant, so agy-acp does not bind both to one agy
+ * conversation). A spawn on one waits until the thread this plugin last spawned on it has started
+ * (BB shows it past `pending` and `starting`), for at most `SPACING_MS`, then goes out anyway. The
+ * wait is a short delay and never a reason to fall back. A rule on the provider, not on a model name.
+ * The wait is never on the worker's path: the message waits on its own (`Handled.later`), and every
+ * message after it, on any provider, is handled at once.
+ */
+export const SPACED_PROVIDERS: ReadonlySet<string> = new Set(['acp-antigravity']);
+export const SPACING_MS = 30_000;
+/** BB's thread states before a thread's first turn is running. */
+const NOT_STARTED: ReadonlySet<string> = new Set(['pending', 'starting']);
 
 /** What became of a spawn call, as far as this pass knows. The commit applies it to the start record. */
 type SpawnOutcome = { kind: 'confirmed'; threadId: string } | { kind: 'unknown'; detail: string };
@@ -186,6 +212,12 @@ interface Plan {
    * settled state come from the record as it then stands: an event may have confirmed it meanwhile.
    */
   start?: { requestId: string; outcome: SpawnOutcome };
+  /**
+   * The start waits for a spaced provider's last spawn to start (`SPACED_PROVIDERS`): nothing was
+   * reserved or called yet. It decides again after the wait, and makes the call then; the plan it
+   * resolves to is what the commit applies.
+   */
+  later?: () => Promise<Plan>;
 }
 
 const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
@@ -312,11 +344,21 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
     const enrollment = !bound ? d.prepareEnrollment?.() : undefined;
-    const plan = withSkipped(await planFor(e, claim, channel, bound, signal, rateLimited), d.intake.images.of(e.id), channel);
+    const finish = (planned: Plan): Handled => {
+      const plan = withSkipped(planned, d.intake.images.of(e.id), channel);
+      if (signal.aborted) throw new Stopped('stopped');
+      const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
+      d.queued?.();
+      return done;
+    };
+    const planned = await planFor(e, claim, channel, bound, signal, rateLimited);
     if (signal.aborted) throw new Stopped('stopped');
-    const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
-    d.queued?.();
-    return done;
+    if (!planned.later) return finish(planned);
+    // The spaced spawn waits off the worker. The message stays taken under this claim until it
+    // settles; a stop gives it back (the caller's), and it settles exactly as if handled here.
+    const later = planned.later().then(finish);
+    later.catch(() => undefined);
+    return { action: 'waiting', why: 'its start waits for the thread spawned before it on the same provider to start', later };
   }
 
   /** After a commit: the images of a message nothing will read again go (`ImageStore.tidy`). */
@@ -501,7 +543,7 @@ export function createBotIntake(d: BotIntakeDeps) {
                     : c.parsed.spec.work === undefined ? 'no-tag' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
-    const plain = (work: string) => firstSentence(own(context.criteria.work, work)?.what ?? work);
+    const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One with no tag of its own is exactly that message: the tag is what it lacks.
     const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel) }, signal);
@@ -549,27 +591,46 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /** Reads what the start gate needs from outside, then decides and makes the spawn call in one turn. */
   async function startFor(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
+    await anchor(signal);
+    await settleUnshown(signal);
+    const first = await attempt(claim, ask, plan, signal, rateLimited);
+    if (first.kind === 'plan') return first.plan;
+    // A start on a spaced provider while its last spawn has not started: it waits (bounded) off the
+    // worker, then reads and decides again, since everything the gate read may be old by then.
+    return {
+      ...plan,
+      later: async () => {
+        let next: Attempt = first;
+        while (next.kind === 'wait') {
+          await spacing.wait(next.provider, signal);
+          next = await attempt(claim, ask, plan, signal, rateLimited);
+        }
+        return next.plan;
+      },
+    };
+  }
+
+  type Attempt = { kind: 'plan'; plan: Plan } | { kind: 'wait'; provider: string };
+  /**
+   * Reads, decides, and when the verdict is a start that need not wait, reserves it and makes the
+   * spawn call. The gate's verdict, the wait check and the reservation are one synchronous step, so a
+   * start waiting off the worker and one the worker is deciding can never both pass a cap or both
+   * find a spaced provider free.
+   */
+  async function attempt(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal, rateLimited: boolean): Promise<Attempt> {
+    const { facts, began } = await startFacts(ask.route.task, ask.message.authorId, signal);
+    if (signal.aborted) throw new Stopped('stopped');
+    const verdict = decide(ask, facts, rateLimited);
+    if (verdict.kind === 'start' && SPACED_PROVIDERS.has(verdict.plan.provider) && spacing.pending(verdict.plan.provider)) return { kind: 'wait', provider: verdict.plan.provider };
+    return { kind: 'plan', plan: await launch(claim, ask, plan, { verdict, began }, signal) };
+  }
+
+  /** Reserves and makes the spawn call for a decided start, with nothing awaited between the decision and the call. */
+  async function launch(claim: string, ask: StartAsk, plan: Plan, decided: { verdict: ReturnType<typeof startGate>; began: number }, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
     const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel))) });
-    await anchor(signal);
-    await settleUnshown(signal);
-    const { facts, began } = await startFacts(route.task, ask.message.authorId, signal);
-    if (signal.aborted) throw new Stopped('stopped');
-    // From here to the spawn call nothing is awaited: the gate reads every setting and record as it
-    // is now, and the request is routed again under them, with the classifier's answer as given.
-    const routing = facts.projects && d.intake.routeContext(facts.projects);
-    const channelNow = placeOf(ask.message.channelId, view()).channel;
-    // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
-    // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
-    const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
-    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) }) : null;
-    const verdict = startGate(ask, facts, {
-      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
-      settings: s.settings(), owner: d.current().owner || null, gate: view(),
-      person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
-      running: d.current().running, kind: d.kinds.known(ask.message.channelId) ?? (rateLimited ? 'rate-limited' : null),
-    });
+    const { verdict, began } = decided;
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
     const requestId = verdict.plan.requestId;
@@ -584,10 +645,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       s.store.unreserve(requestId);
       return refused(SLOW);
     }
+    if (SPACED_PROVIDERS.has(verdict.plan.provider)) spacing.spawned(verdict.plan.provider);
     const call = s.threads.spawn(args);
     let outcome: SpawnOutcome;
     try {
       outcome = { kind: 'confirmed', threadId: (await bounded(call, signal, d.spawnMs ?? SPAWN_MS)).id };
+      if (SPACED_PROVIDERS.has(verdict.plan.provider)) spacing.named(verdict.plan.provider, outcome.threadId);
     } catch (error) {
       // Stopping: the record stays `sent`, the message is handled again, and that pass reads BB.
       if (signal.aborted) throw error;
@@ -595,6 +658,64 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     return { ...plan, label: { work: route.work, task: verdict.plan.task }, start: { requestId, outcome } };
   }
+
+  /**
+   * Decides on what was just read, with nothing awaited between the gate and its caller's spawn
+   * call: the gate reads every setting and record as it is now, and the request is routed again
+   * under them, with the classifier's answer as given.
+   */
+  function decide(ask: StartAsk, facts: StartFacts, rateLimited: boolean) {
+    const s = d.starts!;
+    const routing = facts.projects && d.intake.routeContext(facts.projects);
+    const channelNow = placeOf(ask.message.channelId, view()).channel;
+    // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
+    // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
+    const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
+    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) }) : null;
+    const verdict = startGate(ask, facts, {
+      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
+      settings: s.settings(), owner: d.current().owner || null, gate: view(),
+      person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
+      running: d.current().running, kind: d.kinds.known(ask.message.channelId) ?? (rateLimited ? 'rate-limited' : null),
+    });
+    return verdict;
+  }
+
+  /**
+   * The last spawn on each spaced provider this load made (`SPACED_PROVIDERS`): when it went out, on the
+   * forward-only clock, and the thread BB named for it. Kept in memory only: after a reload nothing
+   * waits, and a wait never outlasts `SPACING_MS` from that spawn.
+   */
+  const spacing = (() => {
+    const last = new Map<string, { at: number; threadId: string | null; started: boolean }>();
+    const limit = () => d.spacingMs ?? SPACING_MS;
+    return {
+      spawned(provider: string) { last.set(provider, { at: mono(), threadId: null, started: false }); },
+      named(provider: string, threadId: string) { const l = last.get(provider); if (l) l.threadId = threadId; },
+      /** The provider's last spawn has not been seen started, and its wait has not run out. */
+      pending(provider: string): boolean {
+        const l = last.get(provider);
+        return !!l && !l.started && mono() - l.at < limit();
+      },
+      /** Waits until BB shows the provider's last spawned thread started, gone, or the wait runs out. */
+      async wait(provider: string, signal: AbortSignal) {
+        const l = last.get(provider);
+        while (l && !l.started && mono() - l.at < limit()) {
+          if (l.threadId) {
+            try {
+              const t = await bounded(d.starts!.threads.get({ threadId: l.threadId }), signal, Math.max(1, limit() - (mono() - l.at))) as { status?: unknown };
+              if (typeof t.status === 'string' && !NOT_STARTED.has(t.status)) { l.started = true; break; }
+            } catch (error) {
+              if (signal.aborted) throw error;
+              if (isGone(error)) { l.started = true; break; }
+            }
+          }
+          await sleep(Math.min(250, Math.max(1, limit() - (mono() - l.at))), undefined, { signal });
+        }
+        if (l) l.started = true;
+      },
+    };
+  })();
 
   /** Which request each of this plugin's threads read so far was started for (`findRun`). Lasts this load. */
   const known = new Map<string, string>();
@@ -655,12 +776,17 @@ export function createBotIntake(d: BotIntakeDeps) {
         const working = await workingAmong(s.threads, task.threads, signal);
         return working ? { ...task, working } : 'unreadable';
       };
-      const [hosts, projects, logins, task, working] = await Promise.all([
+      const [hosts, projects, logins, task, working, catalog, overLimit] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
         d.intake.projectsNow(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
         taskKey ? taskNow(taskKey).catch(failed<'unreadable'>('unreadable')) : Promise.resolve(undefined),
         workingThreads(s.threads, signal, late),
+        // Read for FV-42, and bounded by `FRESH_MS`: a reading that takes longer is too old to start
+        // on, so the worker does not wait longer for either. Past it the list counts as unreadable and
+        // the usage as no limit.
+        bounded(s.catalog(signal), signal, FRESH_MS).catch(failed(null)),
+        hostId && s.usage ? bounded(s.usage(hostId, signal), signal, FRESH_MS).then(u => [...(u ?? [])].sort()).catch(failed<string[]>([])) : Promise.resolve([] as string[]),
       ]);
       if (signal.aborted) throw new Stopped('stopped');
       // What the gate reads of them, in one fixed order, so two readings compare as text.
@@ -670,8 +796,10 @@ export function createBotIntake(d: BotIntakeDeps) {
         logins: logins && [logins.hostId, logins.logins && [...logins.logins].map(([id, l]) => [id, l.status]).sort()],
         task: task === undefined ? 'untagged' : task === null || task === 'unreadable' ? task : [task.taskId, task.key, task.bbProjectId, [...task.working].sort()],
         working: working && working.map(w => [w.threadId, w.channel, w.taskId]).sort(),
+        catalog: catalog && Object.entries(catalog).map(([id, p]) => [id, 'error' in p ? p.error : p.models.map(m => [m.model, m.efforts, m.defaultEffort ?? null, m.bbDefault ?? null])]).sort(),
+        overLimit,
       });
-      return { facts: { hosts, projects, logins, task, working }, shown, began, took: mono() - began };
+      return { facts: { hosts, projects, logins, task, working, catalog, overLimit }, shown, began, took: mono() - began };
     };
     const first = await read();
     const second = await read();
@@ -783,7 +911,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (r.state === 'confirmed' && r.runThreadId) {
       return {
         state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
-        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest, replies: d.starts!.settings().replies }),
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest, replies: d.starts!.settings().replies, moved: r.moved }),
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.

@@ -274,7 +274,7 @@ test('the Seats view lists each seat, the work types using it, the registry pool
     assert.deepEqual(v.pools, ['claude', 'codex']);
     const ui = v.seats.find(s => s.name === 'ui-author')!;
     assert.deepEqual({ ...ui }, { name: 'ui-author', provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', pool: 'claude', subagents: null, floor: 'high', work: ['ui', 'ui-small', 'ui-revamp-pair'],
-      overrides: [{ work: 'ui-small', effort: 'high', floor: 'high' }], serviceTier: null },
+      overrides: [{ work: 'ui-small', effort: 'high', floor: 'high' }], serviceTier: null, fallbacks: [] },
       'a seat naming no service tier shows none');
     assert.equal(v.seats.find(s => s.name === 'hard-backend')!.serviceTier, 'default', 'the stored tier, as stored');
     assert.deepEqual(v.seats.find(s => s.name === 'lead')!.subagents, { model: 'claude-opus-5-5', effort: 'high' });

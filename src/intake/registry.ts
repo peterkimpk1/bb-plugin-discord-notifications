@@ -14,6 +14,23 @@ import { FIRST_PROVIDERS, passesFloor, RESERVED_NAMES } from './seat-rules.ts';
  * for tools that read every seat's effort, and this plugin reads the seat's effort as null, never as
  * a name. A seat without it runs at its `effort`, whatever that name is.
  */
+const subagentsSchema = z.union([z.literal(false), z.object({ model: z.string(), effort: z.string() })]);
+/**
+ * One entry of a seat's fallback list (FV-42, NM-3756): another provider and model the seat's runs
+ * start on when its own is unavailable. It names an `effort`, or `effortMode: "model-default"` for a
+ * model BB lists with no effort control, where `effort` may keep BB's name for that default as a
+ * seat's does. As on a seat, the model default is read as a null effort. `subagents` is kept for the tools that read it; this plugin starts none.
+ */
+const fallbackSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  effort: z.string().min(1).optional(),
+  effortMode: z.literal('model-default').optional(),
+  serviceTier: z.string().optional(),
+  subagents: subagentsSchema.optional(),
+}).refine(f => f.effort !== undefined || f.effortMode !== undefined, 'a fallback names an effort or effortMode model-default')
+  .transform(({ effortMode, effort, ...f }) => ({ ...f, effort: effortMode ? null : effort! }));
+export type Fallback = z.infer<typeof fallbackSchema>;
 const seatSchema = z.object({
   provider: z.string(),
   model: z.string(),
@@ -21,8 +38,10 @@ const seatSchema = z.object({
   effortMode: z.literal('model-default').optional(),
   serviceTier: z.string().optional(),
   pool: z.string(),
-  subagents: z.union([z.literal(false), z.object({ model: z.string(), effort: z.string() })]),
+  subagents: subagentsSchema,
   coverWhenPoolLow: z.string().optional(),
+  /** Tried in order when the seat's own provider or model is unavailable at a start (`fallback.ts`). */
+  fallbacks: z.array(fallbackSchema).optional(),
 }).transform(({ effortMode, ...seat }): Omit<typeof seat, 'effort'> & { effort: string | null } => (effortMode ? { ...seat, effort: null } : seat));
 const registrySchema = z.object({
   version: z.number(),
@@ -35,6 +54,11 @@ const registrySchema = z.object({
   seats: recordOf(seatSchema),
   work: recordOf(z.array(z.string()).min(1)),
   effortByWork: recordOf(z.string()).optional(),
+  /**
+   * The work type a question goes to. Absent, the work criteria's (`routing/work-criteria.json`),
+   * as on main.
+   */
+  questionWork: z.string().optional(),
 });
 export type Registry = z.infer<typeof registrySchema>;
 export type Seat = z.infer<typeof seatSchema>;
@@ -115,7 +139,9 @@ export function validateRegistry(reg: Registry): string[] {
     if (seat.subagents && seat.provider === 'codex') out.push(`seat ${name}: a Codex seat cannot run subagents`);
     if (seat.subagents && belowFloor(reg, seat.provider, seat.subagents.effort)) out.push(`seat ${name}: subagent effort ${seat.subagents.effort} is below ${reg.effortFloor}`);
     if (seat.coverWhenPoolLow && !own(reg.seats, seat.coverWhenPoolLow)) out.push(`seat ${name}: cover seat ${seat.coverWhenPoolLow} does not exist`);
+    (seat.fallbacks ?? []).forEach((f, i) => out.push(...fallbackProblems(reg, name, i, f)));
   }
+  if (reg.questionWork !== undefined && !own(reg.work, reg.questionWork)) out.push(`questionWork ${reg.questionWork}: work does not exist`);
   for (const [work, names] of Object.entries(reg.work)) {
     for (const n of names) if (!own(reg.seats, n)) out.push(`work ${work}: seat ${n} does not exist`);
   }
@@ -150,6 +176,39 @@ export function checkDispatch(reg: Registry, seat: string, work: string, model: 
   } else if (belowFloor(reg, entry.provider, effort, work)) out.push(`effort ${effort} is below ${floorFor(reg, work)}`);
   return out;
 }
+
+/**
+ * What the reader refuses in one fallback, as it does in a seat: the model default only off Claude
+ * Code and Codex, an effort below the seat's floor when the registry sets one, and no Codex
+ * subagents. Whether BB lists the model and the model takes the effort is checked against BB's list
+ * by the Seats save, and again at each start.
+ */
+export function fallbackProblems(reg: Registry, seat: string, index: number, f: Fallback): string[] {
+  const at = `seat ${seat}: fallback ${index + 1}`;
+  const floor = seatFloorOf(reg, seat);
+  const out: string[] = [];
+  if (f.effort === null && FIRST_PROVIDERS.has(f.provider)) out.push(`${at}: effortMode model-default is only for a provider other than Claude Code and Codex`);
+  if (f.effort !== null && !passesFloor(f.provider, reg.effortOrder, floor, f.effort)) out.push(`${at}: effort ${f.effort} is below ${floor}`);
+  if (f.subagents && f.provider === 'codex') out.push(`${at}: a Codex fallback cannot run subagents`);
+  if (f.subagents && !passesFloor(f.provider, reg.effortOrder, floor, f.subagents.effort)) out.push(`${at}: subagent effort ${f.subagents.effort} is below ${floor}`);
+  return out;
+}
+
+/** The lowest effort a seat may take: the highest floor among the registry's and those of the work types it serves. */
+export function seatFloorOf(reg: Registry, seat: string): string | null {
+  const floors = [floorFor(reg), ...Object.entries(reg.work).filter(([, seats]) => seats.includes(seat)).map(([work]) => floorFor(reg, work))]
+    .filter((f): f is string => f !== null);
+  if (!floors.length) return null;
+  return floors.reduce((a, b) => (reg.effortOrder.indexOf(b) > reg.effortOrder.indexOf(a) ? b : a));
+}
+
+/**
+ * The work type a request goes to when the classifier is unsure (FV-42, Peter: "When Jev is unsure,
+ * the request falls to general instead of asking Peter to pick"): `general` when the registry has it.
+ * Null otherwise, and the person picks, as on main.
+ */
+export const FALLBACK_WORK = 'general';
+export const fallbackWork = (reg: Registry): string | null => (own(reg.work, FALLBACK_WORK) ? FALLBACK_WORK : null);
 
 export const registryModels = (reg: Registry) => [...new Set(Object.values(reg.seats).map(s => s.model))];
 

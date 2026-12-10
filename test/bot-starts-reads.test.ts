@@ -128,13 +128,14 @@ test('the machine, its logins, the tagged task and the runs going are read twice
   try {
     // A first message fills the plugin's short cache of the machine list, so only the start's own reads are held.
     await t.drain();
-    // 1. The login expires while the first reading's machine list is held for 100 ms.
+    // 1. The login expires while the first reading's machine list is held for 100 ms. Claude Code is
+    // signed out too, so no other model can take the start (FV-42 fallbacks).
     let reads = t.world.bb.loginReads.length;
     let gate = release();
     t.world.bb.hostsHold = gate.p;
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.world.bb.loginReads.length >= reads + 2);
-    t.world.bb.logins.host_peter = { codex: 'expired' };
+    t.world.bb.logins.host_peter = { codex: 'expired', 'claude-code': 'expired' };
     await pause(100);
     gate.open();
     t.world.bb.hostsHold = null;
@@ -169,7 +170,8 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly to be sure/);
     assert.deepEqual(t.world.spawns, []);
     call = t.world.bb.hostsCalls;
-    t.world.bb.hostsGate = at => { if (at === call + 2) t.monoOn(4_900); };
+    // Half a second under, which leaves the reading's own real time room: it also reads BB's provider list now (FV-42).
+    t.world.bb.hostsGate = at => { if (at === call + 2) t.monoOn(4_500); };
     const first = await started(t, 'Fix the dated marketing test #chore');
     // 5. The runs going are among what is read twice: a run that rests between the two readings refuses too.
     call = t.world.bb.hostsCalls;

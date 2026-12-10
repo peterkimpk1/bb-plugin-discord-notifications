@@ -389,3 +389,34 @@ test('a seat named toString shows, saves, and reads back like any other', async 
     assert.equal(page.save(name).hasAttribute('disabled'), true);
   } finally { await page.unmount(); }
 });
+
+test('each seat shows its fallback list, which takes any model BB lists on any provider it has on, Codex included, and can be added to, reordered and removed before one Save (FV-42)', async () => {
+  const four = JSON.parse(readFileSync(new URL('./fixtures/registry-four.json', import.meta.url), 'utf8')) as Record<string, any>;
+  const page = await mount(four);
+  try {
+    // Lead's Fable fallback is shown with its subagents.
+    assert.equal(page.shown('lead fallback 1 model'), 'Fable 5.2');
+    assert.match(page.text(), /Fallback 1: subagents claude-opus-5-5 · high/);
+    await page.click(page.byLabel('Add a fallback to general'));
+    await page.pick('general fallback 1 model', 'GPT-6.2 Sol');
+    await page.pick('general fallback 1 effort', 'medium');
+    await page.click(page.byLabel('Add a fallback to general'));
+    await page.pick('general fallback 2 model', 'Sonnet 5.5');
+    await page.pick('general fallback 2 effort', 'low');
+    await page.click(page.byLabel('Move general fallback 2 up'));
+    assert.equal(page.shown('general fallback 1 model'), 'Sonnet 5.5');
+    await page.click(page.byLabel('Add a fallback to general'));
+    await page.click(page.byLabel('Remove general fallback 3'));
+    await page.click(page.save('general'));
+    assert.deepEqual(page.saves.at(-1), [{
+      seat: 'general', provider: 'claude-code', model: 'claude-opus-5-5', effort: 'high', pool: 'claude',
+      fallbacks: [{ provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'low' }, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
+    }]);
+    assert.deepEqual(loadRegistry(page.path).seats.general!.fallbacks, [{ provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'low' }, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }]);
+    // A Neon seat BB does not list here can still change its fallbacks, and keeps its own model.
+    await page.click(page.byLabel('Remove hard-backend fallback 1'));
+    await page.click(page.save('hard-backend'));
+    const hard = loadRegistry(page.path).seats['hard-backend']!;
+    assert.deepEqual([hard.provider, hard.model, hard.fallbacks], ['acp-antigravity', 'gemini-4-neon-high', undefined]);
+  } finally { await page.unmount(); }
+});

@@ -83,3 +83,14 @@ export function fakeProviders(catalog: Record<string, FakeEntry> = fakeCatalog()
   };
   return fake;
 }
+
+/**
+ * Google Antigravity as BB lists it on the mini (FV-42, NM-3756): Gemini 4 Neon with no effort
+ * control and BB's default named `medium`. Installed only where a test adds it (`withAntigravity`).
+ */
+export const ANTIGRAVITY = 'acp-antigravity';
+export const NEON = 'gemini-4-neon-high';
+export const antigravityInfo = (): FakeInfo => ({ displayName: 'Antigravity' });
+export const antigravityModels = () => [{ ...model(NEON, 'Gemini 4 Neon', []), defaultReasoningEffort: 'medium' }];
+/** The fake catalog and providers with Antigravity added. */
+export const withAntigravity = () => ({ catalog: { ...fakeCatalog(), [ANTIGRAVITY]: antigravityModels() }, infos: { ...fakeInfos(), [ANTIGRAVITY]: antigravityInfo() } });

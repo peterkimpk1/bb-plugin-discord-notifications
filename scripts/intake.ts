@@ -118,9 +118,11 @@ switch (command) {
   case 'label': {
     let applied = 0;
     for (const row of testSet.rows) applied += ledger.setLabel(`seed:${row.thread}`, row.work, 'test-set') ? 1 : 0;
-    const hand = existsSync(handLabelsFile) ? JSON.parse(readFileSync(handLabelsFile, 'utf8')) as { labels: Record<string, string> } : { labels: {} };
+    const hand = existsSync(handLabelsFile) ? JSON.parse(readFileSync(handLabelsFile, 'utf8')) as { labels: Record<string, string>; buckets?: Record<string, string> } : { labels: {} };
     let handApplied = 0;
-    for (const [thread, work] of Object.entries(hand.labels)) handApplied += ledger.setLabel(`seed:${thread}`, work, 'hand') ? 1 : 0;
+    // A label the registry no longer has is applied as its bucket (FV-42), by the file's own table.
+    const asWork = (work: string) => (Object.hasOwn(registry.work, work) ? work : (hand.buckets && Object.hasOwn(hand.buckets, work) ? hand.buckets[work]! : work));
+    for (const [thread, work] of Object.entries(hand.labels)) handApplied += ledger.setLabel(`seed:${thread}`, asWork(work), 'hand') ? 1 : 0;
     console.log(JSON.stringify({ testSet: applied, hand: handApplied }));
     break;
   }

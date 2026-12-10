@@ -176,6 +176,11 @@ export const seatsViewSchema = z.object({
     overrides: z.array(z.object({ work: z.string(), effort: z.string(), floor: z.string().nullable() })),
     /** The service tier the registry stores for the seat, as stored; null when it names none. */
     serviceTier: z.string().nullable(),
+    /** The seat's fallback list, in order (FV-42): `effort` null is the model default. */
+    fallbacks: z.array(z.object({
+      provider: z.string(), model: z.string(), effort: z.string().nullable(), serviceTier: z.string().nullable(),
+      subagents: z.object({ model: z.string(), effort: z.string() }).nullable(),
+    })),
   })),
   /**
    * BB's providers, and any a seat names that BB does not have. `error` when a provider is
@@ -194,9 +199,20 @@ export type SeatsView = z.infer<typeof seatsViewSchema>;
  * provider no seat uses yet. `serviceTier` only for a seat on a provider other than Claude Code and
  * Codex, which stay on their standard tier: one BB reports for the provider, or absent for none.
  */
+const fallbackChangeBase = {
+  provider: z.string().min(1), model: z.string().min(1), serviceTier: z.string().min(1).optional(),
+  subagents: z.object({ model: z.string().min(1), effort: z.string().min(1) }).strict().optional(),
+};
+/** One fallback a save sets, in order: an effort by name, or the model default, one of them. */
+export const fallbackChangeSchema = z.union([
+  z.object({ ...fallbackChangeBase, effort: z.string().min(1) }).strict(),
+  z.object({ ...fallbackChangeBase, effortMode: z.literal('model-default') }).strict(),
+]);
 const seatChangeBase = {
   seat: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), pool: z.string().min(1), newPool: z.literal(true).optional(),
   serviceTier: z.string().min(1).optional(),
+  /** The seat's whole fallback list after the save (FV-42); absent leaves it as it is. */
+  fallbacks: z.array(fallbackChangeSchema).max(10).optional(),
 };
 /** An effort by name, or the model default for a model BB lists with no effort control: one of them. */
 export const seatChangeSchema = z.union([

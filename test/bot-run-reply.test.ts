@@ -331,7 +331,8 @@ test('an upgrade posts no run whose start or thread existed before it, even one 
   const db = new Database(':memory:');
   const first = MIGRATIONS.indexOf(RUN_REPLY_MIGRATIONS[0]!);
   assert.ok(first > 0, 'appended to the one migration list');
-  assert.deepEqual(MIGRATIONS.slice(first), RUN_REPLY_MIGRATIONS, 'at its end');
+  const after = first + RUN_REPLY_MIGRATIONS.length;
+  assert.deepEqual(MIGRATIONS.slice(first, after), RUN_REPLY_MIGRATIONS, 'in one piece, after every list before it');
   assert.ok(!RUN_REPLY_MIGRATIONS.some(sql => /^\s*ALTER\b/i.test(sql)), 'no bare ALTER');
   for (const sql of MIGRATIONS.slice(0, first)) db.exec(sql);
   // On main: a start BB never confirmed, whose "Not confirmed" reply opened its thread (run_id NULL).
@@ -350,6 +351,7 @@ test('an upgrade posts no run whose start or thread existed before it, even one 
   for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
   // Replayed whole, it changes nothing and throws nothing.
   for (const sql of RUN_REPLY_MIGRATIONS) db.exec(sql);
+  for (const sql of MIGRATIONS.slice(after)) db.exec(sql);
   // After the upgrade BB shows the unconfirmed run (`settleUnshown`), and the queued started reply opens its thread.
   assert.equal(createStartStore(db as never, createSealer(() => ({ secrets: [], bbHosts: [] }))).confirm(unconfirmed, 'thr_unconfirmed', Date.now()), true);
   recordCreatedRunThread(db as never, queued);
