@@ -270,9 +270,9 @@ export function route(input: RouteInput): Outcome {
    * Claude Code and Codex the refusal names it, its work type and why (FV-37). Otherwise main's.
    */
   const noneFit = (candidates: Candidate[], why: string[]): Outcome => {
-    const dropped = candidates.find(c => c.refusals.length > 0 && ceilingRefusals(channel, person, c.seats).length === 0);
-    const named = dropped && refusedFor(dropped.work, dropped.seats, [...why, ...dropped.refusals]);
-    return named?.route ? named : { kind: 'refused', why };
+    const dropped = candidates.find(c => c.refusals.length > 0 && c.seats.some(s => !FIRST_PROVIDERS.has(s.provider))
+      && ceilingRefusals(channel, person, c.seats).length === 0);
+    return dropped ? refusedFor(dropped.work, dropped.seats, [...why, ...dropped.refusals]) : { kind: 'refused', why };
   };
 
   // 2. No words to read. The bot reads no image, so a message that is only images is never guessed at:
