@@ -299,14 +299,18 @@ nine types' descriptions under `retired` for a registry that still names them.
   then the last resort: the first model BB lists, provider by provider in the
   order `claude-code`, `codex`, `acp-antigravity`, then any other provider BB
   has (`src/intake/fallback.ts`). The Started reply names the seat, the model
-  that ran and why, in one line. A typed `model:` is never moved, and neither
+  that ran and why, in one line. A typed `effort:` is kept: a fallback or
+  last-resort model runs only if it takes that effort, and at it, and when none
+  does the start is refused naming it. A typed `model:` is never moved, and neither
   is a seat set to an effort its own listed model does not take: that is a
   registry mistake, refused as before. When nothing is available the start is
   refused. The Seats page edits each seat's list from
   every model BB lists, on any provider it has on.
 - **Antigravity spawns are spaced.** A spawn on `acp-antigravity` waits until
   the thread the plugin last spawned there has started, for at most 30 seconds,
-  then goes out anyway. It never falls back for this.
+  then goes out anyway. It never falls back for this. The wait is off the
+  message queue: messages after it, on any provider, are handled at once, and
+  the waiting start reads and decides again before its spawn.
 - **Every effort.** With no `effortFloor` in the registry, every effort BB lists
   for a model can be saved on the Seats page and started. A registry with a
   floor keeps the floor rules.

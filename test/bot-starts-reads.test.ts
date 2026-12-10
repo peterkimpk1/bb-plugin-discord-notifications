@@ -170,7 +170,8 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly to be sure/);
     assert.deepEqual(t.world.spawns, []);
     call = t.world.bb.hostsCalls;
-    t.world.bb.hostsGate = at => { if (at === call + 2) t.monoOn(4_900); };
+    // Half a second under, which leaves the reading's own real time room: it also reads BB's provider list now (FV-42).
+    t.world.bb.hostsGate = at => { if (at === call + 2) t.monoOn(4_500); };
     const first = await started(t, 'Fix the dated marketing test #chore');
     // 5. The runs going are among what is read twice: a run that rests between the two readings refuses too.
     call = t.world.bb.hostsCalls;

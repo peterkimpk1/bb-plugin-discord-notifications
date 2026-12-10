@@ -11,7 +11,9 @@
  * - the provider is not at a usage limit there (`system.usageLimits`: a window at 100% used).
  *
  * A last-resort model runs at the route's effort when it takes it, else at BB's default effort for it,
- * else at its model default when BB lists no efforts for it. Only a provider and model whose ids are
+ * else at its model default when BB lists no efforts for it. An effort the person typed (`effort:`) is
+ * theirs, like a typed `model:`: then a fallback or last-resort model runs only if it takes that
+ * effort, and at it; one that does not is passed over. Only a provider and model whose ids are
  * plain (`PLAIN_ID`) are picked, since the Started reply and the brief name them.
  *
  * Plain data and no Node imports beyond types: the start gate decides on it in the same turn as the
@@ -74,9 +76,10 @@ export function seatEffortProblem(catalog: Catalog, t: Omit<RunTarget, 'serviceT
 /**
  * Where a start of `seat` runs: `effort` is the route's effort for the seat (the registry's for the
  * work, or a typed one). Every model tried and not available is in `skipped`, in order. `seatOnly`:
- * the seat or nothing.
+ * the seat or nothing (a typed `model:`). `typedEffort`: `effort` was typed, so every model tried
+ * runs at it or is passed over.
  */
-export function pickRun(seat: Pick<Seat, 'provider' | 'model' | 'serviceTier' | 'fallbacks'>, effort: string | null, a: Availability, rules: EffortRules, o: { seatOnly?: boolean } = {}): RunPick {
+export function pickRun(seat: Pick<Seat, 'provider' | 'model' | 'serviceTier' | 'fallbacks'>, effort: string | null, a: Availability, rules: EffortRules, o: { seatOnly?: boolean; typedEffort?: boolean } = {}): RunPick {
   const skipped: Skip[] = [];
   const tryTarget = (t: RunTarget) => {
     const why = unavailableWhy(a, t, rules);
@@ -88,7 +91,7 @@ export function pickRun(seat: Pick<Seat, 'provider' | 'model' | 'serviceTier' | 
   if (o.seatOnly) return { ok: false, skipped };
   const list: readonly Fallback[] = seat.fallbacks ?? [];
   for (const [i, f] of list.entries()) {
-    const t = { provider: f.provider, model: f.model, effort: f.effort, serviceTier: startTier(f) };
+    const t = { provider: f.provider, model: f.model, effort: o.typedEffort ? effort : f.effort, serviceTier: startTier(f) };
     if (tryTarget(t)) return { ok: true, via: 'fallback', index: i + 1, run: t, skipped };
   }
   const others = Object.keys(a.catalog).filter(p => !LAST_RESORT_PROVIDERS.includes(p));
@@ -100,7 +103,7 @@ export function pickRun(seat: Pick<Seat, 'provider' | 'model' | 'serviceTier' | 
     if (!('models' in entry)) continue;
     for (const m of entry.models) {
       if (!PLAIN_ID.test(m.model)) continue;
-      const at = [effort, m.bbDefault ?? null, null].find(e => takes(provider, m, e, rules));
+      const at = (o.typedEffort ? [effort] : [effort, m.bbDefault ?? null, null]).find(e => takes(provider, m, e, rules));
       if (at === undefined) { skipped.push({ provider, model: m.model, why: `${m.model} takes no effort this start can use` }); continue; }
       return { ok: true, via: 'last-resort', run: { provider, model: m.model, effort: at, serviceTier: startTier({ provider }) }, skipped };
     }

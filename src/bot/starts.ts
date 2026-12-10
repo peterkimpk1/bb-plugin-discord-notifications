@@ -463,17 +463,22 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // Where it runs (FV-42): the seat while its provider is on, lists its model, is signed in on that
   // machine and is not at a usage limit; else each of its fallbacks; else the first model BB lists in
   // a fixed provider order. A typed model: is the owner's choice, so nothing else is tried for it.
-  // An effort the seat's own model does not take is the registry's mistake: refused, nothing else tried.
+  // A typed effort is the owner's too: every model tried runs at it or is passed over.
+  // An effort the registry gave the seat that its own model does not take is the registry's mistake:
+  // refused, nothing else tried.
   const rules = { order: reg.effortOrder, floor: floorFor(reg, o.work) };
-  const misset = seatEffortProblem(facts.catalog, { provider: route.provider, model: route.model, effort: route.effort }, rules);
-  if (misset) return no(route.effort !== null && isEffort(reg, route.effort) ? `the ${route.seat} seat cannot run: ${misset}` : `effort ${effortShown(route.effort)} is no longer in the registry`);
   const typedModel = read.spec.model !== undefined;
-  const pick = pickRun(seat, route.effort, { catalog: facts.catalog, logins: facts.logins.logins, overLimit: new Set(facts.overLimit) }, rules, { seatOnly: typedModel });
+  const typedEffort = read.spec.effort !== undefined;
+  const misset = typedEffort ? null : seatEffortProblem(facts.catalog, { provider: route.provider, model: route.model, effort: route.effort }, rules);
+  if (misset) return no(route.effort !== null && isEffort(reg, route.effort) ? `the ${route.seat} seat cannot run: ${misset}` : `effort ${effortShown(route.effort)} is no longer in the registry`);
+  const pick = pickRun(seat, route.effort, { catalog: facts.catalog, logins: facts.logins.logins, overLimit: new Set(facts.overLimit) }, rules, { seatOnly: typedModel, typedEffort });
   if (!pick.ok) {
     const first = pick.skipped[0];
     const signedOut = !first || first.why.endsWith('is not signed in on your machine');
     const reason = signedOut ? loginProblem(facts.logins.logins, at) ?? `${route.seat} cannot run.` : `the ${route.seat} seat cannot run: ${first.why}.`;
-    const rest = typedModel ? 'model: names a model, so nothing else is tried.' : 'No fallback and no other provider BB lists could run it.';
+    const rest = typedModel ? 'model: names a model, so nothing else is tried.'
+      : typedEffort ? `No fallback and no other model BB lists could run it at effort ${effortShown(route.effort)}, the effort you typed.`
+        : 'No fallback and no other provider BB lists could run it.';
     return no(`${reason} ${rest} Your machine is ${shownId(host.id)}`);
   }
   const run = pick.run;

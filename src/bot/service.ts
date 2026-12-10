@@ -306,13 +306,16 @@ export function createBot(
    * Starts the one worker when none is running. It handles queued messages oldest first until none
    * are left or the service stops. Nothing awaits it: a stop is seen by every wait inside `handle`.
    */
+  /** Messages whose start waits off the worker (`Handled.later`): taken, and not to be requeued. */
+  const waiting = new Set<string>();
   function kick() {
     const signal = running;
     if (working || !signal || signal.aborted) return;
     working = true;
-    // This load is handling nothing, so a message still marked `handling` has no holder: one cut off
-    // without the chance to give it back. It did nothing; it is queued again.
-    store.recover();
+    // This load is handling nothing but the starts waiting off the worker (`waiting`), so any other
+    // message still marked `handling` has no holder: one cut off without the chance to give it back.
+    // It did nothing; it is queued again.
+    store.recover(Date.now(), [...waiting]);
     void (async () => {
       try {
         for (;;) {
@@ -328,18 +331,35 @@ export function createBot(
           // Given back in the same turn the stop arrives, while the database is certainly still open.
           const giveBack = () => { try { store.release(next.id, taken.claim); } catch { /* the next load requeues it */ } };
           signal.addEventListener('abort', giveBack, { once: true });
-          try {
-            const h = await handler.handle(next, taken.claim, signal);
-            bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
-          } catch (error) {
-            if (signal.aborted) return;
-            // Nothing was done. It is not tried again: a failure here is a defect, not a busy service.
-            // Its 👀 does not stay: it ends with ⚠️ like every other message that settles.
+          // Nothing was done. It is not tried again: a failure here is a defect, not a busy service.
+          // Its 👀 does not stay: it ends with ⚠️ like every other message that settles.
+          const failed = (error: unknown) => {
             store.settle(next.id, taken.claim, 'failed', safeReason(error));
             handler.endUnended();
             bb.log.warn(line(`discord message ${next.id} failed: ${safeReason(error)}`));
+          };
+          let held = false;
+          try {
+            const h = await handler.handle(next, taken.claim, signal);
+            bb.log.info(line(`discord message ${next.id}: ${h.action} (${h.why})`));
+            if (h.action === 'waiting') {
+              // Its start waits off the worker, which goes on to the next message. It keeps its claim,
+              // and a stop still gives it back, until it settles.
+              held = true;
+              waiting.add(next.id);
+              void h.later.then(
+                done => bb.log.info(line(`discord message ${next.id}: ${done.action} (${done.why})`)),
+                error => { if (!signal.aborted) failed(error); },
+              ).catch(() => undefined).finally(() => {
+                waiting.delete(next.id);
+                signal.removeEventListener('abort', giveBack);
+              });
+            }
+          } catch (error) {
+            if (signal.aborted) return;
+            failed(error);
           } finally {
-            signal.removeEventListener('abort', giveBack);
+            if (!held) signal.removeEventListener('abort', giveBack);
           }
         }
       } catch (error) {

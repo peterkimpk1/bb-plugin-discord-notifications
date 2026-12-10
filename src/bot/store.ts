@@ -199,10 +199,11 @@ export function createBotStore(db: Db, seal: Sealer) {
     },
     /**
      * Run once when the plugin loads. A message left `handling` by a crash did nothing yet (see
-     * `MessageState`), so it is queued again. Returns how many.
+     * `MessageState`), so it is queued again, except `except`: messages this load still holds. Returns how many.
      */
-    recover(now = Date.now()): number {
-      return db.prepare("UPDATE bot_messages SET state='queued', claim=NULL, updated_at=? WHERE state='handling'").run(now).changes;
+    recover(now = Date.now(), except: readonly string[] = []): number {
+      const held = JSON.stringify(except);
+      return db.prepare("UPDATE bot_messages SET state='queued', claim=NULL, updated_at=? WHERE state='handling' AND id NOT IN (SELECT value FROM json_each(?))").run(now, held).changes;
     },
     /** Settles a message being handled, and drops its body. False when this claim no longer holds it. */
     settle(id: string, claim: string, state: Settled, detail: string, now = Date.now()): boolean {
