@@ -866,8 +866,9 @@ thread gets the dry reply.
   rebuilt and checked as `https://github.com/owner/repo/issues/N`, never a BB
   link), its pull request once it is ready, the question it waits on with one
   button per option, and Stop. A run that finished before it had a card never
-  gets one. Run text goes through `redactRunText` and the formatter's last
-  pass. A summary-only channel's card shows fixed words and typed values only:
+  gets one. Run text, the question, its option labels and an answer quoted on
+  the card, goes through `runText` (`redactRunText` after the sealer) and the
+  formatter's last pass. A summary-only channel's card shows fixed words and typed values only:
   no title, no question, no names.
 - Edits: a change waits `cardDebounceMs` (2 seconds) after the last change, so
   a burst is one edit. A newer card replaces an edit still waiting, a
@@ -905,7 +906,12 @@ thread gets the dry reply.
   channel record or one that points elsewhere, the owner off the channel's
   list, another owner, or the switch turned off stops it. A paused bot answers
   no press at all. Each call is claimed first (`discord_claims`), so a press or
-  a reply handled again never repeats one.
+  a reply handled again never repeats one. A claim is given back only when BB
+  refused the call. When BB does not answer in time, or the bot shuts down
+  first, BB may still make the call, so the claim stays: Stop is not offered
+  again and the card says who stopped the run once it rests, and a pick keeps
+  the buttons locked on it, with a line that BB has not confirmed it yet while
+  BB still lists the question.
 
 ### Message grammar
 

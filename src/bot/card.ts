@@ -108,6 +108,13 @@ export function decodeButton(customId: string): Button | null {
   return option < MAX_OPTIONS && String(option) === m[2] ? { kind: 'pick', interactionId: m[1]!, option } : null;
 }
 
+/**
+ * Text a run wrote, made safe to show: it loses tokens in links, bare tokens and values of keys that
+ * name a credential, which the sealer alone misses. Every string from a run goes through this before
+ * the formatter, which then seals it, makes BB links labels and neutralizes mentions.
+ */
+export const runText = (seal: Sealer, text: string): string => redactRunText(seal.redact(text));
+
 /** One option of the question on a card. `picked` marks the answer once the buttons are locked. */
 export interface CardOption { label: string; customId: string; picked: boolean }
 
@@ -123,7 +130,7 @@ export interface CardView {
   pullRequest: string | null;
   /** The question's text, as the run wrote it. Shown only where the channel shows everything. */
   prompt: string | null;
-  /** Lines the plugin wrote, each a fixed sentence or one with a People name in it. */
+  /** Lines the plugin wrote: fixed sentences, People names, and option labels already passed through `runText`. */
   notes: string[];
   /** The question's options. Empty where the channel shows summaries only. */
   options: CardOption[];
@@ -148,9 +155,7 @@ const BUTTON_LABEL = 80;
 export function cardBody(view: CardView, seal: Sealer): CardBody {
   const full = view.level === 'full';
   const pr = view.pullRequest ? gitHubPullUrl(view.pullRequest) : null;
-  // Agent text loses tokens in links and values of keys that name a secret before the formatter
-  // parses it; the formatter then seals it, makes BB links labels and neutralizes mentions.
-  const prompt = full && view.prompt ? redactRunText(seal.redact(view.prompt)).trim() : '';
+  const prompt = full && view.prompt ? runText(seal, view.prompt).trim() : '';
   // The plugin's own lines first: the card keeps what fits, and a long question is what gets cut.
   const summary = [...view.notes, prompt].filter(Boolean).join('\n\n') || null;
   const embed = statusCard({
@@ -163,7 +168,7 @@ export function cardBody(view: CardView, seal: Sealer): CardBody {
   if (issue) (embed.fields ??= []).push({ name: 'Issue', value: `[#${issue.slice(issue.lastIndexOf('/') + 1)}](${issue})`, inline: true });
   const inline = { seal };
   const options: ButtonComponent[] = full ? view.options.slice(0, MAX_OPTIONS).map((o, i) => ({
-    type: 2, style: o.picked ? 3 : 1, label: plainField(o.label, BUTTON_LABEL, inline) || `Option ${i + 1}`, custom_id: o.customId,
+    type: 2, style: o.picked ? 3 : 1, label: plainField(runText(seal, o.label), BUTTON_LABEL, inline) || `Option ${i + 1}`, custom_id: o.customId,
     ...(view.open ? {} : { disabled: true }),
   })) : [];
   const rows: ActionRowBody[] = [];

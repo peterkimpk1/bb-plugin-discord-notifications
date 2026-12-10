@@ -26,7 +26,8 @@
  * A press is answered within Discord's three seconds, before any call to BB: a deferred update, or
  * the private refusal. A press whose answer Discord did not take does nothing, and a press while
  * intake is paused gets no answer at all. Each call to BB is claimed before it is made
- * (`discord_claims`), so a press or a reply handled again never repeats one.
+ * (`discord_claims`), so a press or a reply handled again never repeats one. A claim is given back
+ * only when BB refused the call: after a deadline or a shutdown BB may still make it, so it stays.
  */
 import { z } from 'zod';
 import type { Db } from '../db.ts';
@@ -35,10 +36,10 @@ import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import type { DiscordPayload, RunStatus } from '../discord/types.ts';
 import type { InteractionAnswer } from '../discord/webhook.ts';
-import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
+import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
-import { asksApproval, cardBody, decodeButton, encodeButton, MAX_OPTIONS, type CardOption, type CardView } from './card.ts';
+import { asksApproval, cardBody, decodeButton, encodeButton, MAX_OPTIONS, runText, type CardOption, type CardView } from './card.ts';
 import { allowed, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -279,9 +280,17 @@ export function createSteering(d: SteerDeps) {
     let options: CardOption[] = [];
     let open = false;
     const first = finished ? undefined : run.waiting[0];
-    // An answer stays on the card until the run asks something else.
-    if (first) answered.delete(row.discord_id);
-    if (first?.kind === 'approval') notes.push('This run is waiting on an approval. Give it in BB.');
+    // An answer stays on the card until the run asks something else. BB still lists the question it
+    // answers until BB takes it, which may be after the bot stopped waiting.
+    if (first && answered.get(row.discord_id)?.interactionId !== first.interactionId) answered.delete(row.discord_id);
+    const done = finished ? undefined : answered.get(row.discord_id);
+    if (done) {
+      prompt = done.prompt;
+      options = done.options.map((label, i) => ({ label, customId: encodeButton({ kind: 'pick', interactionId: done.interactionId, option: i })!, picked: i === done.picked }));
+      const label = done.picked === null ? null : done.options[done.picked];
+      notes.push(!full ? 'Answered from Discord.' : label ? `Answered by ${done.by}: ${runText(d.seal, label)}.` : `Answered by ${done.by}.`);
+      if (first) notes.push('BB has not confirmed this answer yet.');
+    } else if (first?.kind === 'approval') notes.push('This run is waiting on an approval. Give it in BB.');
     else if (first?.kind === 'other') notes.push('This run is waiting on something in BB. Answer it there.');
     else if (first?.kind === 'question') {
       prompt = first.prompt;
@@ -295,14 +304,6 @@ export function createSteering(d: SteerDeps) {
             : first.buttons && first.freeText ? 'Pick an option, or reply in this thread to answer.'
               : first.buttons ? 'Pick an option.'
                 : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
-    } else if (!finished) {
-      const done = answered.get(row.discord_id);
-      if (done) {
-        prompt = done.prompt;
-        options = done.options.map((label, i) => ({ label, customId: encodeButton({ kind: 'pick', interactionId: done.interactionId, option: i })!, picked: i === done.picked }));
-        const label = done.picked === null ? null : done.options[done.picked];
-        notes.push(!full ? 'Answered from Discord.' : label ? `Answered by ${done.by}: ${redactRunText(d.seal.redact(label))}.` : `Answered by ${done.by}.`);
-      }
     }
     const view: CardView = {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
@@ -481,8 +482,9 @@ export function createSteering(d: SteerDeps) {
       await bounded(d.bb.stop({ threadId: runId }), signal, hostMs);
       queue.reclaim(key, asked, `stopped:${who}`);
     } catch (error) {
-      queue.release(key, asked);
-      if (!signal.aborted) d.warn(`discord steering: run ${runId} not stopped: ${error instanceof Error ? error.message : String(error)}`);
+      // BB may still stop the run after a deadline or a shutdown: the card then says who stopped it.
+      if (!(error instanceof Stopped)) queue.release(key, asked);
+      if (!signal.aborted) d.warn(`discord steering: run ${runId} ${error instanceof Stopped ? 'may not be stopped: BB did not answer in time' : `not stopped: ${error instanceof Error ? error.message : String(error)}`}`);
     }
     changed();
   }
@@ -495,13 +497,16 @@ export function createSteering(d: SteerDeps) {
     const key = answerKey(runId, q.interactionId);
     const asked = `answering:${who}`;
     if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
+    const shown: Answered = { interactionId: q.interactionId, prompt: q.prompt, options: q.options.map(o => o.label), picked: button.option, by: nameOf(d.people.get(who)) };
     try {
       await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [option.value] } } } }), signal, hostMs);
       queue.reclaim(key, asked, `answered:${who}`);
-      answered.set(threadId, { interactionId: q.interactionId, prompt: q.prompt, options: q.options.map(o => o.label), picked: button.option, by: nameOf(d.people.get(who)) });
+      answered.set(threadId, shown);
     } catch (error) {
-      queue.release(key, asked);
-      if (!signal.aborted) d.warn(`discord steering: question on run ${runId} not answered: ${error instanceof Error ? error.message : String(error)}`);
+      // BB may still take the answer after a deadline or a shutdown: the buttons stay locked on it.
+      if (error instanceof Stopped) answered.set(threadId, shown);
+      else queue.release(key, asked);
+      if (!signal.aborted) d.warn(`discord steering: question on run ${runId} ${error instanceof Stopped ? 'may not be answered: BB did not answer in time' : `not answered: ${error instanceof Error ? error.message : String(error)}`}`);
     }
     changed();
   }
@@ -566,16 +571,17 @@ export function createSteering(d: SteerDeps) {
     if (late) return late;
     const asked = `answering:${e.authorId}`;
     if (!queue.claim(key, asked, now())) return out('refused', 'the question was already answered', 'steer-question');
+    const shown: Answered = { interactionId: q.interactionId, prompt: q.prompt, options: [], picked: null, by: nameOf(d.people.get(e.authorId)) };
     try {
       await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [], freeText: text } } } }), signal, hostMs);
     } catch (error) {
       if (signal.aborted) throw error;
-      if (error instanceof Stopped) return out('unconfirmed', 'BB did not answer in time', 'steer-unknown');
+      if (error instanceof Stopped) { answered.set(e.channelId, shown); changed(); return out('unconfirmed', 'BB did not answer in time', 'steer-unknown'); }
       queue.release(key, asked);
       return out('failed', 'BB refused the answer', 'steer-refused');
     }
     queue.reclaim(key, asked, `answered:${e.authorId}`);
-    answered.set(e.channelId, { interactionId: q.interactionId, prompt: q.prompt, options: [], picked: null, by: nameOf(d.people.get(e.authorId)) });
+    answered.set(e.channelId, shown);
     changed();
     return out('replied', 'answered the run\'s question', 'steer-answered');
   }
