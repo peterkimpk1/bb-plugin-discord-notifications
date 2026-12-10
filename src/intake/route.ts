@@ -125,10 +125,13 @@ function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; w
     if ('error' in r) refused.push(r.error === 'ambiguous' ? `model: fits more than one registry model (${r.models.join(', ')})` : `model: names no registry model (${r.models.join(', ')})`);
     else model = r.model;
   }
-  if (spec.effort && !isEffort(reg, spec.effort)) refused.push(noEffort(reg));
+  const badEffort = spec.effort && !isEffort(reg, spec.effort) ? noEffort(reg) : null;
+  if (badEffort) refused.push(badEffort);
   if (spec.seat && !own(reg.seats, spec.seat)) refused.push(`seat: names no seat in the registry (${Object.keys(reg.seats).join(', ')})`);
   if (spec.work && !own(reg.work, spec.work)) refused.push(`work: names no work type in the registry (${Object.keys(reg.work).join(', ')})`);
-  if (refused.length) return { refused };
+  // An effort the registry does not order is the only key left wrong: the seat and work it was for
+  // are still worked out, so the refusal can name them (FV-37). Anything else wrong names nothing.
+  if (refused.length > (badEffort ? 1 : 0)) return { refused };
 
   const why: string[] = [];
   let seats: string[];
@@ -144,10 +147,16 @@ function explicitRoute(input: RouteInput): { work: string; seats: SeatRoute[]; w
     const owned = Object.entries(reg.work).filter(([, owners]) => owners.includes(seat)).map(([w]) => w);
     const byJev = ranked(jev?.work).find(r => owned.includes(r.option));
     work = byJev?.option ?? owned[0];
-    if (!work) return { refused: [`seat ${seat} takes no work in the registry`] };
+    if (!work) return { refused: [badEffort ?? `seat ${seat} takes no work in the registry`] };
     why.push(byJev ? `${seat} was asked for; of its work types Jev reads ${work} (${pct(byJev.p)})` : `${seat} was asked for; it takes ${work}`);
   } else {
     why.push(spec.workFrom === 'keyword' ? `a channel keyword hashtag picked ${work}` : `#${work} was given`);
+  }
+  if (badEffort) {
+    // Claude Code and Codex seats keep main's words; a seat on a provider BB added is named.
+    const routes = seats.map(seat => seatRoute(reg, seat, work!));
+    if (routes.every(r => FIRST_PROVIDERS.has(r.provider))) return { refused: [badEffort] };
+    return { refused: [badEffort, `it was for ${work} work on ${seats.join(' + ')}`], route: { work, seats: routes } };
   }
   const routes = seats.map(seat => seatRoute(reg, seat, work!, spec.effort));
   const refusals = routes.flatMap(r => checkDispatch(reg, r.seat, work!, r.model, r.effort));
@@ -236,7 +245,7 @@ export function route(input: RouteInput): Outcome {
 
   const finish = (source: RouteSource, work: string, confidence: number, seats: SeatRoute[], why: string[]): Outcome => {
     const over = ceilingRefusals(channel, person, seats);
-    if (over.length) return { kind: 'refused', why: over };
+    if (over.length) return refusedFor(work, seats, over);
     return { kind: 'route', source, work, confidence, seats, projectId, task, dry: spec.dry, needsDecision, machine, why: [...why, ...decisionWhy, ...replayNote, ...placeNote] };
   };
 
@@ -255,6 +264,16 @@ export function route(input: RouteInput): Outcome {
     const seats = c.seats.map(s => ({ ...s, effort: spec.effort! }));
     return { ...c, seats, refusals: seats.flatMap(s => checkDispatch(reg, s.seat, c.work, s.model, s.effort)) };
   };
+  /**
+   * The refusal when no option fits. An option the channel's ceiling allows was dropped only for its
+   * own refusals, a typed effort its seat does not run at: when that seat is on a provider other than
+   * Claude Code and Codex the refusal names it, its work type and why (FV-37). Otherwise main's.
+   */
+  const noneFit = (candidates: Candidate[], why: string[]): Outcome => {
+    const dropped = candidates.find(c => c.refusals.length > 0 && ceilingRefusals(channel, person, c.seats).length === 0);
+    const named = dropped && refusedFor(dropped.work, dropped.seats, [...why, ...dropped.refusals]);
+    return named?.route ? named : { kind: 'refused', why };
+  };
 
   // 2. No words to read. The bot reads no image, so a message that is only images is never guessed at:
   //    the person picks from the channel's keyword work types, then the registry's, that the ceiling allows.
@@ -263,11 +282,10 @@ export function route(input: RouteInput): Outcome {
     const images = input.images ?? 0;
     if (images === 0) return { kind: 'refused', why: ['the message has no text, and no image the bot could keep', 'add a few words, or #<work>, and send it again'] };
     const order = [...new Set([...channel.keywords.map(k => k.work), ...Object.keys(reg.work)])].filter(w => own(reg.work, w));
-    const options = order.map(w => withEffort(candidateFor(reg, w, 0)))
-      .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
-      .slice(0, 2);
+    const candidates = order.map(w => withEffort(candidateFor(reg, w, 0)));
+    const options = candidates.filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0).slice(0, 2);
     const only = `the message is only ${images === 1 ? 'an image' : `${images} images`}, and the bot reads no image, so it does not guess the work`;
-    if (options.length === 0) return { kind: 'refused', why: [only, `no work type fits #${channel.name}'s ceiling`] };
+    if (options.length === 0) return noneFit(candidates, [only, `no work type fits #${channel.name}'s ceiling`]);
     return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [only, 'pick the work it is'] };
   }
 
@@ -289,9 +307,10 @@ export function route(input: RouteInput): Outcome {
     const options = hinted.slice(0, 2).map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
     const reason = input.jevError ? 'nothing read what the message means: the classifier did not answer' : 'nothing read what the message means: no classifier is set up';
     if (options.length) return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [reason, 'channel keywords suggest these; pick one'] };
-    const offered = Object.keys(reg.work).map(w => withEffort(candidateFor(reg, w, 0))).filter(fits);
+    const kinds = Object.keys(reg.work).map(w => withEffort(candidateFor(reg, w, 0)));
+    const offered = kinds.filter(fits);
     if (offered.length) return { kind: 'choose', options: offered, projectId, task, dry: spec.dry, machine, why: [reason, `#${channel.name}'s kinds of work to pick from`], kinds: true };
-    return { kind: 'refused', why: [reason, `none of #${channel.name}'s kinds of work fits its ceiling`] };
+    return noneFit(kinds, [reason, `none of #${channel.name}'s kinds of work fits its ceiling`]);
   }
 
   const intents = ranked(jev.intent);
@@ -323,16 +342,15 @@ export function route(input: RouteInput): Outcome {
   // 5. Below the threshold, with a fallback work type in the registry (FV-42): the request goes there
   //    instead of asking, when its seats fit this channel. Its confidence is Jev's reading of it.
   const fallback = fallbackWork(reg);
-  if (fallback) {
-    const c = withEffort(candidateFor(reg, fallback, own(jev.work?.probabilities, fallback) ?? 0));
+  const fallen = fallback ? [withEffort(candidateFor(reg, fallback, own(jev.work?.probabilities, fallback) ?? 0))] : [];
+  for (const c of fallen) {
     if (c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0) {
-      return finish('jev', fallback, c.p, c.seats, [`${low}; unsure requests go to ${fallback}`, ...hintNote]);
+      return finish('jev', c.work, c.p, c.seats, [`${low}; unsure requests go to ${c.work}`, ...hintNote]);
     }
   }
   // Without one, never guess, as on main: offer the two most likely routes this channel allows.
-  const options = works.map(w => withEffort(candidateFor(reg, w.option, w.p)))
-    .filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0)
-    .slice(0, 2);
-  if (options.length === 0) return { kind: 'refused', why: [low, `no likely route fits #${channel.name}'s ceiling`] };
+  const likely = works.map(w => withEffort(candidateFor(reg, w.option, w.p)));
+  const options = likely.filter(c => c.refusals.length === 0 && ceilingRefusals(channel, person, c.seats).length === 0).slice(0, 2);
+  if (options.length === 0) return noneFit([...fallen, ...likely], [low, `no likely route fits #${channel.name}'s ceiling`]);
   return { kind: 'choose', options, projectId, task, dry: spec.dry, machine, why: [low, ...hintNote] };
 }

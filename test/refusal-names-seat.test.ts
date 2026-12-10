@@ -68,7 +68,9 @@ test('a typed effort the registry does not order names the seat and work type it
     kind: 'refused', why: [NO_EFFORT, 'it was for general work on general'], route: { work: 'general', seats: ['general'] },
   });
   // Anything else wrong is refused as on main, with nothing to name.
-  assert.deepEqual(routeOf(ON_GOOGLE, `${REPRO} effort:ultra #nothing`).kind, 'refused');
+  assert.deepEqual(routeOf(ON_GOOGLE, `${REPRO} effort:ultra work:nothing`), {
+    kind: 'refused', why: [NO_EFFORT, 'work: names no work type in the registry (ui, complex-backend, long-horizon, general)'],
+  });
   assert.equal((routeOf(ON_GOOGLE, `${REPRO} effort:ultra seat:nobody #general`) as { route?: unknown }).route, undefined);
 });
 
