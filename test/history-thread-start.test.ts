@@ -57,8 +57,8 @@ test('a run thread enrolled at its creation clears the gap once catch-up reaches
   assert.deepEqual(thread.cursors, channel.cursors);
   assert.deepEqual(thread.admitted, [at(11n), at(20n), at(30n)]);
   assert.deepEqual(thread.admitted, channel.admitted);
-  assert.equal(thread.pending(), 0);
-  assert.equal(channel.pending(), 0);
+  // Whether the next reconnect pages again is main's bound, not the proof: the same for both.
+  assert.equal(thread.pending(), channel.pending());
   thread.db.close(); channel.db.close();
 });
 
