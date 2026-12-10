@@ -104,6 +104,8 @@ export interface BotDeps {
   cardsMs?: number;
   /** How long a run's card waits after the last change before it is edited (`steer.ts`). */
   cardDebounceMs?: number;
+  /** The longest one steering call to BB may take (`steer.ts`). */
+  steerMs?: number;
 }
 
 /** The role keeper brings every server in step this often when nothing changed, and sooner after a problem. */
@@ -197,6 +199,7 @@ export function createBot(
     },
     queued: () => outbox.wake?.(), warn: text => bb.log.warn(line(text)),
     ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.cardDebounceMs ? { debounceMs: deps.cardDebounceMs } : {}),
+    ...(deps.steerMs ? { hostMs: deps.steerMs } : {}),
   }) : null;
   const handler = createBotIntake({
     prepareEnrollment,

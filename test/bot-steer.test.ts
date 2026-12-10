@@ -432,6 +432,70 @@ test('a press is acknowledged at once, before the BB work, and the acknowledgeme
   } finally { await u.stop(); }
 });
 
+test('a Stop BB answers after the deadline keeps its claim: the card says who stopped the run and nobody is told it is ready', async () => {
+  const t = await live({}, {}, { steerMs: 100 });
+  try {
+    const { id, run } = await start(t);
+    await cardMessage(t, id);
+    const stopId = buttons(card(t, id)).find(b => b.label === 'Stop')!.custom_id;
+    // BB takes longer than the bot waits for it, then stops the run after all.
+    let release!: () => void;
+    t.world.bb.stopHold = new Promise<void>(resolve => { release = resolve; });
+    await press(t, id, 'Stop');
+    await until(() => t.world.bb.stops.length === 1);
+    await ticks(300);
+
+    // While BB may still stop it, a press on the card does nothing more in BB.
+    const again = t.gw.interaction({ channel: id, message: await cardMessage(t, id), custom: stopId });
+    await until(() => !!callbackOf(t, again));
+    assert.equal((callbackOf(t, again)!.body as { type: number }).type, 4, 'refused in private');
+    assert.equal(t.world.bb.stops.length, 1);
+
+    release();
+    await until(() => run.status === 'idle');
+    await until(() => /Stopped by Peter/.test(cardText(card(t, id))));
+    await ticks();
+    assert.doesNotMatch(cardText(card(t, id)), /Done|PR ready/);
+    assert.ok(!pings(t, id).some(p => /ready/.test(String(p.body.content))), 'a stopped run is not called ready');
+  } finally { await t.stop(); }
+});
+
+test('a pick BB answers after the deadline keeps its claim: another press does nothing, and the card locks the buttons and names who answered', async () => {
+  const t = await live({}, {}, { steerMs: 100 });
+  try {
+    const { id, run } = await start(t);
+    await cardMessage(t, id);
+    await ask(t, run.id, question(run.id, 'int_q1', 'Which tenant fixture?', ['Tenant A', 'Tenant B']));
+    await until(() => live_(card(t, id)).some(b => b.label === 'Tenant B'));
+    const otherId = buttons(card(t, id)).find(b => b.label === 'Tenant A')!.custom_id;
+    // BB takes longer than the bot waits for it, then takes the answer after all.
+    let release!: () => void;
+    t.world.bb.resolveHold = new Promise<void>(resolve => { release = resolve; });
+    await press(t, id, 'Tenant B');
+    await until(() => t.world.bb.resolveCalls === 1);
+    await ticks(300);
+
+    // While BB may still take the first answer, another press is refused in private and reaches nothing.
+    const again = t.gw.interaction({ channel: id, message: await cardMessage(t, id), custom: otherId });
+    await until(() => !!callbackOf(t, again));
+    const refusal = callbackOf(t, again)!.body as { type: number; data?: { content: string } };
+    assert.equal(refusal.type, 4, 'refused in private');
+    assert.match(refusal.data!.content, /already answered/);
+    await ticks();
+    assert.equal(t.world.bb.resolveCalls, 1);
+
+    release();
+    await until(() => t.world.bb.resolves.length === 1);
+    assert.deepEqual(t.world.bb.resolves[0]!.resolution, { kind: 'user_answer', answers: { q_int_q1: { selected: ['v1'] } } });
+    await until(() => /Answered by Peter: Tenant B/.test(cardText(card(t, id))));
+    await ticks();
+    const locked = buttons(card(t, id)).filter(b => b.label === 'Tenant A' || b.label === 'Tenant B');
+    assert.equal(locked.length, 2, 'the options stay on the card');
+    assert.ok(locked.every(b => b.disabled), 'and are locked');
+    assert.ok(locked.find(b => b.label === 'Tenant B')!.style === 3, 'the pick is marked');
+  } finally { await t.stop(); }
+});
+
 test('steering answers nothing from someone pressing a button on a message that is not the run\'s card', async () => {
   const t = await live();
   try {

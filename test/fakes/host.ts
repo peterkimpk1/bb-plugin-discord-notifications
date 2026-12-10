@@ -86,6 +86,10 @@ export interface FakeBb {
   stopHold: Promise<void> | null;
   /** Every answer given to a pending interaction (`threads.interactions.resolve`), with when it was given. */
   resolves: { threadId: string; interactionId: string; resolution: unknown; at: number }[];
+  /** Every call that would answer a pending interaction, taken or not. */
+  resolveCalls: number;
+  /** While set, an answer waits for it before BB takes it: BB answers late, and still takes it. */
+  resolveHold: Promise<void> | null;
   /** While set, every free text BB supplies about a machine, a project or a provider carries it: names, display names, login commands. */
   planted: string | null;
   /** Called with each thread id BB is asked about one by one (`threads.get`), before it answers. */
@@ -189,14 +193,14 @@ type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record
  * `steer`: BB takes sends, stops and answers to a thread's questions, and records each (FV-16). Without
  * it every such call throws, and `stop()` asserts none was made.
  */
-type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number };
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number; steerMs?: number };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: Extra) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopsAt: [], stopHold: null, resolves: [], planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopsAt: [], stopHold: null, resolves: [], resolveCalls: 0, resolveHold: null, planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
@@ -278,6 +282,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         // As BB does: an answer settles the interaction, and an interaction that is no longer pending takes none.
         resolve: async ({ threadId, interactionId, resolution }: { threadId: string; interactionId: string; resolution: unknown }) => {
           if (!extra.steer) throw new Error('the bot must never answer a thread\'s question');
+          bbWorld.resolveCalls += 1;
+          if (bbWorld.resolveHold) await bbWorld.resolveHold;
           const found = (bbWorld.interactions[threadId] ?? []).find(i => i.id === interactionId);
           if (!found || found.status !== 'pending') throw Object.assign(new Error('HTTP 409: Interaction is not pending'), { name: 'BbHttpError', status: 409, code: 'interaction_not_pending' });
           bbWorld.resolves.push({ threadId, interactionId, resolution, at: performance.now() });

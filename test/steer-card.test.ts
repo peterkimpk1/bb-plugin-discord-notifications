@@ -1,13 +1,14 @@
 /**
  * The pure parts of FV-16 (NM-3459): which link a card may carry for a task's GitHub issue, which
- * words keep a steering reply out of a run, and what a button's id can name.
+ * words keep a steering reply out of a run, what a button's id can name, and what run text a card shows.
  */
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { asksApproval, decodeButton, encodeButton, gitHubIssueUrl, mirrorIssues } from '../src/bot/card.ts';
+import { asksApproval, cardBody, decodeButton, encodeButton, gitHubIssueUrl, mirrorIssues } from '../src/bot/card.ts';
+import { seal } from './fakes/seal.ts';
 
 test('a GitHub issue link is kept only as the issue\'s own page on github.com', () => {
   assert.equal(gitHubIssueUrl('https://github.com/octo-org/octo-repo/issues/4242'), 'https://github.com/octo-org/octo-repo/issues/4242');
@@ -56,4 +57,18 @@ test('a button names Stop or one option of one BB interaction, and nothing else'
   assert.equal(encodeButton({ kind: 'pick', interactionId: 'has spaces', option: 0 }), null);
   for (const bad of ['', 'bbsteer:', 'bbsteer:stop:1', 'bbsteer:pick:int_1', 'bbsteer:pick:int_1:-1', 'bbsteer:pick:int_1:99', 'bbsteer:pick:in t:1', 'other:stop'])
     assert.equal(decodeButton(bad), null, bad);
+});
+
+test('an option label is run text: a bare token in it never reaches a button', () => {
+  // Built in two halves so no scanner takes the fixture for a real credential.
+  const token = 'Zq8xT2vLm9Rk4Yp7' + 'Wc1Nb6Hd3Gf5Js0A';
+  const option = (label: string, i: number) => ({ label, customId: encodeButton({ kind: 'pick', interactionId: 'int_q1', option: i })!, picked: false });
+  const body = cardBody({
+    title: 'Fix the marketing test', taskKey: null, status: 'needs_input', issue: null, pullRequest: null,
+    prompt: `Which key, ${token}?`, notes: [], options: [option(`Use ${token}`, 0), option('Keep the old one', 1)],
+    open: true, stop: true, level: 'full', at: 0,
+  }, seal);
+  const labels = body.components.flatMap(row => row.components).map(b => b.label);
+  assert.deepEqual(labels, ['Use [redacted]', 'Keep the old one', 'Stop']);
+  assert.ok(!JSON.stringify(body).includes(token), 'not in the description either');
 });

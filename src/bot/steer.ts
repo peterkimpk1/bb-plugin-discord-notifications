@@ -80,6 +80,8 @@ export interface SteerDeps {
   mono?: () => number;
   /** How long a card waits after the last change before it is edited. */
   debounceMs?: number;
+  /** The longest one call to BB may take; `HOST_MS` unless a test shortens it. */
+  hostMs?: number;
 }
 
 /** What a reply in a run's thread came to: how the message settles and what it is told. */
@@ -189,6 +191,7 @@ export function createSteering(d: SteerDeps) {
   const now = d.now ?? (() => Date.now());
   const mono = d.mono ?? (() => performance.now());
   const queue = d.delivery.queue;
+  const hostMs = d.hostMs ?? HOST_MS;
   /** The last card queued for each run, and its event, so an unchanged card is not sent again. */
   const last = new Map<string, { shown: string; eventId: string }>();
   /** Questions answered from Discord, by the run's Discord thread. */
@@ -222,7 +225,7 @@ export function createSteering(d: SteerDeps) {
   /** The run as BB has it now. Rejects when BB could not be read; a thread BB no longer has is `gone`. */
   async function readRun(runId: string, signal: AbortSignal): Promise<RunRead> {
     let read: unknown;
-    try { read = await bounded(d.bb.get({ threadId: runId }), signal, HOST_MS); }
+    try { read = await bounded(d.bb.get({ threadId: runId }), signal, hostMs); }
     catch (error) {
       if (isGone(error)) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
       throw error;
@@ -230,7 +233,7 @@ export function createSteering(d: SteerDeps) {
     const thread = threadSchema.safeParse(read);
     if (!thread.success || thread.data.id !== runId) throw new Error('BB answered with another thread');
     if (thread.data.deletedAt) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
-    const listed = pendingSchema.safeParse(await bounded(d.bb.interactions({ threadId: runId }), signal, HOST_MS));
+    const listed = pendingSchema.safeParse(await bounded(d.bb.interactions({ threadId: runId }), signal, hostMs));
     if (!listed.success) throw new Error('BB answered with no interactions');
     const waiting = listed.data.filter(i => i.status === 'pending').map(waitingOf);
     return { gone: false, status: thread.data.status, environmentId: thread.data.environmentId ?? null, queued: thread.data.queuedMessageCount ?? 0, waiting };
@@ -310,7 +313,7 @@ export function createSteering(d: SteerDeps) {
 
   async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
     try {
-      const pr = pullSchema.safeParse(await bounded(d.bb.pullRequest({ environmentId }), signal, HOST_MS));
+      const pr = pullSchema.safeParse(await bounded(d.bb.pullRequest({ environmentId }), signal, hostMs));
       return pr.success ? gitHubPullUrl(pr.data.pullRequest.url) : null;
     } catch { return null; }
   }
@@ -475,7 +478,7 @@ export function createSteering(d: SteerDeps) {
     if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
     changed();
     try {
-      await bounded(d.bb.stop({ threadId: runId }), signal, HOST_MS);
+      await bounded(d.bb.stop({ threadId: runId }), signal, hostMs);
       queue.reclaim(key, asked, `stopped:${who}`);
     } catch (error) {
       queue.release(key, asked);
@@ -493,7 +496,7 @@ export function createSteering(d: SteerDeps) {
     const asked = `answering:${who}`;
     if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
     try {
-      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [option.value] } } } }), signal, HOST_MS);
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [option.value] } } } }), signal, hostMs);
       queue.reclaim(key, asked, `answered:${who}`);
       answered.set(threadId, { interactionId: q.interactionId, prompt: q.prompt, options: q.options.map(o => o.label), picked: button.option, by: nameOf(d.people.get(who)) });
     } catch (error) {
@@ -545,7 +548,7 @@ export function createSteering(d: SteerDeps) {
     const late = blocked();
     if (late) return late;
     queue.claim(key, 'sending', now());
-    try { await bounded(d.bb.send({ threadId: runId, input: [{ type: 'text', text, mentions: [] }], mode: 'steer-if-active' }), signal, HOST_MS); }
+    try { await bounded(d.bb.send({ threadId: runId, input: [{ type: 'text', text, mentions: [] }], mode: 'steer-if-active' }), signal, hostMs); }
     catch (error) {
       if (signal.aborted) throw error;
       return error instanceof Stopped ? out('unconfirmed', 'BB did not answer the send in time', 'steer-unknown') : out('failed', 'BB refused the send', 'steer-refused');
@@ -564,7 +567,7 @@ export function createSteering(d: SteerDeps) {
     const asked = `answering:${e.authorId}`;
     if (!queue.claim(key, asked, now())) return out('refused', 'the question was already answered', 'steer-question');
     try {
-      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [], freeText: text } } } }), signal, HOST_MS);
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [], freeText: text } } } }), signal, hostMs);
     } catch (error) {
       if (signal.aborted) throw error;
       if (error instanceof Stopped) return out('unconfirmed', 'BB did not answer in time', 'steer-unknown');
