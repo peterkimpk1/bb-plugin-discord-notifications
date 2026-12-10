@@ -250,7 +250,8 @@ const startAuthorsResult = z.union([unavailableSchema, z.record(threadIdSchema, 
 export const teamFeedStatusSchema = z.object({
   enabled: z.boolean(), configured: z.boolean(), baselined: z.boolean(), trackedRuns: z.number(), posts: z.number(),
   deliveries: z.array(z.object({ status: z.string(), count: z.number() })),
-  lastPoll: z.object({ at: z.number(), ok: z.boolean(), error: z.string().nullable() }).nullable(),
+  /** `unavailable`: the sources that decide events (Tasks, Trail, Pull requests) Factory could not read. */
+  lastPoll: z.object({ at: z.number(), ok: z.boolean(), error: z.string().nullable(), unavailable: z.array(z.string()) }).nullable(),
 });
 export type TeamFeedStatus = z.infer<typeof teamFeedStatusSchema>;
 

@@ -23,13 +23,12 @@ import { bounded, untilStopped } from './src/lifecycle.ts';
 import { isBotToken } from './src/bot/discord.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
-import { createDiscordDelivery, NOTIFICATIONS, TEAM_FEED } from './src/discord/delivery.ts';
+import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
 import { webhookCapabilities } from './src/discord/format.ts';
-import type { Answer } from './src/discord/queue.ts';
-import { webhookTransport } from './src/discord/webhook.ts';
+import { webhookId, webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
 import { runsListSchema } from './src/team-feed/engine.ts';
-import { createTeamFeed } from './src/team-feed/store.ts';
+import { createTeamFeed, teamFeedTarget, type Observed } from './src/team-feed/store.ts';
 
 export { rpcContract };
 
@@ -42,6 +41,12 @@ const SETTLE_MS = 500;
 const HOST_MS = 10_000;
 /** The team feed reads Factory's runs this often. */
 const TEAM_FEED_POLL_MS = 30_000;
+/** Why a read of Factory changed nothing, for the team feed's `status`. */
+const TEAM_FEED_READ_ERRORS: Record<NonNullable<Observed['reason']>, string> = {
+  'no-webhook': 'The team feed webhook is not set',
+  unreadable: 'Factory answered in a form the team feed cannot read',
+  loading: 'Factory is still building its first index',
+};
 /** Factory, whose `runs_list` the team feed reads. */
 const FACTORY_PLUGIN_ID = 'factory-views';
 
@@ -143,27 +148,19 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const limiter = createLimiter(openDatabase(bb));
   const teamFeedConfigured = () => !!current.teamFeedWebhookUrl && validateWebhook(current.teamFeedWebhookUrl);
   const teamFeedOn = () => current.teamFeedEnabled && teamFeedConfigured();
-  /**
-   * The team feed's forum webhook. Off, or with no webhook, what it queued is refused rather than
-   * kept: turning it on again starts from a new baseline, never from a backlog.
-   */
-  const teamFeedTransport = (): Answer => {
-    if (!current.teamFeedEnabled) return { refuse: 'Not sent: the team feed is off' };
-    const url = current.teamFeedWebhookUrl;
-    const transport = url && validateWebhook(url) ? webhookTransport(url, webhookCapabilities('forum-post'), limiter) : null;
-    return transport ?? { refuse: 'Not sent: the team feed webhook is not set' };
-  };
+  /** The team feed webhook's id, which is not a secret; its URL and token stay in the settings. */
+  const teamFeedWebhookId = () => (current.teamFeedWebhookUrl && teamFeedConfigured() ? webhookId(current.teamFeedWebhookUrl) : null);
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
     resolve: (name, row) => name === BOT ? bot.outbound(row)
-      : name === TEAM_FEED ? teamFeedTransport()
-      : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-        ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
+      : teamFeedTarget(name, { enabled: current.teamFeedEnabled, url: current.teamFeedWebhookUrl }, limiter)
+        ?? (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+          ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null),
   });
-  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord });
+  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord, webhookId: teamFeedWebhookId });
   /** The team feed's last read of Factory, for `status`; null while the feed is off. */
-  let teamFeedPoll: { at: number; ok: boolean; error: string | null } | null = null;
+  let teamFeedPoll: { at: number; ok: boolean; error: string | null; unavailable: string[] } | null = null;
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<boolean> | null = null;
@@ -349,17 +346,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     try {
       answer = await bounded(bb.sdk.plugins.callRpc({ pluginId: FACTORY_PLUGIN_ID, method: 'runs_list', input: null, outputSchema: runsListSchema, signal }), signal, HOST_MS);
     } catch {
-      if (!signal.aborted) teamFeedPoll = { at: Date.now(), ok: false, error: 'Factory did not answer: it may not be installed or running' };
+      if (!signal.aborted) teamFeedPoll = { at: Date.now(), ok: false, error: 'Factory did not answer: it may not be installed or running', unavailable: [] };
       return;
     }
     // The feed may have been turned off while Factory answered.
     if (signal.aborted || !teamFeedOn()) return;
     try {
       const result = teamFeed.observe(answer);
-      teamFeedPoll = { at: Date.now(), ok: result.ok, error: result.ok ? null : 'Factory answered in a form the team feed cannot read' };
+      teamFeedPoll = { at: Date.now(), ok: result.ok, error: result.reason && TEAM_FEED_READ_ERRORS[result.reason], unavailable: result.unavailable };
       if (result.queued > 0) wakeDelivery?.();
     } catch {
-      teamFeedPoll = { at: Date.now(), ok: false, error: 'The team feed could not record Factory\'s runs' };
+      teamFeedPoll = { at: Date.now(), ok: false, error: 'The team feed could not record Factory\'s runs', unavailable: [] };
       bb.log.warn('The team feed could not record Factory\'s runs');
     }
   }

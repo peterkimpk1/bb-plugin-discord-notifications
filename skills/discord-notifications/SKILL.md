@@ -82,8 +82,11 @@ run, for five events only (started, needs a decision, pull request ready,
 merged, failed). It reads Factory's `runs_list` every 30 seconds and never
 uses the bot. The first read after it comes on posts nothing. Posts carry no
 BB link and no mention. `status --json` shows a `teamFeed` block with counts
-only. A run with no post yet was either there before the baseline or has not
-reached one of the five events.
+only, and `lastPoll.unavailable` names Tasks, Trail or Pull requests while
+Factory cannot read them; runs hold their event until they answer. A run with no
+post yet was there before the baseline, has not reached one of the five events,
+or had its create refused and is waiting for its next event. Replacing the
+webhook gives each active run a new post on its next event.
 
 ### Delivery
 
