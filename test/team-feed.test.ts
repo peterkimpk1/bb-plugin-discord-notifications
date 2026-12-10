@@ -12,16 +12,20 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { openDatabase } from '../src/db.ts';
 import { createOutbox } from '../src/outbox.ts';
-import { createDiscordDelivery, TEAM_FEED } from '../src/discord/delivery.ts';
-import { webhookCapabilities } from '../src/discord/format.ts';
+import { createDiscordDelivery } from '../src/discord/delivery.ts';
 import { createLimiter } from '../src/discord/limiter.ts';
-import { webhookTransport } from '../src/discord/webhook.ts';
+import { webhookId } from '../src/discord/webhook.ts';
 import { feedStatus, readRuns, type FeedStatus } from '../src/team-feed/engine.ts';
-import { createTeamFeed } from '../src/team-feed/store.ts';
+import { createTeamFeed, teamFeedTarget } from '../src/team-feed/store.ts';
 import { sealer } from './fakes/seal.ts';
 
+const HOOK_ID = '223456789012345678';
 const HOOK_TOKEN = 'team-feed-hook-token-0123456789abcdef';
-const HOOK = `https://discord.com/api/webhooks/223456789012345678/${HOOK_TOKEN}`;
+const HOOK = `https://discord.com/api/webhooks/${HOOK_ID}/${HOOK_TOKEN}`;
+/** The webhook that replaces it: a new webhook has a new id. */
+const HOOK_B_ID = '323456789012345678';
+const HOOK_B_TOKEN = 'team-feed-new-hook-token-0123456789ab';
+const HOOK_B = `https://discord.com/api/webhooks/${HOOK_B_ID}/${HOOK_B_TOKEN}`;
 const NOTIFY = 'https://discord.com/api/webhooks/123456789012345678/notify-token-0123456789';
 const APP = 'https://peter.getbb.app';
 const PR_URL = 'https://github.com/peterkimpk1/bb-plugin-discord-notifications/pull/41';
@@ -45,39 +49,65 @@ function pr(over: Json = {}): Json {
   return { number: 41, url: PR_URL, title: 'Post run events to a team feed', state: 'open', inMergeQueue: false, updatedAt: null,
     checks: { state: 'passing', total: 3, passed: 3, failed: 0, pending: 0 }, ...over };
 }
-function decision(runRootId: string | null): Json {
-  return { key: 'NM-9001', title: 'Pick a direction', labels: ['decision'], dueDate: null, createdAt: T0, runRootId };
+function decision(runRootId: string | null, key = 'NM-9001'): Json {
+  return { key, title: 'Pick a direction', labels: ['decision'], dueDate: null, createdAt: T0, runRootId };
 }
-/** Factory's `runs_list` answer. */
-function factory(runs: Json[], decisions: Json[] = [], now = T0 + 10_000): Json {
+/**
+ * Factory's `runs_list` answer. `unavailable` names the sources Factory could not read on its last
+ * pass; `indexedAt` is null until its first pass finished.
+ */
+function factory(runs: Json[], decisions: Json[] = [], now = T0 + 10_000, sources: { unavailable?: string[]; indexedAt?: number | null } = {}): Json {
   return {
-    now, runs, sources: { indexedAt: now, threads: runs.length, pendingThreads: 0, unavailable: [] },
+    now, runs, sources: { indexedAt: sources.indexedAt === undefined ? now : sources.indexedAt, threads: runs.length, pendingThreads: 0, unavailable: sources.unavailable ?? [] },
     checkIns: { decisions, inProgress: [], statusMoves: [], gatesKnown: false, gatesCheckedAt: null },
   };
 }
 
-interface Call { method: string; path: string; threadId: string | null; body: Json }
+interface Call { method: string; path: string; threadId: string | null; body: Json; hook: string; status: number }
 
-/** A forum channel's webhook as Discord answers it: a new forum post's thread shares its starter message's id. */
+/**
+ * A forum channel's webhooks as Discord answers them: a new forum post's thread shares its starter
+ * message's id, and a webhook edits only its own messages (Unknown Message, code 10008, otherwise).
+ * `posts()` counts the forum posts Discord made or may have made.
+ */
 function fakeForum() {
   const calls: Call[] = [];
   const script: (() => Response)[] = [];
+  const owner = new Map<string, string>();
   let next = 900_000_000_000_000_000n;
   const fetch = async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url));
     const body = (typeof init?.body === 'string' ? JSON.parse(init.body) : {}) as Json;
-    calls.push({ method: init?.method ?? 'GET', path: u.pathname.replace('/api/v10', ''), threadId: u.searchParams.get('thread_id'), body });
+    const hook = /\/webhooks\/(\d+)\//.exec(u.pathname)?.[1] ?? '';
+    const call: Call = { method: init?.method ?? 'GET', path: u.pathname.replace('/api/v10', ''), threadId: u.searchParams.get('thread_id'), body, hook, status: 200 };
+    calls.push(call);
     const scripted = script.shift();
-    if (scripted) return scripted();
-    if (init?.method === 'PATCH') return Response.json({ id: /messages\/(\d+)/.exec(u.pathname)![1], channel_id: u.searchParams.get('thread_id') ?? '1' });
+    const answer = (r: Response) => { call.status = r.status; return r; };
+    if (scripted) {
+      try { return answer(scripted()); }
+      catch (error) {
+        // No DNS answer: the request never reached Discord. Any other throw may have.
+        if ((error as { cause?: { code?: string } }).cause?.code === 'ENOTFOUND') call.status = 0;
+        throw error;
+      }
+    }
+    if (init?.method === 'PATCH') {
+      const id = /messages\/(\d+)/.exec(u.pathname)![1]!;
+      if (owner.get(id) !== hook) return answer(Response.json({ code: 10008, message: 'Unknown Message' }, { status: 404 }));
+      return answer(Response.json({ id, channel_id: u.searchParams.get('thread_id') ?? '1' }));
+    }
     const id = String(++next);
-    return Response.json({ id, channel_id: body.thread_name ? id : u.searchParams.get('thread_id') ?? '1' });
+    owner.set(id, hook);
+    return answer(Response.json({ id, channel_id: body.thread_name ? id : u.searchParams.get('thread_id') ?? '1' }));
   };
-  const posts = () => calls.filter(c => c.method === 'POST' && typeof c.body.thread_name === 'string');
+  const posts = () => calls.filter(c => c.method === 'POST' && typeof c.body.thread_name === 'string' && c.status === 200);
   return { calls, script, fetch, posts };
 }
 
-/** The feed on the plugin's real database and outbox, with the forum webhook as its destination. */
+/**
+ * The feed on the plugin's real database and outbox, with the forum webhook as its destination,
+ * resolved as the plugin resolves it (`teamFeedTarget`). `use` swaps the webhook, `off` turns the feed off.
+ */
 async function setup(t: TestContext, options: { secrets?: string[]; bbHosts?: string[] } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications' });
   const db = openDatabase(bb);
@@ -85,16 +115,21 @@ async function setup(t: TestContext, options: { secrets?: string[]; bbHosts?: st
   const outbox = createOutbox(bb, seal);
   const forum = fakeForum();
   t.mock.method(globalThis, 'fetch', forum.fetch);
-  const transport = webhookTransport(HOOK, webhookCapabilities('forum-post'), createLimiter(db))!;
-  const delivery = createDiscordDelivery(bb, outbox, { seal, resolve: name => (name === TEAM_FEED ? transport : null) });
+  const limiter = createLimiter(db);
+  const current = { enabled: true, url: HOOK as string | undefined };
+  const delivery = createDiscordDelivery(bb, outbox, { seal, resolve: name => teamFeedTarget(name, current, limiter) });
   const signal = new AbortController().signal;
   const drain = async () => {
     for (let i = 0; i < 100; i++) if ((await delivery.deliverNext(signal)).id === null) return;
     throw new Error('the queue did not drain');
   };
   const rows = () => db.prepare("SELECT id, status, error, notice FROM notices WHERE lane LIKE 'run:team-feed:%' ORDER BY rowid").all() as { id: string; status: string; error: string | null; notice: string }[];
-  const fresh = () => createTeamFeed({ db, seal, delivery });
-  return { bb, db, feed: fresh(), fresh, delivery, forum, drain, rows, dispose: () => harness.lifecycle.dispose() };
+  const fresh = () => createTeamFeed({ db, seal, delivery, webhookId: () => (current.url ? webhookId(current.url) : null) });
+  return {
+    bb, db, feed: fresh(), fresh, delivery, forum, drain, rows, current,
+    use(url: string) { current.url = url; },
+    dispose: () => harness.lifecycle.dispose(),
+  };
 }
 
 const label = (call: Call) => String((call.body.embeds as { description: string }[] | undefined)?.[0]?.description ?? '');
@@ -163,7 +198,7 @@ test('each of the five events reaches the run\'s one forum post: the first creat
     assert.match(label(posts[0]!), /Started/);
     assert.match(label(posts[1]!), /Failed/);
     // A forum post's starter message shares its id with the post's thread.
-    const root = f.db.prepare("SELECT message_id, thread_id FROM discord_runs WHERE run_id='team-feed:thr_a1'").get() as { message_id: string; thread_id: string };
+    const root = f.db.prepare("SELECT message_id, thread_id FROM discord_runs WHERE run_id=?").get(`team-feed:${HOOK_ID}:thr_a1`) as { message_id: string; thread_id: string };
     assert.equal(root.thread_id, root.message_id);
     // The card is edited in place, inside the post's thread; each later event also replies there once.
     const edits = f.forum.calls.filter(c => c.method === 'PATCH');
@@ -184,20 +219,219 @@ test('each of the five events reaches the run\'s one forum post: the first creat
   } finally { await f.dispose(); }
 });
 
-test('a run\'s forum post is never created twice, even when its first create was refused', async t => {
+test('a create Discord refused outright lets the run\'s next event create its one forum post (review read 1, P1-2)', async t => {
   const f = await setup(t);
   try {
     f.feed.observe(factory([], [], T0), T0);
     f.feed.observe(factory([run()]), T0 + 20_000);
-    // Discord refuses the forum post outright (a channel that is not a forum, say).
-    f.forum.script.push(() => Response.json({ code: 220003, message: 'refused' }, { status: 400 }));
+    // Discord refuses the forum post outright: nothing was posted, and the queue keeps no claim.
+    f.forum.script.push(() => Response.json({ code: 40005, message: 'Request entity too large' }, { status: 400 }));
     await f.drain();
+    assert.deepEqual(f.rows().map(r => r.status), ['failed']);
     f.feed.observe(factory([run({ pr: pr() })]), T0 + 30_000);
+    await f.drain();
     f.feed.observe(factory([run({ status: 'complete', outcome: 'merged', pr: pr({ state: 'merged' }) })]), T0 + 40_000);
     await f.drain();
-    assert.equal(f.forum.posts().length, 1, 'the later events never create a second post');
-    assert.equal(f.forum.calls.length, 1, 'with no post to edit, they send nothing');
-    assert.ok(f.rows().every(r => r.status === 'failed'));
+    assert.equal(f.forum.posts().length, 1, 'the run has one forum post');
+    assert.match(label(f.forum.posts()[0]!), /Pull request ready/, 'the next event made it');
+    const edits = f.forum.calls.filter(c => c.method === 'PATCH');
+    assert.deepEqual(edits.map(e => label(e).split('\n')[0]), ['🟣 **Merged**']);
+    const replies = f.forum.calls.filter(c => c.method === 'POST' && c.body.thread_name === undefined);
+    assert.equal(replies.length, 1, 'the post that is created is not also replied to; the merge is');
+    assert.deepEqual(f.rows().map(r => r.status), ['failed', 'sent', 'sent', 'sent']);
+  } finally { await f.dispose(); }
+});
+
+test('an event queued behind a create Discord then refuses makes the post; behind an unknown create it never does (review read 1, P1-2)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    const two = [run(), run({ rootId: 'thr_b2', startedAt: T0 + 2_000, title: 'Second run', taskKey: 'NM-3434' })];
+    f.feed.observe(factory(two), T0 + 20_000);
+    // Both runs move on before either create is sent: their next cards wait behind the creates.
+    f.feed.observe(factory(two.map(r => ({ ...r, pr: pr({ url: `${PR_URL}${String(r.rootId).slice(-1)}` }) }))), T0 + 21_000);
+    // The first run's create is refused outright; the second's outcome is unknown.
+    f.forum.script.push(() => Response.json({ code: 40005, message: 'Request entity too large' }, { status: 400 }));
+    f.forum.script.push(() => { throw new Error('socket hang up'); });
+    await f.drain();
+    const a = f.forum.calls.filter(c => c.method === 'POST' && c.body.thread_name === 'NM-3433 · Build the team feed');
+    assert.equal(a.length, 2, 'the refused create, then the card queued behind it');
+    assert.equal(a[1]!.status, 200);
+    assert.match(label(a[1]!), /Pull request ready/);
+    const b = f.forum.calls.filter(c => c.method === 'POST' && c.body.thread_name === 'NM-3434 · Second run');
+    assert.equal(b.length, 1, 'a post Discord may already show is not made again');
+    assert.equal(f.forum.posts().length, 2, 'one post per run');
+  } finally { await f.dispose(); }
+});
+
+test('a run from before the baseline is not announced when its pull request or decision drops out unlisted and comes back (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    const ready = run({ startedAt: T0 - 5_000, pr: pr() });
+    const asking = run({ rootId: 'thr_b2', startedAt: T0 - 5_000, status: 'waiting', statusReason: 'Decision NM-9001: Pick a direction' });
+    f.feed.observe(factory([ready, asking], [decision('thr_b2')], T0), T0);
+    // Pull requests and Tasks stop: Factory empties what they told it and lists neither.
+    f.feed.observe(factory([run({ startedAt: T0 - 5_000 }), run({ rootId: 'thr_b2', startedAt: T0 - 5_000 })]), T0 + 20_000);
+    assert.equal(f.feed.observe(factory([ready, asking], [decision('thr_b2')], T0 + 30_000), T0 + 30_000).queued, 0);
+    assert.equal(f.rows().length, 0);
+    // A change is still posted: the merge creates the run's post.
+    f.feed.observe(factory([run({ startedAt: T0 - 5_000, status: 'complete', outcome: 'merged', pr: pr({ state: 'merged' }) }), asking], [decision('thr_b2')], T0 + 40_000), T0 + 40_000);
+    await f.drain();
+    assert.equal(f.forum.posts().length, 1);
+    assert.match(label(f.forum.posts()[0]!), /Merged/);
+  } finally { await f.dispose(); }
+});
+
+test('a create that never left (no DNS for all five tries) lets the next event create the post (review read 1, P1-2)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const dns = () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); };
+    for (let i = 0; i < 5; i++) {
+      f.forum.script.push(dns);
+      await f.drain();
+      // The retry is due now rather than in fifteen seconds.
+      f.db.prepare("UPDATE notices SET next_at=0 WHERE status='pending'").run();
+    }
+    assert.deepEqual(f.rows().map(r => r.status), ['failed']);
+    assert.equal(f.forum.calls.length, 5);
+    f.feed.observe(factory([run({ status: 'waiting' })]), T0 + 30_000);
+    await f.drain();
+    assert.equal(f.forum.posts().length, 1);
+    assert.match(label(f.forum.posts()[0]!), /Needs input/);
+    assert.equal(f.rows().at(-1)!.status, 'sent');
+  } finally { await f.dispose(); }
+});
+
+test('a create refused because the feed was off is made by the run\'s next event once the feed is back on (review read 1, P1-2)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    f.current.enabled = false;
+    f.feed.disarm();
+    await f.drain();
+    assert.deepEqual(f.rows().map(r => r.status), ['failed']);
+    assert.equal(f.forum.calls.length, 0, 'nothing was sent while it was off');
+    f.current.enabled = true;
+    assert.equal(f.feed.observe(factory([run()], [], T0 + 30_000), T0 + 30_000).queued, 0, 'back on: a new baseline');
+    assert.ok(f.feed.observe(factory([run({ pr: pr() })], [], T0 + 40_000), T0 + 40_000).queued > 0);
+    await f.drain();
+    assert.equal(f.forum.posts().length, 1, 'the run\'s next event creates its post');
+    assert.match(label(f.forum.posts()[0]!), /Pull request ready/);
+  } finally { await f.dispose(); }
+});
+
+test('a Tasks outage holds a decision card: no edit back to started, and no second "Needs a decision" when Tasks is back (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const asking = run({ status: 'waiting', statusReason: 'Decision NM-9001: Pick a direction' });
+    assert.ok(f.feed.observe(factory([asking], [decision('thr_a1')]), T0 + 21_000).queued > 0);
+    // Tasks does not answer: Factory drops its decisions, and the run no longer reads as waiting.
+    const down = f.feed.observe(factory([run()], [], T0 + 22_000, { unavailable: ['Tasks'] }), T0 + 22_000);
+    assert.deepEqual([down.queued, down.unavailable], [0, ['Tasks']]);
+    assert.equal(f.feed.observe(factory([run({ status: 'complete', outcome: 'ended' })], [], T0 + 23_000, { unavailable: ['Tasks'] }), T0 + 23_000).queued, 0);
+    assert.equal(f.feed.observe(factory([asking], [decision('thr_a1')], T0 + 24_000), T0 + 24_000).queued, 0, 'Tasks is back: nothing changed');
+    await f.drain();
+    assert.deepEqual(f.forum.calls.map(c => c.method), ['POST', 'PATCH', 'POST']);
+    assert.match(String(f.forum.calls[2]!.body.content), /decision/i);
+  } finally { await f.dispose(); }
+});
+
+test('a Pull requests outage holds a ready or merged card; a failure meanwhile is still posted (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run({ pr: pr() }), run({ rootId: 'thr_b2', startedAt: T0 + 2_000, status: 'complete', outcome: 'merged', pr: pr({ number: 42, url: `${PR_URL.slice(0, -2)}42`, state: 'merged' }) })]), T0 + 20_000);
+    await f.drain();
+    const before = f.forum.calls.length;
+    const outage = { unavailable: ['Pull requests'] };
+    // Without its pull request, the ready run reads as in progress, and the merged one as ended.
+    assert.equal(f.feed.observe(factory([run(), run({ rootId: 'thr_b2', startedAt: T0 + 2_000, status: 'complete', outcome: 'ended' })], [], T0 + 21_000, outage), T0 + 21_000).queued, 0);
+    assert.equal(f.feed.observe(factory([run({ pr: pr() }), run({ rootId: 'thr_b2', startedAt: T0 + 2_000, status: 'complete', outcome: 'merged', pr: pr({ number: 42, url: `${PR_URL.slice(0, -2)}42`, state: 'merged' }) })], [], T0 + 22_000), T0 + 22_000).queued, 0, 'back: nothing changed');
+    await f.drain();
+    assert.equal(f.forum.calls.length, before, 'no card moved back and nothing was announced again');
+    // A failure does not depend on the pull request: it is posted during the outage.
+    assert.ok(f.feed.observe(factory([run({ status: 'failed', outcome: 'failed' })], [], T0 + 23_000, outage), T0 + 23_000).queued > 0);
+    await f.drain();
+    assert.match(label(f.forum.calls.filter(c => c.method === 'PATCH').at(-1)!), /Failed/);
+  } finally { await f.dispose(); }
+});
+
+test('a Trail outage holds a run waiting on a Trail gate, and posts no second "Needs a decision" (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const gated = run({ status: 'waiting', statusReason: 'Trail gate: approve the plan' });
+    f.feed.observe(factory([gated]), T0 + 21_000);
+    assert.equal(f.feed.observe(factory([run()], [], T0 + 22_000, { unavailable: ['Trail'] }), T0 + 22_000).queued, 0);
+    assert.equal(f.feed.observe(factory([gated], [], T0 + 23_000), T0 + 23_000).queued, 0);
+    await f.drain();
+    assert.deepEqual(f.forum.calls.map(c => c.method), ['POST', 'PATCH', 'POST']);
+  } finally { await f.dispose(); }
+});
+
+test('a decision that drops out while Tasks is stopped, unlisted, and comes back is not announced twice; a new decision is (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    const asking = (key: string) => factory([run({ status: 'waiting', statusReason: `Decision ${key}: Pick a direction` })], [decision('thr_a1', key)], T0 + 30_000);
+    f.feed.observe(asking('NM-9001'), T0 + 21_000);
+    // A stopped companion is not listed as unavailable by Factory: its decisions simply vanish.
+    f.feed.observe(factory([run()], [], T0 + 22_000), T0 + 22_000);
+    f.feed.observe(asking('NM-9001'), T0 + 23_000);
+    f.feed.observe(factory([run()], [], T0 + 24_000), T0 + 24_000);
+    f.feed.observe(asking('NM-9002'), T0 + 25_000);
+    await f.drain();
+    const replies = f.forum.calls.filter(c => c.method === 'POST' && c.body.thread_name === undefined);
+    assert.equal(replies.length, 2, 'NM-9001 once, NM-9002 once');
+  } finally { await f.dispose(); }
+});
+
+test('an answer from Factory before its first index finished changes nothing and takes no baseline (review read 1, P1-1)', async t => {
+  const f = await setup(t);
+  try {
+    const loading = f.feed.observe(factory([run({ status: 'running' })], [], T0, { indexedAt: null }), T0);
+    assert.equal(loading.ok, false);
+    assert.deepEqual(f.feed.status(), { baselined: false, trackedRuns: 0, posts: 0, deliveries: [] });
+    f.feed.observe(factory([run({ status: 'waiting' })], [decision('thr_a1')], T0), T0);
+    assert.equal(f.feed.status().baselined, true);
+    assert.equal(f.rows().length, 0);
+  } finally { await f.dispose(); }
+});
+
+test('a replaced webhook gives each active run one new post under it; old posts are left alone and finished runs are not posted again (review read 1, P1-3)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    const merged = run({ rootId: 'thr_b2', startedAt: T0 + 2_000, status: 'complete', outcome: 'merged', pr: pr({ state: 'merged' }) });
+    f.feed.observe(factory([run(), merged]), T0 + 20_000);
+    await f.drain();
+    assert.equal(f.forum.posts().length, 2);
+    // An event queued for the old webhook is still waiting when the webhook is replaced.
+    f.feed.observe(factory([run({ status: 'waiting' }), merged]), T0 + 21_000);
+    f.use(HOOK_B);
+    await f.drain();
+    assert.ok(f.forum.calls.every(c => c.hook === HOOK_ID), 'what was queued for the old webhook is not sent through the new one');
+    assert.ok(f.rows().slice(-2).every(r => r.status === 'failed' && /webhook/i.test(r.error ?? '')));
+    // The active run's next event creates its post under the new webhook; the merged run gets none.
+    assert.ok(f.feed.observe(factory([run({ pr: pr() }), merged]), T0 + 22_000).queued > 0);
+    await f.drain();
+    f.feed.observe(factory([run({ status: 'complete', outcome: 'merged', pr: pr({ state: 'merged' }) }), merged]), T0 + 23_000);
+    await f.drain();
+    const viaB = f.forum.calls.filter(c => c.hook === HOOK_B_ID);
+    assert.deepEqual(viaB.map(c => c.method), ['POST', 'PATCH', 'POST']);
+    assert.equal(viaB[0]!.body.thread_name, 'NM-3433 · Build the team feed');
+    assert.match(label(viaB[0]!), /Pull request ready/);
+    assert.ok(f.forum.calls.every(c => c.status === 200), 'no edit of another webhook\'s message');
+    const runs = (f.db.prepare("SELECT run_id FROM discord_runs WHERE run_id LIKE 'team-feed:%' ORDER BY run_id").all() as { run_id: string }[]).map(r => r.run_id);
+    assert.deepEqual(runs, [`team-feed:${HOOK_ID}:thr_a1`, `team-feed:${HOOK_ID}:thr_b2`, `team-feed:${HOOK_B_ID}:thr_a1`]);
+    for (const c of f.forum.calls) assert.ok(!JSON.stringify(c.body).includes(HOOK_B_TOKEN));
   } finally { await f.dispose(); }
 });
 
@@ -323,7 +557,7 @@ test('team feed runs are keyed apart from every other destination\'s runs', asyn
     await f.drain();
     assert.equal(f.forum.posts().length, 1, 'the team feed made its own post');
     const runs = f.db.prepare('SELECT run_id, message_id FROM discord_runs ORDER BY run_id').all() as { run_id: string; message_id: string }[];
-    assert.deepEqual(runs.map(r => r.run_id), ['team-feed:thr_a1', 'thr_a1']);
+    assert.deepEqual(runs.map(r => r.run_id), [`team-feed:${HOOK_ID}:thr_a1`, 'thr_a1']);
     assert.equal(runs[1]!.message_id, '111', 'the other destination\'s run is untouched');
     assert.ok(f.rows().every(r => r.id.startsWith('team-feed:')));
   } finally { await f.dispose(); }
@@ -448,11 +682,19 @@ test('the feed reads Factory\'s runs_list and posts through the forum webhook; F
     p.answer = () => ({ nope: true });
     await p.poll();
     assert.equal(((await p.status()).teamFeed.lastPoll as Json).ok, false);
-    // Factory answers: the first answer is the baseline, posted nowhere.
-    p.answer = () => factory([run({ rootId: 'thr_old', startedAt: T0 })], [], Date.now());
+    // Factory is still building its first index: its answer is not used, not even as the baseline.
+    p.answer = () => factory([run({ rootId: 'thr_old', startedAt: T0 })], [], Date.now(), { indexedAt: null });
+    await p.poll();
+    s = (await p.status()).teamFeed;
+    assert.deepEqual([s.baselined, (s.lastPoll as Json).ok], [false, false]);
+    assert.match(String((s.lastPoll as Json).error), /index/);
+    // Factory answers: the first answer is the baseline, posted nowhere. The sources that decide
+    // events and that Factory could not read are named.
+    p.answer = () => factory([run({ rootId: 'thr_old', startedAt: T0 })], [], Date.now(), { unavailable: ['Tasks', 'Bots (desks)'] });
     await p.poll();
     s = (await p.status()).teamFeed;
     assert.deepEqual([s.baselined, s.trackedRuns, (s.lastPoll as Json).ok], [true, 1, true]);
+    assert.deepEqual((s.lastPoll as Json).unavailable, ['Tasks']);
     assert.deepEqual(p.factoryCalls.at(-1), { pluginId: 'factory-views', method: 'runs_list', input: null });
     // A run started after the baseline is posted to the team forum through the delivery service.
     p.answer = () => factory([run({ rootId: 'thr_old', startedAt: T0 }), run({ rootId: 'thr_new', startedAt: Date.now() + 1_000 })], [], Date.now() + 2_000);
@@ -517,6 +759,52 @@ test('the team feed webhook is a sealed secret: never in a payload, the status, 
     for (const line of p.logs) assert.ok(!line.includes(HOOK_TOKEN), line);
     // A queued row holds the destination's name, never its URL.
     const lanes = p.bb.storage.database().prepare("SELECT notice FROM notices WHERE lane LIKE 'run:team-feed:%'").all() as { notice: string }[];
-    assert.ok(lanes.every(r => JSON.parse(r.notice).destination === 'team-feed'));
+    assert.ok(lanes.every(r => JSON.parse(r.notice).destination === `team-feed:${HOOK_ID}`), 'the destination names the webhook by its id alone');
+  } finally { await p.dispose(); }
+});
+
+test('a webhook replaced while the feed was off gets each active run\'s post on its next event (review read 1, P1-3)', async t => {
+  const f = await setup(t);
+  try {
+    f.feed.observe(factory([], [], T0), T0);
+    f.feed.observe(factory([run()]), T0 + 20_000);
+    await f.drain();
+    f.feed.observe(factory([run({ status: 'waiting' })]), T0 + 21_000);
+    await f.drain();
+    // Off, the webhook cleared and a new one set, then on again: a new baseline.
+    f.current.enabled = false;
+    f.feed.disarm();
+    f.use(HOOK_B);
+    f.current.enabled = true;
+    assert.equal(f.feed.observe(factory([run({ status: 'waiting' })], [], T0 + 30_000), T0 + 30_000).queued, 0);
+    assert.ok(f.feed.observe(factory([run({ pr: pr() })], [], T0 + 31_000), T0 + 31_000).queued > 0);
+    await f.drain();
+    const viaB = f.forum.calls.filter(c => c.hook === HOOK_B_ID);
+    assert.deepEqual(viaB.map(c => [c.method, typeof c.body.thread_name]), [['POST', 'string']]);
+    assert.ok(f.forum.calls.every(c => c.status === 200));
+    assert.equal(f.feed.status().posts, 1, 'posts counts the current webhook\'s');
+  } finally { await f.dispose(); }
+});
+
+test('the plugin follows a replaced team feed webhook: its runs\' next events post through the new one only (review read 1, P1-3)', async t => {
+  const p = await load(t, { teamFeedEnabled: true, teamFeedWebhookUrl: HOOK });
+  try {
+    p.answer = () => factory([], [], Date.now());
+    await p.poll();
+    const start = Date.now();
+    p.answer = () => factory([run({ startedAt: start + 1_000 })], [], start + 2_000);
+    await p.poll();
+    await p.deliver(() => p.forum.posts().length === 1);
+    await p.harness.behavior.setSettings({ teamFeedWebhookUrl: HOOK_B });
+    p.answer = () => factory([run({ startedAt: start + 1_000, pr: pr() })], [], start + 3_000);
+    await p.poll();
+    await p.deliver(() => p.forum.posts().length === 2);
+    const posts = p.forum.posts();
+    assert.deepEqual(posts.map(c => c.hook), [HOOK_ID, HOOK_B_ID]);
+    assert.match(label(posts[1]!), /Pull request ready/);
+    assert.ok(p.forum.calls.every(c => c.status === 200));
+    const cli = (await p.harness.behavior.runCli(['status', '--json'])).stdout;
+    assert.ok(!cli.includes(HOOK_B_TOKEN) && !cli.includes(HOOK_B_ID), cli);
+    for (const line of p.logs) assert.ok(!line.includes(HOOK_B_TOKEN), line);
   } finally { await p.dispose(); }
 });
