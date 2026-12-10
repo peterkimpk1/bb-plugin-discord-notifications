@@ -78,6 +78,86 @@ survive a reload. Pending notifications expire after seven days. Events while
 BB is offline are not replayed. Question text and thread titles are shared with the configured channel;
 failure logs and complete assistant messages are not sent.
 
+## Team feed (FV-4)
+
+A second, team channel: one forum post per Factory run, for five events only.
+
+- **Started**: a run Factory lists for the first time.
+- **Needs a decision**: the run waits on a question, a Trail gate or an open
+  decision task that names it (`checkIns.decisions`).
+- **Pull request ready**: the run has an open pull request that is not a draft.
+  The card shows the GitHub link and its checks.
+- **Merged**: the run's pull request merged.
+- **Failed**: the run failed.
+
+Nothing else is posted: work in progress, stage changes, draft pull requests,
+failing checks and endings without a merge stay quiet. A standing coordinator
+such as the merge queue thread is skipped; its work items are runs.
+
+The first event creates the run's forum post with its status card. Each later
+event edits that card in place and replies once in the post, so people
+following it see the change. Going back to work after a decision only edits the
+card. Posts carry no BB link and mention no one. The only link is the pull
+request on GitHub.
+
+A run gets one post. Once Discord confirms it, every later card write is
+edit-only. When Discord's answer to the create is unknown (a timeout, a 5xx or a
+dropped connection), the post may exist, so it is never made again. When the
+create definitely posted nothing (Discord refused it, the request never left,
+or the feed was off), the run has no post, and its next event creates it.
+
+It is off by default and one way. Turn on **Post run events to the team feed**
+and set **Team feed webhook URL (forum channel)**, a secret setting sealed like
+the other webhooks. The feed uses only that webhook, never the bot. Every 30
+seconds it reads Factory's `runs_list` (the `factory-views` plugin). When
+Factory is not installed or not running, it records the failed read and posts
+nothing.
+
+An incomplete answer from Factory is never read as a change. Until Factory's
+first index finishes, its answer is not used. While Factory cannot read Tasks,
+Trail or Pull requests (it lists them in `sources.unavailable`), a run does not
+leave a decision, a ready pull request or a merge for a lower event, so no card
+moves back and nothing is announced again when the source answers. A failure is
+still posted.
+
+A stopped Tasks, Trail or Pull requests plugin is not listed: Factory just
+forgets what it said, as it also does for threads idle for three days. The
+feed cannot tell that apart from a wait that ended, so it announces each thing
+once per run:
+
+- a decision once per decision task;
+- a Trail gate once per gate, named by Factory's words for it (stored as a
+  digest, never as text);
+- a merge once per pull request;
+- a pull request ready once per link.
+
+A gate asked again in the same words on the same run moves the card back to
+Needs input without a second reply. A question is announced every time: it
+comes from BB's threads, which no stopped plugin empties. A new gate, a new
+decision and a new pull request are always announced.
+
+The first read after the feed comes on is a baseline. It records every run and
+posts nothing, so turning the feed on does not post old runs. A run that started
+after the baseline is posted from its first event. A run that already existed is
+posted when it next changes. The feed's state is kept in the plugin database, so
+repeated reads and restarts never post an event twice. Turning the feed off, or
+clearing its webhook, refuses what it had queued and drops the baseline. Turning
+it on again takes a new baseline.
+
+Each post belongs to the webhook that made it, which is the only one that can
+edit it. The feed tells webhooks apart by the webhook's id, the number in its
+URL, and stores and logs nothing else of it: never the token or the URL. When
+the webhook is replaced, what was queued for the old one is refused, and old
+posts are left as they are. Each run still in progress gets one new post under
+the new webhook on its next event. Finished runs have no next event, so they are
+not posted again.
+
+`status` shows a `teamFeed` block: whether it is on and configured, whether its
+baseline is taken, runs tracked, runs with a post, its outbox rows by state and
+its last read of Factory, with any of Tasks, Trail or Pull requests that Factory
+could not read. The `teamFeed.status` RPC returns the same block. It never names
+a run, a title or the webhook.
+
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,

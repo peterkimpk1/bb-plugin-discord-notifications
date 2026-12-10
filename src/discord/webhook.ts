@@ -31,15 +31,23 @@ function neverSent(error: unknown): boolean {
  * The webhook's API base on v10. An unversioned webhook URL reaches Discord's
  * default version, which the API Versioning table marks deprecated.
  */
-export function webhookBase(url: string): { base: string; threadId: string | null; scope: string } | null {
+export function webhookBase(url: string): { base: string; threadId: string | null; scope: string; id: string } | null {
   try {
     const parsed = new URL(url);
     const m = /^\/api(?:\/v\d+)?\/webhooks\/(\d+)\/([A-Za-z0-9_-]+)\/?$/.exec(parsed.pathname);
     if (!m || parsed.protocol !== 'https:') return null;
     const thread = parsed.searchParams.get('thread_id');
     // The limiter's scope is the webhook's id, which is not a secret; its token never leaves this function's `base`.
-    return { base: `https://${parsed.hostname}/api/v10/webhooks/${m[1]}/${m[2]}`, threadId: thread && /^\d+$/.test(thread) ? thread : null, scope: `webhook:${m[1]}` };
+    return { base: `https://${parsed.hostname}/api/v10/webhooks/${m[1]}/${m[2]}`, threadId: thread && /^\d+$/.test(thread) ? thread : null, scope: `webhook:${m[1]}`, id: m[1]! };
   } catch { return null; }
+}
+
+/**
+ * The webhook's id, which names its destination: a new webhook has a new id. The id is not a secret
+ * (the token is), so it may key stored rows; the URL and token never leave `webhookBase`'s `base`.
+ */
+export function webhookId(url: string): string | null {
+  return webhookBase(url)?.id ?? null;
 }
 
 /** How long Discord says to hold the next request when this bucket is empty. */

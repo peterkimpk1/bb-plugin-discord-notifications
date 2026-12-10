@@ -12,6 +12,7 @@ import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 import { ROLE_MIGRATIONS } from './bot/roles.ts';
 import { RUN_REPLY_MIGRATIONS } from './bot/run-replies.ts';
+import { TEAM_FEED_MIGRATIONS } from './team-feed/store.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
 export type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -64,6 +65,7 @@ export const MIGRATIONS: string[] = [
   ...GITHUB_LOGIN_MIGRATIONS,
   ...RUN_REPLY_MIGRATIONS,
   ...START_MOVED_MIGRATIONS,
+  ...TEAM_FEED_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {
