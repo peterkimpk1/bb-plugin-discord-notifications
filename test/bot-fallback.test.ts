@@ -177,3 +177,75 @@ test('with no effort floor a seat saved at low, or at an effort only BB names, s
     assert.deepEqual(spawned(t).map(s => s.reasoningLevel), ['low', 'ultracode', 'medium']);
   } finally { await t.stop(); }
 });
+
+// ── Review read 1 of PR #22. P1-1, class: a typed choice dropped when a start moves to another model.
+// P1-2, class: an await on the single worker's path that can hold every later message for seconds. ──
+
+test('a typed effort: is kept when the seat cannot run: only a fallback or last-resort model that takes it runs, at that effort; when none does the start is refused naming it (review read 1, P1-1)', async () => {
+  // The general seat is on a model BB does not list, so every start of it moves. (A typed effort on a
+  // seat off Claude Code and Codex is refused by routing, as on main, so the seat is a Claude Code one.)
+  const registry = registryCopy(r => {
+    r.seats.general.model = 'claude-opus-4';
+    r.seats.general.fallbacks = [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, { provider: 'claude-code', model: 'claude-opus-5-5', effort: 'high' }];
+  });
+  const t = await four({ registry });
+  try {
+    // effort:low with a high fallback: the fallback takes low, so it runs at low, not at its own high.
+    const low = await said(t, 'Tidy the old fixtures #general effort:low');
+    assert.match(low.reply.split('\n')[0]!, /^\*\*Started\.\*\* general → general, moved to gpt-6\.2-sol \(low\) as its fallback 1 because BB does not list claude-opus-4 for claude-code, /);
+    assert.deepEqual([spawned(t)[0]!.providerId, spawned(t)[0]!.model, spawned(t)[0]!.reasoningLevel], ['codex', 'gpt-6.2-sol', 'low']);
+    // With no typed effort the fallback runs at its own effort.
+    assert.match((await said(t, 'Tidy the older fixtures #general')).reply.split('\n')[0]!, /moved to gpt-6\.2-sol \(high\) as its fallback 1/);
+    // effort:max: Codex takes no max, so the first fallback is passed over for the second, at max.
+    const max = await said(t, 'Tidy the newest fixtures #general effort:max');
+    assert.match(max.reply.split('\n')[0]!, /moved to claude-opus-5-5 \(max\) as its fallback 2 because BB does not list claude-opus-4 for claude-code, /);
+    assert.deepEqual([spawned(t)[2]!.providerId, spawned(t)[2]!.reasoningLevel], ['claude-code', 'max']);
+    // With Claude Code signed out nothing left takes max: the last resort does not pick a model at
+    // another effort, and the refusal names the typed effort.
+    t.world.bb.logins.host_peter = { 'claude-code': 'unauthenticated' };
+    const none = await said(t, 'Tidy the vendor fixtures #general effort:max');
+    assert.match(none.reply, /^\*\*Not started\.\*\* [^\n]*effort max, the effort you typed/);
+    assert.equal(spawned(t).length, 3);
+  } finally { await t.stop(); }
+});
+
+test('a Claude Code message sent while a Neon start waits for the Antigravity thread before it is handled and spawned at once; the waiting start goes out after, answered once (review read 1, P1-2)', async () => {
+  const t = await four();
+  try {
+    t.world.bb.spawnStatus = 'starting';
+    await said(t, 'Make the runway page faster #complex-backend');
+    t.world.bb.spawnStatus = null;
+    const waiting = t.send({ content: 'Make the orders page faster #complex-backend' });
+    await new Promise(r => setTimeout(r, 300));
+    const general = await said(t, 'Rename the vendor column #general');
+    assert.match(general.reply, /^\*\*Started\.\*\* general → general \(claude-opus-5-5, high\)/);
+    assert.deepEqual(spawned(t).map(s => s.providerId), [ANTIGRAVITY, 'claude-code'], 'the Claude Code start went out while the Neon one waits');
+    assert.equal(t.repliesIn(waiting).length, 0, 'the waiting start has no reply yet');
+    // Another message after the worker went idle: the waiting start is not taken up a second time.
+    assert.match((await said(t, 'Rename the lot column #general')).reply, /^\*\*Started\.\*\* general → general/);
+    t.world.bb.threads.find(x => x.id === 'thr_run1')!.status = 'active';
+    await until(() => t.repliesIn(waiting).length === 1, 8000);
+    assert.match(t.repliesIn(waiting)[0]!, /^\*\*Started\.\*\* complex-backend → hard-backend \(gemini-4-neon-high, model default\)/);
+    assert.deepEqual(spawned(t).map(s => s.providerId), [ANTIGRAVITY, 'claude-code', 'claude-code', ANTIGRAVITY]);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(t.repliesIn(waiting).length, 1, 'answered once');
+  } finally { await t.stop(); }
+});
+
+test('a Neon start waiting for the one before it is given back when the plugin reloads and answered once by the next load (review read 1, P1-2)', async () => {
+  const t = await four();
+  try {
+    t.world.bb.spawnStatus = 'starting';
+    await said(t, 'Make the runway page faster #complex-backend');
+    const waiting = t.send({ content: 'Make the orders page faster #complex-backend' });
+    await new Promise(r => setTimeout(r, 300));
+    await t.reload();
+    // Handled once more by the next load, which refuses it as it refuses any request from before a
+    // restart; it is neither lost nor started twice.
+    await until(() => t.repliesIn(waiting).length === 1, 8000);
+    assert.match(t.repliesIn(waiting)[0]!, /^\*\*Not started\.\*\* Starting runs from Discord has not been on without a break since this arrived/);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(t.repliesIn(waiting).length, 1);
+    assert.deepEqual(spawned(t).map(s => s.providerId), [ANTIGRAVITY]);
+  } finally { await t.stop(); }
+});
