@@ -83,7 +83,9 @@ merged, failed). It reads Factory's `runs_list` every 30 seconds and never
 uses the bot. The first read after it comes on posts nothing. Posts carry no
 BB link and no mention. `status --json` shows a `teamFeed` block with counts
 only, and `lastPoll.unavailable` names Tasks, Trail or Pull requests while
-Factory cannot read them; runs hold their event until they answer. A run with no
+Factory cannot read them; runs hold their event until they answer. A stopped
+plugin is not listed, so each decision task, Trail gate (by its words), merge
+and ready pull request is announced once per run; questions every time. A run with no
 post yet was there before the baseline, has not reached one of the five events,
 or had its create refused and is waiting for its next event. Replacing the
 webhook gives each active run a new post on its next event.

@@ -16,9 +16,14 @@
  * index pass finishes (`sources.indexedAt` null) the answer is not used. When it cannot read Tasks,
  * Trail or Pull requests (`sources.unavailable`), it drops what that source told it, so a run must
  * not leave a status that source decided for a lower one until the source answers again
- * (`DECIDED_BY`). A source whose plugin is stopped is not listed as unavailable, only emptied, so a
- * decision is also announced once per decision task (`asked`), and a pull request once per URL.
+ * (`DECIDED_BY`). A source whose plugin is stopped is not listed as unavailable, only emptied, and
+ * nothing in the answer tells that apart from the wait ending or the pull request going away. So
+ * what a run was seen at is remembered (`seen`) and announced once per run: each ask it waits on
+ * (`asksOf`: a decision by its task, a Trail gate by Factory's words for it) and each pull request it
+ * merged, by URL. A question comes from BB's threads, which no stopped plugin empties, and is
+ * announced each time. A pull request is announced ready once per URL.
  */
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { gitHubPullUrl } from '../discord/safety.ts';
 import type { FormatEvent, RunRef } from '../discord/types.ts';
@@ -112,13 +117,26 @@ export function readRuns(output: unknown): FactoryRuns {
   };
 }
 
+/** Factory's reasons for a wait on you that a stopped plugin can empty (bb-plugin-factory `src/view.ts`, `waitOnYou`). */
+const DECISION_REASON = /^Decision ([A-Z][A-Z0-9]{0,9}-\d{1,7}):/;
+const GATE_REASON = /^(?:Trail gate: |A Trail gate in )/;
+
 /**
- * The decision tasks a waiting run asks: the ones that name it, and the one Factory gives as its
- * reason. Empty for a question, which no source outage takes away.
+ * What a run waits on you for, as keys that name each ask: `decision:<task>` for the decision tasks
+ * that name it or that Factory gives as its reason, and `gate:<digest>` for a Trail gate, named by
+ * Factory's words for it, which are not kept. Null when the run waits on something with no name to
+ * tell one ask from the next, such as a question: each is announced.
  */
-export function asksOf(run: FeedRun, decisions: ReadonlyMap<string, readonly string[]>): string[] {
-  const reason = run.status === 'waiting' ? /^Decision ([A-Z][A-Z0-9]{0,9}-\d{1,7}):/.exec(run.statusReason ?? '')?.[1] : undefined;
-  return [...new Set([...(decisions.get(run.rootId) ?? []), ...(reason ? [reason] : [])])].sort();
+export function asksOf(run: FeedRun, decisions: ReadonlyMap<string, readonly string[]>): string[] | null {
+  const keys = (decisions.get(run.rootId) ?? []).map(key => `decision:${key}`);
+  if (run.status === 'waiting') {
+    const reason = run.statusReason ?? '';
+    const decision = DECISION_REASON.exec(reason)?.[1];
+    if (decision) keys.push(`decision:${decision}`);
+    else if (GATE_REASON.test(reason)) keys.push(`gate:${createHash('sha256').update(reason).digest('hex').slice(0, 32)}`);
+    else return null;
+  }
+  return [...new Set(keys)].sort();
 }
 
 /** Which of the five events the run is at, or null for none of them. */
@@ -140,8 +158,11 @@ export interface FeedState {
   shown: FeedStatus | null;
   /** The pull request its card last showed ready, so the same one is announced once. */
   prUrl: string | null;
-  /** The decision tasks already announced for it, so the same decision is announced once. */
-  asked: string[];
+  /**
+   * What it was seen at, so none is announced twice: the asks it waited on (`asksOf`) and the pull
+   * requests it merged (`merged:<url>`).
+   */
+  seen: string[];
   /** Events queued for it, which numbers the next one. */
   events: number;
 }
@@ -157,12 +178,12 @@ export interface Sight {
   quiet: boolean;
   /** The sources Factory could not read on this answer. */
   unavailable: ReadonlySet<string>;
-  /** The decision tasks the run asks (`asksOf`). */
-  asks: readonly string[];
+  /** What the run waits on you for (`asksOf`). */
+  asks: readonly string[] | null;
 }
 
-/** The most decisions remembered per run. */
-const ASKED_KEPT = 50;
+/** The most asks and merges remembered per run. */
+const SEEN_KEPT = 50;
 
 /**
  * Whether a move from `prev` to `next` may only come from a source Factory could not read: a
@@ -179,29 +200,29 @@ export function heldBack(prev: FeedStatus | null, next: FeedStatus | null, unava
  */
 export function transition(prev: FeedState | null, run: FeedRun, next: FeedStatus | null, sight: Sight): { state: FeedState; emit: Emit | null } {
   const readyUrl = next === 'pr_ready' ? run.pr?.url ?? null : null;
-  const asked = next === 'needs_input' ? [...sight.asks] : [];
+  // What this read shows that must not be announced twice; null when it has nothing to tell apart.
+  const keys = next === 'needs_input' ? sight.asks : next === 'merged' ? [`merged:${run.pr?.url ?? ''}`] : null;
+  // Remembered whether or not this read posts.
+  const seen = (before: readonly string[]) => (keys ? [...new Set([...before, ...keys])].slice(-SEEN_KEPT) : [...before]);
   if (!prev) {
-    const state: FeedState = { status: next, shown: null, prUrl: readyUrl, asked, events: 0 };
+    const state: FeedState = { status: next, shown: null, prUrl: readyUrl, seen: seen([]), events: 0 };
     if (sight.quiet || !sight.fresh || next === null) return { state, emit: null };
     return { state: { ...state, shown: next, events: 1 }, emit: { status: next, create: true, reply: false, seq: 1 } };
   }
   if (heldBack(prev.status, next, sight.unavailable)) return { state: prev, emit: null };
-  const moved: FeedState = { ...prev, status: next };
+  const moved: FeedState = { ...prev, status: next, seen: seen(prev.seen) };
   // Back at work: the card follows when the run has one, but no post is made for it.
   if (sight.quiet || next === prev.status || next === null || next === prev.shown || (next === 'started' && prev.shown === null)) {
     return { state: moved, emit: null };
   }
-  // The same decision or the same pull request again, after a read that lost it: never announced twice.
-  const known = (next === 'needs_input' && asked.length > 0 && asked.every(key => prev.asked.includes(key)))
+  // The same asks, merge or pull request again, after a read that lost them: never announced twice.
+  const known = (!!keys && keys.length > 0 && keys.every(key => prev.seen.includes(key)))
     || (next === 'pr_ready' && readyUrl !== null && readyUrl === prev.prUrl);
   if (known && prev.shown === null) return { state: moved, emit: null };
   const create = prev.shown === null;
   const seq = prev.events + 1;
   return {
-    state: {
-      status: next, shown: next, prUrl: readyUrl ?? prev.prUrl, events: seq,
-      asked: next === 'needs_input' ? [...new Set([...prev.asked, ...asked])].slice(-ASKED_KEPT) : prev.asked,
-    },
+    state: { ...moved, shown: next, prUrl: readyUrl ?? prev.prUrl, events: seq },
     emit: { status: next, create, reply: !create && next !== 'started' && !known, seq },
   };
 }

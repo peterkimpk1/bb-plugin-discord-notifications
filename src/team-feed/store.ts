@@ -37,19 +37,20 @@ import {
 /**
  * Appended last in `db.ts`. Each statement can run again and change nothing. A run's row is kept
  * for good: a run forgotten and listed again must not read as new and get a second post. `shown`,
- * `pr_url`, `asked` and `posted` are about the run's post under the webhook `webhook_id`, and
- * `posted` records that Discord confirmed it.
+ * `pr_url`, `seen` and `posted` are about the run's post under the webhook `webhook_id`, and
+ * `posted` records that Discord confirmed it. `seen` holds keys only (`FeedState.seen`), never
+ * Factory's words.
  */
 export const TEAM_FEED_MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS team_feed_runs (root_id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL, status TEXT, shown TEXT,
-     pr_url TEXT, asked TEXT NOT NULL DEFAULT '[]', posted INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0);
+     pr_url TEXT, seen TEXT NOT NULL DEFAULT '[]', posted INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS team_feed_baseline (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
 
 const statusSchema = z.enum(FEED_STATUSES).nullable().catch(null);
 const rowSchema = z.object({
   webhook_id: z.string(), status: statusSchema, shown: statusSchema, pr_url: z.string().nullable(), events: z.number(), posted: z.number(),
-  asked: z.string().transform(text => { try { return z.array(z.string()).parse(JSON.parse(text)); } catch { return []; } }),
+  seen: z.string().transform(text => { try { return z.array(z.string()).parse(JSON.parse(text)); } catch { return []; } }),
 });
 const LANES = 'run:team-feed:%';
 
@@ -88,23 +89,23 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
    * has no post under this one, and nothing was announced there.
    */
   function load(rootId: string, hook: string): { state: FeedState; posted: boolean; moved: boolean } | null {
-    const raw = db.prepare('SELECT webhook_id, status, shown, pr_url, asked, posted, events FROM team_feed_runs WHERE root_id=?').get(rootId);
+    const raw = db.prepare('SELECT webhook_id, status, shown, pr_url, seen, posted, events FROM team_feed_runs WHERE root_id=?').get(rootId);
     if (!raw) return null;
     const r = rowSchema.parse(raw);
-    if (r.webhook_id !== hook) return { state: { status: r.status, shown: null, prUrl: null, asked: [], events: r.events }, posted: false, moved: true };
-    return { state: { status: r.status, shown: r.shown, prUrl: r.pr_url, asked: r.asked, events: r.events }, posted: r.posted === 1, moved: false };
+    if (r.webhook_id !== hook) return { state: { status: r.status, shown: null, prUrl: null, seen: [], events: r.events }, posted: false, moved: true };
+    return { state: { status: r.status, shown: r.shown, prUrl: r.pr_url, seen: r.seen, events: r.events }, posted: r.posted === 1, moved: false };
   }
 
   /** Writes the run's state when it is new or changed; a read that changes nothing writes nothing. */
   function save(rootId: string, hook: string, prev: { state: FeedState; moved: boolean } | null, s: FeedState) {
     const p = prev?.state;
     if (p && !prev.moved && p.status === s.status && p.shown === s.shown && p.prUrl === s.prUrl && p.events === s.events
-      && p.asked.join('\n') === s.asked.join('\n')) return;
-    db.prepare(`INSERT INTO team_feed_runs(root_id, webhook_id, status, shown, pr_url, asked, posted, events) VALUES(?,?,?,?,?,?,0,?)
+      && p.seen.join('\n') === s.seen.join('\n')) return;
+    db.prepare(`INSERT INTO team_feed_runs(root_id, webhook_id, status, shown, pr_url, seen, posted, events) VALUES(?,?,?,?,?,?,0,?)
       ON CONFLICT(root_id) DO UPDATE SET webhook_id=excluded.webhook_id, status=excluded.status, shown=excluded.shown,
-      pr_url=excluded.pr_url, asked=excluded.asked, events=excluded.events,
+      pr_url=excluded.pr_url, seen=excluded.seen, events=excluded.events,
       posted=CASE WHEN team_feed_runs.webhook_id=excluded.webhook_id THEN team_feed_runs.posted ELSE 0 END`)
-      .run(rootId, hook, s.status, s.shown, s.prUrl, JSON.stringify(s.asked), s.events);
+      .run(rootId, hook, s.status, s.shown, s.prUrl, JSON.stringify(s.seen), s.events);
   }
 
   /**
@@ -117,7 +118,7 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
     const key = feedRunId(hook, '');
     db.prepare(`UPDATE team_feed_runs SET posted=1 WHERE webhook_id=? AND posted=0 AND shown IS NOT NULL
       AND EXISTS (SELECT 1 FROM discord_runs r WHERE r.run_id = ? || team_feed_runs.root_id AND r.message_id <> '')`).run(hook, key);
-    db.prepare(`UPDATE team_feed_runs SET shown=NULL, pr_url=NULL, asked='[]' WHERE webhook_id=? AND posted=0 AND shown IS NOT NULL
+    db.prepare(`UPDATE team_feed_runs SET shown=NULL, pr_url=NULL, seen='[]' WHERE webhook_id=? AND posted=0 AND shown IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM discord_runs r WHERE r.run_id = ? || team_feed_runs.root_id)
       AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.lane = ? || team_feed_runs.root_id AND n.status IN ('pending','sending'))`).run(hook, key, `run:${key}`);
   }

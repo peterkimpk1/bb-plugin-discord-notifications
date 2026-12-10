@@ -118,9 +118,23 @@ first index finishes, its answer is not used. While Factory cannot read Tasks,
 Trail or Pull requests (it lists them in `sources.unavailable`), a run does not
 leave a decision, a ready pull request or a merge for a lower event, so no card
 moves back and nothing is announced again when the source answers. A failure is
-still posted. A decision is announced once per decision task, and a pull
-request once per link, so a source that stops and comes back does not repeat
-them.
+still posted.
+
+A stopped Tasks, Trail or Pull requests plugin is not listed: Factory just
+forgets what it said, as it also does for threads idle for three days. The
+feed cannot tell that apart from a wait that ended, so it announces each thing
+once per run:
+
+- a decision once per decision task;
+- a Trail gate once per gate, named by Factory's words for it (stored as a
+  digest, never as text);
+- a merge once per pull request;
+- a pull request ready once per link.
+
+A gate asked again in the same words on the same run moves the card back to
+Needs input without a second reply. A question is announced every time: it
+comes from BB's threads, which no stopped plugin empties. A new gate, a new
+decision and a new pull request are always announced.
 
 The first read after the feed comes on is a baseline. It records every run and
 posts nothing, so turning the feed on does not post old runs. A run that started
