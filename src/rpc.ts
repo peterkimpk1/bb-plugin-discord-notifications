@@ -242,6 +242,18 @@ export const contributorThreadSchema = z.object({
 const contributorThreadsResult = z.union([z.object({ available: z.literal(true), threads: z.array(contributorThreadSchema) }).strict(), unavailableSchema]);
 const startAuthorsResult = z.union([unavailableSchema, z.record(threadIdSchema, authorSchema)]);
 
+/**
+ * The team feed (FV-4) in counts: whether it is on and has a webhook, whether its baseline is taken,
+ * the runs it follows and how many have a forum post, its outbox rows by state, and its last read of
+ * Factory. No run, title or webhook is named.
+ */
+export const teamFeedStatusSchema = z.object({
+  enabled: z.boolean(), configured: z.boolean(), baselined: z.boolean(), trackedRuns: z.number(), posts: z.number(),
+  deliveries: z.array(z.object({ status: z.string(), count: z.number() })),
+  lastPoll: z.object({ at: z.number(), ok: z.boolean(), error: z.string().nullable() }).nullable(),
+});
+export type TeamFeedStatus = z.infer<typeof teamFeedStatusSchema>;
+
 export const rpcContract = defineRpcContract({
   overview: { input: z.null(), output: overviewSchema },
   'channels.list': { input: z.null(), output: z.object({ channels: z.array(channelViewSchema) }) },
@@ -289,5 +301,6 @@ export const rpcContract = defineRpcContract({
   'learning.revert': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
   /** One stored image copy by its generated name. */
   'learning.image': { input: z.object({ file: z.string().regex(GENERATED_NAME) }).strict(), output: imageResultSchema },
+  'teamFeed.status': { input: z.null(), output: teamFeedStatusSchema },
 });
 export type RpcContract = typeof rpcContract;

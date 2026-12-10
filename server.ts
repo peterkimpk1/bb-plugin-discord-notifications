@@ -23,10 +23,13 @@ import { bounded, untilStopped } from './src/lifecycle.ts';
 import { isBotToken } from './src/bot/discord.ts';
 import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
-import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
+import { createDiscordDelivery, NOTIFICATIONS, TEAM_FEED } from './src/discord/delivery.ts';
 import { webhookCapabilities } from './src/discord/format.ts';
+import type { Answer } from './src/discord/queue.ts';
 import { webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
+import { runsListSchema } from './src/team-feed/engine.ts';
+import { createTeamFeed } from './src/team-feed/store.ts';
 
 export { rpcContract };
 
@@ -37,6 +40,10 @@ export const PLUGIN_ID = 'discord-notifications';
 const SETTLE_MS = 500;
 /** The longest an event handler waits on one call to the host. */
 const HOST_MS = 10_000;
+/** The team feed reads Factory's runs this often. */
+const TEAM_FEED_POLL_MS = 30_000;
+/** Factory, whose `runs_list` the team feed reads. */
+const FACTORY_PLUGIN_ID = 'factory-views';
 
 export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
@@ -102,6 +109,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     intakeImageMaxMiB: { type: 'number', label: 'Largest image the bot keeps (MiB)', default: DEFAULT_IMAGE_MAX_MIB,
       description: `An image over this is skipped and named in the reply. The default is Discord's own upload limit per file (${DEFAULT_IMAGE_MAX_MIB} MiB); the most is ${IMAGE_MAX_MIB_CEILING}, under the 35 MB a BB project attachment can hold.`,
       experimental_schema: z.number().int().min(1).max(IMAGE_MAX_MIB_CEILING) },
+    // Team feed (FV-4): one forum post per Factory run in a team channel. One way: a forum webhook, no bot.
+    teamFeedEnabled: { type: 'boolean', label: 'Post run events to the team feed', default: false,
+      description: 'Each Factory run gets one post in the team feed\'s forum channel. The post is updated when the run starts, needs a decision, has a pull request ready, is merged or fails, and nothing else is posted. Posts link to no BB page and mention no one. Runs that already exist when this comes on are posted only when they next change.' },
+    teamFeedWebhookUrl: { type: 'string', label: 'Team feed webhook URL (forum channel)', secret: true,
+      description: 'A webhook for a Discord forum channel, used only for the team feed. Separate from the Discord webhook URL and the bot.',
+      experimental_schema: z.string().refine(value => value === '' || validateWebhook(value), 'Enter an HTTPS Discord webhook URL') },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
@@ -114,7 +127,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
    * (and the token half of each webhook URL), and the hosts that need BB to open.
    */
   const egressOf = (s: typeof current) => ({
-    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
+    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, s.teamFeedWebhookUrl, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
     bbHosts: [s.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } }),
   });
   let egress = egressOf(current);
@@ -128,13 +141,29 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const outbox = createOutbox(bb, seal);
   /** Discord's rate limits, shared by every sender in this plugin and kept across reloads. */
   const limiter = createLimiter(openDatabase(bb));
+  const teamFeedConfigured = () => !!current.teamFeedWebhookUrl && validateWebhook(current.teamFeedWebhookUrl);
+  const teamFeedOn = () => current.teamFeedEnabled && teamFeedConfigured();
+  /**
+   * The team feed's forum webhook. Off, or with no webhook, what it queued is refused rather than
+   * kept: turning it on again starts from a new baseline, never from a backlog.
+   */
+  const teamFeedTransport = (): Answer => {
+    if (!current.teamFeedEnabled) return { refuse: 'Not sent: the team feed is off' };
+    const url = current.teamFeedWebhookUrl;
+    const transport = url && validateWebhook(url) ? webhookTransport(url, webhookCapabilities('forum-post'), limiter) : null;
+    return transport ?? { refuse: 'Not sent: the team feed webhook is not set' };
+  };
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
     resolve: (name, row) => name === BOT ? bot.outbound(row)
+      : name === TEAM_FEED ? teamFeedTransport()
       : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
         ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
   });
+  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord });
+  /** The team feed's last read of Factory, for `status`; null while the feed is off. */
+  let teamFeedPoll: { at: number; ok: boolean; error: string | null } | null = null;
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<boolean> | null = null;
@@ -305,6 +334,43 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }
   } });
 
+  /**
+   * One read of Factory's runs for the team feed (`src/team-feed/`). Off, or with no webhook, it reads
+   * nothing and drops the baseline. Factory not installed, stopped or answering in another shape is
+   * recorded for `status` and changes nothing.
+   */
+  async function pollTeamFeed(signal: AbortSignal) {
+    if (!teamFeedOn()) {
+      teamFeed.disarm();
+      teamFeedPoll = null;
+      return;
+    }
+    let answer: unknown;
+    try {
+      answer = await bounded(bb.sdk.plugins.callRpc({ pluginId: FACTORY_PLUGIN_ID, method: 'runs_list', input: null, outputSchema: runsListSchema, signal }), signal, HOST_MS);
+    } catch {
+      if (!signal.aborted) teamFeedPoll = { at: Date.now(), ok: false, error: 'Factory did not answer: it may not be installed or running' };
+      return;
+    }
+    // The feed may have been turned off while Factory answered.
+    if (signal.aborted || !teamFeedOn()) return;
+    try {
+      const result = teamFeed.observe(answer);
+      teamFeedPoll = { at: Date.now(), ok: result.ok, error: result.ok ? null : 'Factory answered in a form the team feed cannot read' };
+      if (result.queued > 0) wakeDelivery?.();
+    } catch {
+      teamFeedPoll = { at: Date.now(), ok: false, error: 'The team feed could not record Factory\'s runs' };
+      bb.log.warn('The team feed could not record Factory\'s runs');
+    }
+  }
+  bb.background.service('team-feed', { async start(signal) {
+    while (!signal.aborted) {
+      // A read that fails in a way not foreseen above costs this read only, never the service.
+      await pollTeamFeed(signal).catch(() => undefined);
+      await delay(TEAM_FEED_POLL_MS, undefined, { signal }).catch(() => undefined);
+    }
+  } });
+
   // Learning is a schedule, never an agent turn. In the default `propose` mode it only proposes.
   bb.background.schedule('learn', '23 4 * * *', async () => {
     const result = await intake.runLearning(Date.now(), lifecycle.signal);
@@ -357,7 +423,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'learning.apply': ({ id }) => intake.applyVersion(id),
     'learning.revert': ({ id }) => intake.revertVersion(id),
     'learning.image': ({ file }) => intake.image(file),
+    'teamFeed.status': () => teamFeedStatus(),
   });
+
+  function teamFeedStatus() {
+    return { enabled: current.teamFeedEnabled, configured: teamFeedConfigured(), ...teamFeed.status(), lastPoll: teamFeedPoll };
+  }
 
   function status(test: { status: string; error: string | null } | null) {
     const r = intake.registry();
@@ -366,6 +437,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       enabled: current.enabled, configured: !!current.webhookUrl && validateWebhook(current.webhookUrl),
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
       mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
+      teamFeed: teamFeedStatus(),
       intake: {
         phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'

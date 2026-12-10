@@ -74,6 +74,17 @@ operator ping and the **Open in BB web** link are unchanged. A detail that does
 not fit one embed whole, such as a long code fence cut off at 1,800
 characters, is shown as plain lines instead of being dropped.
 
+### Team feed
+
+`teamFeedEnabled` (off by default) and the secret `teamFeedWebhookUrl` (a
+forum channel webhook) post Factory runs to a team channel: one forum post per
+run, for five events only (started, needs a decision, pull request ready,
+merged, failed). It reads Factory's `runs_list` every 30 seconds and never
+uses the bot. The first read after it comes on posts nothing. Posts carry no
+BB link and no mention. `status --json` shows a `teamFeed` block with counts
+only. A run with no post yet was either there before the baseline or has not
+reached one of the five events.
+
 ### Delivery
 
 Payloads go through the plugin's outbox, one row per payload in a lane per

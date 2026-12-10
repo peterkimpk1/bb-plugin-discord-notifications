@@ -78,6 +78,50 @@ survive a reload. Pending notifications expire after seven days. Events while
 BB is offline are not replayed. Question text and thread titles are shared with the configured channel;
 failure logs and complete assistant messages are not sent.
 
+## Team feed (FV-4)
+
+A second, team channel: one forum post per Factory run, for five events only.
+
+- **Started**: a run Factory lists for the first time.
+- **Needs a decision**: the run waits on a question, a Trail gate or an open
+  decision task that names it (`checkIns.decisions`).
+- **Pull request ready**: the run has an open pull request that is not a draft.
+  The card shows the GitHub link and its checks.
+- **Merged**: the run's pull request merged.
+- **Failed**: the run failed.
+
+Nothing else is posted: work in progress, stage changes, draft pull requests,
+failing checks and endings without a merge stay quiet. A standing coordinator
+such as the merge queue thread is skipped; its work items are runs.
+
+The first event creates the run's forum post with its status card. Each later
+event edits that card in place and replies once in the post, so people
+following it see the change. Going back to work after a decision only edits the
+card. A post is never created twice: every later card write is edit-only, so a
+post Discord refused, or one whose outcome is unknown, is never made again.
+Posts carry no BB link and mention no one. The only link is the pull request on
+GitHub.
+
+It is off by default and one way. Turn on **Post run events to the team feed**
+and set **Team feed webhook URL (forum channel)**, a secret setting sealed like
+the other webhooks. The feed uses only that webhook, never the bot. Every 30
+seconds it reads Factory's `runs_list` (the `factory-views` plugin). When
+Factory is not installed or not running, it records the failed read and posts
+nothing.
+
+The first read after the feed comes on is a baseline. It records every run and
+posts nothing, so turning the feed on does not post old runs. A run that started
+after the baseline is posted from its first event. A run that already existed is
+posted when it next changes. The feed's state is kept in the plugin database, so
+repeated reads and restarts never post an event twice. Turning the feed off, or
+clearing its webhook, refuses what it had queued and drops the baseline. Turning
+it on again takes a new baseline.
+
+`status` shows a `teamFeed` block: whether it is on and configured, whether its
+baseline is taken, runs tracked, runs with a post, its outbox rows by state and
+its last read of Factory. The `teamFeed.status` RPC returns the same block. It
+never names a run, a title or the webhook.
+
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,
