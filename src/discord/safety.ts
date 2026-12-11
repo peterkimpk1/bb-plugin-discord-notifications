@@ -16,10 +16,119 @@ type Rule = {
   keep?: (match: string, ...groups: string[]) => string;
   named?: (match: string, groups: Record<string, string | undefined>) => string;
 };
+/** Discord's hosts: `discord.com`, `discordapp.com` and every host under them, such as `canary.` and `ptb.`. */
+const DISCORD_HOST = /(?:^|[^a-z0-9-])discord(?:app)?\.com$/;
+/** A host as text: what runs back from its end up to `:`, `@` or a code point the URL standard forbids in a host. */
+const HOST_TEXT = /[^\0\t\n\r #/:<>?@[\\\]^|]*$/;
+/** Punctuation that text or Markdown puts around a link, after which a link starts: `(`, `<`, `"`, `=`, `**`. */
+const AROUND_LINK = /[<>()[\]{}"'`|*~,;=!]/;
+
+/** `text` with `%XX` escapes and HTML entities decoded (`decodeEscapes`), when it has any. */
+const unescaped = (text: string) => (/[%&]/.test(text) ? decodeEscapes(text) : text);
+
+/**
+ * True when `part`, the text before a `/` or `\`, ends in one of Discord's hosts as a URL parser
+ * reads it: after any user info and before any port, with `%XX` escapes, any case, full-width
+ * letters or a trailing dot.
+ */
+function isDiscordHost(part: string): boolean {
+  const host = HOST_TEXT.exec(unescaped(part.slice(part.lastIndexOf('@') + 1)).replace(/:\d*$/, ''))![0];
+  // Only letters outside ASCII can map to `discord`; in ASCII a host is only lowered in case.
+  if (!/discord/i.test(host) && !/[^\x00-\x7f]/.test(host)) return false;
+  try { return DISCORD_HOST.test(new URL(`https://${host}`).hostname.replace(/\.+$/, '')); } catch { return false; }
+}
+
+/**
+ * The segments of a path as each reading builds them, after each segment it adds. A URL parser reads
+ * `\` as `/`, resolves `.` and `..` (escaped too) and keeps empty segments; a server may also drop
+ * empty segments and decode `%2F`. Each segment is compared decoded and in lower case.
+ */
+function* pathReadings(path: string): Generator<readonly string[]> {
+  for (const text of new Set([path, unescaped(path)])) {
+    for (const keepEmpty of [true, false]) {
+      const segments: string[] = [];
+      for (const raw of text.split(/[/\\]/)) {
+        const segment = unescaped(raw).toLowerCase();
+        if (segment === '.') continue;
+        if (segment === '..') { segments.pop(); continue; }
+        if (!segment && !keepEmpty) continue;
+        segments.push(segment);
+        if (segment) yield segments;
+      }
+    }
+  }
+}
+const someReading = (path: string, test: (segments: readonly string[]) => boolean) => {
+  for (const segments of pathReadings(path)) if (test(segments)) return true;
+  return false;
+};
+/** Discord's webhook API: `api`, then `v<N>` if any, then `webhooks` and a segment after it. */
+const isWebhookApi = (s: readonly string[]) => s[0] === 'api' && (s[1] === 'webhooks' ? s.length > 2 : /^v\d+$/.test(s[1] ?? '') && s[2] === 'webhooks' && s.length > 3);
+/** `webhooks`, then an id and a token in the shapes Discord issues: a webhook's credential on any host. */
+const endsInWebhookKey = (s: readonly string[]) => s.length >= 3 && /(?:^|[^a-z0-9_-])webhooks$/.test(s.at(-3)!) && /^\d{17,20}$/.test(s.at(-2)!) && /^[a-z0-9_-]{60}/.test(s.at(-1)!);
+
+/** How many of Discord's hosts in one run have the path after them read (`webhookStart`). */
+const MAX_HOSTS_READ = 16;
+
+/** Where a link that ends past `before` starts: just after the last punctuation around it, or at the run's start. */
+function linkStart(run: string, before: number): number {
+  for (let i = before - 1; i >= 0; i--) if (AROUND_LINK.test(run[i]!)) return i + 1;
+  return 0;
+}
+
+/**
+ * Where a Discord webhook URL starts in `run`, text with no whitespace, or -1. It is read the way a
+ * URL parser and Discord read it, not by one spelling: one of Discord's hosts (`isDiscordHost`), then a
+ * path that reaches `/api[/v<N>]/webhooks/<id>` in some reading (`pathReadings`). Like a signed
+ * attachment link's `hm=`, the webhook's id and token are a secret on any host or none, so
+ * `webhooks/<id>/<token>` in the shapes Discord issues is one too. Every step of a path is read, so a
+ * `..` after the token does not hide it.
+ */
+function webhookStart(run: string): number {
+  const plain = unescaped(run);
+  if (!/webhooks/i.test(plain)) return -1;
+  const starts: number[] = [];
+  // A host ends at `/`, `\`, `?` or `#`, and a path at `?` or `#`.
+  const parts = run.split(/[/\\?#]/);
+  let end = -1;
+  let hosts = 0;
+  for (const part of parts) {
+    const start = end + 1;
+    end = start + part.length;
+    if ((run[end] !== '/' && run[end] !== '\\') || !isDiscordHost(part)) continue;
+    // Each host's path is read from there on, so a run naming more hosts than this costs too much to read: it goes whole.
+    if (++hosts > MAX_HOSTS_READ) { starts.push(0); break; }
+    // With user info the link starts before the host's part; without, that part may start with text before the link (`url=https:discord.com`).
+    if (someReading(/^[^?#]*/.exec(run.slice(end + 1))![0], isWebhookApi)) { starts.push(linkStart(run, part.includes('@') ? start : end)); break; }
+  }
+  if (/\d{17}/.test(plain) && someReading(run.replace(/[?#]/g, '/'), endsInWebhookKey)) {
+    // The link starts before the first part that names `webhooks`.
+    let offset = 0;
+    for (const part of parts) {
+      if (/webhooks/i.test(unescaped(part))) break;
+      offset += part.length + 1;
+    }
+    starts.push(offset > run.length ? 0 : linkStart(run, offset));
+  }
+  return starts.length ? Math.min(...starts) : -1;
+}
+
+/**
+ * The webhook URL in `run` redacted to the run's end. Up to four closing marks at the end stay, so
+ * Markdown around it still closes, unless they follow a `/` or `\` and are a path segment (`/..`).
+ */
+function sealWebhook(run: string): string {
+  const start = webhookStart(run);
+  if (start < 0) return run;
+  const rest = run.slice(start);
+  const marks = /[)\]}>"'`*~.,;:!]{0,4}$/.exec(rest)![0];
+  return `${run.slice(0, start)}${REDACTED}${/[/\\]$/.test(rest.slice(0, rest.length - marks.length)) ? '' : marks}`;
+}
+
 const CREDENTIALS: Rule[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
-  // A URL is matched whatever its spelling: any case, user info, a trailing dot on the host, an explicit port.
-  { pattern: /\bhttps?:\/\/(?:[^\s/@]*@)?(?:ptb\.|canary\.)?(?:discord|discordapp)\.com\.?(?::\d*)?\/api(?:\/v\d+)?\/webhooks\/\S+/gi },
+  // A Discord webhook URL in any spelling (`webhookStart`). Only a run that names `webhooks`, or holds an escape that may, is read.
+  { pattern: /(?<!\S)(?=\S*?(?:webhooks|[%&]))\S+/gi, keep: sealWebhook },
   { pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
   { pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
   { pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g },

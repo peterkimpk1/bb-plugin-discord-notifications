@@ -1349,9 +1349,15 @@ classified, stored, logged, or quoted in a reply or a dry run's brief. Secrets
 set in the plugin's settings are removed from everything that leaves for
 Discord, the classifier, the logs or the plugin's tables, as are credential
 patterns, the signed query of a Discord attachment link, and BB, local and
-`file:` links. That holds for the brief of a started run too: a message the
-sealer changed starts no run, so a brief holds only a message the sealer left
-as typed (see **Starting runs**).
+`file:` links. A Discord webhook URL is read the way a URL parser and Discord
+read it, so it is removed in any spelling: no `//` after the scheme, dot
+segments, backslashes, doubled slashes, any case, `%XX` escapes, a port, a
+trailing dot, `discordapp.com`, the canary and PTB hosts, `/api/v<N>`. After
+`webhooks/`, an id and a token in the shapes Discord issues are removed on any
+host too, as on a webhook proxy. Ordinary Discord message and channel links
+stay. That holds for the brief of a started run too: a message the sealer
+changed starts no run, so a brief holds only a message the sealer left as
+typed (see **Starting runs**).
 
 The bot needs a Discord application invited with the `bot` scope and View
 Channel, Read Message History, Create Public Threads, Send Messages in Threads
