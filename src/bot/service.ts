@@ -21,7 +21,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botTransport } from '../discord/webhook.ts';
+import { botInteractionAnswer, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
@@ -45,12 +45,18 @@ import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
 import { knownWork } from './role-names.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
+import { mirrorIssues } from './card.ts';
+import { createSteering, type SteerSource } from './steer.ts';
 
 export interface BotSettings {
   token: string | undefined; paused: boolean; owner: string; appUrl: string;
   /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
   imageMaxMiB: number;
   starts: StartSettings;
+  /** Steering a run from its Discord thread (`discordSteering`, `steer.ts`). Off by default. */
+  steering: boolean;
+  /** Where the tracker mirror keeps its cache, and the repository its issues are in: a run's card links its task's issue. */
+  mirror: { path: string; repo: string };
 }
 
 /**
@@ -69,6 +75,8 @@ export interface LiveDeps {
   tasks: TaskSource;
   /** What a finished run's reply is read from (`run-replies.ts`). Without it no run reply is posted. */
   runs?: RunSource;
+  /** What steering calls in BB (`steer.ts`). Without it nothing is steered, whatever the setting says. */
+  steer?: SteerSource;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -92,6 +100,12 @@ export interface BotDeps {
   imagesMs?: number;
   /** How often the role keeper looks whether anything changed (`roles.ts`). */
   rolesTickMs?: number;
+  /** How often runs' cards are looked at when nothing said they changed (`steer.ts`). */
+  cardsMs?: number;
+  /** How long a run's card waits after the last change before it is edited (`steer.ts`). */
+  cardDebounceMs?: number;
+  /** The longest one steering call to BB may take (`steer.ts`). */
+  steerMs?: number;
 }
 
 /** The role keeper brings every server in step this often when nothing changed, and sooner after a problem. */
@@ -114,7 +128,7 @@ const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); retur
 export function createBot(
   bb: Pick<BbPluginApi, 'background' | 'log'>,
   intake: Intake,
-  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts'>>; limiter: Limiter; wake?: () => void },
+  outbox: { delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts' | 'postOnce' | 'queue'>>; limiter: Limiter; wake?: () => void },
   settings: { current(): BotSettings },
   deps: BotDeps = {},
   live: LiveDeps | null = null,
@@ -170,8 +184,26 @@ export function createBot(
     if (!token || !isBotToken(token)) return null;
     return { token, limiter: outbox.limiter, lifetime: kindLifetime.signal, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
   });
+  /** The GitHub issue the tracker mirror made for a task, from its cache file (`mirrorIssues`). */
+  const issues = mirrorIssues(() => settings.current().mirror);
+  const { postOnce, queue, status } = outbox.delivery;
+  /** Steering a run from its Discord thread (`steer.ts`): there only with BB's steering calls and the whole outbox. */
+  const steering = live?.steer && postOnce && queue && status ? createSteering({
+    db: intake.db, seal: intake.seal, store, starts, channels: intake.channels, people: intake.people,
+    delivery: { postPayloads: outbox.delivery.postPayloads, postOnce, queue, status },
+    bb: live.steer, view: () => handler.view(), on: () => settings.current().steering, issueFor: key => issues.issueFor(key),
+    answer: (interaction, answer, signal) => {
+      const { token } = settings.current();
+      if (!token || !isBotToken(token)) return Promise.resolve(false);
+      return botInteractionAnswer({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, interaction, intake.seal.data(answer), signal);
+    },
+    queued: () => outbox.wake?.(), warn: text => bb.log.warn(line(text)),
+    ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.cardDebounceMs ? { debounceMs: deps.cardDebounceMs } : {}),
+    ...(deps.steerMs ? { hostMs: deps.steerMs } : {}),
+  }) : null;
   const handler = createBotIntake({
     prepareEnrollment,
+    ...(steering ? { steer: steering } : {}),
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.spacingMs ? { spacingMs: deps.spacingMs } : {}),
@@ -476,6 +508,9 @@ export function createBot(
     // A server sent, the bot's own roles changed, or a role was renamed, changed or deleted: the role
     // keeper looks now, not at its next tick, so status says what intake already reads (`notATag`).
     if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
+    // A press of a run card's button (`steer.ts`). One replayed after a reconnect is old: Discord
+    // took no answer to it in time, so it is left alone.
+    if (type === 'INTERACTION_CREATE') { if (!replaying) steering?.press(data); return; }
     // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;
@@ -551,6 +586,9 @@ export function createBot(
         checkReplies = lookForReplies;
         lookForReplies();
         const repliesTimer = setInterval(lookForReplies, deps.repliesMs ?? 60_000);
+        // Runs' cards are kept with this run's token only, like their final replies (`steer.ts`).
+        steering?.attach(() => !run.signal.aborted && settings.current().token === token, run.signal);
+        const cardsTimer = setInterval(() => steering?.look(), deps.cardsMs ?? 15_000);
         const reason = await runGateway({
           token, intents: INTENTS, socket: deps.socket ?? runtimeSocket,
           gatewayBot: signal => rest.gatewayBot(signal),
@@ -596,6 +634,7 @@ export function createBot(
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
         clearInterval(repliesTimer);
+        clearInterval(cardsTimer);
         if (checkReplies === lookForReplies) checkReplies = null;
         connection = null;
         history = null;
@@ -644,7 +683,10 @@ export function createBot(
       // A pause refuses every row but one: taking the bot's own 👀 off a message it will not answer
       // (`sendable`). With no row to ask about, the answer is the pause's.
       if (s.paused && row === undefined) return { refuse: 'Not sent: intake is paused' };
-      const no = row === undefined ? null : handler.sendable(row);
+      // A run's card and its pings are steering's (`steer.ts`); everything else answers a message.
+      const no = row === undefined ? null
+        : row.id.startsWith('steer:') ? (steering ? steering.sendable(row) : { refuse: 'Not sent: steering is not available' })
+          : handler.sendable(row);
       if (no) return no;
       // The transport asks what kind of channel a message is in before it starts a thread under it or
       // reacts to it, and posts nothing into an id that is a channel: one Discord has typed as other
@@ -659,15 +701,18 @@ export function createBot(
         const transport = botTransport({
           token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
           opened: id => store.thread(id) !== null,
-          onCreated: id => recordCreatedRunThread(intake.db, id),
+          onCreated: id => { recordCreatedRunThread(intake.db, id); steering?.changed(); },
+          trustedPing: () => settings.current().owner || null,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
         });
         sender = { token: s.token, transport };
       }
       return sender.transport;
     },
-    /** A thread this plugin started came to rest: its final reply is looked for now (`run-replies.ts`). */
-    runRested() { checkReplies?.(); },
+    /** A thread this plugin started came to rest: its final reply is looked for now (`run-replies.ts`), and its card changes. */
+    runRested() { checkReplies?.(); steering?.changed(); },
+    /** Something a run this plugin started shows changed in BB (a question, an approval): its card changes (`steer.ts`). */
+    runChanged() { steering?.changed(); },
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
@@ -676,6 +721,8 @@ export function createBot(
       else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
+      // Steering turned on, a pause ended or another owner: every run's card is looked at now.
+      if (next.steering !== prev.steering || next.paused !== prev.paused || next.owner !== prev.owner) steering?.refresh();
       if (next.token === prev.token) return;
       kindLifetime.abort();
       kindLifetime = new AbortController();

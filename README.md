@@ -208,7 +208,12 @@ or anyone else wrote. When the run finishes, it posts the run's final reply
 once in the same Discord thread (`discordRunReplies`, on by default,
 `src/bot/run-replies.ts`): redacted, cut to one message with a plain note that
 it continues in BB, with the run's GitHub pull request link and no mention; a
-failed run gets a short failure line instead of its text. No start is
+failed run gets a short failure line instead of its text. With
+`discordSteering` on (off by default, `src/bot/steer.ts`), the run also gets a
+card in that thread with its state, its task's GitHub issue, its pull request,
+the question it waits on as buttons, and Stop. The owner's typed reply there
+goes to the run, only the owner's presses count, and merging, deploying,
+production and approvals stay in BB. No start is
 decided by the machine's wall clock: a message's time and its start window's
 are both Discord's. Each clock lookup uses a unique URL. The plugin accepts a Date
 only when the CDN reports an origin response, Age is absent, and the Date's second

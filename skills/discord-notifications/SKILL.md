@@ -851,6 +851,68 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
 With the setting on, the started reply says the final reply will follow in the
 thread; with it off, it says what it always said.
 
+### Steering a run
+
+`discordSteering` (off by default) lets the owner steer a run from its Discord
+thread (`src/bot/steer.ts`, `src/bot/card.ts`, FV-16). With it off nothing
+below happens: no card, no send, no answer to a press, and a reply in a run's
+thread gets the dry reply.
+
+- The card: each going run this plugin started from Discord has one message in
+  the Discord thread the bot opened for it, edited in place. It shows the
+  run's state, its task, the task's GitHub issue when the tracker mirror made
+  one (`trackerMirrorCache`, the absolute path to the mirror's
+  `mirror-cache.json`, and `githubIssueRepo`, `owner/repo`; the link is
+  rebuilt and checked as `https://github.com/owner/repo/issues/N`, never a BB
+  link), its pull request once it is ready, the question it waits on with one
+  button per option, and Stop. A run that finished before it had a card never
+  gets one. Run text, the question, its option labels and an answer quoted on
+  the card, goes through `runText` (`redactRunText` after the sealer) and the
+  formatter's last pass. A summary-only channel's card shows fixed words and typed values only:
+  no title, no question, no names.
+- Edits: a change waits `cardDebounceMs` (2 seconds) after the last change, so
+  a burst is one edit. A newer card replaces an edit still waiting, a
+  rate-limited one included: the outbox waits out `retry_after` through
+  `src/discord/limiter.ts` and sends only the newest. An unchanged card is not
+  sent again, even after Discord refused it, until it changes or the settings do.
+- Mentions: the owner is mentioned once when the run first needs them and once
+  when it is ready, each as its own message with `allowed_mentions.users` set
+  to the owner. The bot transport keeps a user there only when it is the owner
+  in settings at that moment (`trustedPing`). Everything else it sends, the
+  card and every edit included, has `allowed_mentions` empty.
+- Replies: the owner's typed reply in their run's thread goes to the run as
+  their next message (`threads.send`, mode `steer-if-active`), or answers the
+  run's question when it is the only one and takes text. Nothing classifies it.
+  Anyone else's reply, an edit, a Discord reply, a forward and a quote are not
+  read (`gate.ts`). A reply to a finished run, one with images only, one the
+  sealer changed, and one while the run waits on a question with options or on
+  an approval send nothing, and the reply says why.
+- Approvals stay in BB: a reply that asks to merge, deploy, approve or touch
+  production (`asksApproval`) is refused with a line saying to do it in BB. An
+  approval the run waits on gets no button, and neither does a question whose
+  text is about those.
+- Presses: only the owner's press counts, on the run's current card, in the
+  run's thread. Anyone else gets a private line (`flags: 64`). A press is
+  answered within Discord's three seconds, before any call to BB: a deferred
+  update (`type: 6`) or the private line. The answers have their own limiter
+  scope beside the bot's, and a 429 holds every press after it until
+  `retry_after` is over. A press whose answer Discord did not take does
+  nothing. Stop ends the run once and the card says who stopped it. A pick
+  answers the question once, then the buttons lock and say who answered.
+  Presses come over the gateway, so the Discord application must have no
+  Interactions Endpoint URL.
+- Authorization at each send: before every call to BB the gate's check runs
+  again with the settings of that moment (`allowed`): a pause, a removed
+  channel record or one that points elsewhere, the owner off the channel's
+  list, another owner, or the switch turned off stops it. A paused bot answers
+  no press at all. Each call is claimed first (`discord_claims`), so a press or
+  a reply handled again never repeats one. A claim is given back only when BB
+  refused the call. When BB does not answer in time, or the bot shuts down
+  first, BB may still make the call, so the claim stays: Stop is not offered
+  again and the card says who stopped the run once it rests, and a pick keeps
+  the buttons locked on it, with a line that BB has not confirmed it yet while
+  BB still lists the question.
+
 ### Message grammar
 
 ```text
@@ -1193,8 +1255,9 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
 (default off), `startsPerDay` (5), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
-**Starting runs**, and `discordRunReplies` (default on) under **A finished
-run's reply**. Channels and their webhooks are managed on
+**Starting runs**, `discordRunReplies` (default on) under **A finished
+run's reply**, and `discordSteering` (default off), `trackerMirrorCache` and
+`githubIssueRepo` (both empty) under **Steering a run**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.

@@ -194,10 +194,25 @@ export const botScope = (token: string) => `bot:${createHash('sha256').update(to
 const SNOWFLAKE = /^\d{1,20}$/;
 
 /**
- * The bot as a destination. It posts into a thread, starts the thread on a channel message, and puts
- * its own reaction on a message or takes it off; it edits nothing and never pings. Every request
- * shares the bot's limiter scope with the gateway lookup, so a limit Discord puts on the bot holds all
- * of them, and a 429's `retry_after` holds the route it names.
+ * The bot's buttons: rows of at most five, each naming something of this plugin's (`bbsteer:`), and
+ * no link button. A message carrying anything else is not sent.
+ */
+const componentsSchema = z.array(z.object({
+  type: z.literal(1),
+  components: z.array(z.object({
+    type: z.literal(2), style: z.union([z.literal(1), z.literal(3), z.literal(4)]), label: z.string().min(1).max(80),
+    custom_id: z.string().max(100).regex(/^bbsteer:/), disabled: z.boolean().optional(),
+  }).strict()).min(1).max(5),
+}).strict()).max(5);
+const OWN_COMPONENTS = 'Not sent: the message carries a button the bot does not make';
+
+/**
+ * The bot as a destination. It posts into a thread, starts the thread on a channel message, puts its
+ * own reaction on a message or takes it off, and edits its own message in a thread it opened (a run's
+ * card). Nothing it sends can ping anyone but `trustedPing`, the owner in settings at that moment,
+ * and only a message that names the owner itself. Every request shares the bot's limiter scope with
+ * the gateway lookup, so a limit Discord puts on the bot holds all of them, and a 429's
+ * `retry_after` holds the route it names.
  */
 export function botTransport(options: {
   token: string; capabilities: DeliveryCapabilities; limiter: Limiter; fetch?: typeof fetch;
@@ -222,6 +237,11 @@ export function botTransport(options: {
    * sent, whatever queued it.
    */
   isChannel?: (id: string) => boolean;
+  /**
+   * The one user a message may ping, read when it is sent: the owner in settings. A message whose
+   * `allowed_mentions.users` names anyone else pings no one. Without it nothing pings.
+   */
+  trustedPing?: () => string | null;
 }): DiscordTransport {
   const scope = botScope(options.token);
   const sender = (route: string): Sender => ({
@@ -234,13 +254,24 @@ export function botTransport(options: {
       const { body, files, threadId } = open(request);
       if (!threadId || !SNOWFLAKE.test(threadId)) return { ok: false, retryMs: null, error: 'The bot posts only into a thread it was given', code: null };
       if (options.isChannel?.(threadId)) return { ok: false, retryMs: null, error: 'Not sent: the bot posts only in a thread, and this id is a channel', code: null };
-      // `username` is a webhook field. No intake reply may mention anyone.
+      if (body.components !== undefined && !componentsSchema.safeParse(body.components).success) return { ok: false, retryMs: null, error: OWN_COMPONENTS, code: null };
+      // `username` is a webhook field. Only the owner, named by settings now, may be pinged.
       const { username: _webhookOnly, ...rest } = body;
-      const json = { ...rest, allowed_mentions: { parse: [], users: [] } };
+      const json = { ...rest, allowed_mentions: { parse: [], users: pingable(body) } };
       return sent(await discordRequest(new URL(`${API}/channels/${threadId}/messages`), 'POST', json, files, signal, sender(`messages:${threadId}`)));
     },
-    async edit() {
-      return { ok: false, retryMs: null, error: 'The bot edits no message', code: null };
+    /**
+     * Edit Message: `PATCH /channels/{thread}/messages/{message}`, the bot's own message in a thread
+     * it opened. An edit pings no one. Leaving out `attachments` keeps what is on the message.
+     */
+    async edit(request, signal) {
+      const { messageId, threadId, body } = open(request);
+      if (!threadId || !SNOWFLAKE.test(threadId) || !SNOWFLAKE.test(messageId)) return { ok: false, retryMs: null, error: 'Stored message id is invalid', code: null };
+      if (options.isChannel?.(threadId) || !options.opened?.(threadId)) return { ok: false, retryMs: null, error: 'Not sent: the bot edits only its own messages in a thread it opened', code: null };
+      if (body.components !== undefined && !componentsSchema.safeParse(body.components).success) return { ok: false, retryMs: null, error: OWN_COMPONENTS, code: null };
+      const { username: _username, attachments: _attachments, ...rest } = body;
+      const json = { ...rest, allowed_mentions: { parse: [], users: [] } };
+      return sent(await discordRequest(new URL(`${API}/channels/${threadId}/messages/${messageId}`), 'PATCH', json, [], signal, sender(`edits:${threadId}`)));
     },
     async startThread(request, signal) {
       const { channelId, messageId, name } = open(request);
@@ -265,6 +296,13 @@ export function botTransport(options: {
       return notAChannel(await options.kinds.of(channelId, signal));
     },
   };
+
+  /** The users a message may ping: the owner in settings now, and only when the message names the owner. */
+  function pingable(body: WebhookBody): string[] {
+    const owner = options.trustedPing?.() ?? null;
+    if (!owner || !OWNER_ID.test(owner)) return [];
+    return body.allowed_mentions?.users?.includes(owner) ? [owner] : [];
+  }
 
   /**
    * The one check every write to a message in a channel needs: Discord's word that the id is a text
@@ -299,6 +337,9 @@ export function botTransport(options: {
     return failed(outcome);
   }
 }
+
+/** A Discord user id as settings hold one. */
+const OWNER_ID = /^\d{17,20}$/;
 
 /** A Unicode emoji: a few code points, no ASCII. A custom emoji (`name:id`) is never sent. */
 const REACTION_EMOJI = /^[^\x00-\x7f]{1,8}$/u;
@@ -492,6 +533,33 @@ export function validateWebhook(value: string): boolean {
       && [...url.searchParams.keys()].every(k => ['thread_id', 'wait'].includes(k))
       && (!url.searchParams.has('thread_id') || /^\d+$/.test(url.searchParams.get('thread_id')!));
   } catch { return false; }
+}
+
+/**
+ * The answer to a button press (Create Interaction Response): `6` acknowledges it and changes
+ * nothing yet; `4` with flag 64 is a line only the presser sees. Neither can ping anyone.
+ */
+export type InteractionAnswer =
+  | { type: 6 }
+  | { type: 4; data: { content: string; flags: 64; allowed_mentions: { parse: [] } } };
+/** Discord drops a press that has no answer within three seconds; this one is sent in less. */
+export const INTERACTION_ANSWER_MS = 2500;
+const INTERACTION_TOKEN = /^[A-Za-z0-9._-]{1,512}$/;
+
+/**
+ * Answers one button press: `POST /interactions/{id}/{token}/callback`, answered 204. The token is the
+ * press's own, good for one answer, and never leaves this function or reaches a log. Discord does not
+ * count these against the bot's global limit, so they have a limiter scope of their own beside the
+ * bot's; a 429 holds every press after it until its `retry_after` is over, and a press held so gets
+ * no request. True only when Discord took the answer.
+ */
+export async function botInteractionAnswer(o: BotHttp, interaction: { id: string; token: string }, answer: Sealed<InteractionAnswer>, signal: AbortSignal): Promise<boolean> {
+  const body = open(answer);
+  if (!SNOWFLAKE.test(interaction.id) || !INTERACTION_TOKEN.test(interaction.token)) return false;
+  const outcome = await discordRequest(new URL(`${API}/interactions/${interaction.id}/${interaction.token}/callback`), 'POST', body, [],
+    AbortSignal.any([signal, AbortSignal.timeout(INTERACTION_ANSWER_MS)]),
+    { limiter: o.limiter, scope: `${botScope(o.token)}:interactions`, route: 'callback', ...(o.fetch ? { fetch: o.fetch } : {}) });
+  return outcome.ok;
 }
 
 /** `ambiguous` and `held` mean what they mean on a `TransportResult`. */

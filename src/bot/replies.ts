@@ -105,6 +105,19 @@ const FIXED = {
   'typed-on': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_WAS_STARTED}`,
   reach: 'Mention the bot in your answer or any new message; here it reads only messages that mention it.',
   'not-read': `Not read: a tag before the end of the message. ${TAG_PLACE}`,
+  // Steering a run from its Discord thread (FV-16, `steer.ts`).
+  'steer-sent': 'Sent to the run as your next message.',
+  'steer-sent-text': 'Sent to the run as your next message, without its images. Add images in BB.',
+  'steer-answered': 'Sent to the run as your answer.',
+  'steer-finished': 'This run has finished, so nothing was sent. Continue it in BB, or post a new message in the channel.',
+  'steer-approval': 'Merging, deploying, approving and anything that touches production are not done from Discord, so nothing was sent. Do it in BB.',
+  'steer-approval-waiting': 'This run is waiting on an approval, which is never given from Discord, so nothing was sent. Do it in BB.',
+  'steer-question': 'This run is waiting on a question, so nothing was sent. Pick an option on the card, or answer it in BB.',
+  'steer-redacted': 'Part of your reply was removed before anything read it, so nothing was sent. Send it again without the secret or the link only this machine opens, or continue in BB.',
+  'steer-images': 'Images do not reach a run from Discord, so nothing was sent. Add them in BB.',
+  'steer-unread': 'BB could not be read, so nothing was sent. Try again, or continue in BB.',
+  'steer-refused': 'BB did not take it, so nothing was sent. Try again, or continue in BB.',
+  'steer-unknown': 'BB did not answer in time, so it may or may not have reached the run. Check the run in BB before you send it again.',
 } as const;
 type Fixed = keyof typeof FIXED;
 
@@ -382,6 +395,9 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 export const runFinished = (markdown: string): Reply => ({ full: [markdown], summary: [{ say: 'run-finished' }] });
 /** A run that ended in an error: a fixed line in both forms, never the run's text. */
 export const runFailed = (): Reply => fixed('run-failed');
+/** What a reply in a run's Discord thread came to when steering is on (`steer.ts`): a fixed line in both forms. */
+export type Steered = Extract<Fixed, `steer-${string}`>;
+export const steered = (key: Steered): Reply => fixed(key);
 
 /**
  * BB did not answer the start, and reading BB did not show the thread. `check` is the seat of a

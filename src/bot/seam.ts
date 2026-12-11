@@ -12,7 +12,10 @@ import { renderSummary, threadName, type Reply, type ThreadLabel } from './repli
 /** The outbox destination the bot's replies are queued for. */
 export const BOT = 'bot';
 
-/** The bot can start a thread on a message and react to a message; it edits nothing and posts no forum post. */
+/**
+ * The bot can start a thread on a message and react to a message, and edit its own message in a
+ * thread it opened (a run's card, `steer.ts`); it posts no forum post.
+ */
 export const BOT_CAPABILITIES: DeliveryCapabilities = { runRoot: 'channel-message', threadFromMessage: true, reactions: true, maxFileBytes: LIMITS.fileBytes };
 
 /**
