@@ -158,6 +158,84 @@ its last read of Factory, with any of Tasks, Trail or Pull requests that Factory
 could not read. The `teamFeed.status` RPC returns the same block. It never names
 a run, a title or the webhook.
 
+## Run evidence (FV-18)
+
+A run's screenshots, screen recordings and self-contained HTML demo can follow
+it into Discord. They come from the files attached to the run's BB task while it
+worked. They go in the team feed's post for the run, after the card, and after a
+Discord-started run's final reply, in its thread (`src/evidence/`). A channel
+that shows summaries gets no evidence. It is off by default: turn on **Post
+verified run evidence**. While it is off, no task is read.
+
+Only media proven to come from a seeded local preview, or from a local capture
+of a demo file, is uploaded. A file needs one of these:
+
+- A valid `npi-manager/preview-provenance` v1 record, attached as a JSON file on
+  the same task. It must match the file's SHA-256, byte count and kind, and a
+  loopback origin. A screenshot or clip of a preview must also name an
+  `npi-task-*` preview lease and at least one registered seed; a demo file and
+  its clip name the demo file, served on a loopback address, instead. It must
+  come from a clean worktree, and the record's own digest must hold. The check mirrors npi-manager's `scripts/dev/lib/preview-provenance.mjs`.
+  The tests run both on the same records, so the two stay in step.
+- For a PNG or JPEG screenshot, a verified `visual-render` attestation in an
+  attached public verification receipt. The receipt's digest, its satisfied
+  requirement and the attestation's digest must all hold.
+
+A record binds bytes, not a name. A file is matched to its record by SHA-256,
+and only then by file name, and it is posted under the record's name. The seed
+registry is a copy of npi-manager's fixture names (`src/evidence/seeds.ts`).
+A seed it does not know fails the check.
+
+Everything else is withheld. The message says how many files were withheld and
+why: no provenance record, an invalid record, a record that does not match the
+file, not from a seeded preview, not from a local preview lease, uncommitted
+changes, a clip too long, a file holding text that cannot be posted safely, or a
+file that could not be read. It never names a withheld file, and never says what
+its text was. A host path, lease, origin, token or webhook URL is never sent. A
+file name the sealer or a run's text rules would change goes up as `screenshot`,
+`clip` or `demo` instead, never part redacted.
+
+A file is uploaded as its bytes, unchanged, and the sealer reads text, not bytes.
+So every text in a file must be text the sealer, and the rules a run's final
+reply passes (`redactRunText`), would leave as it is (`src/evidence/sealed.ts`):
+
+- An HTML demo must be plain UTF-8, with no byte order mark, no NUL byte and no
+  invalid sequence. Its text must pass both as written, with JavaScript escapes
+  read, and as a reader sees it, without markup, comments or invisible
+  characters. Both read HTML entities and `%XX` escapes themselves. A base64
+  image, font or sound `data:` URI is set aside only when its bytes are the
+  media its type names; those bytes are then checked as a file of their own.
+- A screenshot or a clip is read byte for byte, so the sealer reads text in its
+  metadata, in UTF-8 or UTF-16. The run-text rules read each run of 16 or more
+  printable characters, and each PNG text chunk, inflated when compressed. A
+  PNG that goes on after its end fails.
+
+A file that fails is withheld, never changed, since its record vouches for its
+bytes as they are. A demo and its clip are withheld together.
+
+The run-text rules are strict for a page. Every link loses its query, where a
+signed link carries its signature, so a demo that links a stylesheet with a
+query (Google Fonts, for one) is withheld. So is one whose script pairs a
+secret-named key with a value (`key: "x"`), or holds a long random-looking run
+outside a media `data:` URI. In a sample of 2,678 agent-written design pages,
+170 would pass. Images with XMP metadata, whose RDF link ends in `#`, are
+withheld too. Browser screenshots and ffmpeg clips carry none of these.
+
+A demo file goes with its clip, which its record names by the demo's SHA-256,
+so a phone shows the clip without opening the file. When either half fails its
+check, both are withheld. Nothing is hosted or linked: the files are uploaded
+as attachments.
+
+Each file goes up to Discord's 8 MiB upload limit. A larger verified clip is
+re-encoded with this machine's `ffmpeg` when it has one, and the message says
+so. When it has none, or the result is still too large, the clip is skipped with
+a note. Reading evidence never holds or fails a run's card or reply. When BB
+Tasks cannot be read, the team feed tries again on its next poll, up to three
+times, and a final reply goes without evidence.
+
+Each file is posted once per run, recorded by its SHA-256 and its attachment id
+in the plugin database. Later polls, events and restarts post only what is new.
+
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,
