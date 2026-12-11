@@ -76,6 +76,19 @@ test('a finished run\'s unproven media is withheld from its thread, and the thre
   } finally { await t.stop(); }
 });
 
+test('a verified demo whose HTML holds a home path is withheld with its clip in the run\'s thread, under a note that does not say why', async () => {
+  const html = new TextEncoder().encode('<!doctype html><title>Save demo</title><main><code>/Users/peterkim/Projects/npi-manager</code></main>');
+  const { t } = await live(demo('save-demo', html, mp4(5000, 2)));
+  try {
+    const id = await finish(t, 'Done.');
+    await until(() => after(t, id).length === 2);
+    const [, evidence] = after(t, id);
+    assert.deepEqual(evidence!.files, []);
+    assert.match(evidence!.content, /Withheld 2 files: 1 holds text that cannot be posted safely, 1 belongs with a clip or demo file that was withheld\./);
+    assert.ok(!JSON.stringify(evidence!.body).includes('peterkim'));
+  } finally { await t.stop(); }
+});
+
 test('a channel that shows summaries gets the fixed line only, with no evidence', async () => {
   const { t, task } = await live(screenshot('saved.png', syntheticScreenshot('after', 320, 200)), {}, { level: 'summary' });
   try {

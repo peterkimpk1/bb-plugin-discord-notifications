@@ -22,11 +22,12 @@ import { syntheticScreenshot } from '../src/discord/png.ts';
 import { webhookId } from '../src/discord/webhook.ts';
 import { createRunEvidence, type ClipShrinker } from '../src/evidence/collect.ts';
 import { ffmpegShrinker } from '../src/evidence/clip.ts';
+import { passesSealer } from '../src/evidence/sealed.ts';
 import { createTeamFeed, teamFeedTarget } from '../src/team-feed/store.ts';
 import { sealer } from './fakes/seal.ts';
 import {
   CAPTURE_DIR, HOST_ID, LEASE, ORIGIN, clip, demo, fakeTasks, mp4, page, receipt, receiptFile, recordFile, recordOf, screenshot, sha, sign,
-  type TaskFile,
+  withPngText, type TaskFile,
 } from './fakes/evidence.ts';
 
 const HOOK_ID = '223456789012345678';
@@ -264,6 +265,89 @@ test('a demo whose clip fails its check is withheld with the clip, and so is a c
   assertNothingLeaks(s);
 });
 
+/** A demo's page with `body` in it. */
+const htmlWith = (body: string) => new TextEncoder().encode(`<!doctype html><title>Demo</title><main>${body}</main>`);
+const bytesOf = (...parts: (Uint8Array | number[] | string)[]) =>
+  new Uint8Array(Buffer.concat(parts.map(p => (typeof p === 'string' ? Buffer.from(p, 'latin1') : Buffer.from(p)))));
+const HOME = '/Users/peterkim/Projects/npi-manager';
+const BEARER = `Bearer ${'Zm9vYmFyYmF6'.repeat(2)}`;
+/** A backslash, to write JavaScript escapes out in a test's HTML. */
+const BS = String.fromCharCode(92);
+const utf16le = (text: string) => Buffer.from(text, 'utf16le');
+/** Words in the note that would say what the withheld text was. */
+const TELLS = ['peterkim', 'Users', 'Bearer', 'Zm9v', HOOK_TOKEN, 'UTF', 'NUL', 'secret', 'path', 'token', 'encod'];
+
+/**
+ * A file is uploaded as its bytes, which the sealer never reads, so text in them must be text the
+ * sealer leaves as it is. Each demo here holds text it would change, or hides text from it. HTML with
+ * a NUL byte, which all UTF-16 has, already fails npi-manager's own check of its record
+ * (`bytesMatchContentType`); `evidence-sealed.test.ts` shows the sealer check refuses it too.
+ */
+const UNSAFE = 'holds text that cannot be posted safely';
+const MISMATCH = 'does not match its provenance record';
+const UNSAFE_DEMOS: [string, Uint8Array, string][] = [
+  ['a configured secret', htmlWith(`<a href="${HOOK}">The team feed</a>`), UNSAFE],
+  ['a home path', htmlWith(`<code>${HOME}/.env.local</code>`), UNSAFE],
+  ['a Bearer token', htmlWith(`<pre>Authorization: ${BEARER}</pre>`), UNSAFE],
+  ['a home path behind HTML entities', htmlWith('<code>&#47;Users&#47;peterkim&#47;Projects</code>'), UNSAFE],
+  ['a home path behind percent escapes', htmlWith('<a href="https://example.com/?from=%2FUsers%2Fpeterkim%2FProjects">notes</a>'), UNSAFE],
+  ['a home path behind JavaScript escapes', htmlWith(`<script>const root = "${['', 'Users', 'peterkim', 'Projects'].join(`${BS}u002F`)}";</script>`), UNSAFE],
+  ['a home path behind JSON-escaped slashes', htmlWith(String.raw`<script>const root = "\/Users\/peterkim\/Projects";</script>`), UNSAFE],
+  ['a UTF-8 byte order mark', bytesOf([0xef, 0xbb, 0xbf], page('Demo')), UNSAFE],
+  ['bytes that are not UTF-8', bytesOf('<!doctype html><code>', [0xc0, 0xaf], 'Users', [0xc0, 0xaf], 'peterkim</code>'), UNSAFE],
+  ['UTF-16LE text and its byte order mark', bytesOf([0xff, 0xfe], utf16le(`<!doctype html><main>${HOME}</main>`)), MISMATCH],
+  ['UTF-16BE text and its byte order mark', bytesOf([0xfe, 0xff], utf16le(`<!doctype html><main>${HOME}</main>`).swap16()), MISMATCH],
+  ['UTF-16 text without a byte order mark', bytesOf(utf16le('<!doctype html><main>Save</main>')), MISMATCH],
+  ['a NUL byte inside a home path', htmlWith('<code>/Us\0ers/peterkim/Projects</code>'), MISMATCH],
+];
+for (const [what, html, reason] of UNSAFE_DEMOS) {
+  test(`a verified demo holding ${what} is withheld with its clip, under a note that does not say why`, async (t) => {
+    const s = await setup(t, { 'NM-3461': demo('unsafe-demo', html, mp4(5000, 3)) });
+    await started(s);
+    const [message] = evidenceIn(s);
+    assert.ok(message);
+    assert.deepEqual(s.forum.calls.flatMap(c => c.uploads), [], 'neither the demo nor its clip was uploaded');
+    const content = String(message.body.content);
+    assert.equal(content, `**Run evidence**\n-# Withheld 2 files: 1 ${reason}, 1 belongs with a clip or demo file that was withheld. Only media proven to come from a seeded local preview is posted.`);
+    for (const tell of TELLS) assert.ok(!content.includes(tell), tell);
+    assertNothingLeaks(s);
+  });
+}
+
+/** The same for text a screenshot or a clip carries beside its pixels: a PNG text chunk, a clip's metadata. */
+const UNSAFE_MEDIA: [string, TaskFile[]][] = [
+  ['a screenshot whose PNG text chunk holds a home path', screenshot('meta.png', withPngText(syntheticScreenshot('after', 320, 200), 'tEXt', 'Comment', `Captured in ${HOME}`))],
+  ['a screenshot whose compressed PNG text chunk holds a home path', screenshot('meta.png', withPngText(syntheticScreenshot('after', 320, 200), 'zTXt', 'Comment', `Captured in ${HOME}`))],
+  ['a clip whose metadata holds a configured secret', clip('meta.mp4', bytesOf(mp4(4000), `©cmt${HOOK}`))],
+  ['a clip whose metadata holds a Bearer token as UTF-16', clip('meta.mp4', bytesOf(mp4(4000), utf16le(`Authorization: ${BEARER}`)))],
+];
+for (const [what, files] of UNSAFE_MEDIA) {
+  test(`${what} is withheld, under a note that does not say why`, async (t) => {
+    const s = await setup(t, { 'NM-3461': files });
+    await started(s);
+    const [message] = evidenceIn(s);
+    assert.ok(message);
+    assert.deepEqual(s.forum.calls.flatMap(c => c.uploads), []);
+    const content = String(message.body.content);
+    assert.equal(content, `**Run evidence**\n-# Withheld 1 file: 1 ${UNSAFE}. Only media proven to come from a seeded local preview is posted.`);
+    for (const tell of TELLS) assert.ok(!content.includes(tell), tell);
+    assertNothingLeaks(s);
+  });
+}
+
+test('ordinary text in a demo and a screenshot passes the sealer as it is, and both are uploaded byte for byte', async (t) => {
+  const html = htmlWith(String.raw`<p>Fish &amp; chips &nbsp;caf` + 'é \u{1F600}' + String.raw`</p><div style="width: 100%"><a href="https://example.com/docs?a=1&amp;b=2">Docs</a></div><script>const tag = "` + `${BS}u003cb${BS}u003e` + String.raw`"; const url = "https:\/\/example.com\/";</script>`);
+  const film = mp4(5000, 3);
+  const shot = withPngText(syntheticScreenshot('after', 320, 200), 'zTXt', 'Software', 'Chromium 131 headless');
+  const s = await setup(t, { 'NM-3461': [...demo('plain-demo', html, film), ...screenshot('plain.png', shot)] });
+  await started(s);
+  const [message] = evidenceIn(s);
+  assert.ok(message);
+  assert.deepEqual(message.uploads.map(u => u.name), ['plain-demo.mp4', 'plain-demo.html', 'plain.png']);
+  assert.deepEqual(message.uploads.map(u => u.bytes), [film, html, shot]);
+  assert.doesNotMatch(String(message.body.content), /Withheld/);
+});
+
 test('an oversized verified clip is re-encoded to fit when that works here, and the post says so', async (t) => {
   const big = mp4(9 * MIB, 5);
   const small = mp4(64 * 1024, 6);
@@ -431,6 +515,8 @@ test('the clip shrinker re-encodes a real clip under a limit with ffmpeg, or say
     assert.ok(shrunk, 'the clip was re-encoded');
     assert.ok(shrunk.length <= limit, `${shrunk.length} > ${limit}`);
     assert.equal(new TextDecoder().decode(shrunk.subarray(4, 8)), 'ftyp');
+    // What ffmpeg writes beside the pictures is text the sealer leaves as it is, so a real clip is not withheld.
+    for (const file of [original, shrunk]) assert.ok(passesSealer(file, 'video/mp4', sealer([], [HOOK_TOKEN])));
     assert.equal(await ffmpegShrinker()(original, 1000, signal), null, 'no clip fits in 1000 bytes');
     assert.equal(await ffmpegShrinker('/nonexistent/ffmpeg')(original, limit, signal), null, 'no ffmpeg, no clip');
   } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -5,6 +5,7 @@
  * counts as a valid record is npi-manager's word, not the plugin's.
  */
 import { createHash } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 import type { AttachmentSource, TaskAttachment } from '../../src/evidence/collect.ts';
 import * as upstream from '../fixtures/preview-provenance.mjs';
 
@@ -26,6 +27,26 @@ export function mp4(size = 2048, fill = 7): Uint8Array {
   return bytes;
 }
 export const page = (title: string) => new TextEncoder().encode(`<!doctype html><title>${title}</title><main><button>Save</button></main>`);
+
+/**
+ * `png` with one more chunk after its header: `tEXt` keeps its Latin-1 text as it is, `zTXt` compresses
+ * it, and `iTXt` compresses UTF-8 text. `raw` is put in place of the compressed text as it is given.
+ */
+export function withPngText(png: Uint8Array, type: 'tEXt' | 'zTXt' | 'iTXt', keyword: string, text: string, raw?: Uint8Array): Uint8Array {
+  const latin1 = (value: string) => Buffer.from(value, 'latin1');
+  const packed = raw ?? deflateSync(Buffer.from(text, type === 'iTXt' ? 'utf8' : 'latin1'));
+  const data = type === 'tEXt' ? Buffer.concat([latin1(keyword), Buffer.of(0), latin1(text)])
+    : type === 'zTXt' ? Buffer.concat([latin1(keyword), Buffer.of(0, 0), packed])
+    // Compressed, by deflate, with no language tag and no translated keyword.
+    : Buffer.concat([latin1(keyword), Buffer.of(0, 1, 0, 0, 0), packed]);
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, 'latin1');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
+  // The signature and the IHDR chunk are the first 33 bytes.
+  return new Uint8Array(Buffer.concat([png.subarray(0, 33), head, data, crc, png.subarray(33)]));
+}
 
 export interface TaskFile { name: string; mime: string; data: Uint8Array; createdAt?: string }
 
