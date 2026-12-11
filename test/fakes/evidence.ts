@@ -12,6 +12,89 @@ import * as upstream from '../fixtures/preview-provenance.mjs';
 type Json = Record<string, unknown>;
 
 export const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+
+/** `n` bytes that look random, the same every run: SHA-256 of `seed`, then of each block before it. */
+export function seededBytes(seed: string, n: number): Uint8Array {
+  const out = new Uint8Array(n);
+  let block = createHash('sha256').update(seed).digest();
+  for (let at = 0; at < n; at += block.length) {
+    out.set(block.subarray(0, Math.min(block.length, n - at)), at);
+    block = createHash('sha256').update(block).digest();
+  }
+  return out;
+}
+
+/** A Shopify admin token's shape, made here so no literal token sits in the repository. */
+export const SHOPIFY_TOKEN = ['shpat', '0a1b2c3d4e5f'.repeat(3)].join('_');
+const SIG = 'Zm9vYmFyU2lnbmF0dXJlVmFsdWUxMjM0NTY3ODkw';
+/**
+ * Secrets the sealer does not catch but a run's text never reaches Discord with (`redactRunText`,
+ * NM-3737), each as an agent might leave it in a demo page.
+ */
+export const RUN_TEXT_LEAKS: [string, string][] = [
+  ['a Slack incoming webhook', `<a href="https://hooks.slack.com/services/T0123ABCD/B0123ABCD/${'aBcDeFgHiJkLmNoPqRsTuVwX'}">alerts</a>`],
+  ['a Sentry DSN with its key', `<script>Sentry.init({ dsn: "https://${'0123456789abcdef'.repeat(2)}@o1.ingest.sentry.io/4504" });</script>`],
+  ['a DB_PASS value', '<pre>DB_PASS: "correct-horse-battery"</pre>'],
+  ['a SERVICE_ROLE_KEY assignment', '<script>const SERVICE_ROLE_KEY = "service-role-value";</script>'],
+  ['a GCS signed link', `<a href="https://storage.googleapis.com/bucket/report.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=${'0f1e2d3c'.repeat(8)}">report</a>`],
+  ['an Azure SAS link', `<a href="https://acct.blob.core.windows.net/reports/q4.pdf?sv=2022-11-02&sr=b&sp=r&sig=${SIG}">q4</a>`],
+  ['a Shopify token', `<code>${SHOPIFY_TOKEN}</code>`],
+  ['a Hugging Face token', `<code>${['hf', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_')}</code>`],
+  ['a Telegram bot token in a link', `<a href="https://api.telegram.org/bot123456789:${'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'}/sendMessage">bot</a>`],
+];
+
+/**
+ * A design demo as agents write them: inline CSS and JavaScript, a PNG image and a WOFF2 font
+ * inlined as base64 `data:` URIs, entities, and a public link.
+ */
+export function designDemo(png: Uint8Array): Uint8Array {
+  const font = Buffer.concat([Buffer.from('wOF2', 'latin1'), seededBytes('demo font', 3000)]).toString('base64');
+  const image = Buffer.from(png).toString('base64');
+  return new TextEncoder().encode(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Save draft &middot; demo</title>
+<style>
+@font-face { font-family: "Demo Sans"; src: url(data:font/woff2;base64,${font}) format("woff2"); font-display: swap; }
+:root { --accent: #2f6fed; --radius: 8px; }
+body { font: 15px/1.5 "Demo Sans", system-ui, sans-serif; margin: 0; padding: 24px; }
+.card { border: 1px solid #d0d5dd; border-radius: var(--radius); padding: 16px; max-width: 420px; }
+button { background: var(--accent); color: #fff; border: 0; border-radius: var(--radius); padding: 8px 14px; }
+button[disabled] { opacity: .5; }
+@media (max-width: 480px) { body { padding: 16px; } }
+</style>
+</head>
+<body>
+<main class="card">
+  <img alt="Saved state" width="64" height="40" src="data:image/png;base64,${image}">
+  <h1>Draft &amp; save</h1>
+  <label for="note">Note</label>
+  <textarea id="note" rows="3">Restock the north shelf</textarea>
+  <p id="status" role="status">Not saved yet</p>
+  <button id="save" type="button">Save draft</button>
+  <p><a href="https://example.com/docs/save-drafts">How saving works</a></p>
+</main>
+<script>
+  const note = document.querySelector('#note');
+  const status = document.querySelector('#status');
+  const save = document.querySelector('#save');
+  let saves = 0;
+  save.addEventListener('click', () => {
+    saves += 1;
+    const words = note.value.trim().split(' ').filter(Boolean).length;
+    status.textContent = saves === 1 ? 'Saved ' + words + ' words' : 'Saved again (' + saves + ' times)';
+    save.disabled = words === 0;
+  });
+  note.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) save.click();
+  });
+</script>
+</body>
+</html>
+`);
+}
 /** Where the capture ran: a host path every record names, which must never reach Discord. */
 export const CAPTURE_DIR = '/Users/peterkim/Projects/npi-manager/.preview-captures';
 export const LEASE = 'npi-task-0123456789ab';
@@ -39,13 +122,18 @@ export function withPngText(png: Uint8Array, type: 'tEXt' | 'zTXt' | 'iTXt', key
     : type === 'zTXt' ? Buffer.concat([latin1(keyword), Buffer.of(0, 0), packed])
     // Compressed, by deflate, with no language tag and no translated keyword.
     : Buffer.concat([latin1(keyword), Buffer.of(0, 1, 0, 0, 0), packed]);
+  // The signature and the IHDR chunk are the first 33 bytes.
+  return new Uint8Array(Buffer.concat([png.subarray(0, 33), pngChunk(type, data), png.subarray(33)]));
+}
+
+/** One PNG chunk: its length, type, data and CRC. */
+export function pngChunk(type: string, data: Uint8Array): Uint8Array {
   const head = Buffer.alloc(8);
   head.writeUInt32BE(data.length, 0);
   head.write(type, 4, 'latin1');
   const crc = Buffer.alloc(4);
   crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
-  // The signature and the IHDR chunk are the first 33 bytes.
-  return new Uint8Array(Buffer.concat([png.subarray(0, 33), head, data, crc, png.subarray(33)]));
+  return new Uint8Array(Buffer.concat([head, data, crc]));
 }
 
 export interface TaskFile { name: string; mime: string; data: Uint8Array; createdAt?: string }

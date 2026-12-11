@@ -1,7 +1,8 @@
 /**
  * NM-3461 (FV-18): a run's screen recording, screenshots and self-contained HTML demo reach the team
- * feed's post for that run, but only media that proves it came from a seeded local preview. Text can
- * be redacted; pixels cannot. Everything else is withheld, and the post says so.
+ * feed's post for that run, but only media that proves it came from a seeded local preview or a local
+ * capture of a demo file. Text can be redacted; pixels cannot. Everything else is withheld, and the
+ * post says so.
  *
  * Factory, BB Tasks and Discord are fakes. Factory's `runs_list` answer is built here in its
  * contract's shape, the run's task attachments come from `fakes/evidence.ts`, and every Discord
@@ -26,8 +27,8 @@ import { passesSealer } from '../src/evidence/sealed.ts';
 import { createTeamFeed, teamFeedTarget } from '../src/team-feed/store.ts';
 import { sealer } from './fakes/seal.ts';
 import {
-  CAPTURE_DIR, HOST_ID, LEASE, ORIGIN, clip, demo, fakeTasks, mp4, page, receipt, receiptFile, recordFile, recordOf, screenshot, sha, sign,
-  withPngText, type TaskFile,
+  CAPTURE_DIR, HOST_ID, LEASE, ORIGIN, RUN_TEXT_LEAKS, SHOPIFY_TOKEN, clip, demo, designDemo, fakeTasks, mp4, page, receipt, receiptFile,
+  recordFile, recordOf, screenshot, sha, sign, withPngText, type TaskFile,
 } from './fakes/evidence.ts';
 
 const HOOK_ID = '223456789012345678';
@@ -185,7 +186,7 @@ test('media with no provenance, or with a tampered or invalid record, is never u
   assert.match(content, /1 is not from a seeded preview/);
   assert.match(content, /1 is not from a local preview/);
   assert.match(content, /1 was captured from uncommitted changes/);
-  assert.match(content, /Only media proven to come from a seeded local preview is posted/);
+  assert.match(content, /Only media with verified provenance is posted/);
   for (const name of ['plain', 'flow', 'swapped', 'unseeded', 'remote', 'dirty']) assert.ok(!content.includes(name), `a withheld file is named: ${name}`);
   assertNothingLeaks(s);
   assert.deepEqual(s.rows().map(r => r.status), ['sent', 'sent'], 'the card and the evidence note went');
@@ -206,7 +207,7 @@ test('a verified screenshot and clip from a seeded local preview are uploaded wi
   assert.match(meta[0]!.description!, /^Screen recording from a seeded local preview, 4 s$/);
   assert.match(meta[1]!.description!, /^Screenshot from a seeded local preview$/);
   assert.match(String(message.body.content), /^\*\*Run evidence\*\*\n/);
-  assert.match(String(message.body.content), /checked against its provenance record/);
+  assert.match(String(message.body.content), /^-# Each file came from a seeded local preview and was checked against its provenance record\.$/m);
   assert.doesNotMatch(String(message.body.content), /Withheld/);
   assert.deepEqual(message.body.allowed_mentions, { parse: [], users: [] });
   assertNothingLeaks(s);
@@ -239,6 +240,9 @@ test('a self-contained HTML demo is attached with its verified clip, so a phone 
   assert.match(meta[0]!.description!, /^Screen recording of the HTML demo, 4 s$/);
   assert.match(meta[1]!.description!, /^Self-contained HTML demo$/);
   assert.match(String(message.body.content), /Open the HTML file to try the demo; the clip shows it running\./);
+  // A demo file is served on a loopback address to be captured: it is not a seeded preview (review read 2).
+  assert.match(String(message.body.content), /^-# Each file came from a local capture of a demo file and was checked against its provenance record\.$/m);
+  assert.doesNotMatch(String(message.body.content), /seeded/);
   assertNothingLeaks(s);
 });
 
@@ -299,6 +303,8 @@ const UNSAFE_DEMOS: [string, Uint8Array, string][] = [
   ['UTF-16BE text and its byte order mark', bytesOf([0xfe, 0xff], utf16le(`<!doctype html><main>${HOME}</main>`).swap16()), MISMATCH],
   ['UTF-16 text without a byte order mark', bytesOf(utf16le('<!doctype html><main>Save</main>')), MISMATCH],
   ['a NUL byte inside a home path', htmlWith('<code>/Us\0ers/peterkim/Projects</code>'), MISMATCH],
+  // Review read 2: what the run's own text never shows (`redactRunText`) is withheld too.
+  ...RUN_TEXT_LEAKS.map(([what, snippet]): [string, Uint8Array, string] => [what, htmlWith(snippet), UNSAFE]),
 ];
 for (const [what, html, reason] of UNSAFE_DEMOS) {
   test(`a verified demo holding ${what} is withheld with its clip, under a note that does not say why`, async (t) => {
@@ -308,7 +314,7 @@ for (const [what, html, reason] of UNSAFE_DEMOS) {
     assert.ok(message);
     assert.deepEqual(s.forum.calls.flatMap(c => c.uploads), [], 'neither the demo nor its clip was uploaded');
     const content = String(message.body.content);
-    assert.equal(content, `**Run evidence**\n-# Withheld 2 files: 1 ${reason}, 1 belongs with a clip or demo file that was withheld. Only media proven to come from a seeded local preview is posted.`);
+    assert.equal(content, `**Run evidence**\n-# Withheld 2 files: 1 ${reason}, 1 belongs with a clip or demo file that was withheld. Only media with verified provenance is posted.`);
     for (const tell of TELLS) assert.ok(!content.includes(tell), tell);
     assertNothingLeaks(s);
   });
@@ -320,6 +326,8 @@ const UNSAFE_MEDIA: [string, TaskFile[]][] = [
   ['a screenshot whose compressed PNG text chunk holds a home path', screenshot('meta.png', withPngText(syntheticScreenshot('after', 320, 200), 'zTXt', 'Comment', `Captured in ${HOME}`))],
   ['a clip whose metadata holds a configured secret', clip('meta.mp4', bytesOf(mp4(4000), `©cmt${HOOK}`))],
   ['a clip whose metadata holds a Bearer token as UTF-16', clip('meta.mp4', bytesOf(mp4(4000), utf16le(`Authorization: ${BEARER}`)))],
+  ['a screenshot whose PNG text chunk holds a Slack webhook', screenshot('meta.png', withPngText(syntheticScreenshot('after', 320, 200), 'tEXt', 'Source', `https://hooks.slack.com/services/T0123ABCD/B0123ABCD/${'aBcDeFgHiJkLmNoPqRsTuVwX'}`))],
+  ['a clip whose metadata holds a Telegram bot link as UTF-16', clip('meta.mp4', bytesOf(mp4(4000), utf16le(`https://api.telegram.org/bot123456789:${'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'}/sendMessage`)))],
 ];
 for (const [what, files] of UNSAFE_MEDIA) {
   test(`${what} is withheld, under a note that does not say why`, async (t) => {
@@ -329,14 +337,14 @@ for (const [what, files] of UNSAFE_MEDIA) {
     assert.ok(message);
     assert.deepEqual(s.forum.calls.flatMap(c => c.uploads), []);
     const content = String(message.body.content);
-    assert.equal(content, `**Run evidence**\n-# Withheld 1 file: 1 ${UNSAFE}. Only media proven to come from a seeded local preview is posted.`);
+    assert.equal(content, `**Run evidence**\n-# Withheld 1 file: 1 ${UNSAFE}. Only media with verified provenance is posted.`);
     for (const tell of TELLS) assert.ok(!content.includes(tell), tell);
     assertNothingLeaks(s);
   });
 }
 
 test('ordinary text in a demo and a screenshot passes the sealer as it is, and both are uploaded byte for byte', async (t) => {
-  const html = htmlWith(String.raw`<p>Fish &amp; chips &nbsp;caf` + 'é \u{1F600}' + String.raw`</p><div style="width: 100%"><a href="https://example.com/docs?a=1&amp;b=2">Docs</a></div><script>const tag = "` + `${BS}u003cb${BS}u003e` + String.raw`"; const url = "https:\/\/example.com\/";</script>`);
+  const html = htmlWith(String.raw`<p>Fish &amp; chips &nbsp;caf` + 'é \u{1F600}' + String.raw`</p><div style="width: 100%"><a href="https://example.com/docs/a%20b">Docs</a></div><script>const tag = "` + `${BS}u003cb${BS}u003e` + String.raw`"; const url = "https:\/\/example.com\/";</script>`);
   const film = mp4(5000, 3);
   const shot = withPngText(syntheticScreenshot('after', 320, 200), 'zTXt', 'Software', 'Chromium 131 headless');
   const s = await setup(t, { 'NM-3461': [...demo('plain-demo', html, film), ...screenshot('plain.png', shot)] });
@@ -345,6 +353,17 @@ test('ordinary text in a demo and a screenshot passes the sealer as it is, and b
   assert.ok(message);
   assert.deepEqual(message.uploads.map(u => u.name), ['plain-demo.mp4', 'plain-demo.html', 'plain.png']);
   assert.deepEqual(message.uploads.map(u => u.bytes), [film, html, shot]);
+  assert.doesNotMatch(String(message.body.content), /Withheld/);
+});
+
+test('a design demo with inline CSS and JavaScript, a PNG and a font as data URIs, is uploaded byte for byte with its clip', async (t) => {
+  const html = designDemo(syntheticScreenshot('after', 64, 40));
+  const film = mp4(5000, 4);
+  const s = await setup(t, { 'NM-3461': demo('design-demo', html, film) });
+  await started(s);
+  const [message] = evidenceIn(s);
+  assert.ok(message);
+  assert.deepEqual(message.uploads.map(u => [u.name, u.bytes]), [['design-demo.mp4', film], ['design-demo.html', html]]);
   assert.doesNotMatch(String(message.body.content), /Withheld/);
 });
 
@@ -433,16 +452,18 @@ test('the same verified file is uploaded once per run: later polls and events po
   assertNothingLeaks(s);
 });
 
-test('a file named with a secret is uploaded under a sealed name, and the record\'s host path never leaves', async (t) => {
-  const shot = syntheticScreenshot('after', 240, 160);
-  const name = `capture-${HOOK_TOKEN}.png`;
-  const s = await setup(t, { 'NM-3461': screenshot(name, shot) });
+test('a file named with a secret or a token is uploaded under a fixed name, and the record\'s host path never leaves', async (t) => {
+  const s = await setup(t, { 'NM-3461': [
+    ...screenshot(`capture-${HOOK_TOKEN}.png`, syntheticScreenshot('after', 240, 160)),
+    // Review read 2: a name the run's text rules would change goes under a fixed name too.
+    ...screenshot(`${SHOPIFY_TOKEN}.png`, syntheticScreenshot('after', 250, 170)),
+    ...screenshot('save-flow.png', syntheticScreenshot('after', 260, 180)),
+  ] });
   await started(s);
   const [message] = evidenceIn(s);
   assert.ok(message);
-  assert.equal(message.uploads.length, 1);
-  assert.ok(!message.uploads[0]!.name.includes(HOOK_TOKEN), message.uploads[0]!.name);
-  assert.match(message.uploads[0]!.name, /\.png$/);
+  assert.deepEqual(message.uploads.map(u => u.name), ['screenshot.png', 'screenshot-2.png', 'save-flow.png']);
+  for (const call of s.forum.calls) assert.ok(!call.raw.includes(SHOPIFY_TOKEN.slice(6)), 'the token reached Discord');
   assertNothingLeaks(s);
 });
 

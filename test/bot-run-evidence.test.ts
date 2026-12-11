@@ -1,8 +1,8 @@
 /**
  * NM-3461 (FV-18): when a run started from Discord finishes, its verified evidence goes into its
  * Discord thread with its final reply (FV-40): a demo file with its clip, a screen recording, a
- * screenshot. Only media proven to come from a seeded local preview is uploaded; anything else is
- * withheld with a note. Driven through the whole plugin on the fake BB host and fake Discord: nothing
+ * screenshot. Only media proven to come from a seeded local preview or a local capture of a demo file
+ * is uploaded; anything else is withheld with a note. Driven through the whole plugin on the fake BB host and fake Discord: nothing
  * reaches Discord or BB, and the run's task attachments come from `fakes/evidence.ts`.
  */
 import assert from 'node:assert/strict';
@@ -54,6 +54,8 @@ test('a finished run\'s verified demo file and clip follow its final reply in it
     assert.match(reply!.content, /keeps the draft/);
     assert.deepEqual(reply!.files, [], 'the reply itself stays one message with no file');
     assert.match(evidence!.content, /^\*\*Run evidence\*\*/);
+    // A seeded screenshot and a captured demo: the line names both, and claims a seed for neither alone (review read 2).
+    assert.match(evidence!.content, /^-# Each file came from a seeded local preview or a local capture of a demo file, and was checked against its provenance record\.$/m);
     assert.deepEqual(evidence!.files, ['save-demo.mp4', 'save-demo.html', 'saved.png']);
     assert.deepEqual(evidence!.body.allowed_mentions, { parse: [], users: [] });
     for (const leak of [CAPTURE_DIR, '/Users/', LEASE, 'provenance.json']) assert.ok(!JSON.stringify(evidence!.body).includes(leak), leak);
