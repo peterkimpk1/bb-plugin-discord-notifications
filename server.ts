@@ -29,6 +29,8 @@ import { webhookId, webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
 import { runsListSchema } from './src/team-feed/engine.ts';
 import { createTeamFeed, teamFeedTarget, type Observed } from './src/team-feed/store.ts';
+import { bbTaskAttachmentSource, createRunEvidence } from './src/evidence/collect.ts';
+import { ffmpegShrinker } from './src/evidence/clip.ts';
 
 export { rpcContract };
 
@@ -131,6 +133,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     teamFeedWebhookUrl: { type: 'string', label: 'Team feed webhook URL (forum channel)', secret: true,
       description: 'A webhook for a Discord forum channel, used only for the team feed. Separate from the Discord webhook URL and the bot.',
       experimental_schema: z.string().refine(value => value === '' || validateWebhook(value), 'Enter an HTTPS Discord webhook URL') },
+    // Run evidence (FV-18). Off: no task attachment is read and nothing more is posted.
+    postRunEvidence: { type: 'boolean', label: 'Post verified run evidence', default: false,
+      description: 'A run\'s screenshots, screen recordings and self-contained HTML demo, attached to its BB task while it worked, are uploaded in the team feed\'s post for the run and after a Discord-started run\'s final reply. Only a file proven to come from a seeded local preview is uploaded: its provenance record, or a visual-render attestation, is checked against its bytes first. Anything else is withheld, and the message says how many and why. Files go up to 8 MiB each; a larger clip is re-encoded with this machine\'s ffmpeg when it has one, or skipped with a note. Each file is posted once per run. Nothing is hosted or linked.' },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
@@ -171,7 +176,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         ?? (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
           ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null),
   });
-  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord, webhookId: teamFeedWebhookId });
+  // A run's verified evidence (FV-18): read from its task when an event posts it, never otherwise.
+  const evidence = createRunEvidence({
+    db: openDatabase(bb), seal, on: () => current.postRunEvidence,
+    attachments: deps.evidence?.attachments ?? bbTaskAttachmentSource(bb),
+    shrink: deps.evidence ? deps.evidence.shrink ?? null : ffmpegShrinker(),
+  });
+  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord, webhookId: teamFeedWebhookId, evidence });
   /** The team feed's last read of Factory, for `status`; null while the feed is off. */
   let teamFeedPoll: { at: number; ok: boolean; error: string | null; unavailable: string[] } | null = null;
   const lifecycle = new AbortController();
@@ -223,6 +234,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       output: args => bb.sdk.threads.output(args),
       pullRequest,
     },
+    evidence,
     // Steering (FV-16): the owner's reply as the run's next message, an answer to its question, Stop.
     // Called only while `discordSteering` is on, each right after the gate's check (`steer.ts`).
     steer: {
@@ -385,6 +397,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     } catch {
       teamFeedPoll = { at: Date.now(), ok: false, error: 'The team feed could not record Factory\'s runs', unavailable: [] };
       bb.log.warn('The team feed could not record Factory\'s runs');
+    }
+    // After the cards it follows are queued, so reading a run's task never holds one.
+    try {
+      if (!signal.aborted && teamFeedOn() && (await teamFeed.evidence(signal)) > 0) wakeDelivery?.();
+    } catch {
+      if (!signal.aborted) bb.log.warn('The team feed could not queue a run\'s evidence');
     }
   }
   bb.background.service('team-feed', { async start(signal) {

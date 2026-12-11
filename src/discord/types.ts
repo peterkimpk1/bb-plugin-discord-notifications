@@ -205,7 +205,10 @@ export interface ActionRowBody {
 export type FileSource =
   /** Generated text, such as a long reply attached as Markdown. */
   | { kind: 'text'; text: string }
-  /** A screenshot the sender resolves through `ref`. */
+  /**
+   * Stored bytes the sender resolves through `ref`: a screenshot, or a run's verified evidence (a clip
+   * or a demo file, `src/evidence/`). The name is the one rows were first stored with.
+   */
   | { kind: 'image'; ref: string; bytes: number };
 
 export interface DiscordFile {

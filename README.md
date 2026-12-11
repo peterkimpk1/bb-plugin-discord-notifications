@@ -158,6 +158,55 @@ its last read of Factory, with any of Tasks, Trail or Pull requests that Factory
 could not read. The `teamFeed.status` RPC returns the same block. It never names
 a run, a title or the webhook.
 
+## Run evidence (FV-18)
+
+A run's screenshots, screen recordings and self-contained HTML demo can follow
+it into Discord. They come from the files attached to the run's BB task while it
+worked. They go in the team feed's post for the run, after the card, and after a
+Discord-started run's final reply, in its thread (`src/evidence/`). A channel
+that shows summaries gets no evidence. It is off by default: turn on **Post
+verified run evidence**. While it is off, no task is read.
+
+Only media proven to come from a seeded local preview is uploaded. A file needs
+one of these:
+
+- A valid `npi-manager/preview-provenance` v1 record, attached as a JSON file on
+  the same task. It must match the file's SHA-256, byte count and kind, a
+  loopback origin, an `npi-task-*` preview lease and at least one registered
+  seed. It must come from a clean worktree, and the record's own digest must
+  hold. The check mirrors npi-manager's `scripts/dev/lib/preview-provenance.mjs`.
+  The tests run both on the same records, so the two stay in step.
+- For a PNG or JPEG screenshot, a verified `visual-render` attestation in an
+  attached public verification receipt. The receipt's digest, its satisfied
+  requirement and the attestation's digest must all hold.
+
+A record binds bytes, not a name. A file is matched to its record by SHA-256,
+and only then by file name, and it is posted under the record's name. The seed
+registry is a copy of npi-manager's fixture names (`src/evidence/seeds.ts`).
+A seed it does not know fails the check.
+
+Everything else is withheld. The message says how many files were withheld and
+why: no provenance record, an invalid record, a record that does not match the
+file, not from a seeded preview, not from a local preview lease, uncommitted
+changes, a clip too long, or a file that could not be read. It never names a
+withheld file. A host path, lease, origin, token or webhook URL is never sent.
+File names are sealed like every other text.
+
+A demo file goes with its clip, which its record names by the demo's SHA-256,
+so a phone shows the clip without opening the file. When either half fails its
+check, both are withheld. Nothing is hosted or linked: the files are uploaded
+as attachments.
+
+Each file goes up to Discord's 8 MiB upload limit. A larger verified clip is
+re-encoded with this machine's `ffmpeg` when it has one, and the message says
+so. When it has none, or the result is still too large, the clip is skipped with
+a note. Reading evidence never holds or fails a run's card or reply. When BB
+Tasks cannot be read, the team feed tries again on its next poll, up to three
+times, and a final reply goes without evidence.
+
+Each file is posted once per run, recorded by its SHA-256 and its attachment id
+in the plugin database. Later polls, events and restarts post only what is new.
+
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,
