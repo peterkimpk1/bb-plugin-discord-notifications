@@ -746,12 +746,13 @@ export function createBot(
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
       // A token removed ends the start window; a token replaced ends it and opens another. So does
       // turning spawning on or off: a spawn command sent before the change starts nothing (`spawn.ts`).
-      if (next.token !== prev.token || next.starts.spawns !== prev.starts.spawns) openWindow(next);
+      // And turning collaborator starts on or off: nothing a collaborator sent before it starts (NM-3455).
+      if (next.token !== prev.token || next.starts.spawns !== prev.starts.spawns || next.starts.collaborators !== prev.starts.collaborators) openWindow(next);
       else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
-      // Steering turned on, a pause ended or another owner: every run's card is looked at now.
-      if (next.steering !== prev.steering || next.paused !== prev.paused || next.owner !== prev.owner) steering?.refresh();
+      // Steering turned on, a pause ended, another owner or collaborators' runs turned on or off: every run's card is looked at now.
+      if (next.steering !== prev.steering || next.paused !== prev.paused || next.owner !== prev.owner || next.starts.collaborators !== prev.starts.collaborators) steering?.refresh();
       if (next.token === prev.token) return;
       kindLifetime.abort();
       kindLifetime = new AbortController();
@@ -840,6 +841,7 @@ export function createBot(
         paused: s.paused,
         startsOn: s.starts.on,
         threadSpawns: { on: s.starts.spawns, active: s.starts.spawns && s.starts.on && !s.paused && botRunning() },
+        collaboratorStarts: { on: s.starts.collaborators, active: s.starts.collaborators && s.starts.on && !s.paused && botRunning() },
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
         starts: starts.counts(dayOf(Date.now())),

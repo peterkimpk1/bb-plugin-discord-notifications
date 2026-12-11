@@ -5,8 +5,9 @@
  *
  * With starting runs off (the default) the bot replies with the route a message would take and
  * starts nothing, exactly as before. With it on, one kind of message can start one BB thread: the
- * owner's own typed message in a channel. Every other message, a reply in a thread included, gets
- * the dry reply, which says why nothing started. The bot says once what it started and follows the
+ * owner's own typed message in a channel, and a collaborator's while `discordCollaboratorStarts` is
+ * on too. Every other message, a reply in a thread included, gets the dry reply, which says why
+ * nothing started. The bot says once what it started and follows the
  * run no further.
  *
  * - `admit` runs when the gateway delivers a message, before the gateway's cursor moves past it. It
@@ -62,7 +63,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
 import type { BotUser, DiscordMessage } from './discord.ts';
-import { allowed, askedOf, gate, placeOf, tagRoles, workRolesOf, type Envelope, type GateView, type Refusal } from './gate.ts';
+import { allowed, askedOf, gate, mayReply, placeOf, tagRoles, workRolesOf, type Envelope, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type LoginSource } from './logins.ts';
 import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
@@ -253,10 +254,20 @@ export function createBotIntake(d: BotIntakeDeps) {
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
       ...(d.workRole ? { workRole: d.workRole } : {}),
+      // Collaborators' runs (NM-3455): whose reply in a run's thread is read (`mayReply`).
+      ...(d.starts ? { runs: { collaborators: d.starts.settings().collaborators, started: id => d.starts!.store.get(id) !== null } } : {}),
     };
   };
   /** Whether starting runs is on right now. Off without the start dependencies. */
   const live = () => !!d.starts && d.starts.settings().on;
+  /**
+   * Whether this sender's own message may start a run now: the owner's, or a collaborator's while
+   * collaborators may start runs (NM-3455). Everything else about it is the start gate's to decide.
+   */
+  const mayStart = (author: string) => {
+    const owner = d.current().owner || null;
+    return live() && !!owner && (author === owner || d.starts!.settings().collaborators);
+  };
 
   /** The channel a message counts under: its own, or the one its thread was opened in. */
   function homeOf(at: { channelId: string; where: 'channel' | 'thread' }): Channel | null {
@@ -359,7 +370,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // reply waits in the outbox until it has (`botTransport`).
     let rateLimited = false;
     if (!bound) {
-      const kind = await d.kinds.of(e.channelId, signal, live() && e.authorId === d.current().owner);
+      const kind = await d.kinds.of(e.channelId, signal, mayStart(e.authorId));
       rateLimited = kind === 'rate-limited';
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
@@ -486,16 +497,21 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
+    // Read once with `on`: whether this sender's own message may start a run (the start gate reads it all again).
+    const starter = mayStart(e.authorId);
     // The work-type roles it mentions that are tags now, each read as its #tag. None is a mention of the bot.
     const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
-    // The owner's spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
-    const body = bound && !open && d.starts && e.authorId === (d.current().owner || null) ? spawnBody(e.text) : null;
+    // Who acts on the run this thread follows: the owner, or the collaborator who started it while
+    // collaborators may start runs (`mayReply`, NM-3455). The gate let no one else's reply in.
+    const acts = !!bound && mayReply(e.authorId, bound, view());
+    // A spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
+    const body = bound && !open && d.starts && acts ? spawnBody(e.text) : null;
     if (bound && body !== null) return spawnFor(e, claim, channel, bound, body, signal);
-    // The owner's reply in their run's thread, while steering is on: it goes to the run, or is told
-    // why not (`steer.ts`). Nothing classifies it, and the gate's check is read again before each call.
-    if (bound && !open && d.steer && e.authorId === (d.current().owner || null)) {
+    // A reply in a run's thread, while steering is on: it goes to the run, or is told why not
+    // (`steer.ts`). Nothing classifies it, and the gate's check is read again before each call.
+    if (bound && !open && d.steer && acts) {
       const facts = { check: () => allowed(askedOf(e), view()), images: keptCount(d.intake.images.of(e.id)), unchanged: d.store.unchanged(e.id) };
       const steered = await d.steer.reply(e, bound, facts, signal);
       if (steered) return { ...steered, label: none, row: null };
@@ -532,7 +548,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // leaves the channel's project standing, and the gate says what is wrong with the task. With
     // starting off nothing is asked.
     let taskProject: string | null = null;
-    if (on && d.starts && e.authorId === owner && !bound) {
+    if (d.starts && starter && !bound) {
       const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: pick ? {} : roles });
       taskProject = await taskProjectOf(spec, signal);
     }
@@ -561,7 +577,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // change it now, and then it is no longer the text that was typed either.
     const unchanged = d.store.unchanged(e.id) && c.text === text;
     const why: say.DryWhy | null = !on ? null
-      : e.authorId !== owner ? 'not-owner'
+      : !starter ? 'not-owner'
         : c.askedDry ? 'asked-dry'
           : run ? 'thread-run'
             : bound ? 'thread'
@@ -575,7 +591,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One with no tag of its own is exactly that message: the tag is what it lacks.
     const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel) }, signal);
-    if (bound) {
+    // Only the owner's word in the owner's own thread teaches routing: a collaborator's reply in their
+    // run's thread, and the owner's in a collaborator's, label nothing.
+    if (bound && bound.authorId === owner && e.authorId === owner) {
       // A correction counts only once the work it names has passed the registry and every route check:
       // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.
       const named = pick ?? c.parsed.spec.work;
@@ -628,7 +646,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const made = s.store.get(e.id);
     if (made) return withChild(e, bound, { state: 'replied', why: 'spawned', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal);
     const settings = s.settings();
-    if (!settings.on || !settings.spawns) return refuse('off');
+    if (!settings.on || !settings.spawns || (e.authorId !== (d.current().owner || null) && !settings.collaborators)) return refuse('off');
     const parent = s.store.get(bound.originMessageId);
     if (parent?.state !== 'confirmed' || !parent.runThreadId || bound.authorId !== e.authorId) return refuse('no-run');
     if (asksApproval(body)) return refuse('approval');
@@ -972,9 +990,10 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (o.kind === 'choose') {
       const options = o.options.map(x => x.work);
       const base = { why: options.join(' or '), label: { work: null, task: null }, row };
-      // Only the owner's replies are read in a thread, so only the owner is asked for one.
+      // Only the owner's replies are read in a thread that started no run, so only the owner is asked
+      // for one. A collaborator who may start runs is told that sending it again with its tag starts it.
       const machine = await machineNote(author, o.options, signal);
-      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on, live.reach)) };
+      if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on, live.reach, live.mayStart && o.options.every(x => x.seats.length === 1))) };
       // No answer starts a run. The question says the request sent again with its tag starts it only
       // when every option runs on one seat: the start gate refuses paired work. Every channel starts
       // every work type, so the channel is not asked.
