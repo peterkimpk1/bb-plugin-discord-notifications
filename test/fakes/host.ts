@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { AttachmentSource, ClipShrinker } from '../../src/evidence/collect.ts';
 import type { ChannelInput } from '../../src/intake/channels.ts';
 import type { PersonInput } from '../../src/intake/people.ts';
 import type { ChannelView, Overview } from '../../src/rpc.ts';
@@ -193,7 +194,9 @@ type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record
  * `steer`: BB takes sends, stops and answers to a thread's questions, and records each (FV-16). Without
  * it every such call throws, and `stop()` asserts none was made.
  */
-type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number; steerMs?: number };
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number; steerMs?: number;
+  /** A run's task attachments and the clip re-encoder, for run evidence (`src/evidence/`). Unset: BB Tasks and the host's ffmpeg. */
+  evidence?: { attachments: AttachmentSource; shrink?: ClipShrinker | null } };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
