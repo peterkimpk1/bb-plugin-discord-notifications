@@ -91,8 +91,23 @@ export function Listbox<T extends string>({ value, options, onChange, label, pla
   const pop = usePopover();
   const id = useId();
   const [active, setActive] = useState(0);
+  const rows = useRef<(HTMLLIElement | null)[]>([]);
   const current = options.find(o => o.value === value);
-  useEffect(() => { if (pop.open) setActive(Math.max(0, options.findIndex(o => o.value === value))); }, [pop.open, options, value]);
+  // The active option stays in view as the keyboard moves it, and when the menu opens on the chosen one:
+  // only as far as needed, and at once, so no new motion. A pointer moves it only to rows it can see.
+  const follow = useRef(false);
+  const reveal = (i: number) => rows.current[i]?.scrollIntoView({ block: 'nearest' });
+  const move = (to: (a: number) => number) => { follow.current = true; setActive(to); };
+  useEffect(() => {
+    if (!pop.open) return;
+    const chosen = Math.max(0, options.findIndex(o => o.value === value));
+    setActive(chosen);
+    reveal(chosen);
+  }, [pop.open, options, value]);
+  useEffect(() => {
+    if (follow.current) reveal(active);
+    follow.current = false;
+  }, [active]);
   const pick = (o: Option<T>) => { onChange(o.value); pop.close(); };
   return (
     <div ref={pop.root} className="relative min-w-0">
@@ -123,8 +138,8 @@ export function Listbox<T extends string>({ value, options, onChange, label, pla
           aria-label={label}
           ref={el => el?.focus()}
           onKeyDown={e => {
-            if (e.key === 'ArrowDown') { e.preventDefault(); setActive(a => Math.min(options.length - 1, a + 1)); }
-            if (e.key === 'ArrowUp') { e.preventDefault(); setActive(a => Math.max(0, a - 1)); }
+            if (e.key === 'ArrowDown') { e.preventDefault(); move(a => Math.min(options.length - 1, a + 1)); }
+            if (e.key === 'ArrowUp') { e.preventDefault(); move(a => Math.max(0, a - 1)); }
             if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); const o = options[active]; if (o) pick(o); }
             if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); pop.close(); }
           }}
@@ -139,9 +154,10 @@ export function Listbox<T extends string>({ value, options, onChange, label, pla
                 <li role="presentation" className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground first:pt-1">{o.group}</li>
               )}
               <li
+                ref={el => { rows.current[i] = el; }}
                 role="option"
                 aria-selected={o.value === value}
-                onPointerEnter={() => setActive(i)}
+                onPointerEnter={() => { follow.current = false; setActive(i); }}
                 // A Listbox sits in a Field's <label>: an uncancelled click would also press the trigger and reopen the menu.
                 onClick={e => { e.preventDefault(); pick(o); }}
                 className={cx('flex cursor-default items-start gap-2 rounded px-2 py-1.5 text-sm', i === active && 'bg-accent')}
