@@ -5,11 +5,13 @@
  * reasons, never the name, path, seed, lease or host of a file it did not post. It carries the files,
  * a demo's clip first so a phone shows the clip, then the demo file, then other clips and screenshots.
  * Files that do not fit one message (ten at most, and Discord's request size) follow in more messages.
- * A file's name is the one its record gives, sealed and reduced to letters, digits, dots, dashes and
- * underscores; its alt text is fixed.
+ * A file's name is the one its record gives, reduced to letters, digits, dots, dashes and underscores;
+ * a name the sealer or the run-text rules would change goes under a fixed one instead (`clip.mp4`).
+ * Its alt text is fixed.
  */
 import { LIMITS, POLICY } from '../discord/limits.ts';
 import { finalText } from '../discord/format.ts';
+import { redactRunText } from '../discord/safety.ts';
 import type { DiscordFile, DiscordPayload, PayloadWrite, WebhookBody } from '../discord/types.ts';
 import type { Sealer } from '../egress.ts';
 import type { Evidence, Held, Shown, Why } from './collect.ts';
@@ -49,11 +51,19 @@ function description(s: Shown): string {
   return s.proof === 'visual-render' ? 'Screenshot checked by the visual-render attestation' : 'Screenshot from a seeded local preview';
 }
 
-/** The name a file is uploaded under: sealed first, then reduced, with the extension its content type gives. */
+/** The stem a file goes under when its own name is empty or holds anything the checks would change. */
+const FALLBACK: Record<MediaKind, string> = { screenshot: 'screenshot', clip: 'clip', demo: 'demo' };
+
+/**
+ * The name a file is uploaded under: its own, reduced, with the extension its content type gives. A
+ * name is never sent part redacted: when the sealer or the run-text rules would change it, before or
+ * after it is reduced, the file goes under its kind's name.
+ */
 function fileName(s: Shown, used: Set<string>, seal: Sealer): string {
   const ext = EXTENSION[s.contentType] ?? 'bin';
-  const stem = seal.text(s.fileName).replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 60)
-    || NOUN[s.kind].replace(' ', '-');
+  const clean = (text: string) => seal.text(text) === text && redactRunText(text) === text;
+  const reduced = s.fileName.replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 60);
+  const stem = reduced && clean(s.fileName) && clean(reduced) ? reduced : FALLBACK[s.kind];
   let name = `${stem}.${ext}`;
   for (let n = 2; used.has(name.toLowerCase()); n++) name = `${stem}-${n}.${ext}`;
   used.add(name.toLowerCase());
@@ -83,11 +93,15 @@ function units(shown: Shown[], perRequest: number): Shown[][] {
 function lines(evidence: Evidence): string[] {
   const { shown, held, limitBytes } = evidence;
   const out = ['**Run evidence**'];
-  const preview = shown.some(s => s.proof === 'preview');
+  // A demo and its clip come from a demo file served on a loopback address, with no seed: not a seeded preview.
+  const seeded = shown.some(s => s.proof === 'preview' && s.demo === null);
+  const captured = shown.some(s => s.proof === 'preview' && s.demo !== null);
   const visual = shown.some(s => s.proof === 'visual-render');
-  if (preview && visual) out.push('-# Each file was checked against its provenance record from a seeded local preview, or the visual-render attestation in the run\'s verification receipt.');
+  if (visual && (seeded || captured)) out.push('-# Each file was checked against its provenance record, or the visual-render attestation in the run\'s verification receipt.');
   else if (visual) out.push('-# Each screenshot was checked against the visual-render attestation in the run\'s verification receipt.');
-  else if (preview) out.push('-# Each file came from a seeded local preview and was checked against its provenance record.');
+  else if (seeded && captured) out.push('-# Each file came from a seeded local preview or a local capture of a demo file, and was checked against its provenance record.');
+  else if (captured) out.push('-# Each file came from a local capture of a demo file and was checked against its provenance record.');
+  else if (seeded) out.push('-# Each file came from a seeded local preview and was checked against its provenance record.');
   if (shown.some(s => s.kind === 'demo')) out.push('-# Open the HTML file to try the demo; the clip shows it running.');
   // One line per file up to `EACH`, then one for the rest, so the message stays one message.
   const reencoded = shown.filter(s => s.reencodedFrom !== null);
@@ -104,7 +118,7 @@ function lines(evidence: Evidence): string[] {
       const n = withheld.filter(h => h.why === why).length;
       return n === 0 ? [] : [`${n} ${SAYS[why][n === 1 ? 0 : 1]}`];
     });
-    out.push(`-# Withheld ${withheld.length} file${withheld.length === 1 ? '' : 's'}: ${parts.join(', ')}. Only media proven to come from a seeded local preview is posted.`);
+    out.push(`-# Withheld ${withheld.length} file${withheld.length === 1 ? '' : 's'}: ${parts.join(', ')}. Only media with verified provenance is posted.`);
   }
   return out;
 }

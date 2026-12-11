@@ -2,7 +2,7 @@
  * A run's evidence in Discord (NM-3461, FV-18): the screenshots, screen recordings and
  * self-contained HTML demos attached to its BB task while it worked, uploaded where the run is
  * followed. Text can be redacted; pixels cannot. So a file is uploaded only with proof that it came
- * from a seeded local preview:
+ * from a seeded local preview, or from a local capture of a demo file (a demo and its clip):
  *
  * - a `<file>.provenance.json` record on the same task (`provenance.ts`) that verifies against the
  *   file's own bytes, or
