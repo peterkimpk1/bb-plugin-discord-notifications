@@ -188,9 +188,25 @@ A seed it does not know fails the check.
 Everything else is withheld. The message says how many files were withheld and
 why: no provenance record, an invalid record, a record that does not match the
 file, not from a seeded preview, not from a local preview lease, uncommitted
-changes, a clip too long, or a file that could not be read. It never names a
-withheld file. A host path, lease, origin, token or webhook URL is never sent.
+changes, a clip too long, a file holding text that cannot be posted safely, or a
+file that could not be read. It never names a withheld file, and never says what
+its text was. A host path, lease, origin, token or webhook URL is never sent.
 File names are sealed like every other text.
+
+A file is uploaded as its bytes, unchanged, and the sealer reads text, not bytes.
+So every text in a file must be text the sealer would leave as it is
+(`src/evidence/sealed.ts`):
+
+- An HTML demo must be plain UTF-8, with no byte order mark, no NUL byte and no
+  invalid sequence. Its text must pass the sealer as written, with JavaScript
+  escapes read, and as a reader sees it, without markup, comments or invisible
+  characters. The sealer itself reads HTML entities and `%XX` escapes.
+- A screenshot or a clip is read byte for byte, so text in its metadata, in UTF-8
+  or UTF-16, is checked. A PNG's compressed text chunks are inflated and checked
+  too.
+
+A file that fails is withheld, never changed, since its record vouches for its
+bytes as they are. A demo and its clip are withheld together.
 
 A demo file goes with its clip, which its record names by the demo's SHA-256,
 so a phone shows the clip without opening the file. When either half fails its

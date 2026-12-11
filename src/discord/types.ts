@@ -207,7 +207,9 @@ export type FileSource =
   | { kind: 'text'; text: string }
   /**
    * Stored bytes the sender resolves through `ref`: a screenshot, or a run's verified evidence (a clip
-   * or a demo file, `src/evidence/`). The name is the one rows were first stored with.
+   * or a demo file, `src/evidence/`). The name is the one rows were first stored with. The sealer never
+   * reads these bytes, so whoever stores them checks first that any text in them passes it unchanged
+   * (`passesSealer` in `src/evidence/sealed.ts`).
    */
   | { kind: 'image'; ref: string; bytes: number };
 

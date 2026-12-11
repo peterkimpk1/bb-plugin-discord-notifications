@@ -13,8 +13,10 @@
  * names it, by its file name, so a file whose bytes changed is reported as not matching its record. A
  * demo file and its clip go together or not at all, as `preview:capture demo` writes them. A file over
  * the upload limit is re-encoded to fit when it is a clip and ffmpeg is here (`clip.ts`), and skipped
- * with a note otherwise. Everything else is withheld, and the message says how many and why, never
- * naming a file it did not post.
+ * with a note otherwise. A file leaves as its bytes, which the sealer never reads, so one holding text
+ * the sealer would change, or hiding text from it, is withheld too (`sealed.ts`). Everything else is
+ * withheld, and the message says how many and why, never naming a file it did not post or what its
+ * text was.
  *
  * Each place a run's evidence is shown (a team feed post, a Discord run thread) remembers what it
  * showed (`run_evidence`): a file is uploaded there once, by its SHA-256 and its attachment, and a
@@ -34,6 +36,7 @@ import type { ClipShrinker } from './clip.ts';
 import { evidencePayloads } from './message.ts';
 import { CLIP_UPLOAD_LIMIT_BYTES, PROVENANCE_SCHEMA, sha256Hex, verifyProvenance, type MediaKind, type Reason } from './provenance.ts';
 import { isReceipt, visualRenderArtifacts } from './receipt.ts';
+import { passesSealer } from './sealed.ts';
 import { PREVIEW_SEEDS } from './seeds.ts';
 
 export type { ClipShrinker } from './clip.ts';
@@ -57,7 +60,7 @@ export interface AttachmentSource {
 }
 
 /** Why a file is not uploaded. Each is said in words a reader can act on (`message.ts`). */
-export type Why = 'no-record' | 'invalid-record' | 'mismatch' | 'not-seeded' | 'not-local' | 'uncommitted' | 'too-long' | 'unreadable' | 'pair' | 'oversized';
+export type Why = 'no-record' | 'invalid-record' | 'mismatch' | 'not-seeded' | 'not-local' | 'uncommitted' | 'too-long' | 'unsealed' | 'unreadable' | 'pair' | 'oversized';
 
 /** A file to upload: its proof verified, and within the upload limit. */
 export interface Shown {
@@ -234,6 +237,17 @@ export function createRunEvidence(d: {
       else held.push({ kind: s.kind, key: s.sha256, why: 'oversized', bytes: s.data.length });
     }
     shown = fits;
+
+    // What is uploaded is these bytes, unchanged: any text in them must be text the sealer leaves as it is.
+    const sealed: Shown[] = [];
+    for (const s of shown) {
+      if (passesSealer(s.data, s.contentType, d.seal)) sealed.push(s);
+      else held.push({ kind: s.kind, key: s.sha256, why: 'unsealed', bytes: s.data.length });
+      // A large file takes the sealer a few seconds: the plugin's other work goes on between files.
+      await new Promise(resolve => setImmediate(resolve));
+      signal.throwIfAborted();
+    }
+    shown = sealed;
 
     // A demo file and its clip go together: each needs the other here now, or already posted here.
     const demos = new Set(shown.filter(s => s.kind === 'demo').map(s => s.sha256));

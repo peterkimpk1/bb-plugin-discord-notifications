@@ -80,7 +80,8 @@ export function createSealer(config: () => EgressConfig): Sealer {
         if (typeof v === 'string') return kept.has(v) ? v : text(v);
         if (v === null || typeof v !== 'object') return v;
         if (Array.isArray(v)) return v.map(walk);
-        // File bytes pass as they are: an image, or text its encoder sealed first (`files` in the queue).
+        // File bytes pass as they are: an image, text its encoder sealed first (`files` in the queue), or
+        // run evidence whose text was checked to pass unchanged (`src/evidence/sealed.ts`).
         if (v instanceof Uint8Array) return v;
         const proto = Object.getPrototypeOf(v) as unknown;
         if (proto !== Object.prototype && proto !== null) throw new Error('Only plain data can be sealed');

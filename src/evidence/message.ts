@@ -28,6 +28,8 @@ const SAYS: Record<Exclude<Why, 'oversized'>, [string, string]> = {
   'not-local': ['is not from a local preview lease', 'are not from a local preview lease'],
   uncommitted: ['was captured from uncommitted changes', 'were captured from uncommitted changes'],
   'too-long': ['is longer than a minute', 'are longer than a minute'],
+  // Never what the text was, or how it was written.
+  unsealed: ['holds text that cannot be posted safely', 'hold text that cannot be posted safely'],
   unreadable: ['could not be read', 'could not be read'],
   pair: ['belongs with a clip or demo file that was withheld', 'belong with a clip or demo file that was withheld'],
 };
