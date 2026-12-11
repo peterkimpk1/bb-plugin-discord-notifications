@@ -22,6 +22,12 @@ export const botStatusSchema = z.object({
    * and intake not paused).
    */
   threadSpawns: z.object({ on: z.boolean(), active: z.boolean() }),
+  /**
+   * Collaborators starting runs from Discord (`discordCollaboratorStarts`, NM-3455): `on` is the
+   * setting, `active` whether a collaborator's message can start a run now (it, starting runs from
+   * Discord, the bot running and intake not paused).
+   */
+  collaboratorStarts: z.object({ on: z.boolean(), active: z.boolean() }),
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),
@@ -301,6 +307,8 @@ export const rpcContract = defineRpcContract({
    * showed, so the next pass may make it (`roles.ts`). Refused for any other attempt or state, and
    * while that attempt's create is still `sending`.
    */
+  /** The Intake page's switch for collaborator starts: writes `discordCollaboratorStarts` and answers the setting as read back. */
+  'starts.collaborators': { input: z.object({ on: z.boolean() }).strict(), output: z.object({ on: z.boolean() }) },
   'roles.createAgain': { input: z.object({ guildId: z.string().regex(/^\d{1,20}$/), work: z.string().min(1).max(100), attempt: z.number().int().min(1) }).strict(), output: z.object({ cleared: z.boolean() }) },
   'learning.get': { input: z.null(), output: learningSchema },
   'learning.run': { input: z.null(), output: z.object({ created: z.array(versionViewSchema), problems: z.array(z.string()) }) },

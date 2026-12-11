@@ -42,6 +42,12 @@ export interface RouteInput {
   person?: Person | null;
   /** Peter's Discord id. Every other allowed person is a collaborator. */
   owner: string | null;
+  /**
+   * Collaborators may start runs (`discordCollaboratorStarts`, NM-3455): a collaborator's request is
+   * routed as the owner's is, under their own People record. Unset is false: everyone but the owner
+   * stays dry run, exactly as before.
+   */
+  collaboratorStarts?: boolean;
   usage: { userToday: number; channelToday: number };
   jev: JevAnswers | null;
   jevError?: string | null;
@@ -181,7 +187,7 @@ export function route(input: RouteInput): Outcome {
   const collaborator = input.author !== null && input.author !== input.owner;
   if (input.author !== null && !channel.allowedUserIds.includes(input.author)) {
     gate.push(`Discord user ${input.author} is not allowed to start work in #${channel.name}`);
-  } else if (collaborator && !spec.dry) {
+  } else if (collaborator && !spec.dry && input.collaboratorStarts !== true) {
     gate.push('Only the owner\'s messages start runs; everyone else stays dry run');
   }
   const person = input.person ?? null;

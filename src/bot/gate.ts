@@ -76,6 +76,26 @@ export interface GateView {
    * registry (`roles.ts`). Without it no role is a tag.
    */
   workRole?(guildId: string, roleId: string): string | null;
+  /**
+   * The runs this plugin started (NM-3455): whether collaborators may start runs now
+   * (`discordCollaboratorStarts`), and whether the request a bot thread is bound to started a run
+   * (a start record is kept for it). Without it only the owner's replies in the owner's threads are read.
+   */
+  runs?: { collaborators: boolean; started(originMessageId: string): boolean };
+}
+
+/**
+ * Whose reply in a bot thread is read: the owner's in the owner's own thread, as always. While
+ * collaborators may start runs (NM-3455), in the thread of a run a collaborator started, that
+ * collaborator's own and the owner's. Nobody else's, and nothing in a thread that started no run.
+ * With collaborator starts off, a thread someone other than the owner started is read for nobody,
+ * exactly as before: that includes the runs of a previous owner after the owner setting changed.
+ */
+export function mayReply(authorId: string, bound: BoundThread, view: Pick<GateView, 'owner' | 'runs'>): boolean {
+  if (!view.owner) return false;
+  if (bound.authorId === view.owner) return authorId === view.owner;
+  if (!view.runs?.collaborators || !view.runs.started(bound.originMessageId)) return false;
+  return authorId === view.owner || authorId === bound.authorId;
 }
 
 export type Refusal = 'paused' | 'ignored' | 'refused';
@@ -144,7 +164,7 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
   // A thread follows its channel's trigger, read now.
   if (channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
   if (bound) {
-    if (at.authorId !== view.owner || bound.authorId !== view.owner) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads are read' };
+    if (!mayReply(at.authorId, bound, view)) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads, and a collaborator\'s in their own run\'s thread, are read' };
     return null;
   }
   // In a shared channel, a sender without a People record here has their own BB, whose bot answers them.

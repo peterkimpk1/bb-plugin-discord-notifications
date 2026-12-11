@@ -108,6 +108,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Spawning a child run from a run's Discord thread (FV-44). Off: a spawn command starts nothing and is told so.
     discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: false,
       description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request> #work" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling and the caps, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. A spawn needs a work tag; one without, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. Turning it on or off restarts the one-minute wait before any run can start from Discord. Separate from steering and pause.' },
+    // Collaborators starting runs from Discord (FV-14, NM-3455). Off: everyone but the owner gets a dry run, as before.
+    discordCollaboratorStarts: { type: 'boolean', label: 'Let collaborators start runs from Discord', default: false,
+      description: 'A collaborator on a channel\'s list with a People record can start a BB thread from their own typed message, without asking you: only on the BB machine you assigned them in People, only in a project both the channel and their record allow, within both ceilings (the lower permission mode and the stricter pull-request limit) and the same caps as yours. The same work tag, grammar and redaction rules apply, and the brief names them from their People record. They can steer, answer, stop and spawn from their own run\'s thread only, when those switches are on; you can act on every run. Needs "Start runs from Discord" on too. Turning it on or off restarts the one-minute wait before any run can start from Discord.' },
     trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
       description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
     githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
@@ -135,7 +138,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns },
+    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering,
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
@@ -184,6 +187,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     current: () => ({
       webhookUrl: current.webhookUrl, typesafeApiKey: current.typesafeApiKey, channelWebhooks: current.channelWebhooks,
       registryPath: current.registryPath, routeThreshold: current.routeThreshold, ownerDiscordUserId: current.ownerDiscordUserId,
+      collaboratorStarts: current.discordStarts && current.discordCollaboratorStarts,
       learningMode: z.enum(LEARNING_MODES).catch('propose').parse(current.learningMode), learningMinDiscord: current.learningMinDiscord,
     }),
     set: patch => settings.experimental_set(patch),
@@ -442,6 +446,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'people.save': ({ person, expectedUpdatedAt }) => intake.savePerson(person, expectedUpdatedAt),
     'people.remove': ({ id }) => intake.removePerson(id),
     'roles.createAgain': ({ guildId, work, attempt }) => bot.createRoleAgain(guildId, work, attempt),
+    // The Intake page's switch: the plugin setting itself, so its listener restarts the start window.
+    'starts.collaborators': async ({ on }) => {
+      await settings.experimental_set({ discordCollaboratorStarts: on });
+      return { on: (await settings.get()).discordCollaboratorStarts };
+    },
     'learning.get': () => intake.learningView(),
     'learning.run': () => intake.runLearning(),
     'learning.apply': ({ id }) => intake.applyVersion(id),
@@ -465,9 +474,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       intake: {
         phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
+            : current.discordStarts && current.discordCollaboratorStarts ? 'B step 2: the owner\'s own message, and a collaborator\'s with a People record, in a configured channel can start one BB thread on the sender\'s assigned machine, for any work type, within both ceilings and the caps; anyone else gets the route only'
             : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, for any work type, within the channel\'s ceiling and the caps; everyone else gets the route only'
               : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
-        starts: { on: current.discordStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce,
+        starts: { on: current.discordStarts, collaborators: current.discordCollaboratorStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce,
           environments: (() => { const e = parseProjectEnvironments(current.projectEnvironments); return e instanceof Error ? e.message : Object.keys(e); })() },
         askedByChannel: intake.channels.list().map(c => ({ channel: c.name, ...intake.askedRate(c.id) })),
         bot: bot.status(),

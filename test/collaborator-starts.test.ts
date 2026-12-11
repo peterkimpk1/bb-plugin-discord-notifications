@@ -118,7 +118,7 @@ test('the route a collaborator gets is refused at routing unless collaborator st
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, person: { ...akPerson, projectIds: [] } })).why.join(' '), /AK may not start work in project proj_npi/);
   assert.match(route(input('Polish the toast #ui-small', { collaboratorStarts: true })).why.join(' '), /AK cannot start ui-author work; their ceiling allows chores-reviews/);
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, channel: { ...ch, allowedUserIds: [PETER] } })).why.join(' '), /is not allowed to start work in #factory/);
-  assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, usage: { userToday: 5, channelToday: 0 } })).why.join(' '), /you have used today's 5 runs/);
+  assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, usage: { userToday: ch.perUserDailyCap, channelToday: 0 } })).why.join(' '), new RegExp(`you have used today's ${ch.perUserDailyCap} runs in #factory`));
 });
 
 // ---- The start window ----------------------------------------------------------------------------
@@ -294,7 +294,7 @@ test('a collaborator\'s starts count against the same caps: runs a day per perso
     await t.rpc('people.save', { person: bea, expectedUpdatedAt: null });
     const { run } = await startAs(t, AK);
     const again = say(t, 'Fix the README #chore', AK);
-    assert.match(await firstReply(t, again), /you have used today's 1 runs in #factory/);
+    assert.match(await firstReply(t, again), /You have used today's 1 runs in #factory/);
     await startsNothing(t, again);
     const peter = say(t, 'Fix the README #chore', PETER);
     assert.match(await firstReply(t, peter), /1 run is already going from Discord, the most at once/);
@@ -303,7 +303,7 @@ test('a collaborator\'s starts count against the same caps: runs a day per perso
     await startAs(t, PETER, 'Fix the README #chore');
     t.world.bb.threads.at(-1)!.status = 'idle';
     const third = say(t, 'Fix the docs #chore', BEA);
-    assert.match(await firstReply(t, third), /today's 2 runs from Discord are used/);
+    assert.match(await firstReply(t, third), /Today's 2 runs from Discord are used/);
     await startsNothing(t, third);
     assert.equal(spawned(t).length, 2);
   } finally { await t.stop(); }
@@ -403,28 +403,32 @@ test('a collaborator spawns a child run only in their own run\'s thread; the own
   } finally { await t.stop(); }
 });
 
-test('turned off, a collaborator\'s replies and spawns in their own run\'s thread reach nothing, while the owner can still steer and stop that run', async () => {
+test('turned off, a collaborator\'s run is read for nobody from Discord, exactly as before: not them, not the owner', async () => {
   const t = await everything();
   try {
     const mine = await startAs(t, AK);
     await until(() => cardPosts(t, mine.id).length === 1);
     await t.harness.behavior.setSettings({ discordCollaboratorStarts: false });
-    for (const content of ['Use the shared fixture', 'spawn Add the card tests #ui']) {
-      const m = say(t, content, AK, mine.id);
+    for (const [content, who] of [['Use the shared fixture', AK], ['spawn Add the card tests #ui', AK], ['Wrap it up', PETER]] as const) {
+      const m = say(t, content, who, mine.id);
       await startsNothing(t, m);
       assert.equal(stateOf(t, m), 'ignored', content);
     }
-    const pressed = await press(t, mine.id, 'Stop', AK);
-    await until(() => !!callbackOf(t, pressed));
-    assert.match((callbackOf(t, pressed)!.body as { data: { content: string } }).data.content, /Only the person who started this run, or the owner/);
+    for (const who of [AK, PETER]) {
+      const pressed = await press(t, mine.id, 'Stop', who);
+      await until(() => !!callbackOf(t, pressed));
+      assert.match((callbackOf(t, pressed)!.body as { data: { content: string } }).data.content, /Only the person who started this run, or the owner/);
+    }
     await ticks();
     assert.deepEqual(t.world.sends, []);
     assert.deepEqual(t.world.bb.stops, []);
 
+    // On again: the owner and AK act on AK's run once more.
+    await t.harness.behavior.setSettings({ discordCollaboratorStarts: true });
     say(t, 'Wrap it up', PETER, mine.id);
     await until(() => t.world.sends.length === 1);
     assert.equal((t.world.sends[0] as { threadId: string }).threadId, mine.run.id);
-    await press(t, mine.id, 'Stop', PETER);
+    await press(t, mine.id, 'Stop', AK);
     await until(() => t.world.bb.stops.length === 1);
     assert.deepEqual(t.world.bb.stops, [mine.run.id]);
   } finally { await t.stop(); }

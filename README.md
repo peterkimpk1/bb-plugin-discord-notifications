@@ -221,7 +221,18 @@ project, within the channel's ceiling and the caps. The work tag is required.
 `model:` names a model BB lists, and a retired, unknown or signed-out model or
 an effort it does not take is refused. The child gets its own linked Discord
 thread in the same channel, where steering, Stop and its final reply work, and
-the parent's thread gets a confirmation linking to it, with no BB link. No start is
+the parent's thread gets a confirmation linking to it, with no BB link.
+With `discordCollaboratorStarts` on too (off by default, FV-14), a collaborator's
+own typed message starts a run without the owner's say, under the same rules:
+on the machine their People record names and never another, in its projects,
+within its ceiling and the channel's together (the lower permission mode, the
+stricter pull-request limit), and within the same caps. A record with no
+machine, or one that is offline, starts nothing. The brief names them from
+their People record and quotes their message whole. Only they and the owner can
+steer, answer or stop their run, and only they can spawn from its thread; no one
+acts on anyone else's run. Turning it on or off opens a new start window, so a
+message sent while it was off never starts later. Off, collaborators get a dry
+run exactly as before. No start is
 decided by the machine's wall clock: a message's time and its start window's
 are both Discord's. Each clock lookup uses a unique URL. The plugin accepts a Date
 only when the CDN reports an origin response, Age is absent, and the Date's second

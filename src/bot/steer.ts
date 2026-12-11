@@ -12,12 +12,13 @@
  * finished before it had a card never gets one. The owner is mentioned once when the run first needs
  * them and once when it is ready, each a message of its own; nothing else pings anyone.
  *
- * Only the owner acts, and only on a run the owner started, in its thread, with intake not paused,
- * the channel record still pointing where the thread is and the owner still on its list
- * (`allowed`, read again from the settings of that moment right before every call to BB):
- * - The owner's typed reply in the thread goes to the run as their next message
- *   (`threads.send`, `steer-if-active`), or answers the question it waits on when that takes text.
- *   Anyone else's reply, an edit and a reply to a finished run send nothing (`gate.ts` and `reply`).
+ * The owner acts on their own runs. While collaborators may start runs (NM-3455, `mayReply`), a
+ * collaborator acts on the run they started, and the owner on it too. Only in the run's thread, with intake not paused, the channel
+ * record still pointing where the thread is and the person still on its list (`allowed`, read again
+ * from the settings of that moment right before every call to BB):
+ * - Their typed reply in the thread goes to the run as the next message (`threads.send`,
+ *   `steer-if-active`), or answers the question it waits on when that takes text. Anyone else's
+ *   reply, an edit and a reply to a finished run send nothing (`gate.ts` and `reply`).
  * - Stop ends the run, once, and the card says who stopped it. A pick answers the question once;
  *   the buttons lock and name who answered. Anyone else pressing gets a line only they see.
  * - A reply asking to merge, deploy, approve or touch production, and any approval the run waits
@@ -40,7 +41,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { asksApproval, cardBody, decodeButton, encodeButton, MAX_OPTIONS, runText, type CardOption, type CardView } from './card.ts';
-import { allowed, type Envelope, type GateView } from './gate.ts';
+import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
 import { AT_REST, isGone, type StartStore } from './starts.ts';
@@ -128,7 +129,7 @@ const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.ob
 /** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
 const PRIVATE = {
   notCard: 'This button is not on a run\'s card that the bot keeps, so nothing was done.',
-  owner: 'Only the person who started this run can use these buttons.',
+  owner: 'Only the person who started this run, or the owner, can use these buttons.',
   off: 'Steering from Discord is off, so nothing was done. Use BB.',
   blocked: 'This run cannot be steered from Discord right now, so nothing was done. Use BB.',
   stale: 'This card is out of date, so nothing was done. Use the newest card in this thread, or BB.',
@@ -208,16 +209,17 @@ export function createSteering(d: SteerDeps) {
   const live = (a: typeof active): a is NonNullable<typeof active> => !!a && !a.signal.aborted && a.current();
 
   /**
-   * Whether the owner may act on the run in Discord thread `threadId` now: steering is on, intake is
-   * not paused, the thread is one the bot opened for a request of the owner's (under the request's
-   * message, or for a run spawned from another run's thread, `spawn.ts`), under the channel its record
-   * points at now, with the owner on its list. `who` is the person acting.
+   * Whether `who` may act on the run in Discord thread `threadId` now: steering is on, intake is not
+   * paused, the thread is one the bot opened for a request (under the request's message, or for a run
+   * spawned from another run's thread, `spawn.ts`), under the channel its record points at now, with
+   * `who` on its list. The owner acts on their own runs; while collaborators may start runs, the owner
+   * and the collaborator who started it act on a collaborator's run, and no one else (`mayReply`, NM-3455).
    */
   function authorized(threadId: string, who: string): { bound: BoundThread; why: null } | { bound: BoundThread | null; why: keyof typeof PRIVATE } {
     const bound = d.store.thread(threadId);
     if (!bound) return { bound: null, why: 'notCard' };
     const view = d.view();
-    if (!view.owner || who !== view.owner || bound.authorId !== view.owner) return { bound, why: 'owner' };
+    if (!mayReply(who, bound, view)) return { bound, why: 'owner' };
     if (!d.on()) return { bound, why: 'off' };
     // A press is aimed at the bot whatever the channel's trigger, and is handled now or never.
     if (allowed({ id: threadId, channelId: threadId, authorId: who, mentioned: true }, { ...view, pausedSince: () => false })) return { bound, why: 'blocked' };

@@ -1,7 +1,9 @@
 /**
  * Starting a BB thread from the owner's Discord message (FV-20, NM-3472), limited as NM-3458
  * decided: a run started here is an ordinary BB thread with the permission mode its ceilings allow.
- * The pull-request limit is a line in its brief, and nothing in this plugin enforces it.
+ * The pull-request limit is a line in its brief, and nothing in this plugin enforces it. With
+ * `collaborators` on too (FV-14, NM-3455), a collaborator's own message starts one the same way, on
+ * that collaborator's machine, under their People record's ceiling and the channel's together.
  *
  * This is the whole of it. The plugin starts the thread and says so once. It does not follow the
  * run: no result, status, screenshot or stop comes from here (NM-3459), and nothing here sends into
@@ -15,12 +17,13 @@
  *   everything admission checked and routing derived: the bot running with a usable token, the
  *   switch, a pause, the start window, what kind of channel the id is, the channel record as last
  *   saved, the owner, the route itself, made again under the records as they are (`routeNow`), and
- *   the grammar of the message, read again from the same text: `#dry`, no word of the owner's, a
+ *   the grammar of the message, read again from the same text: `#dry`, no word of the sender's, a
  *   tag before its end, no work tag. A message the seal changed when it was stored starts nothing
  *   (`REDACTED`): the text a start is decided on, and the text the run gets, is the one typed.
  *   A spawn command (`StartAsk.spawn`, `spawn.ts`) is the one message in a thread it starts: in the
- *   thread of a run of the owner's that BB shows still going, with `discordThreadSpawns` on too, in
- *   that run's project, as a child of that run, on the model its `model:` names when it names one.
+ *   thread of a run of the sender's own that BB shows still going, with `discordThreadSpawns` on too
+ *   (and `collaborators`, for a collaborator's run), in that run's project, as a child of that run,
+ *   on the model its `model:` names when it names one.
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -209,6 +212,11 @@ export interface StartSettings {
   replies: boolean;
   /** Spawning a child run from a run's Discord thread (FV-44, `spawn.ts`). Off by default; it needs `on` too. */
   spawns: boolean;
+  /**
+   * Collaborators start runs from their own messages (FV-14, NM-3455). Off by default; it needs `on`
+   * too. A collaborator is anyone on a channel's list who is not the owner.
+   */
+  collaborators: boolean;
 }
 
 /**
@@ -222,9 +230,9 @@ function sameLaunch(now: Outcome | null, was: Extract<Outcome, { kind: 'route' }
   return launch(now) === launch(was);
 }
 
-/** What the owner's message asks to start. */
+/** What the sender's message asks to start. */
 export interface StartAsk {
-  /** The owner's own channel message: the request, and the message that asks for the start. */
+  /** The sender's own channel message: the request, and the message that asks for the start. */
   message: Asked;
   /** The channel record the request was classified under, and when that record was last saved. */
   channel: string;
@@ -232,7 +240,7 @@ export interface StartAsk {
   /**
    * What the classification was made of, to route it again when the start is decided (`routeNow`).
    * `text` is the message's stored text, and the one text there is: the grammar is read from it, and
-   * it goes to the owner's own run as it is, quoted in the brief as data.
+   * it goes to the sender's own run as it is, quoted in the brief as data.
    */
   classified: { text: string; jev: JevAnswers | null; jevError: string | null; images: number; taskProject: string | null; addressed?: boolean };
   /** The work-type roles the message mentioned (`Envelope.roles`): each is a tag only while it counts now. */
@@ -383,7 +391,12 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (sent < window.discordAt + CLOCK_SLACK_MS) {
     return no('it was sent before starting runs from Discord had been on for a minute (after the switch, a pause ending or the plugin loading); send it again');
   }
-  if (!v.owner || ask.message.authorId !== v.owner) return no('only the owner\'s messages start runs');
+  // The owner's message, or a collaborator's while collaborators may start runs. Turning that on or
+  // off ends the window (`openWindow`), so a collaborator's message sent while it was off is in no
+  // open window. Everything below is read from the sender's own People record, the owner's included.
+  if (!v.owner) return no('only the owner\'s messages start runs');
+  const collaborator = ask.message.authorId !== v.owner;
+  if (collaborator && !v.settings.collaborators) return no('only the owner\'s messages start runs');
   // The seal changed the message, so what is stored and read is not what the owner typed, and what
   // it took out could be what would have stopped this start. Nothing of such a message starts a run.
   if (!v.unchanged) return no(REDACTED);
@@ -399,7 +412,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!facts.projects) return no('BB\'s project list could not be read');
   if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
   // A new message in a channel, by Discord's word for the id: never a message in a thread. A spawn is
-  // the one message in a thread that starts a run: in the thread of a run of the owner's that is still
+  // the one message in a thread that starts a run: in the thread of a run of the sender's that is still
   // going, bound to the same request, whose start is the same confirmed run.
   if (from) {
     if (place.bound?.discordThreadId !== from.thread || place.bound.originMessageId !== from.origin || place.bound.authorId !== ask.message.authorId) return no('this thread no longer follows the run the spawn was typed under');
@@ -548,18 +561,22 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (going.channel >= channel.runsAtOnce) return no(`${here} already has ${runs(going.channel)} going, its most at once`, 'runs at once for the channel');
   if (going.all >= v.settings.atOnce) return no(`${going.all} run${going.all === 1 ? ' is' : 's are'} already going from Discord, the most at once`, 'runs at once');
 
+  // Both ceilings and the machine's: the lowest permission mode of the three, and the stricter pull-request limit.
+  const permissionMode = lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode);
   return {
     kind: 'start',
     plan: {
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
       projectId, hostId: host.id, seat: route.seat, work: o.work, provider: run.provider, model: run.model, effort: run.effort,
       serviceTier: run.serviceTier, moved,
-      permissionMode: lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode), pullRequest: seen.ceiling.pullRequest,
+      permissionMode, pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
       brief: buildBrief({
         channel: seen, seat: { seat: route.seat, shape: route.shape, provider: run.provider, model: run.model, effort: run.effort }, work: o.work, why: moved ? [...o.why, `moved to ${run.model} (${effortShown(run.effort)}) ${moved}`] : o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
-        collaborator: false, request: ask.classified.text, startedFromDiscord: true, whole: true,
+        collaborator, request: ask.classified.text, startedFromDiscord: true, whole: true, permissionMode,
+        ...(collaborator ? { requester: { name: person.name, discordUserId: person.discordUserId, githubLogin: person.githubLogin } } : {}),
+        ...(ask.classified.images > 0 ? { images: ask.classified.images } : {}),
       }),
       parentThreadId: from?.runId ?? null,
     },
@@ -578,7 +595,7 @@ export const SLOW = 'BB answered too slowly to be sure of the machine, its login
 
 /**
  * The spawn call's arguments, built at the moment of the call. The brief is the one text input. It
- * goes to the owner's own BB thread with the owner's words as they typed them: a run starts only
+ * goes to the sender's own BB thread with the sender's words as they typed them: a run starts only
  * from a message the seal changed nothing in, so the stored text is the typed one. The title is made of trusted fields. The model, effort,
  * permission mode and service tier are marked explicit, so BB keeps them instead of a default; a
  * seat that gets no tier (`startTier`) is sent none, and none is marked.

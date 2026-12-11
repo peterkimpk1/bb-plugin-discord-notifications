@@ -2,6 +2,7 @@ import { useState, type Dispatch, type SetStateAction } from 'react';
 import type { ChannelView, Overview, PersonView } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
 import { ChannelsPage } from './ChannelsPage.tsx';
+import { CollaboratorStarts } from './CollaboratorStarts.tsx';
 import { LearningPage } from './LearningPage.tsx';
 import { PeoplePage } from './PeoplePage.tsx';
 import { SeatsPage } from './SeatsPage.tsx';
@@ -156,6 +157,7 @@ function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
         </>
       )}
       {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
+      {o.bot.state !== 'off' && <CollaboratorStarts bot={o.bot} onChange={onChange} />}
     </div>
   );
 }
@@ -171,7 +173,7 @@ function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => voi
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
       <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
-        ? `The owner's own messages can start runs; everyone else gets a dry run. Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
+        ? `${bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own messages can start runs; anyone else gets a dry run.' : 'The owner\'s own messages can start runs; everyone else gets a dry run.'} Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
         : 'Every reply is a dry run: the bot starts nothing.'}</span>
       <RolesNote roles={bot.roles} onChange={onChange} />
     </>

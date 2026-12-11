@@ -21,6 +21,8 @@ export interface IntakeContext {
   threshold: number;
   projects: { id: string; name: string }[];
   owner: string | null;
+  /** Collaborators may start runs (`RouteInput.collaboratorStarts`). Unset: only the owner may. */
+  collaboratorStarts?: boolean;
   /** The sender's People record, by Discord user id. */
   personOf(discordUserId: string): Person | null;
   /** The plugin's one sealer. A request passes through it before it is read, sent to Jev or stored. */
@@ -151,7 +153,7 @@ export async function classify(ctx: IntakeContext, input: {
 }
 
 /** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
-export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
+export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'collaboratorStarts' | 'personOf'>;
 
 /** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
 export function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; addressed?: boolean | undefined }): Outcome {
@@ -159,7 +161,7 @@ export function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Pars
     registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
     usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
     threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject,
-    ...(m.addressed === undefined ? {} : { addressed: m.addressed }),
+    ...(m.addressed === undefined ? {} : { addressed: m.addressed }), ...(ctx.collaboratorStarts ? { collaboratorStarts: true } : {}),
   });
 }
 
