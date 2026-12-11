@@ -261,3 +261,31 @@ test('a spawn BB answers late or not at all is never made twice, and only a conf
     assert.ok(!w.repliesIn(id).some(r => /Spawned/.test(r)));
   } finally { await w.stop(); }
 });
+
+test('a summary-only channel still links the child\'s thread, and a thread Discord refuses to open is said plainly, once', async () => {
+  const t = await live({}, { level: 'summary' });
+  try {
+    const { id } = await start(t);
+    const m = reply(t, id, 'spawn Add the card tests #ui');
+    await settled(t, m);
+    await said(t, id, /Spawned/);
+    const opened = t.http.created()[0]!;
+    const confirmation = t.repliesIn(id).find(r => /Spawned/.test(r))!;
+    assert.ok(confirmation.includes(jump(opened.id)), 'the summary carries the link');
+    assert.doesNotMatch(confirmation, /card tests|claude-/, 'and no word of the request or model name');
+  } finally { await t.stop(); }
+
+  const u = await live();
+  try {
+    const { id } = await start(u);
+    u.http.control.respond = c => c.method === 'POST' && c.path === `/channels/${CH}/threads`
+      ? new Response(JSON.stringify({ message: 'Missing Permissions', code: 50013 }), { status: 403, headers: { 'content-type': 'application/json' } })
+      : undefined;
+    const m = reply(u, id, 'spawn Add the card tests #ui');
+    await settled(u, m);
+    await said(u, id, /Its Discord thread could not be opened, so follow it in BB/);
+    assert.equal(spawned(u).length, 2, 'the child runs');
+    assert.equal(u.http.calls.filter(c => c.method === 'POST' && c.path === `/channels/${CH}/threads`).length, 1);
+    assert.deepEqual(u.http.created(), []);
+  } finally { await u.stop(); }
+});

@@ -21,7 +21,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botInteractionAnswer, botTransport } from '../discord/webhook.ts';
+import { botInteractionAnswer, botOpenThread, botTransport } from '../discord/webhook.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
@@ -201,9 +201,13 @@ export function createBot(
     ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.cardDebounceMs ? { debounceMs: deps.cardDebounceMs } : {}),
     ...(deps.steerMs ? { hostMs: deps.steerMs } : {}),
   }) : null;
+  /** The bot opened a run's Discord thread: the run's archive row, and a look at its card. */
+  const runThreadOpened = (id: string) => { recordCreatedRunThread(intake.db, id); steering?.changed(); };
   const handler = createBotIntake({
     prepareEnrollment,
     ...(steering ? { steer: steering } : {}),
+    ...(queue ? { openChild: (commandId: string, channelId: string, name: string, signal: AbortSignal) => openChild(queue, commandId, channelId, name, signal) } : {}),
+    childBound: runThreadOpened,
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.spacingMs ? { spacingMs: deps.spacingMs } : {}),
@@ -235,6 +239,30 @@ export function createBot(
   });
   /** Nothing a log line says may carry a secret, so each goes through the sealer like any other exit. */
   const line = (text: string) => intake.seal.text(text);
+  /**
+   * Opens a spawned run's own Discord thread (`spawn.ts`) under the claim `spawn:thread:<command>`,
+   * written before the call: `opened:<thread>:<server>` once Discord answered with it. A call Discord
+   * definitely refused gives the claim back; one that may have opened a thread keeps it, so no command
+   * ever opens two.
+   */
+  async function openChild(claims: NonNullable<typeof queue>, commandId: string, channelId: string, name: string, signal: AbortSignal): Promise<{ threadId: string; guildId: string } | null> {
+    const key = `spawn:thread:${commandId}`;
+    const held = claims.claimed(key);
+    if (held) {
+      const m = /^opened:(\d{1,20}):(\d{1,20})$/.exec(held.eventId);
+      return m ? { threadId: m[1]!, guildId: m[2]! } : null;
+    }
+    const { token } = settings.current();
+    if (!token || !isBotToken(token) || !claims.claim(key, 'opening')) return null;
+    const opened = await botOpenThread({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, channelId, name, signal);
+    if (opened.kind === 'opened') {
+      claims.reclaim(key, 'opening', `opened:${opened.id}:${opened.guildId}`);
+      return { threadId: opened.id, guildId: opened.guildId };
+    }
+    if (opened.kind === 'refused') claims.release(key, 'opening');
+    bb.log.warn(line(`discord: the thread of the run spawned by message ${commandId} was not opened: ${opened.error}`));
+    return null;
+  }
   let state: BotState = { kind: 'off' };
   const shownState = (): BotState => state.kind === 'ready' && !state.alive() ? { kind: 'stale' } : state;
   let history: ReturnType<typeof createHistory> | null = null;
@@ -701,7 +729,7 @@ export function createBot(
         const transport = botTransport({
           token: s.token, capabilities: BOT_CAPABILITIES, limiter: outbox.limiter, kinds, isChannel,
           opened: id => store.thread(id) !== null,
-          onCreated: id => { recordCreatedRunThread(intake.db, id); steering?.changed(); },
+          onCreated: runThreadOpened,
           trustedPing: () => settings.current().owner || null,
           ...(deps.fetch ? { fetch: deps.fetch } : {}),
         });
@@ -716,8 +744,9 @@ export function createBot(
     /** Call from the settings listener. A new or removed token restarts the bot. */
     settingsChanged(next: BotSettings, prev: BotSettings) {
       if (next.paused !== prev.paused) store.pauses.sync(next.paused);
-      // A token removed ends the start window; a token replaced ends it and opens another.
-      if (next.token !== prev.token) openWindow(next);
+      // A token removed ends the start window; a token replaced ends it and opens another. So does
+      // turning spawning on or off: a spawn command sent before the change starts nothing (`spawn.ts`).
+      if (next.token !== prev.token || next.starts.spawns !== prev.starts.spawns) openWindow(next);
       else { store.windows.sync(startsOpen(next)); anchorWindow(); }
       // A pause stops every download now; each is checked again before anything of it is kept.
       if (next.paused && !prev.paused) handler.interrupt();
@@ -810,6 +839,7 @@ export function createBot(
         user: shown.kind === 'ready' ? shown.user.username : null,
         paused: s.paused,
         startsOn: s.starts.on,
+        threadSpawns: { on: s.starts.spawns, active: s.starts.spawns && s.starts.on && !s.paused && botRunning() },
         channels: intake.channels.list().filter(c => c.discordChannelId).length,
         today: store.counts(startOfToday()),
         starts: starts.counts(dayOf(Date.now())),

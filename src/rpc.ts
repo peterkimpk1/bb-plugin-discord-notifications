@@ -16,6 +16,12 @@ export const botStatusSchema = z.object({
   paused: z.boolean(),
   /** Starting runs from Discord. Off: the bot replies with routes only. */
   startsOn: z.boolean(),
+  /**
+   * Spawning a child run from a run's Discord thread (`discordThreadSpawns`, `spawn.ts`): `on` is the
+   * setting, `active` whether a spawn can start now (it, starting runs from Discord, the bot running
+   * and intake not paused).
+   */
+  threadSpawns: z.object({ on: z.boolean(), active: z.boolean() }),
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),

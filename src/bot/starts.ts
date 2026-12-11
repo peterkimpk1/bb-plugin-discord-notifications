@@ -18,6 +18,9 @@
  *   the grammar of the message, read again from the same text: `#dry`, no word of the owner's, a
  *   tag before its end, no work tag. A message the seal changed when it was stored starts nothing
  *   (`REDACTED`): the text a start is decided on, and the text the run gets, is the one typed.
+ *   A spawn command (`StartAsk.spawn`, `spawn.ts`) is the one message in a thread it starts: in the
+ *   thread of a run of the owner's that BB shows still going, with `discordThreadSpawns` on too, in
+ *   that run's project, as a child of that run, on the model its `model:` names when it names one.
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -63,7 +66,7 @@ import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, floorFor, isEffort, type Registry } from '../intake/registry.ts';
-import { movedWhy, pickRun, seatEffortProblem } from '../intake/fallback.ts';
+import { movedWhy, pickRun, seatEffortProblem, type RunTarget } from '../intake/fallback.ts';
 import type { Catalog } from '../intake/seats.ts';
 import type { JevAnswers } from '../intake/jev.ts';
 import { hasRequest, parseMessage } from '../intake/parse.ts';
@@ -74,6 +77,7 @@ import type { ChannelKind } from '../discord/webhook.ts';
 import { own } from '../own.ts';
 import { allowed, placeOf, sentAt, tagRoles, type Asked, type GateView, type Refusal, type RoleMentions } from './gate.ts';
 import { loginProblem, type Logins } from './logins.ts';
+import { overrideRun } from './spawn.ts';
 import { ENVIRONMENT_PROVIDER_ID, type ProjectEnvironments } from './workspace.ts';
 
 export const PLUGIN_ID = 'discord-notifications';
@@ -175,13 +179,15 @@ export interface StartPlan {
   taskId: string | null;
   title: string;
   brief: string;
+  /** The run a spawn command spawned this from (`spawn.ts`): BB's thread, the new thread's parent. Null for a start from the channel. */
+  parentThreadId: string | null;
 }
 
 /**
  * `effort` is the effort as replies show it (`effortShown`): written for the started reply, never
  * sent, compared or read back as an effort.
  */
-export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | 'effort'> {
+export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | 'effort' | 'parentThreadId'> {
   effort: string;
   state: StartState;
   runThreadId: string | null;
@@ -201,6 +207,8 @@ export interface StartSettings {
   environments: ProjectEnvironments | Error;
   /** A finished run's final reply is posted in its Discord thread (FV-40, `run-replies.ts`). On by default. */
   replies: boolean;
+  /** Spawning a child run from a run's Discord thread (FV-44, `spawn.ts`). Off by default; it needs `on` too. */
+  spawns: boolean;
 }
 
 /**
@@ -232,7 +240,15 @@ export interface StartAsk {
   route: Extract<Outcome, { kind: 'route' }>;
   /** The request carried a `project:` tag: the project is the owner's choice, and nothing changes it. */
   projectTagged: boolean;
+  /**
+   * A spawn command (`spawn.ts`): the Discord thread it was typed in, the request that thread is
+   * bound to, and the run that request started, with its project. `classified.text` is the command's
+   * request, after its first word, and `route` was made without its `model:`.
+   */
+  spawn?: SpawnFrom;
 }
+
+export interface SpawnFrom { thread: string; origin: string; runId: string; projectId: string }
 
 /** What the gate needs that only an outside call can tell, read just before it runs. */
 export interface StartFacts {
@@ -263,6 +279,12 @@ export interface StartFacts {
   overLimit: readonly string[];
   /** The threads this plugin started that BB shows working now, or null when BB could not be read to the end. */
   working: readonly Working[] | null;
+  /**
+   * For a spawn, the run it spawns from as BB has it now (`Steering.runState`): still going, finished
+   * (stopped, failed, gone, or at rest with nothing waiting), or null when BB could not be read.
+   * Undefined for a start from the channel.
+   */
+  parent?: 'going' | 'finished' | null;
   /** These facts are not the ones read just before them: something changed while BB was being read. */
   changed: boolean;
   /** BB took longer than a start allows to answer this read. */
@@ -346,6 +368,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // again, a pause or a reload in between ends it however short it was.
   const window = v.window.current();
   if (!v.settings.on || !window) return no('starting runs from Discord was turned off while this waited');
+  // A spawn needs its own switch on as well. Turning it on or off ends the window (`openWindow`), so a
+  // command sent while it was off is in no open window.
+  const from = ask.spawn;
+  if (from && !v.settings.spawns) return no('spawning runs from Discord was turned off while this waited');
   if (v.window.of(ask.message.id) !== window.seq) {
     return no('starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused, the bot\'s token changed or the plugin restarted; send it again');
   }
@@ -372,8 +398,16 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // the one BB Tasks just gave, so a name or a task that moved while this waited routes elsewhere.
   if (!facts.projects) return no('BB\'s project list could not be read');
   if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
-  // A new message in a channel, by Discord's word for the id: never a message in a thread.
-  if (place.bound) return no('a reply in a thread starts nothing');
+  // A new message in a channel, by Discord's word for the id: never a message in a thread. A spawn is
+  // the one message in a thread that starts a run: in the thread of a run of the owner's that is still
+  // going, bound to the same request, whose start is the same confirmed run.
+  if (from) {
+    if (place.bound?.discordThreadId !== from.thread || place.bound.originMessageId !== from.origin || place.bound.authorId !== ask.message.authorId) return no('this thread no longer follows the run the spawn was typed under');
+    const parent = v.starts.get(from.origin);
+    if (parent?.state !== 'confirmed' || parent.runThreadId !== from.runId) return no('this thread\'s run is not a run BB confirmed');
+    if (facts.parent === undefined || facts.parent === null) return no('BB could not be read, so it cannot be told whether this thread\'s run is still going');
+    if (facts.parent === 'finished') return no('this run has finished, so nothing was started; post a new message in the channel to start another run');
+  } else if (place.bound) return no('a reply in a thread starts nothing');
   if (v.kind === 'rate-limited') return no('the channel type could not be verified within 30 seconds after Discord rate limited the lookup; send the request again');
   if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');
   if (v.kind !== 'channel') return no('this Discord channel is a thread or holds no threads; a run starts only from a message in a text channel');
@@ -395,7 +429,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
 
   // The project: the channel's, or one a tag picked among the channel's; and the task's, when the request tags one.
   const allowedProjects = [channel.projectId, ...channel.otherProjectIds].filter(Boolean);
-  let projectId = o.projectId;
+  // A spawn runs in its parent's project, unless a `project:` tag names one.
+  let projectId = from && !ask.projectTagged ? from.projectId : o.projectId;
   if (!allowedProjects.includes(projectId)) return no(`${here} no longer uses project ${shownId(projectId)}`);
   // The task is the one the `task:` tag names, and nothing else: no key is read out of the request's
   // words. It is the task BB Tasks resolved the tag to, known by its id there and named by BB Tasks'
@@ -467,23 +502,35 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // An effort the registry gave the seat that its own model does not take is the registry's mistake:
   // refused, nothing else tried.
   const rules = { order: reg.effortOrder, floor: floorFor(reg, o.work) };
-  const typedModel = read.spec.model !== undefined;
   const typedEffort = read.spec.effort !== undefined;
-  const misset = typedEffort ? null : seatEffortProblem(facts.catalog, { provider: route.provider, model: route.model, effort: route.effort }, rules);
-  if (misset) return no(route.effort !== null && isEffort(reg, route.effort) ? `the ${route.seat} seat cannot run: ${misset}` : `effort ${effortShown(route.effort)} is no longer in the registry`);
-  const pick = pickRun(seat, route.effort, { catalog: facts.catalog, logins: facts.logins.logins, overLimit: new Set(facts.overLimit) }, rules, { seatOnly: typedModel, typedEffort });
-  if (!pick.ok) {
-    const first = pick.skipped[0];
-    const signedOut = !first || first.why.endsWith('is not signed in on your machine');
-    const reason = signedOut ? loginProblem(facts.logins.logins, at) ?? `${route.seat} cannot run.` : `the ${route.seat} seat cannot run: ${first.why}.`;
-    const rest = typedModel ? 'model: names a model, so nothing else is tried.'
-      : typedEffort ? `No fallback and no other model BB lists could run it at effort ${effortShown(route.effort)}, the effort you typed.`
-        : 'No fallback and no other provider BB lists could run it.';
-    return no(`${reason} ${rest} Your machine is ${shownId(host.id)}`);
+  const available = { catalog: facts.catalog, logins: facts.logins.logins, overLimit: new Set(facts.overLimit) };
+  // A spawn's `model:` is a model BB lists, run on the seat's work in place of the seat's own: the
+  // seat's own model and effort are not what runs, so they are not checked (`spawn.ts`).
+  const override = from ? read.spec.model ?? null : null;
+  let run: RunTarget;
+  let moved: string | null = null;
+  if (override !== null) {
+    const chosen = overrideRun(override, seat.provider, { routed: route.effort, typed: typedEffort }, available, rules);
+    if (!chosen.ok) return no(chosen.why);
+    run = chosen.run;
+  } else {
+    const typedModel = read.spec.model !== undefined;
+    const misset = typedEffort ? null : seatEffortProblem(facts.catalog, { provider: route.provider, model: route.model, effort: route.effort }, rules);
+    if (misset) return no(route.effort !== null && isEffort(reg, route.effort) ? `the ${route.seat} seat cannot run: ${misset}` : `effort ${effortShown(route.effort)} is no longer in the registry`);
+    const pick = pickRun(seat, route.effort, available, rules, { seatOnly: typedModel, typedEffort });
+    if (!pick.ok) {
+      const first = pick.skipped[0];
+      const signedOut = !first || first.why.endsWith('is not signed in on your machine');
+      const reason = signedOut ? loginProblem(facts.logins.logins, at) ?? `${route.seat} cannot run.` : `the ${route.seat} seat cannot run: ${first.why}.`;
+      const rest = typedModel ? 'model: names a model, so nothing else is tried.'
+        : typedEffort ? `No fallback and no other model BB lists could run it at effort ${effortShown(route.effort)}, the effort you typed.`
+          : 'No fallback and no other provider BB lists could run it.';
+      return no(`${reason} ${rest} Your machine is ${shownId(host.id)}`);
+    }
+    run = pick.run;
+    moved = movedWhy(pick);
   }
-  const run = pick.run;
   if (FIRST_PROVIDERS.has(run.provider) && (run.effort === null || !REASONING.includes(run.effort))) return no(`effort ${effortShown(run.effort)} is not a BB reasoning level`);
-  const moved = movedWhy(pick);
 
   // Every fact above was read twice, and the gate decided on the second reading. If the two differ,
   // or the second took too long, what it showed may already be untrue. The caller measures the
@@ -514,6 +561,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
         channel: seen, seat: { seat: route.seat, shape: route.shape, provider: run.provider, model: run.model, effort: run.effort }, work: o.work, why: moved ? [...o.why, `moved to ${run.model} (${effortShown(run.effort)}) ${moved}`] : o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
         collaborator: false, request: ask.classified.text, startedFromDiscord: true, whole: true,
       }),
+      parentThreadId: from?.runId ?? null,
     },
   };
 }
@@ -555,6 +603,8 @@ export function spawnRequest(plan: StartPlan): SpawnArgs {
     // Seeding metadata attributes the thread to this plugin. It is how `findRun` finds it again, and
     // how a working thread is placed in its channel and on its task without this plugin's own record.
     pluginMetadata: { discordRequest: plan.requestId, channel: plan.channel, ...(plan.taskId ? { taskId: plan.taskId } : {}) },
+    // A spawn's thread is a child of the run it was spawned from, in BB's own thread tree.
+    ...(plan.parentThreadId ? { parentThreadId: plan.parentThreadId } : {}),
   };
 }
 

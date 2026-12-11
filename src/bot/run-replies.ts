@@ -146,7 +146,8 @@ export function createRunReplies(d: {
   now?: () => number;
 }) {
   const now = d.now ?? (() => Date.now());
-  type Row = { discord_id: string; run_id: string; archive: string | null; channel: string; parent_channel_id: string };
+  /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
+  type Row = { discord_id: string; origin: string; run_id: string; archive: string | null; channel: string; parent_channel_id: string };
   type Decided = { outcome: Outcome; payloads: DiscordPayload[] | null };
 
   /** What to do with a run now, or null to look again later: it works, or BB could not be read. */
@@ -179,16 +180,17 @@ export function createRunReplies(d: {
     const added = d.db.transaction(() => {
       const fresh = d.db.prepare('INSERT INTO bot_run_replies(run_id, discord_id, outcome, at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO NOTHING')
         .run(row.run_id, row.discord_id, decided.outcome, now()).changes === 1;
-      if (fresh && decided.payloads) d.delivery.postPayloads(runReplyEventId(row.discord_id), replyLane(row.discord_id), BOT, decided.payloads, new Map());
+      // One reply per request, in the run's own thread: a spawned run's is the thread opened for it (`spawn.ts`).
+      if (fresh && decided.payloads) d.delivery.postPayloads(runReplyEventId(row.origin), replyLane(row.discord_id), BOT, decided.payloads, new Map());
       return fresh;
     })();
     if (added && decided.payloads) d.queued();
   }
 
   async function pass(current: () => boolean, signal: AbortSignal) {
-    // The thread under a request has the request's id: only such a thread, opened for this run, is posted to.
-    const rows = d.db.prepare(`SELECT a.discord_id, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id
-      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id AND t.origin_message_id=a.discord_id
+    // Only a thread the bot opened for this run is posted to: under its request, or for a spawned run (`spawn.ts`).
+    const rows = d.db.prepare(`SELECT a.discord_id, t.origin_message_id AS origin, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id
+      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
       WHERE a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM bot_run_replies r WHERE r.run_id=a.run_id)
         AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)
       ORDER BY a.rowid`).all() as Row[];

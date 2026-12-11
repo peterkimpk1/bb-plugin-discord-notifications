@@ -213,7 +213,15 @@ failed run gets a short failure line instead of its text. With
 card in that thread with its state, its task's GitHub issue, its pull request,
 the question it waits on as buttons, and Stop. The owner's typed reply there
 goes to the run, only the owner's presses count, and merging, deploying,
-production and approvals stay in BB. No start is
+production and approvals stay in BB. With `discordThreadSpawns` on (off by
+default, `src/bot/spawn.ts`) and starting runs on, the owner's
+`spawn <request> #work [model:<id>] [effort:<level>]` in the thread of a run
+that is still going starts a child BB thread whose parent is that run, in its
+project, within the channel's ceiling and the caps. The work tag is required.
+`model:` names a model BB lists, and a retired, unknown or signed-out model or
+an effort it does not take is refused. The child gets its own linked Discord
+thread in the same channel, where steering, Stop and its final reply work, and
+the parent's thread gets a confirmation linking to it, with no BB link. No start is
 decided by the machine's wall clock: a message's time and its start window's
 are both Discord's. Each clock lookup uses a unique URL. The plugin accepts a Date
 only when the CDN reports an origin response, Age is absent, and the Date's second
