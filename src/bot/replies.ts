@@ -66,6 +66,22 @@ const DRY_WHY: Record<DryWhy, string> = {
   'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
 };
 
+/**
+ * Why a spawn command (`spawn.ts`) started nothing before the start gate was asked. Every one starts
+ * nothing and sends nothing to the run the thread follows.
+ */
+export type SpawnWhy = 'off' | 'no-run' | 'no-tag' | 'tag-place' | 'no-request' | 'asked-dry' | 'redacted' | 'approval';
+const SPAWN_WHY: Record<SpawnWhy, string> = {
+  off: 'Spawning runs from Discord is off, so nothing was started and nothing was sent to the run.',
+  'no-run': 'This thread has no run of yours that BB confirmed to spawn from, so nothing was started.',
+  'no-tag': 'A spawn needs a work tag at its end, such as #ui, so nothing was started. For example: `spawn Add the card tests #ui`.',
+  'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message: `spawn Add the card tests #ui effort:high`.',
+  'no-request': 'A spawn needs a request in your own words before its tags, so nothing was started.',
+  'asked-dry': '#dry was given, so nothing was started.',
+  redacted: 'Part of your message was removed before anything read it, so nothing was started. Send it again without the secret or the link only this machine opens.',
+  approval: 'Merging, deploying, approving and anything that touches production are not done from Discord, so nothing was started. Do it in BB.',
+};
+
 /** Where a tag goes, said wherever a tag before the end was not read. */
 const TAG_PLACE = 'Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`.';
 
@@ -118,6 +134,10 @@ const FIXED = {
   'steer-unread': 'BB could not be read, so nothing was sent. Try again, or continue in BB.',
   'steer-refused': 'BB did not take it, so nothing was sent. Try again, or continue in BB.',
   'steer-unknown': 'BB did not answer in time, so it may or may not have reached the run. Check the run in BB before you send it again.',
+  // Spawning a run from a run's Discord thread (FV-44, `spawn.ts`).
+  spawned: '**Spawned.** It has a Discord thread of its own.',
+  'spawned-unthreaded': '**Spawned.** Its Discord thread could not be opened, so follow it in BB.',
+  ...Object.fromEntries((Object.keys(SPAWN_WHY) as SpawnWhy[]).map(w => [`spawn-${w}`, `**Not spawned.** ${SPAWN_WHY[w]}`])) as Record<`spawn-${SpawnWhy}`, string>,
 } as const;
 type Fixed = keyof typeof FIXED;
 
@@ -138,13 +158,28 @@ export type SummaryLine =
   /** The name of the Discord thread a reply goes into. */
   | { thread: ThreadLabel }
   /** The seat of an unconfirmed start on a provider other than Claude Code and Codex, to check on the Seats page. */
-  | { seatCheck: { seat: string; provider: string } };
+  | { seatCheck: { seat: string; provider: string } }
+  /**
+   * A Discord thread the bot opened, as a link: Discord's ids for its server and the thread, both
+   * snowflakes. `to` says which: a spawned run's own thread, or the thread it was spawned from.
+   */
+  | { link: ThreadLink };
 
 /**
  * What a Discord thread under a request is named from: the request's work type and task key, when it
  * has them, and the message's own Discord ID. Never the channel's name, which someone wrote.
  */
 export interface ThreadLabel { work: string | null; task: string | null; messageId: string }
+
+/**
+ * A Discord thread the bot opened: Discord's ids for its server and the thread. `to` says which: a
+ * spawned run's own thread, or the thread it was spawned from.
+ */
+export interface ThreadLink { guildId: string; threadId: string; to: 'child' | 'parent' }
+const SNOWFLAKE = /^\d{17,20}$/;
+/** The link Discord opens a thread with, made of two snowflakes and nothing else; null for any other value. */
+export const jumpLink = (t: { guildId: string; threadId: string }): string | null =>
+  SNOWFLAKE.test(t.guildId) && SNOWFLAKE.test(t.threadId) ? `https://discord.com/channels/${t.guildId}/${t.threadId}` : null;
 
 /** The only way summary lines become text. A value not shaped as its kind is left out or named as unnamed. */
 export function renderSummary(lines: SummaryLine[]): string {
@@ -161,6 +196,10 @@ export function renderSummary(lines: SummaryLine[]): string {
     if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
     if ('seatCheck' in l) return NAME.test(l.seatCheck.seat) && NAME.test(l.seatCheck.provider) ? [seatCheck(l.seatCheck)] : [];
     if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
+    if ('link' in l) {
+      const link = jumpLink(l.link);
+      return link ? [l.link.to === 'child' ? `Thread: ${link}` : `Spawned from: ${link}`] : [];
+    }
     if ('thread' in l) {
       const task = summaryTask(l.thread.task);
       const work = l.thread.work && NAME.test(l.thread.work) ? l.thread.work : 'request';
@@ -385,6 +424,32 @@ export function started(s: { work: string; seat: string; model: string; effort: 
     ),
     fixed(s.replies ? 'reply-here' : 'follow-in-bb'),
   );
+}
+
+/** A spawn command that started nothing before the start gate was asked (`spawn.ts`). One that asks for the command again says how it reaches the bot. */
+export const spawnRefused = (why: SpawnWhy, r: Reach = null): Reply =>
+  join(fixed(`spawn-${why}`), why === 'no-tag' || why === 'tag-place' || why === 'no-request' || why === 'redacted' ? reach(r) : join());
+
+/**
+ * What a spawn command started, said in the thread it was typed in: the route and what runs it, and
+ * the link to the child's own Discord thread, or that it has none. Fixed words over typed values, and
+ * no BB link. `moved` as in `started`.
+ */
+export function spawned(s: { work: string; seat: string; model: string; effort: string; task: string | null; moved?: string | null; link: ThreadLink | null }): Reply {
+  const route = s.moved ? `${s.work} → ${s.seat}, moved to ${s.model} (${s.effort}) ${s.moved}` : `${s.work} → ${s.seat} (${s.model}, ${s.effort})`;
+  const link = s.link && jumpLink(s.link);
+  return join(
+    link
+      ? { full: [`**Spawned.** ${route}, in its own thread: ${link}`], summary: [{ say: 'spawned' }, { route: { work: s.work, seats: [s.seat] } }, { link: s.link! }] }
+      : { full: [`**Spawned.** ${route}. Its Discord thread could not be opened, so follow it in BB.`], summary: [{ say: 'spawned-unthreaded' }, { route: { work: s.work, seats: [s.seat] } }] },
+    taskLine(s.task),
+  );
+}
+
+/** The first message in a spawned run's own thread: where it was spawned from, then what started. */
+export function childStarted(started_: Reply, from: ThreadLink): Reply {
+  const link = jumpLink(from);
+  return join(link ? { full: [`Spawned from ${link}`], summary: [{ link: from }] } : join(), started_);
 }
 
 /**

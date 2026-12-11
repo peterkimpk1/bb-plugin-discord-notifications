@@ -69,7 +69,9 @@ import * as say from './replies.ts';
 import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
-import { BOT, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
+import { BOT, childEventId, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
+import { asksApproval } from './card.ts';
+import { spawnBody, spawnRoute } from './spawn.ts';
 import type { Catalog } from '../intake/seats.ts';
 import type { UsageSource } from './logins.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -119,7 +121,15 @@ export interface BotIntakeDeps {
    * Steering a run from its Discord thread (`steer.ts`). It decides the owner's reply in their run's
    * thread while `discordSteering` is on; without it, or with that off, the reply gets the dry reply.
    */
-  steer?: Pick<Steering, 'reply'>;
+  steer?: Pick<Steering, 'reply' | 'runState'>;
+  /**
+   * Opens the Discord thread of a run a spawn command started (`spawn.ts`), in the parent run's
+   * channel, once per command: claimed before the call, so a command handled again never opens a
+   * second. Null when none was opened, or one may have been and it is not known which.
+   */
+  openChild?(commandId: string, channelId: string, name: string, signal: AbortSignal): Promise<{ threadId: string; guildId: string } | null>;
+  /** Called in the commit that binds a spawned run's thread: the run's archive row, and a look at its card. */
+  childBound?(threadId: string): void;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
   now?: () => number;
@@ -218,6 +228,11 @@ interface Plan {
    * settled state come from the record as it then stands: an event may have confirmed it meanwhile.
    */
   start?: { requestId: string; outcome: SpawnOutcome };
+  /**
+   * A spawn command's start (`spawn.ts`): the run thread it was typed in, and the child's own Discord
+   * thread once BB confirmed the start and Discord opened it; null when it was not opened.
+   */
+  spawned?: { parent: BoundThread; child: { threadId: string; guildId: string } | null };
   /**
    * The start waits for a spaced provider's last spawn to start (`SPACED_PROVIDERS`): nothing was
    * reserved or called yet. It decides again after the wait, and makes the call then; the plan it
@@ -349,7 +364,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
-    const enrollment = !bound ? d.prepareEnrollment?.() : undefined;
+    const enrollment = !bound || spawnBody(e.text) !== null ? d.prepareEnrollment?.() : undefined;
     const finish = (planned: Plan): Handled => {
       const plan = withSkipped(planned, d.intake.images.of(e.id), channel);
       if (signal.aborted) throw new Stopped('stopped');
@@ -475,6 +490,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
+    // The owner's spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
+    const body = bound && !open && d.starts && e.authorId === (d.current().owner || null) ? spawnBody(e.text) : null;
+    if (bound && body !== null) return spawnFor(e, claim, channel, bound, body, signal);
     // The owner's reply in their run's thread, while steering is on: it goes to the run, or is told
     // why not (`steer.ts`). Nothing classifies it, and the gate's check is read again before each call.
     if (bound && !open && d.steer && e.authorId === (d.current().owner || null)) {
@@ -516,10 +534,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     let taskProject: string | null = null;
     if (on && d.starts && e.authorId === owner && !bound) {
       const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: pick ? {} : roles });
-      if (spec.task && !spec.project) {
-        try { taskProject = (await bounded(d.starts.tasks.facts(spec.task, signal), signal, TASKS_MS))?.bbProjectId ?? null; }
-        catch (error) { if (signal.aborted) throw error; }
-      }
+      taskProject = await taskProjectOf(spec, signal);
     }
     const c = await classifyInTime(context, {
       text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
@@ -590,6 +605,83 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
+   * The project of the task a request tags, from BB Tasks, when it names no project itself: a start
+   * is in its task's project. Null when there is none, or BB Tasks could not give it; the gate then
+   * says what is wrong with the task.
+   */
+  async function taskProjectOf(spec: { task?: string | undefined; project?: string | undefined }, signal: AbortSignal): Promise<string | null> {
+    if (!spec.task || spec.project) return null;
+    try { return (await bounded(d.starts!.tasks.facts(spec.task, signal), signal, TASKS_MS))?.bbProjectId ?? null; }
+    catch (error) { if (signal.aborted) throw error; return null; }
+  }
+
+  /**
+   * The owner's spawn command in a run's thread (`spawn.ts`). Nothing classifies it: its request is
+   * routed as a channel message with those tags is, without its `model:`, and the start gate decides
+   * it in spawn mode. A command handled again after its spawn call reads BB and never calls again.
+   */
+  async function spawnFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread, body: string, signal: AbortSignal): Promise<Plan> {
+    const s = d.starts!;
+    const none = { work: null, task: null };
+    const reach = reachFor(channel);
+    const refuse = (why: say.SpawnWhy): Plan => ({ state: 'refused', why: `not spawned: ${why}`, reply: say.spawnRefused(why, reach), label: none, row: null });
+    const made = s.store.get(e.id);
+    if (made) return withChild(e, bound, { state: 'replied', why: 'spawned', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal);
+    const settings = s.settings();
+    if (!settings.on || !settings.spawns) return refuse('off');
+    const parent = s.store.get(bound.originMessageId);
+    if (parent?.state !== 'confirmed' || !parent.runThreadId || bound.authorId !== e.authorId) return refuse('no-run');
+    if (asksApproval(body)) return refuse('approval');
+    if (!d.store.unchanged(e.id)) return refuse('redacted');
+    let context: IntakeContext;
+    try { context = await d.intake.context(signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(true, reach), label: none, row: null };
+    }
+    if (context.seal.text(body) !== body) return refuse('redacted');
+    const roles = tagRoles(e.roles, view());
+    const read = parseMessage(body, { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles });
+    if (read.spec.dry) return refuse('asked-dry');
+    if (!hasRequest(read.text)) return refuse('no-request');
+    if (read.misplaced.length) return refuse('tag-place');
+    if (read.spec.work === undefined) return refuse('no-tag');
+    const taskProject = await taskProjectOf(read.spec, signal);
+    const images = keptCount(d.intake.images.of(e.id));
+    const o = spawnRoute(context, body, { channel, author: e.authorId, images, taskProject, roles }).outcome;
+    // A work tag routes to one work type or is refused (`explicitRoute`); nothing asks which.
+    if (o.kind !== 'route') {
+      const why = o.kind === 'refused' ? o.why : ['it does not route to one kind of work'];
+      return { state: 'refused', why: why.join('; '), reply: say.refused(why, true, reach, o.kind === 'refused' ? o.route : undefined), label: none, row: null };
+    }
+    // The child's thread is opened in the channel the parent's thread is in: Discord's word for it, as for a new request.
+    const kind = await d.kinds.of(bound.parentChannelId, signal, true);
+    if (signal.aborted) throw new Stopped('stopped');
+    const ask: StartAsk = {
+      message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt, route: o, projectTagged: read.spec.project !== undefined,
+      classified: { text: body, jev: null, jevError: null, images, taskProject, addressed: true },
+      ...(e.roles ? { roles: e.roles } : {}),
+      spawn: { thread: bound.discordThreadId, origin: bound.originMessageId, runId: parent.runThreadId, projectId: parent.projectId },
+    };
+    const plan: Plan = { state: 'refused', why: 'not spawned', reply: null, label: { work: o.work, task: null }, row: null };
+    return withChild(e, bound, await startFor(claim, ask, plan, signal, kind === 'rate-limited'), signal);
+  }
+
+  /**
+   * A spawn's plan with its child's own Discord thread: opened once BB confirmed the start, while the
+   * command may still be answered. A start that waits (`later`) opens it when it has started.
+   */
+  async function withChild(e: Envelope, bound: BoundThread, plan: Plan, signal: AbortSignal): Promise<Plan> {
+    const later = plan.later;
+    if (later) return { ...plan, later: async () => withChild(e, bound, await later(), signal) };
+    if (plan.start?.outcome.kind !== 'confirmed' || allowed(askedOf(e), view()) || !d.openChild) return { ...plan, spawned: { parent: bound, child: null } };
+    const name = say.threadName({ work: plan.label.work, task: plan.label.task, messageId: e.id });
+    const child = await d.openChild(e.id, bound.parentChannelId, name, signal);
+    if (signal.aborted) throw new Stopped('stopped');
+    return { ...plan, spawned: { parent: bound, child } };
+  }
+
+  /**
    * Asks Discord the time for the open start window when it has none yet. The call is made after the
    * window opened, so the time Discord answers with is not before the opening, by Discord's clock:
    * what a message's own Discord time is held against (`startGate`). Run when a window opens, and
@@ -631,7 +723,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * find a spaced provider free.
    */
   async function attempt(claim: string, ask: StartAsk, plan: Plan, signal: AbortSignal, rateLimited: boolean): Promise<Attempt> {
-    const { facts, began } = await startFacts(ask.route.task, ask.message.authorId, signal);
+    const { facts, began } = await startFacts(ask.route.task, ask.message.authorId, ask.spawn?.runId ?? null, signal);
     if (signal.aborted) throw new Stopped('stopped');
     const verdict = decide(ask, facts, rateLimited);
     if (verdict.kind === 'start' && SPACED_PROVIDERS.has(verdict.plan.provider) && spacing.pending(verdict.plan.provider)) return { kind: 'wait', provider: verdict.plan.provider };
@@ -684,12 +776,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     // The tagged task's project as BB Tasks just gave it. A task that cannot be read now, or is gone,
     // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
-    const routeAgain = routing && channelNow ? routeNow(routing, ask.classified, { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) }) : null;
+    const under = channelNow && { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) };
+    const routeAgain = routing && under ? (ask.spawn ? spawnRoute(routing, ask.classified.text, under).outcome : routeNow(routing, ask.classified, under)) : null;
+    // A spawn's thread is opened in the channel its parent's thread is in: that is the channel Discord's word is needed for.
+    const where = ask.spawn ? placeOf(ask.message.channelId, view()).bound?.parentChannelId ?? ask.message.channelId : ask.message.channelId;
     const verdict = startGate(ask, facts, {
       routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
-      running: d.current().running, kind: d.kinds.known(ask.message.channelId) ?? (rateLimited ? 'rate-limited' : null),
+      running: d.current().running, kind: d.kinds.known(where) ?? (rateLimited ? 'rate-limited' : null),
     });
     return verdict;
   }
@@ -775,7 +870,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * spawn call is made only while that reading is no older than `FRESH_MS` (`startFor`), so that is
    * the longest such a change can go unseen.
    */
-  async function startFacts(taskKey: string | null, author: string, signal: AbortSignal): Promise<{ facts: StartFacts; began: number }> {
+  async function startFacts(taskKey: string | null, author: string, parentRun: string | null, signal: AbortSignal): Promise<{ facts: StartFacts; began: number }> {
     const s = d.starts!;
     const failed = <T>(fallback: T) => (e: unknown): T => { if (signal.aborted) throw e; return fallback; };
     const read = async () => {
@@ -789,7 +884,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         const working = await workingAmong(s.threads, task.threads, signal);
         return working ? { ...task, working } : 'unreadable';
       };
-      const [hosts, projects, logins, task, working, catalog, overLimit] = await Promise.all([
+      const [hosts, projects, logins, task, working, catalog, overLimit, parent] = await Promise.all([
         s.hosts(signal).catch(failed(null)),
         d.intake.projectsNow(signal).catch(failed(null)),
         hostId ? (d.logins ? d.logins(hostId, signal) : Promise.resolve(null)).then(l => ({ hostId, logins: l })) : Promise.resolve(null),
@@ -800,6 +895,8 @@ export function createBotIntake(d: BotIntakeDeps) {
         // the usage as no limit.
         bounded(s.catalog(signal), signal, FRESH_MS).catch(failed(null)),
         hostId && s.usage ? bounded(s.usage(hostId, signal), signal, FRESH_MS).then(u => [...(u ?? [])].sort()).catch(failed<string[]>([])) : Promise.resolve([] as string[]),
+        // A spawn's parent run, as BB has it now (`Steering.runState`): read with the rest, so it is compared too.
+        parentRun === null ? Promise.resolve(undefined) : d.steer ? d.steer.runState(parentRun, signal) : Promise.resolve(null),
       ]);
       if (signal.aborted) throw new Stopped('stopped');
       // What the gate reads of them, in one fixed order, so two readings compare as text.
@@ -811,8 +908,9 @@ export function createBotIntake(d: BotIntakeDeps) {
         working: working && working.map(w => [w.threadId, w.channel, w.taskId]).sort(),
         catalog: catalog && Object.entries(catalog).map(([id, p]) => [id, 'error' in p ? p.error : p.models.map(m => [m.model, m.efforts, m.defaultEffort ?? null, m.bbDefault ?? null])]).sort(),
         overLimit,
+        parent: parent ?? 'none',
       });
-      return { facts: { hosts, projects, logins, task, working, catalog, overLimit }, shown, began, took: mono() - began };
+      return { facts: { hosts, projects, logins, task, working, catalog, overLimit, ...(parent === undefined ? {} : { parent }) }, shown, began, took: mono() - began };
     };
     const first = await read();
     const second = await read();
@@ -913,7 +1011,7 @@ export function createBotIntake(d: BotIntakeDeps) {
    * record as it stands after. The reply is fixed text made of the record's trusted fields: the
    * route, the task, the BB thread. Nothing the run writes is ever repeated into Discord.
    */
-  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: say.Reply } {
+  function applyStart(start: NonNullable<Plan['start']>): { state: Settled; why: string; reply: say.Reply; record: StartRecord } {
     const s = d.starts!.store;
     const o = start.outcome;
     if (o.kind === 'confirmed') s.confirm(start.requestId, o.threadId, now());
@@ -923,7 +1021,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     s.prune(r.sentAt);
     if (r.state === 'confirmed' && r.runThreadId) {
       return {
-        state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
+        record: r, state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
         reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest, replies: d.starts!.settings().replies, moved: r.moved }),
       };
     }
@@ -931,10 +1029,16 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A seat on another provider than Claude Code and Codex had its tier and effort checked when it was saved, not now: name it.
     const check = FIRST_PROVIDERS.has(r.provider) ? null : { seat: r.seat, provider: r.provider };
     return {
-      state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}${check ? `; check seat ${check.seat} on ${check.provider} on the Seats page` : ''}`,
+      record: r, state: 'unconfirmed', why: `start not confirmed: ${r.detail ?? 'no answer from BB'}${check ? `; check seat ${check.seat} on ${check.provider} on the Seats page` : ''}`,
       reply: say.unconfirmed({ hostId: r.hostId, title: r.title, task: r.task, requestId: r.requestId, check }),
     };
   }
+
+  /** What a confirmed spawn says where it was typed: what runs, and its own thread, or that it has none. */
+  const spawnedReply = (r: StartRecord, child: { threadId: string; guildId: string } | null): say.Reply => say.spawned({
+    work: r.work, seat: r.seat, model: r.model, effort: r.effort, task: r.task, moved: r.moved,
+    link: child && { guildId: child.guildId, threadId: child.threadId, to: 'child' },
+  });
 
   /**
    * Everything a handled message does, in one transaction. The gate's settings check runs again
@@ -954,7 +1058,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     const result = d.store.transaction(() => {
       const revoked = plan.start ? null : allowed(askedOf(e), view());
       const started = plan.start ? applyStart(plan.start) : null;
-      const reply = started ? started.reply : plan.reply;
+      // A spawn BB confirmed is said where it was typed with a link to its own thread; its Started goes in that thread.
+      const spawned = plan.spawned && started?.state === 'started' ? plan.spawned : null;
+      const reply = spawned && started ? spawnedReply(started.record, spawned.child) : started ? started.reply : plan.reply;
       const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : started ? { action: started.state, why: started.why } : { action: plan.state, why: plan.why };
       if (!d.store.settle(e.id, claim, done.action, done.why, now())) throw new Error('The message is no longer this pass\'s to settle');
       const lane = e.where === 'channel' ? e.id : e.channelId;
@@ -975,6 +1081,14 @@ export function createBotIntake(d: BotIntakeDeps) {
         afterCommit = enrollment?.([e.id]);
       }
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);
+      // A spawned run's own thread, bound to the command: its card, its replies and its final reply go there.
+      const child = spawned?.child;
+      if (child && started && d.store.bind({ discordThreadId: child.threadId, originMessageId: e.id, channel: place.channel.id, parentChannelId: spawned.parent.parentChannelId, authorId: e.authorId, request: e.text }, now())) {
+        d.childBound?.(child.threadId);
+        afterCommit = enrollment?.([child.threadId]);
+        const first = say.childStarted(started.reply, { guildId: child.guildId, threadId: spawned.parent.discordThreadId, to: 'parent' });
+        d.delivery.postPayloads(childEventId(e.id), replyLane(child.threadId), BOT, replyPayloads(first, now(), { threadId: child.threadId, under: null }, d.intake.seal), new Map());
+      }
       enqueue(e.id, reply, target);
       // After the reply, in its lane: the reaction changes only once the reply went out.
       end(e, lane, ENDS[done.action]);
@@ -1041,7 +1155,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // and what counts for the run's reply is whether intake is paused now.
     const refused = withdraws ? null : allowed(origin, r.kind === 'run' ? { ...v, pausedSince: () => false } : v);
     if (refused) return no(`Not sent: ${refused.why}`);
-    if (write && !aimsAtOrigin(write, origin, r.kind === 'reaction')) return no(ELSEWHERE);
+    if (write && !aimsAtOrigin(write, origin, r.kind)) return no(ELSEWHERE);
     // A request outside the bot's own threads is a new request in a channel: Discord's word for that id.
     const kind = d.store.thread(origin.channelId) ? 'channel' : d.kinds.known(origin.channelId);
     if (kind !== null && kind !== 'channel') return no(NOT_A_CHANNEL);
@@ -1113,11 +1227,16 @@ export function createBotIntake(d: BotIntakeDeps) {
   /**
    * Whether a row writes where request `origin` lives. A message in a channel is answered in the
    * thread on that message; a message in the bot's thread, in that thread. A reaction goes on the
-   * message itself.
+   * message itself. What a spawn command started (`spawn.ts`) speaks in the thread the bot opened for
+   * it: its first message there, and its run's final reply. A command that has no such thread
+   * writes neither.
    */
-  function aimsAtOrigin(write: OutgoingRow['write'], origin: { id: string; channelId: string }, reaction: boolean): boolean {
-    if (reaction) return write.kind === 'reaction' && write.channelId === origin.channelId && write.messageId === origin.id;
+  function aimsAtOrigin(write: OutgoingRow['write'], origin: { id: string; channelId: string }, kind: NonNullable<ReturnType<typeof repliedTo>>['kind']): boolean {
+    if (kind === 'reaction') return write.kind === 'reaction' && write.channelId === origin.channelId && write.messageId === origin.id;
     if (write.kind !== 'thread') return false;
+    const child = kind === 'run' || kind === 'child' ? d.store.childThread(origin.id) : null;
+    if (child) return write.threadId === child.discordThreadId && write.under === null;
+    if (kind === 'child') return false;
     if (d.store.thread(origin.channelId)) return write.threadId === origin.channelId && write.under === null;
     return write.threadId === origin.id && (write.under === null || write.under.channelId === origin.channelId);
   }

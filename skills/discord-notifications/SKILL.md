@@ -913,6 +913,69 @@ thread gets the dry reply.
   the buttons locked on it, with a line that BB has not confirmed it yet while
   BB still lists the question.
 
+### Spawning a child run
+
+`discordThreadSpawns` (off by default) lets the owner start a child run from
+the Discord thread of a run that is still going (`src/bot/spawn.ts`, FV-44).
+It needs `discordStarts` on too. With it off, a spawn command starts nothing,
+is not sent to the run, and the reply says spawning is off.
+
+```text
+@factory-bot spawn Add the card tests #ui model:claude-sonnet-5-5 effort:high
+```
+
+- The grammar: `spawn` is the first word, after the mention the channel's
+  trigger asks for. The rest is a request as a channel message is: the owner's
+  own words, then the tags, read only at the end. `#work` (or `work:`) is
+  required. A command without one is refused and falls back to nothing.
+  `model:<id>`, `effort:<level>`, `task:<key>` and `project:<name>` are
+  optional. Any other message in the thread goes to steering exactly as before.
+- With no override, the child runs as the work tag routes: the registry's
+  seat, model and effort, with its fallbacks.
+- `model:` names a model BB lists now (`catalogFrom`), run on the routed seat's
+  work in place of the seat's own model. It is not a registry seat, as it is in
+  a channel message. It is refused when BB lists no such model, when the model
+  is retired (Codex, and the gpt-6 sol and astra models), when its provider is
+  not signed in on the owner's machine or is at its usage limit, and when it
+  takes no effort this work can use. Refusals name the tag, never the value.
+- `effort:` is read as in a channel message: a level of the registry's order,
+  at or above the work's floor. With `model:`, the model must take it; without
+  `effort:`, the routed effort is used when the model takes it, else BB's
+  default for the model.
+- What a spawn creates: a new visible BB thread with `parentThreadId` set to
+  the parent run's BB thread. It runs in the parent run's project unless
+  `project:` names another the channel allows (a task tag in another project
+  moves it as in a channel start). It is an ordinary start from Discord: the
+  same gate, the channel's ceiling, the caps (`startsPerDay`, `startsAtOnce`
+  and the channel's caps all count it), the same claim and reconciliation, and
+  the same start window. The start record is keyed by the command's message.
+- Its own thread: once BB confirmed the child, the bot opens a public Discord
+  thread for it in the parent's channel (Start Thread without Message), named
+  as every request thread is, with no word of the request. The open is claimed
+  first (`spawn:thread:<message id>`): a command handled again never opens a
+  second, and one Discord may have opened is never opened again. The child's
+  thread gets its Started message with a link back to the parent's thread, its
+  card, its final reply, and takes steering, Stop and presses like any run's
+  thread. The parent's thread gets one confirmation with the route, the model
+  and a link to the child's thread, and no BB link. A spawn BB did not confirm
+  gets the usual Not confirmed reply and no thread.
+- Only the owner's typed text reaches the child, in the brief as a channel
+  start's does. Images on the command are handled as on a channel message;
+  none reaches the run.
+- Authorization at the gateway event, read again from the settings of that
+  moment before the spawn call: `discordThreadSpawns`, `discordStarts`,
+  `intakePaused`, `ownerDiscordUserId`, the channel record and its list, and
+  the parent run still going in BB (by the rule a steering reply is held to).
+  Anyone else's command, an edit, a Discord reply, a forward or a quote, a
+  command in the thread of a finished run, one while paused, one in a revoked
+  channel and one with the switch off start nothing. A command that asks to
+  merge, deploy, approve or touch production is refused with a line saying to
+  do it in BB. Turning `discordThreadSpawns` on or off restarts the one-minute
+  wait before any run can start from Discord, so a command sent while it was
+  off never spawns.
+- `status` shows `threadSpawns`: `on` (the setting) and `active` (it, starting
+  runs from Discord, the bot running and intake not paused).
+
 ### Message grammar
 
 ```text
@@ -1256,8 +1319,9 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (default off), `startsPerDay` (5), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
 **Starting runs**, `discordRunReplies` (default on) under **A finished
-run's reply**, and `discordSteering` (default off), `trackerMirrorCache` and
-`githubIssueRepo` (both empty) under **Steering a run**. Channels and their webhooks are managed on
+run's reply**, `discordSteering` (default off), `trackerMirrorCache` and
+`githubIssueRepo` (both empty) under **Steering a run**, and
+`discordThreadSpawns` (default off) under **Spawning a child run**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.

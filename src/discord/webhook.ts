@@ -562,6 +562,32 @@ export async function botInteractionAnswer(o: BotHttp, interaction: { id: string
   return outcome.ok;
 }
 
+/**
+ * What opening a thread with no message under it came to: opened, with Discord's id for it and its
+ * server's; `refused` when Discord made none (nothing was sent, or Discord answered with a 4xx); and
+ * `unknown` when it may have made one (a 5xx, a timeout, a dropped connection or an answer that does
+ * not name a public thread in that channel). Only `refused` may be tried again.
+ */
+export type OpenedThread = { kind: 'opened'; id: string; guildId: string } | { kind: 'refused'; error: string } | { kind: 'unknown'; error: string };
+const openedSchema = z.object({ id: z.string().regex(SNOWFLAKE), type: z.number().int(), parent_id: z.string(), guild_id: z.string().regex(SNOWFLAKE) }).passthrough();
+
+/**
+ * Start Thread without Message: `POST /channels/{channel}/threads`, a public thread (type 11) in a text
+ * channel, for a run spawned from another run's thread (`spawn.ts`). Its name is a summary line made
+ * by the caller; the thread has an id of its own, which only Discord's answer gives. It shares the
+ * route of threads started under a message in that channel.
+ */
+export async function botOpenThread(o: BotHttp, channelId: string, name: string, signal: AbortSignal): Promise<OpenedThread> {
+  if (!SNOWFLAKE.test(channelId)) return { kind: 'refused', error: 'The channel id is invalid' };
+  const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/threads`), 'POST',
+    { name, type: 11, auto_archive_duration: THREAD_ARCHIVE_MINUTES }, [], signal,
+    { limiter: o.limiter, scope: botScope(o.token), route: `threads:${channelId}`, headers: { Authorization: `Bot ${o.token}` }, ...(o.fetch ? { fetch: o.fetch } : {}) });
+  if (!outcome.ok) return outcome.ambiguous ? { kind: 'unknown', error: outcome.error } : { kind: 'refused', error: outcome.error };
+  const thread = openedSchema.safeParse(outcome.json);
+  if (!thread.success || thread.data.parent_id !== channelId || thread.data.type !== 11) return { kind: 'unknown', error: 'Discord did not answer with a thread in that channel' };
+  return { kind: 'opened', id: thread.data.id, guildId: thread.data.guild_id };
+}
+
 /** `ambiguous` and `held` mean what they mean on a `TransportResult`. */
 export type Delivery = { ok: true } | { ok: false; retryMs: number | null; error: string; ambiguous?: boolean; held?: boolean };
 

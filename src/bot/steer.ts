@@ -209,12 +209,13 @@ export function createSteering(d: SteerDeps) {
 
   /**
    * Whether the owner may act on the run in Discord thread `threadId` now: steering is on, intake is
-   * not paused, the thread is one the bot opened for a request of the owner's, under the channel its
-   * record points at now, with the owner on its list. `who` is the person acting.
+   * not paused, the thread is one the bot opened for a request of the owner's (under the request's
+   * message, or for a run spawned from another run's thread, `spawn.ts`), under the channel its record
+   * points at now, with the owner on its list. `who` is the person acting.
    */
   function authorized(threadId: string, who: string): { bound: BoundThread; why: null } | { bound: BoundThread | null; why: keyof typeof PRIVATE } {
     const bound = d.store.thread(threadId);
-    if (!bound || bound.originMessageId !== threadId) return { bound: null, why: 'notCard' };
+    if (!bound) return { bound: null, why: 'notCard' };
     const view = d.view();
     if (!view.owner || who !== view.owner || bound.authorId !== view.owner) return { bound, why: 'owner' };
     if (!d.on()) return { bound, why: 'off' };
@@ -250,14 +251,28 @@ export function createSteering(d: SteerDeps) {
   const finishedRun = (run: RunRead, stop: ReturnType<typeof stopOf>) =>
     run.gone || run.status === 'error' || stop?.state === 'stopped' || (AT_REST.has(run.status) && run.waiting.length === 0 && run.queued === 0);
 
+  /**
+   * Whether a run is still going, by the rule a reply in its thread is held to (`finishedRun`), read
+   * from BB now whether steering is on or not: what a spawn from its thread needs (`spawn.ts`). Null
+   * when BB could not be read. Rejects only when `signal` aborts.
+   */
+  async function runState(runId: string, signal: AbortSignal): Promise<'going' | 'finished' | null> {
+    try { return finishedRun(await readRun(runId, signal), stopOf(runId)) ? 'finished' : 'going'; }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+  }
+
   // ---- The card --------------------------------------------------------------------------------
 
-  type Row = { discord_id: string; run_id: string; channel: string; parent_channel_id: string; author_id: string };
+  /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
+  type Row = { discord_id: string; origin: string; run_id: string; channel: string; parent_channel_id: string; author_id: string };
   interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean }
 
   /** What the card shows now, from BB and from what was done here. */
   async function decide(row: Row, level: 'full' | 'summary', signal: AbortSignal): Promise<Decided | null> {
-    const record = d.starts.get(row.discord_id);
+    const record = d.starts.get(row.origin);
     if (!record || record.runThreadId !== row.run_id) return null;
     const run = await readRun(row.run_id, signal);
     const stop = stopOf(row.run_id);
@@ -372,9 +387,9 @@ export function createSteering(d: SteerDeps) {
   /** One look at every going run started from Discord. */
   async function pass(current: () => boolean, signal: AbortSignal) {
     if (!d.on()) return;
-    // The thread under a request has the request's id: only such a thread, opened for this run, gets a card.
-    const rows = d.db.prepare(`SELECT a.discord_id, a.run_id, t.channel, t.parent_channel_id, t.author_id
-      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id AND t.origin_message_id=a.discord_id
+    // Only a thread the bot opened for this run gets a card: under its request, or for a spawned run (`spawn.ts`).
+    const rows = d.db.prepare(`SELECT a.discord_id, t.origin_message_id AS origin, a.run_id, t.channel, t.parent_channel_id, t.author_id
+      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
       WHERE a.run_id IS NOT NULL AND a.outcome IS NULL
         AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)
         AND NOT EXISTS (SELECT 1 FROM discord_claims c WHERE c.key='steer:final:' || a.discord_id)
@@ -627,6 +642,7 @@ export function createSteering(d: SteerDeps) {
     changed,
     press,
     reply,
+    runState,
     sendable,
   };
 }

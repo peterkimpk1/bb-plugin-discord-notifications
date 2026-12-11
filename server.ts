@@ -105,6 +105,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Steering a run from its Discord thread (FV-16). Off: a reply in a run's thread gets the dry reply, as before.
     discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: false,
       description: 'Each run started from Discord gets a card in its Discord thread with its state, its task\'s GitHub issue, its pull request, the question it waits on as buttons, and Stop. Only the owner\'s typed reply in the thread reaches the run, as their next message or as the answer to its question; only the owner\'s presses count. A reply asking to merge, deploy or touch production, and any approval, is refused: do those in BB. The owner is mentioned once when a run needs them and once when it is ready.' },
+    // Spawning a child run from a run's Discord thread (FV-44). Off: a spawn command starts nothing and is told so.
+    discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: false,
+      description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request> #work" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling and the caps, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. A spawn needs a work tag; one without, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. Turning it on or off restarts the one-minute wait before any run can start from Discord. Separate from steering and pause.' },
     trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
       description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
     githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
@@ -132,7 +135,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies },
+    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering,
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
