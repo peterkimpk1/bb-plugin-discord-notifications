@@ -169,7 +169,7 @@ export type SummaryLine =
  * What a Discord thread under a request is named from: the request's work type and task key, when it
  * has them, and the message's own Discord ID. Never the channel's name, which someone wrote.
  */
-export interface ThreadLabel { work: string | null; task: string | null; messageId: string }
+export interface ThreadLabel { work: string | null; task: string | null }
 
 /**
  * A Discord thread the bot opened: Discord's ids for its server and the thread. `to` says which: a
@@ -203,7 +203,7 @@ export function renderSummary(lines: SummaryLine[]): string {
     if ('thread' in l) {
       const task = summaryTask(l.thread.task);
       const work = l.thread.work && NAME.test(l.thread.work) ? l.thread.work : 'request';
-      return [['Discord', task, work, /^\d{1,20}$/.test(l.thread.messageId) ? l.thread.messageId.slice(-6) : null].filter(Boolean).join(' ')];
+      return [['Discord', task, work].filter(Boolean).join(' ')];
     }
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');

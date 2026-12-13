@@ -65,7 +65,7 @@ async function startsEvery(t: Host, registry: string, channel: { name: string; d
     }
     assert.doesNotMatch(reply, /starts no work|starts only|Channels page/, `${work}: ${reply}`);
     assert.equal(t.world.spawns.length, before + 1, `${work} started in #${channel.name}: ${reply}`);
-    assert.match(titles(t).at(-1)!, new RegExp(`^Discord ${work} #${channel.name} `));
+    assert.match(titles(t).at(-1)!, new RegExp(`^Discord ${work} #${channel.name}$`));
   }
 }
 
@@ -87,7 +87,7 @@ test('a new channel, saved as the Channels page saves it, starts every registry 
     t.ageCaches();
     assert.ok(Object.keys(registryWork(registry)).length >= 10);
     await startsEvery(t, registry, { name: 'fresh', discordId: FRESH });
-    assert.ok(titles(t).some(x => x.startsWith(`Discord ${ADDED} #fresh `)), 'the work type added after the save started');
+    assert.ok(titles(t).includes(`Discord ${ADDED} #fresh`), 'the work type added after the save started');
   } finally { await t.stop(); }
 });
 

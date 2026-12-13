@@ -38,7 +38,7 @@ const registryAt = (registry: Record<string, any> | string) => {
 /** What main sends BB for one start, apart from the brief's words. */
 const sent = (o: { provider: string; model: string; effort: string; m: string; work: string; permissionMode: string }) => ({
   projectId: 'proj_npi',
-  title: `Discord ${o.work} #factory ${o.m.slice(-6)}`,
+  title: `Discord ${o.work} #factory`,
   environment: { type: 'host', hostId: 'host_peter', workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } },
   providerId: o.provider, model: o.model, reasoningLevel: o.effort, serviceTier: 'default', permissionMode: o.permissionMode,
   executionInputSources: { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit', permissionMode: 'explicit' },
@@ -302,7 +302,7 @@ test('a Claude Code or Codex start BB does not confirm is answered in main\'s wo
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length === 1);
       assert.equal(t.world.spawns.length, 1, seat);
-      assert.match(t.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\* BB did not confirm the start, and reading BB did not show its thread\. It may still have started on your machine `host_peter`\. It will not be started again\. It counts as a run going until BB shows its thread or you clear it; waiting does not free it\. Look in BB for the thread "Discord \w+ #factory \d{6}"\. If there is none, clear it with `bb discord-notifications clear-start \d+`\.$/, seat);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\* BB did not confirm the start, and reading BB did not show its thread\. It may still have started on your machine `host_peter`\. It will not be started again\. It counts as a run going until BB shows its thread or you clear it; waiting does not free it\. Look in BB for the thread "Discord \w+ #factory"\. If there is none, clear it with `bb discord-notifications clear-start \d+`\.$/, seat);
     } finally { await t.stop(); }
   }
 });

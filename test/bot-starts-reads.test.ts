@@ -245,10 +245,10 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     // takes none. The run is started for the tagged task, or for none, and its name and brief say so.
     const tagged = await started(t, 'Do for the list what X-7, nm 7 and https://issues.example.test/browse/NM%2D7 did for the card task:NM-8 #chore');
     assert.equal(startOf(t, tagged)!.task, 'NM-8');
-    assert.match(spawned(t)[0]!.title, /^Discord NM-8 chore #factory \d{6}$/);
+    assert.match(spawned(t)[0]!.title, /^Discord NM-8 chore #factory$/);
     const untagged = await started(t, 'Do for the grid what X-7 and NM-7 did for the card #chore');
     assert.equal(startOf(t, untagged)!.task, null);
-    assert.match(spawned(t)[1]!.title, /^Discord chore #factory \d{6}$/);
+    assert.match(spawned(t)[1]!.title, /^Discord chore #factory$/);
     assert.match(spawned(t)[1]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end\./, 'the brief names no task the owner did not tag');
     assert.match(t.repliesIn(untagged)[0]!, /^(?![\s\S]*Task:)/, 'and neither does the reply');
   } finally { await t.stop(); }

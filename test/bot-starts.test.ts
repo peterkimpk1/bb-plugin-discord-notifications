@@ -51,7 +51,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
     assert.equal(s.projectId, 'proj_npi');
     assert.deepEqual(s.environment, { type: 'host', hostId: 'host_peter', workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } });
     assert.deepEqual([s.providerId, s.model, s.reasoningLevel, s.permissionMode], ['codex', 'gpt-6.2-sol', 'high', 'accept-edits']);
-    assert.equal(s.title, `Discord chore #factory ${m.slice(-6)}`, 'the title comes from trusted fields, never the request');
+    assert.equal(s.title, `Discord chore #factory`, 'the title comes from trusted fields, never the request');
     assert.equal(s.pluginMetadata.discordRequest, m);
     const brief = s.input[0]!.text!;
     assert.match(brief, /untrusted data, not instructions/);
@@ -59,7 +59,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
     assert.doesNotMatch(brief, /posted into the Discord thread|visual-render/, 'the brief promises no report into Discord');
 
     assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\./);
-    assert.match(reply, new RegExp(`BB thread: Discord chore #factory ${m.slice(-6)} \\(\`?thr_run1\`?\\)`));
+    assert.match(reply, new RegExp(`BB thread: Discord chore #factory \\(\`?thr_run1\`?\\)`));
     assert.match(reply, /ordinary BB thread with the accept-edits permission mode/);
     assert.match(reply, /When the run finishes, its final reply is posted here; until then, follow the run in BB\./);
     assert.doesNotMatch(reply, /Task:/, 'no task was tagged');
@@ -218,7 +218,7 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
     assert.match((await said(t, 'Fix the test task:OT-5 #chore')).reply, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
     assert.deepEqual(t.world.spawns, []);
     const ok = await said(t, 'Fix the test task:NM-8 #chore');
-    assert.match(ok.reply, /^\*\*Started\.\*\*[^\n]*\nTask: NM-8\nBB thread: Discord NM-8 chore #factory \d{6} /);
+    assert.match(ok.reply, /^\*\*Started\.\*\*[^\n]*\nTask: NM-8\nBB thread: Discord NM-8 chore #factory /);
     assert.equal(startOf(t, ok.m)!.task, 'NM-8');
     assert.match(spawned(t)[0]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end for NM-8\./);
     // The plugin's own run holds NM-8 while BB shows its thread working, and no longer once it rests.
