@@ -39,7 +39,6 @@ const jevSure = () => Response.json({ model: 'jev-1.14.0', answers: {
 }, usage: { input_tokens: 40, output_tokens: 0 } });
 const sure = (t: Host) => { t.http.control.respond = call => (call.path === '/v1/systemone' ? jevSure() : undefined); };
 const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', work: 'ui-small' }] };
-const NO_TAG = /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./;
 const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
 
 test('a label written against its reference is part of the reference, whatever joins them: Pull request:#47 with a tag starts nothing (cut read 4, P1, still open from read 3)', async () => {
@@ -113,10 +112,11 @@ test('a word every object inherits is a word like any other: constructor, toStri
         assert.equal(r.replies, 1, content);
         assert.notEqual(r.state, 'failed', `${content}: answered, not crashed (${stateOf(t, r.m)?.detail})`);
       }
-      // As a hashtag it is no work tag: the message carries none.
-      assert.match((await reply(t, `Login fix #${word}`)).text, NO_TAG, word);
+      // As a hashtag it is no work tag: the message carries none, and starts on the classifier's route (NM-3854).
+      const r = await reply(t, `Login fix #${word}`);
+      assert.match(r.text, /^\*\*Started\.\*\* chore → /, word);
     }
-    assert.equal(t.world.spawns.length, requests.length, 'no inherited word named a work type or a seat');
+    assert.equal(t.world.spawns.length, requests.length + 4, 'no inherited word named a work type or a seat: each untagged one went where the classifier read it');
     assert.deepEqual(t.rows<{ n: number }>("SELECT COUNT(*) AS n FROM bot_messages WHERE state='failed'"), [{ n: 0 }], 'no message failed');
   } finally { await t.stop(); }
 });

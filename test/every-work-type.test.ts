@@ -124,7 +124,7 @@ test('a save that still sends a work-type list is refused: there is no per-chann
   } finally { await t.stop(); }
 });
 
-test('with every work type allowed, the ceiling, the caps, owner-only, the explicit tag, the start window and the seal still refuse', async () => {
+test('with every work type allowed, the ceiling, the caps, owner-only, the start window and the seal still refuse', async () => {
   const registry = registryCopy();
   const t = await live(registry, { ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' } }, { typesafeApiKey: JEV_KEY });
   try {
@@ -144,8 +144,8 @@ test('with every work type allowed, the ceiling, the caps, owner-only, the expli
     await none('Sort the incoming bug reports #triage', /^\*\*No route\.\*\*/);
     // Owner-only.
     await none('Fix the dated marketing test #chore', /^\*\*Dry run\.\*\* Only the owner's messages start runs/, { author: { id: AK } });
-    // The explicit tag: a request with no work tag of its own starts nothing.
-    await none('Fix the dated marketing test', /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./);
+    // No work tag is needed (NM-3854): a request with none of its own starts on the classifier's route, checked below like any other.
+    await none('Fix the dated marketing test #dry', /^\*\*Dry run\.\*\* #dry was given/);
     // The start window: sent before starting had been on for a minute.
     await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord had been on for a minute/, { id: t.idSentAt(-60_000) });
     // The seal: a message it changed starts nothing.

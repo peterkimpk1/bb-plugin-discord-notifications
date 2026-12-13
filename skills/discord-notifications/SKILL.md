@@ -330,8 +330,8 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   in, or a reaction on the request itself. Any other place is refused.
 - Every reply that asks for a message (the same one again, a new one, or an
   answer) says, in a channel that answers only a mention, that the message has
-  to mention the bot. That includes a route shown because the request carried
-  no work tag, and a note that a file has to be sent again.
+  to mention the bot. That includes a route shown because a tag stood before
+  the end of the request, and a note that a file has to be sent again.
 
 The **Where** card lists the text channels the bot can see, by server. The list
 comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
@@ -435,11 +435,15 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message names its work in a tag of its own, at its end: `#<work>` (a
-  registry work key, or one of the channel's keywords as a hashtag) or
-  `work:<key>`. A
-  keyword in the words, or the classifier's reading alone, starts nothing: the
-  reply shows the route and says to send it again with the tag.
+- The message is addressed to the bot: it mentions the bot, or names its work
+  in a tag at its end (`#<work>`, a channel keyword as a hashtag, or
+  `work:<key>`). No work tag is needed (NM-3854). The run starts on the route
+  routing gives: a tag first, then a learned rule, then the classifier's
+  reading (or the registry's fallback work type when the classifier is
+  unsure). A classifier that cannot pick one route still asks which. In a
+  channel that reads every message, a message that neither mentions the bot
+  nor carries a tag starts nothing, so people talking to each other start no
+  run: the reply shows the route and says to mention the bot or add a tag.
 - Tags are read only at the end of the message: write `Fix the login #chore`,
   not `Fix #chore the login`. The tags are the unbroken run of whole tokens
   after the last word (see Message grammar). A work tag or a specifier key
@@ -661,7 +665,16 @@ ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
 it to stop at the channel's pull-request limit; **nothing enforces that**. The
 brief also tells it to keep out of customer data, consultation records and
 Cultivera data, to use no production access, and to work on seeded preview data
-only. That too is an instruction to the run; nothing enforces it.
+only. That too is an instruction to the run; nothing enforces it. Results go
+on the tagged task, or in the run's final reply when the request tags none. The
+brief says that a BB Tasks or tracker project the machine does not have
+(`project not found: NM`) is skipped and is not a blocker. A collaborator's
+brief tells the run to write no BB Tasks record and to hand over in its final
+reply.
+
+A review, an audit, a check, an investigation or a question reads and reports,
+so it never stops at a decision task, whatever the classifier's decision score
+(`readsOnly` in `route.ts`). A request that leaves a choice open still does.
 
 Each start happens at most once. Its record is written under the message's
 claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
@@ -990,7 +1003,13 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   key with a value it cannot have. Write `Fix the login #chore`, not `Fix
   #chore the login`.
 - `#<work>` picks the work type: a registry work key (`#chore`, `#ui-small`)
-  or one of the channel's keywords as a hashtag (`#css`).
+  or one of the channel's keywords as a hashtag (`#css`). Discord turns a
+  typed `#general` into a mention of a channel named general (`<#id>`) when
+  the server has one. The bot reads such a channel mention in the run of tags
+  as the `#<name>` that was typed, by the channel's name in this session's
+  directory. A channel mention in the request's words is a link to that
+  channel and is not read as a tag. A channel named like `#dry` counts as
+  `#dry` wherever it stands.
 - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the

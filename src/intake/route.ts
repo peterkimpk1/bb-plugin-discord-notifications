@@ -77,6 +77,33 @@ const refusedFor = (work: string, seats: readonly SeatRoute[], why: string[]): E
   seats.some(s => !FIRST_PROVIDERS.has(s.provider)) ? { kind: 'refused', why, route: { work, seats: seats.map(s => s.seat) } } : { kind: 'refused', why };
 const noEffort = (reg: Registry) => `effort: names no effort level; the levels are ${reg.effortOrder.join(', ')}`;
 
+/**
+ * The verbs a request that only reads and reports opens with: what it asks for is an answer or a
+ * finding, never a build. Closed, like the grammar's other word lists.
+ */
+const READ_VERBS = new Set([
+  'review', 'audit', 'check', 'verify', 'confirm', 'inspect', 'investigate', 'assess', 'evaluate', 'examine', 'analyze', 'analyse',
+  'explain', 'summarize', 'summarise', 'describe', 'diagnose',
+]);
+/** Words a request may open with before its verb: `please review`, `can you check`, `could we audit`. */
+const POLITE = new Set(['please', 'pls', 'can', 'could', 'would', 'will', 'you', 'we', 'u', 'kindly', 'hey', 'hi', 'quickly', 'just', 'also']);
+
+/**
+ * Whether a request only reads and reports: the classifier reads a question, or its first verb is a
+ * review, an audit, a check or the like (`READ_VERBS`). Such a request has no choice to make before a
+ * build, whatever the classifier's decision score says.
+ */
+export function readsOnly(text: string, jev: JevAnswers | null): boolean {
+  if (ranked(jev?.intent)[0]?.option === 'question') return true;
+  for (const raw of text.toLowerCase().split(/\s+/u)) {
+    const word = raw.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+    if (!word || /^<[@#]/.test(raw)) continue;
+    if (POLITE.has(word)) continue;
+    return READ_VERBS.has(word);
+  }
+  return false;
+}
+
 /** The learned rule this text triggers, or none when rules disagree. */
 export function matchRule(rules: Rule[], text: string): Rule | null {
   const hits = rules.filter(r => phraseIn(r.phrase, text));
@@ -226,7 +253,9 @@ export function route(input: RouteInput): Outcome {
 
   const task = spec.task ?? null;
   const machine = person?.hostId ?? null;
-  const needsDecision = (jev?.needsDecision ?? 0) >= 0.5;
+  // A review, an audit, a check or a question reads and reports, so it has nothing to decide before a
+  // build (NM-3854): "review whether X is set up" asks whether X holds, not which way to build.
+  const needsDecision = (jev?.needsDecision ?? 0) >= 0.5 && !readsOnly(parsed.text, jev);
   const decisionWhy = needsDecision ? [`it needs a decision before a build (Jev ${pct(jev!.needsDecision!)}), so the brief stops at a decision task`] : [];
 
   // Tags are read only at the end of the message. One typed earlier was not read, and the route says so.

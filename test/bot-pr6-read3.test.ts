@@ -258,18 +258,18 @@ test('a bot that is off, connecting or waiting to connect again offers no channe
 
 // Finding 5: a reply that asks for a message says how a message reaches the bot here.
 
-test('a route shown because the request carried no work tag says to mention the bot when it is sent again, in both forms (read 3, finding 5)', async () => {
+test('a route shown because a tag stood before the end says to mention the bot when it is sent again, in both forms (read 3, finding 5; no work tag is needed since NM-3854)', async () => {
   const t = await live({}, { trigger: 'mention' });
   try {
-    const m = t.send({ content: 'Fix the dated fixture seat:chores-reviews' });
+    const m = t.send({ content: 'Fix the #chore dated fixture seat:chores-reviews' });
     await until(() => t.repliesIn(m).length === 1);
     const full = t.repliesIn(m)[0]!;
-    assert.match(full, /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./);
-    assert.match(full, /send the message again with the tag of the work you mean/);
+    assert.match(full, /^\*\*Dry run\.\*\* It has a tag before its end, so nothing was started\./);
+    assert.match(full, /send the message again with every tag after the last word/);
     assert.match(full, MENTION);
     assert.deepEqual(t.world.spawns, []);
 
-    // Sent again with the tag and no mention, as the reply would have allowed before: nothing at all.
+    // Sent again with the tag at the end and no mention, as the reply would have allowed before: nothing at all.
     const plain = t.send({ content: 'Fix the dated fixture seat:chores-reviews #chore', mentions: [] });
     await t.drain();
     assert.deepEqual(t.repliesIn(plain), []);
@@ -283,9 +283,9 @@ test('a route shown because the request carried no work tag says to mention the 
 
     // The summary form says it too.
     await t.setChannel({ level: 'summary' });
-    const s = t.send({ content: 'Fix the other dated fixture seat:chores-reviews' });
+    const s = t.send({ content: 'Fix the #chore other dated fixture seat:chores-reviews' });
     await until(() => t.repliesIn(s).length === 1);
-    assert.match(t.repliesIn(s)[0]!, /It carries no work tag/);
+    assert.match(t.repliesIn(s)[0]!, /It has a tag before its end/);
     assert.match(t.repliesIn(s)[0]!, SUMMARY_MENTION);
   } finally { await t.stop(); }
 });
@@ -295,7 +295,7 @@ test('every reply sentence that asks for a message carries the mention line in a
   const route = { kind: 'route' as const, work: 'chore', seats: [{ seat: 'chores-reviews', model: 'gpt-6.2-sol', effort: 'high' }], task: null, why: ['#chore was given'] };
   const ASKS = /\b(again|new message)\b/i;
   // Every reason a route is shown and not started; the type makes a new one fail to compile until it is listed.
-  const REASONS: Record<DryWhy, true> = { redacted: true, 'no-request': true, 'tag-place': true, 'no-tag': true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true };
+  const REASONS: Record<DryWhy, true> = { redacted: true, 'no-request': true, 'tag-place': true, unaddressed: true, 'not-owner': true, 'asked-dry': true, thread: true, 'thread-run': true };
   let asking = 0;
   for (const why of Object.keys(REASONS) as DryWhy[]) {
     const reply = dryRoute(route as never, { hostId: 'host_peter' }, why, r);

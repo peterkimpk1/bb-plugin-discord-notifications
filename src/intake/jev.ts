@@ -118,7 +118,7 @@ export function buildQuestions(workKeys: string[], criteria: WorkCriteria, learn
     },
     needs_decision: {
       type: 'noul' as const,
-      instructions: 'Before anyone builds, must the owner choose something that `message` leaves open? True when it asks whether to do something, names options to pick between, or leaves the scope or approach undecided. False when it says what to build, fix or review.',
+      instructions: 'Before anyone builds, must the owner choose something that `message` leaves open? True when it asks whether to do something, names options to pick between, or leaves the scope or approach undecided. False when it says what to build, fix or review. False for a review, audit, check, investigation or question: one that asks whether something is true or holds wants it read and reported, and nothing is built.',
     },
     production: {
       type: 'noul' as const,

@@ -108,11 +108,11 @@ test('in a channel that reads every message, a request that neither mentions the
 // 2. A channel mention is the hashtag that was typed.
 
 const view = (names: Record<string, string>): GateView => {
-  const channel: Channel = { ...blankChannel('factory', 'factory'), discordChannelId: CH, allowedUserIds: ['111111111111111111'], trigger: 'mention', updatedAt: 0 };
+  const channel: Channel = { ...blankChannel('factory', 'factory'), discordChannelId: CH, allowedUserIds: ['111111111111111111'], trigger: 'mention', isDefault: false, updatedAt: 0 };
   return {
     self: BOT_USER.id, paused: false, pausedSince: () => false, owner: '111111111111111111',
     channelByDiscordId: id => (id === CH ? channel : null), channel: id => (id === 'factory' ? channel : null), thread: () => null,
-    person: () => null,
+    person: id => ({ discordUserId: id, name: 'Peter' }) as unknown as Person,
     channelName: (guildId, id) => (guildId === GUILD_ID ? names[id] ?? null : null),
   };
 };
@@ -164,7 +164,7 @@ const PETER = '111111111111111111';
 const person: Person = { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light'], permissionMode: 'full', pullRequest: 'ready' }, githubLogin: null, updatedAt: 1 };
 const channel: Channel = {
   ...blankChannel('astra', 'astra'), projectId: 'proj_npi', allowedUserIds: [PETER],
-  ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' }, updatedAt: 1,
+  ceiling: { seats: ['ui-author', 'hard-backend', 'chores-reviews', 'light'], permissionMode: 'accept-edits', pullRequest: 'draft' }, isDefault: false, updatedAt: 1,
 };
 const jev = (needsDecision: number, intent: Record<string, number> = { request: 0.97, question: 0.02, chatter: 0.01 }): JevAnswers => ({
   model: 'jev-1.14.0', inputTokens: 1, needsDecision, production: 0.01,
@@ -182,7 +182,7 @@ const routed = (text: string, j: JevAnswers) => {
 };
 
 test('a review, audit, check or question reads and reports: it never stops at a decision task, whatever Jev reads (NM-3854, 3)', () => {
-  for (const text of [ASKED, 'Audit the RLS grants on the orders table', 'Check whether the nightly sync ran', 'Can you verify the deploy notes are current?', 'please review PR 47', 'Investigate why the build is slow']) {
+  for (const text of [ASKED, 'Audit the RLS grants on the orders table', 'Check whether the nightly sync ran', 'Can you verify the changelog is current?', 'please review PR 47', 'Investigate why the build is slow']) {
     const o = routed(text, jev(0.99));
     assert.equal(o.needsDecision, false, text);
     assert.ok(!o.why.some(w => /decision/.test(w)), text);

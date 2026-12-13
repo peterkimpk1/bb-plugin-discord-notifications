@@ -22,6 +22,7 @@
  * resumed only while a current row is kept for its token, or READY was recorded listing no server (`resumable`).
  */
 import { z } from 'zod';
+import { own } from '../own.ts';
 import type { Db } from '../db.ts';
 import { open, type Sealer } from '../egress.ts';
 import { workId, workNamed, workOfId } from './role-names.ts';
@@ -371,6 +372,18 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
       if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
       const p = g.roles[roleId];
       return p === undefined ? null : { id: roleId, work: workOfId(db, g.roleWork[roleId]), permissions: BigInt(p).toString() };
+    },
+
+    /**
+     * A text channel's name as a server this session sent has it now, or null: for a channel that is
+     * not there, one in another server, one with no name, and any channel while the server is not
+     * current. What a typed `#<name>` that Discord made a channel mention is read back as (`gate.ts`).
+     */
+    channelName(hash: string, guildId: string, channelId: string): string | null {
+      const g = guild(hash, guildId);
+      if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
+      const c = own(g.channels, channelId);
+      return c && TEXT_TYPES.has(c.type) && c.name ? c.name : null;
     },
 
     /**

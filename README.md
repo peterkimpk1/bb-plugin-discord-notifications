@@ -230,8 +230,10 @@ turn as the spawn call (the bot running with a usable token, the switch, a
 pause, the start window, the channel record as last saved, the owner, and the
 route itself, made again under the registry file and the records as they are,
 and under BB's projects and the tagged task's project as read from BB just
-before), so a request that waited starts nothing once any of it has changed. A start needs an explicit
-work tag and one word of the owner's own; nothing judges what the words mean.
+before), so a request that waited starts nothing once any of it has changed. A start needs one word
+of the owner's own and a message addressed to the bot: a mention, or a work tag at its end. No work
+tag is needed (NM-3854): the run goes where routing sends it, a tag first, then a learned rule, then
+the classifier. A `#general` that Discord turned into a channel mention is read as the tag that was typed.
 Tags are read only at the end of the message, as the unbroken run of whole
 tokens after the last word: write `Fix the login #chore`, not `Fix #chore the login`.
 A tag typed anywhere else is not read, and a message that has one starts
