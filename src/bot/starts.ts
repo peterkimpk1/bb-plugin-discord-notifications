@@ -16,8 +16,8 @@
  *   switch, a pause, the start window, what kind of channel the id is, the channel record as last
  *   saved, the owner, the route itself, made again under the records as they are (`routeNow`), and
  *   the grammar of the message, read again from the same text: `#dry`, no word of the owner's, a
- *   tag before its end, no work tag. A message the seal changed when it was stored starts nothing
- *   (`REDACTED`): the text a start is decided on, and the text the run gets, is the one typed.
+ *   tag before its end, and a message neither mentioning the bot nor naming its work in a tag. A
+ *   message the seal changed when it was stored starts nothing (`REDACTED`): the text a start is decided on, and the text the run gets, is the one typed.
  *   A spawn command (`StartAsk.spawn`, `spawn.ts`) is the one message in a thread it starts: in the
  *   thread of a run of the owner's that BB shows still going, with `discordThreadSpawns` on too, in
  *   that run's project, as a child of that run, on the model its `model:` names when it names one.
@@ -474,7 +474,9 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (read.spec.dry) return no('#dry was given');
   if (!hasRequest(read.text)) return no('it has no word of your own');
   if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
-  if (read.spec.work === undefined) return no('it carries no work tag');
+  // No work tag is needed (NM-3854): a message that mentions the bot goes where routing sent it. One that
+  // does not, in a channel that reads every message, is addressed only by naming its work in a tag.
+  if (read.spec.work === undefined && !ask.message.mentioned) return no('it neither mentions the bot nor names its work in a tag');
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
