@@ -48,8 +48,7 @@ function jev(work: Record<string, number>, intent: Record<string, number> = { re
 function input(text: string, overrides: Partial<RouteInput> = {}): RouteInput {
   const ch = overrides.channel ?? channel();
   return {
-    registry: REG, channel: ch, parsed: parseMessage(text, { workKeys: WORK, keywords: ch.keywords }), author: PETER, owner: PETER, person: PETER_PERSON,
-    usage: { userToday: 0, channelToday: 0 }, jev: null, rules: [], threshold: 0.7, questionWork: 'triage',
+    registry: REG, channel: ch, parsed: parseMessage(text, { workKeys: WORK, keywords: ch.keywords }), author: PETER, owner: PETER, person: PETER_PERSON, jev: null, rules: [], threshold: 0.7, questionWork: 'triage',
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_plugins', name: 'plugins' }, { id: 'proj_gtm', name: 'GTM' }],
     ...overrides,
   };
@@ -157,9 +156,6 @@ test('an unlisted Discord user and an over-ceiling request are refused', () => {
   const allowedProject = route(input('Fix it #chore project:plugins'));
   assert.equal(allowedProject.kind === 'route' && allowedProject.projectId, 'proj_plugins');
 
-  const capped = route(input('Fix it #chore', { usage: { userToday: 3, channelToday: 3 } }));
-  assert.deepEqual(capped, { kind: 'refused', why: ['you have used today\'s 3 runs in #factory'] });
-  assert.equal(route(input('Fix it #chore #dry', { usage: { userToday: 3, channelToday: 10 } })).kind, 'route');
 
   const deploy = route(input('Merge #3799 and deploy it', { jev: jev({ chore: 0.8, review: 0.2 }, undefined, { production: 0.91 }) }));
   assert.equal(deploy.kind, 'refused');

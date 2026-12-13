@@ -47,8 +47,7 @@ const unsure: JevAnswers = {
 function routeOf(reg: Registry, text: string, seats: string[] = Object.keys(reg.seats), jev: JevAnswers | null = null): Outcome {
   const channel = channelFor(seats);
   return route({
-    registry: reg, channel, parsed: parseMessage(text, { workKeys: Object.keys(reg.work), keywords: [] }), author: PETER, owner: PETER, person: personFor(reg),
-    usage: { userToday: 0, channelToday: 0 }, jev, rules: [], threshold: 0.7, questionWork: BASE_CRITERIA.questionWork,
+    registry: reg, channel, parsed: parseMessage(text, { workKeys: Object.keys(reg.work), keywords: [] }), author: PETER, owner: PETER, person: personFor(reg), jev, rules: [], threshold: 0.7, questionWork: BASE_CRITERIA.questionWork,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }],
   });
 }

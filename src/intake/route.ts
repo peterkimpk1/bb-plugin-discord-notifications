@@ -48,7 +48,6 @@ export interface RouteInput {
    * stays dry run, exactly as before.
    */
   collaboratorStarts?: boolean;
-  usage: { userToday: number; channelToday: number };
   jev: JevAnswers | null;
   jevError?: string | null;
   rules: Rule[];
@@ -248,10 +247,6 @@ export function route(input: RouteInput): Outcome {
   if (!projectId) gate.push(`#${channel.name} has no BB project yet`);
   else if (person && !person.projectIds.includes(projectId)) {
     gate.push(`${person.name} may not start work in project ${projectId}`);
-  }
-  if (!spec.dry && !input.replay) {
-    if (input.author !== null && input.usage.userToday >= channel.perUserDailyCap) gate.push(`you have used today's ${channel.perUserDailyCap} runs in #${channel.name}`);
-    if (input.usage.channelToday >= channel.channelDailyCap) gate.push(`#${channel.name} has used today's ${channel.channelDailyCap} runs`);
   }
   const forbidden = input.replay ? null : outOfBoundsWhy(parsed.text);
   if (forbidden) gate.push(forbidden);

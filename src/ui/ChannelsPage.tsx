@@ -445,12 +445,11 @@ function PeopleCard({ overview, channel, onSaved }: { overview: Overview; channe
   );
 }
 
-const CEILING = ['ceiling', 'perUserDailyCap', 'channelDailyCap'] as const;
+const CEILING = ['ceiling'] as const;
 function CeilingCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
   const d = useDraft(channel, CEILING, onSaved);
   const c = d.draft.ceiling;
   const toggle = (seat: string) => d.set('ceiling', { ...c, seats: c.seats.includes(seat) ? c.seats.filter(s => s !== seat) : [...c.seats, seat] });
-  const num = (v: string) => Math.max(0, Math.min(500, Math.floor(Number(v) || 0)));
   return (
     <Card title="Ceiling" description="The most a message here can ask for. Only this page changes it; a message never can." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
@@ -465,8 +464,6 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
         <Field label="Pull request limit" hint="Asked in the run's brief; nothing enforces it. A run has the same permissions as a BB thread.">
           <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
         </Field>
-        <Field label="Runs a day per person"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.perUserDailyCap} onChange={e => d.set('perUserDailyCap', num(e.target.value))} /></Field>
-        <Field label="Runs a day for the channel"><TextInput type="number" min={0} className="tabular-nums" value={d.draft.channelDailyCap} onChange={e => d.set('channelDailyCap', num(e.target.value))} /></Field>
       </div>
     </Card>
   );

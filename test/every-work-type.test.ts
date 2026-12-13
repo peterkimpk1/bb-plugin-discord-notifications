@@ -150,13 +150,11 @@ test('with every work type allowed, the ceiling, the caps, owner-only, the start
     await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord had been on for a minute/, { id: t.idSentAt(-60_000) });
     // The seal: a message it changed starts nothing.
     await none('Fix the dated marketing test, log at http://127.0.0.1:3000/log #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./);
-    // The caps: runs at once for the channel, then runs a day per person.
+    // The cap: runs at once for the channel. There is no daily cap.
     await t.setChannel({ runsAtOnce: 0 });
     await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* #factory already has 0 runs going, its most at once/);
-    await t.setChannel({ runsAtOnce: 5, perUserDailyCap: 0 });
-    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* You have used today's 0 runs in #factory/);
-    // And with the caps open again, the same channel starts that work.
-    await t.setChannel({ perUserDailyCap: 5 });
+    // And with the cap open again, the same channel starts that work.
+    await t.setChannel({ runsAtOnce: 5 });
     const before = t.world.spawns.length;
     await said(t, 'Fix the dated marketing test #chore');
     assert.equal(t.world.spawns.length, before + 1);

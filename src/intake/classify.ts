@@ -165,7 +165,7 @@ export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger
 export function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; addressed?: boolean | undefined }): Outcome {
   return route({
     registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
-    usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
+    jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,
     threshold: ctx.threshold, questionWork: ctx.criteria.questionWork, projects: ctx.projects, replay: m.replay, images: m.images, taskProject: m.taskProject,
     ...(m.addressed === undefined ? {} : { addressed: m.addressed }), ...(ctx.collaboratorStarts ? { collaboratorStarts: true } : {}),
   });

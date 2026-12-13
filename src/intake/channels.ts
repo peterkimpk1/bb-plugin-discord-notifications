@@ -62,6 +62,10 @@ export const channelInputSchema = z.object({
   keywords: z.array(keywordSchema).max(100),
   allowedUserIds: z.array(discordId).max(50),
   ceiling: ceilingSchema,
+  /**
+   * The daily caps a channel once had. There is no daily cap now (Peter, 2026-12-13): nothing reads
+   * these. They are kept so a channel saved before loads and saves as it did.
+   */
   perUserDailyCap: z.number().int().min(0).max(100),
   channelDailyCap: z.number().int().min(0).max(500),
   unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
@@ -104,7 +108,6 @@ export function channelProblems(input: ChannelInput, known: { seats: string[]; w
   if (known) for (const s of input.ceiling.seats) if (!known.seats.includes(s)) out.push(`Seat ${s} is not in the registry`);
   if (new Set(input.allowedUserIds).size !== input.allowedUserIds.length) out.push('A Discord user is listed twice');
   if (input.otherProjectIds.includes(input.projectId)) out.push('The main project is also listed as another project');
-  if (input.perUserDailyCap > input.channelDailyCap) out.push('A person cannot have a larger daily cap than the channel');
   return out;
 }
 
