@@ -49,6 +49,7 @@
  * question, or a `#work` correction.
  */
 import type { RegisterEnrollment } from './history.ts';
+import { requestTitle } from '../intake/title.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Channel, Level } from '../intake/channels.ts';
@@ -273,6 +274,14 @@ export function createBotIntake(d: BotIntakeDeps) {
   };
 
   /** The channel a message counts under: its own, or the one its thread was opened in. */
+  /**
+   * A request's name: the title its start gave its BB thread, else one made from its words now. A
+   * message the seal changed is named by its channel alone, so nothing near what was taken out is said.
+   */
+  function titleOf(e: Envelope, channel: string, task: string | null): string {
+    return d.starts?.store.get(e.id)?.title ?? requestTitle({ text: d.store.unchanged(e.id) ? e.text : '', channel, task });
+  }
+
   function homeOf(at: { channelId: string; where: 'channel' | 'thread' }): Channel | null {
     if (at.where === 'channel') return d.intake.channels.byDiscordId(at.channelId);
     const bound = d.store.thread(at.channelId);
@@ -340,8 +349,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     const first = d.store.transaction(() => {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned: a.mentioned }, a.state, a.why, now())) return false;
       if (a.notice) {
-        const under = a.notice.under && { channelId: a.notice.under.channelId, label: { work: null, task: null } };
         const home = homeOf({ channelId: m.channel_id, where: a.notice.under ? 'channel' : 'thread' });
+        // Not read: named by its channel alone, with none of its words.
+        const under = a.notice.under && { channelId: a.notice.under.channelId, label: { title: requestTitle({ text: '', channel: home?.name ?? 'channel', task: null }) } };
         // The message is not read, and the sender is told to send it again. A tag before its end is
         // named here too, so the message sent again is one whose tags are read: only the names of
         // the grammar's own tags are taken from it (`Parsed.misplaced`), and none of its text.
@@ -701,7 +711,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const later = plan.later;
     if (later) return { ...plan, later: async () => withChild(e, bound, await later(), signal) };
     if (plan.start?.outcome.kind !== 'confirmed' || allowed(askedOf(e), view()) || !d.openChild) return { ...plan, spawned: { parent: bound, child: null } };
-    const name = say.threadName({ work: plan.label.work, task: plan.label.task });
+    const name = say.threadName({ title: titleOf(e, homeOf(e)?.name ?? 'channel', plan.label.task) });
     const child = await d.openChild(e.id, bound.parentChannelId, name, signal);
     if (signal.aborted) throw new Stopped('stopped');
     return { ...plan, spawned: { parent: bound, child } };
@@ -1111,10 +1121,10 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Nothing to say (read as chatter): the 👀 comes off.
       if (reply === null) { end(e, lane, null); return done; }
       if (!place) throw new Error('A reply was planned for a message with no place to reply in');
-      // The thread's name is a summary line: never the channel's name, which someone wrote.
+      // The thread is named for what the request asks: the name its run has in BB, when it has one.
       const target: ReplyTarget = place.bound
         ? { threadId: place.bound.discordThreadId, under: null }
-        : { threadId: e.id, under: { channelId: e.channelId, label: plan.label } };
+        : { threadId: e.id, under: { channelId: e.channelId, label: { title: titleOf(e, place.channel.name, plan.label.task) } } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
       if (!place.bound && d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now())) {
         afterCommit = enrollment?.([e.id]);

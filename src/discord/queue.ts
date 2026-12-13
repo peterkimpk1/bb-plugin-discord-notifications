@@ -55,6 +55,7 @@ const writeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('run-root'), runId: z.string(), threadName: z.string(), editOnly: z.boolean().optional(), threadId: z.string().optional() }),
   z.object({ kind: z.literal('thread'), threadId: z.string(), under: z.object({ channelId: z.string(), name: z.string() }).nullable() }),
   z.object({ kind: z.literal('reaction'), channelId: z.string(), messageId: z.string(), emoji: z.string(), add: z.boolean() }),
+  z.object({ kind: z.literal('rename'), threadId: z.string(), name: z.string() }),
 ]);
 const rowSchema = z.object({
   type: z.literal('payload'),
@@ -432,6 +433,13 @@ export function createDiscordQueue(bb: Pick<BbPluginApi, 'storage'>, outbox: Out
       if (!to.capabilities.reactions || !call) return no('This destination cannot react to a message');
       // Putting the same reaction on twice, or taking it off twice, changes nothing: always safe to repeat.
       return { result: await call.call(to, seal.data({ channelId: write.channelId, messageId: write.messageId, emoji: write.emoji }), signal), repeatable: true };
+    }
+    if (write.kind === 'rename') {
+      const to = destination();
+      if (ended(to)) return to;
+      if (!to.renameThread) return no('This destination cannot rename a thread');
+      // Naming a thread what it is already named changes nothing: always safe to repeat.
+      return { result: await to.renameThread(seal.data({ threadId: write.threadId, name: write.name }), signal), repeatable: true };
     }
     if (write.kind === 'post') {
       const to = destination();

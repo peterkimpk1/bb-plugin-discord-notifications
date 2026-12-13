@@ -78,11 +78,12 @@ test('the owner\'s spawn command starts a child run with the model and effort as
     assert.match(args.input[0]!.text, /Add the card tests/);
     const child = t.world.bb.threads.at(-1)!;
 
-    // Its own Discord thread, in the channel the parent's thread is in, named with no word of the request.
+    // Its own Discord thread, in the channel the parent's thread is in, named as its BB thread is: for what it asks.
     await until(() => t.http.created().length === 1);
     const opened = t.http.created()[0]!;
     assert.deepEqual([opened.channel, opened.type], [CH, 11]);
-    assert.doesNotMatch(opened.name, /card tests/i);
+    assert.equal(opened.name, (args as { title?: string }).title);
+    assert.equal(opened.name, 'Add the card tests');
     await settled(t, m);
     await said(t, parent, /Spawned/);
     const confirmation = t.repliesIn(parent).find(r => /Spawned/.test(r))!;

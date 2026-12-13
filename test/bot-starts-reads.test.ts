@@ -245,10 +245,10 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     // takes none. The run is started for the tagged task, or for none, and its name and brief say so.
     const tagged = await started(t, 'Do for the list what X-7, nm 7 and https://issues.example.test/browse/NM%2D7 did for the card task:NM-8 #chore');
     assert.equal(startOf(t, tagged)!.task, 'NM-8');
-    assert.match(spawned(t)[0]!.title, /^Discord NM-8 chore #factory$/);
+    assert.equal(spawned(t)[0]!.title, 'Do for the list what X-7, nm 7 (NM-8)', 'the tagged task alone is named as the task');
     const untagged = await started(t, 'Do for the grid what X-7 and NM-7 did for the card #chore');
     assert.equal(startOf(t, untagged)!.task, null);
-    assert.match(spawned(t)[1]!.title, /^Discord chore #factory$/);
+    assert.equal(spawned(t)[1]!.title, 'Do for the grid what X-7 and NM-7', 'a key in the words is only a word: no task is named');
     assert.match(spawned(t)[1]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end\./, 'the brief names no task the owner did not tag');
     assert.match(t.repliesIn(untagged)[0]!, /^(?![\s\S]*Task:)/, 'and neither does the reply');
   } finally { await t.stop(); }
@@ -368,7 +368,7 @@ test('a run has its place only while BB lists its thread working: one that rests
   } finally { t.world.dead.threads = false; await t.stop(); }
 });
 
-test('nothing of a request and nothing a run writes is ever sent to Discord: every reply is fixed words over the route, so a signed link in either reaches no Discord exit (read 3, finding 1)', async () => {
+test('no link in a request and nothing a run writes is ever sent to Discord: replies are fixed words over the route, and a thread is named by the request\'s words without its links (read 3, finding 1)', async () => {
   const t = await live({ startsAtOnce: 5 }, { runsAtOnce: 5, unknownSenders: 'dry-run' });
   try {
     // Read 3's link: one `hdnts` parameter holding an expiry, a wildcard path and the signature.
@@ -396,7 +396,9 @@ test('nothing of a request and nothing a run writes is ever sent to Discord: eve
     await until(() => t.repliesIn(m).length === 2);
     const out = toDiscord(t);
     assert.ok(out.includes('Started.'), 'the Discord calls were read');
-    for (const part of [signature, 'hdnts', 'media.example.test', 'zebra-marker']) assert.ok(!out.includes(part), `Discord was sent "${part}"`);
+    for (const part of [signature, 'hdnts', 'media.example.test']) assert.ok(!out.includes(part), `Discord was sent "${part}"`);
+    // The request's own words name its thread and its run (Peter, 2026-12-13); its link never does.
+    assert.ok(t.http.threads().some(c => String(c.body?.name).startsWith('Fix the layout shown')), 'the thread is named by the request');
     // FV-40: the started reply, then the fixed line for the failed run, never its text.
     assert.match(t.repliesIn(m)[1]!, /^\*\*Failed\.\*\* The run stopped with an error\. What happened is in BB\.$/);
     // The owner's own run has the request as typed.

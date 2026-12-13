@@ -156,7 +156,12 @@ export type PayloadWrite =
    * The bot's own reaction on message `messageId` in channel `channelId` (bot only): `add` puts it
    * on, otherwise it is taken off. Both are safe to repeat, so an unknown outcome is tried again.
    */
-  | { kind: 'reaction'; channelId: string; messageId: string; emoji: string; add: boolean };
+  | { kind: 'reaction'; channelId: string; messageId: string; emoji: string; add: boolean }
+  /**
+   * A new name for thread `threadId`, one the bot opened (bot only). Safe to repeat: naming a thread
+   * what it is already named changes nothing.
+   */
+  | { kind: 'rename'; threadId: string; name: string };
 
 export interface EmbedField {
   name: string;
@@ -302,6 +307,7 @@ export interface EditRequest {
 }
 export interface ThreadRequest { channelId: string; messageId: string; name: string }
 export interface ReactionRequest { channelId: string; messageId: string; emoji: string }
+export interface RenameRequest { threadId: string; name: string }
 
 /**
  * Every request is `Sealed`: a transport sends nothing the sealer did not clean, and it opens the
@@ -317,6 +323,8 @@ export interface DiscordTransport {
   /** Takes the sender's own reaction off a message. */
   unreact?(request: Sealed<ReactionRequest>, signal: AbortSignal): Promise<TransportResult>;
   startThread?(request: Sealed<ThreadRequest>, signal: AbortSignal): Promise<TransportResult>;
+  /** Renames a thread the sender opened. */
+  renameThread?(request: Sealed<RenameRequest>, signal: AbortSignal): Promise<TransportResult>;
   /**
    * Learns what a write to a message in `channelId` has to wait for: for the bot, Discord's word on
    * what kind of channel that is. Null when the write can be asked for; a failure ends this try of

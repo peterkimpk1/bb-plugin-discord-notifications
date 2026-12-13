@@ -13,8 +13,9 @@
  * a route's work and seat names, a task key, a count or a fixed reason, each checked for its shape.
  * Nothing else can reach a summary channel: no reason in words, machine, BB title, link, file name or
  * anything else someone wrote, whatever a reply's full form holds. The name of the Discord thread a
- * reply goes into is a summary line too (`threadName`), in every channel: it is made of the task
- * key, the work type and the message's digits, never of the channel's name or the request's words.
+ * reply goes into is a summary line too (`threadName`), in every channel: the request's name
+ * (`requestTitle`), made of the request's own words. They are already in the channel, on the message
+ * the thread is opened on, and the outbox seals the name like every other text it sends.
  *
  * A summary still says how to act on it. Where a reply asks for the request again with its work
  * named, the summary says the work is named with a hashtag and shows one (`hashtag`).
@@ -30,6 +31,7 @@ import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 import { REDACTED, shownId } from './starts.ts';
 import { effortShown } from '../intake/seat-rules.ts';
+import { LIMITS } from '../discord/limits.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -165,11 +167,8 @@ export type SummaryLine =
    */
   | { link: ThreadLink };
 
-/**
- * What a Discord thread under a request is named from: the request's work type and task key, when it
- * has them, and the message's own Discord ID. Never the channel's name, which someone wrote.
- */
-export interface ThreadLabel { work: string | null; task: string | null }
+/** What a Discord thread under a request is named: the request's name (`requestTitle`). */
+export interface ThreadLabel { title: string }
 
 /**
  * A Discord thread the bot opened: Discord's ids for its server and the thread. `to` says which: a
@@ -200,19 +199,14 @@ export function renderSummary(lines: SummaryLine[]): string {
       const link = jumpLink(l.link);
       return link ? [l.link.to === 'child' ? `Thread: ${link}` : `Spawned from: ${link}`] : [];
     }
-    if ('thread' in l) {
-      const task = summaryTask(l.thread.task);
-      const work = l.thread.work && NAME.test(l.thread.work) ? l.thread.work : 'request';
-      return [['Discord', task, work].filter(Boolean).join(' ')];
-    }
+    if ('thread' in l) return [l.thread.title.replace(/\s+/g, ' ').trim().slice(0, LIMITS.threadName) || 'Request'];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
 }
 
 /**
  * The name of the Discord thread under a request, the same in a full and a summary channel: one
- * summary line, so it holds nothing but fixed words and typed values. Discord allows 100 characters;
- * the longest this can be is far shorter.
+ * summary line, on one line and within Discord's 100 characters.
  */
 export const threadName = (label: ThreadLabel): string => renderSummary([{ thread: label }]);
 

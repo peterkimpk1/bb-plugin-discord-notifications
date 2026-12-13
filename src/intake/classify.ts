@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { buildBrief, requestLabel, shellQuote, spawnArgs } from './brief.ts';
+import { buildBrief, shellQuote, spawnArgs } from './brief.ts';
+import { requestTitle } from './title.ts';
 import type { Sealer } from '../egress.ts';
 import { RUN_PERMISSION_MODE, type Channel, type ChannelStore } from './channels.ts';
 import { keptCount, type MessageImage } from './images.ts';
@@ -75,7 +76,7 @@ export function plansFor(outcome: Outcome, channel: Channel, request: string, au
   const machine = outcome.machine;
   const plan = (seat: SeatRoute, work: string, why: string[], projectId: string, task: string | null, needsDecision: boolean): Plan => ({
     seat,
-    command: spawnArgs(seat, { projectId, permissionMode: RUN_PERMISSION_MODE, title: requestLabel({ channel: channel.name, work, task }), machine }),
+    command: spawnArgs(seat, { projectId, permissionMode: RUN_PERMISSION_MODE, title: requestTitle({ text: request, channel: channel.name, task }), machine }),
     brief: buildBrief({ channel, seat, work, why, task, needsDecision, author, collaborator, request }),
   });
   if (outcome.kind === 'route') return outcome.seats.map(s => plan(s, outcome.work, outcome.why, outcome.projectId, outcome.task, outcome.needsDecision));

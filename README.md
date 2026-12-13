@@ -281,8 +281,16 @@ and the caps (`src/bot/starts.ts`). Every channel may start every work type in
 the routing registry, including ones added later: channels separate concerns
 (area, project, keywords), not work types. "Runs going at once" set to 0 is the
 one per-channel switch that starts nothing. The bot replies once with the route and the
-BB thread, in fixed words over ids and registry keys, never a name or title BB
-or anyone else wrote. When the run finishes, it posts the run's final reply
+BB thread, in fixed words over ids, registry keys and the request's name.
+A request's name says what it asks, in its own words
+(`src/intake/title.ts`): its first sentence without greetings, mentions,
+links, paths, code or tags, at most eight words in sentence case, with the
+task key at the end, such as `Fix the dated marketing test (NM-12)`. One too
+thin to name is named with its channel (`Fix login in #factory`), and one the
+seal changed, or with no words left, by its channel alone (`Request in
+#factory`). The Discord thread under it and its BB thread both carry that
+name; when the run is renamed in BB later, its Discord thread is renamed to
+the new title, cleaned the same way (`discordSteering` on). When the run finishes, it posts the run's final reply
 once in the same Discord thread (`discordRunReplies`, on by default,
 `src/bot/run-replies.ts`): redacted, cut to one message with a plain note that
 it continues in BB, with the run's GitHub pull request link and no mention; a

@@ -640,9 +640,11 @@ that is not a thread the bot opened.
 A reply about a start is fixed words over typed values:
 registry keys for the route, the ids BB issued (the machine's, the project's,
 a thread's), the task key as BB Tasks writes it, a request's Discord id, and
-the name the plugin itself gave the thread (the channel's label, the work key,
-the task key and six digits of the message id). It never carries a name or a
-title that BB or anyone else wrote. A machine is `host_…`, not its name in BB.
+and the request's name (`requestTitle`, `src/intake/title.ts`: the request's
+own first sentence without greetings, mentions, links, paths, code or tags, at
+most eight words, with the task key at the end; one too thin to name is named
+with its channel, and one the seal changed by its channel alone). It never
+carries any other name or title that BB or anyone else wrote. A machine is `host_…`, not its name in BB.
 A task's holder is its BB thread id, or the request id of a start BB has not
 confirmed, never the thread's title. A provider and its sign-in command are
 the plugin's own words for the providers it knows. The same holds for the
@@ -965,7 +967,7 @@ is not sent to the run, and the reply says spawning is off.
   the same start window. The start record is keyed by the command's message.
 - Its own thread: once BB confirmed the child, the bot opens a public Discord
   thread for it in the parent's channel (Start Thread without Message), named
-  as every request thread is, with no word of the request. The open is claimed
+  as the spawn's BB thread is (its request's name). The open is claimed
   first (`spawn:thread:<message id>`): a command handled again never opens a
   second, and one Discord may have opened is never opened again. The child's
   thread gets its Started message with a link back to the parent's thread, its
@@ -1240,10 +1242,12 @@ Handling a queued message:
 - A correction (`#work` in the thread) or a pick from the question teaches
   learning only when the reply shows a route for exactly that work. A refused
   or unknown work type teaches nothing.
-- The message never becomes a name, and neither does the channel's: the Discord
-  thread name is a summary line, built from the work type, the task key BB
-  Tasks gave for a started run (a dry reply's thread has none) and the message
-  id, the same in a full and a summary channel. No reply
+- The Discord thread under a message is named by the request's name, the same
+  in a full and a summary channel: what it asks in its own words, with the
+  task key BB Tasks gave a started run (a dry reply's thread has none). It
+  never holds a link, path, mention or code, and a message the seal changed is
+  named by its channel alone. A run renamed in BB later renames its Discord
+  thread once per new title, cleaned the same way (with `discordSteering` on). No reply
   carries a BB link or pings anyone.
 
 ### Images

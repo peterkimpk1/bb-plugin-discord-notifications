@@ -66,7 +66,8 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
-import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
+import { buildBrief, startTier } from '../intake/brief.ts';
+import { requestTitle } from '../intake/title.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, RUN_PERMISSION_MODE, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, floorFor, isEffort, type Registry } from '../intake/registry.ts';
@@ -570,7 +571,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
       serviceTier: run.serviceTier, moved,
       permissionMode, pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
-      title: requestLabel({ channel: channel.name, work: o.work, task }),
+      title: requestTitle({ text: ask.classified.text, channel: channel.name, task }),
       brief: buildBrief({
         channel: seen, seat: { seat: route.seat, shape: route.shape, provider: run.provider, model: run.model, effort: run.effort }, work: o.work, why: moved ? [...o.why, `moved to ${run.model} (${effortShown(run.effort)}) ${moved}`] : o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
         collaborator, request: ask.classified.text, startedFromDiscord: true, whole: true, permissionMode,
