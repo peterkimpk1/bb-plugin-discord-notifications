@@ -490,7 +490,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
   // No work tag is needed (NM-3854): a message that mentions the bot goes where routing sent it. One that
   // does not, in a channel that reads every message, is addressed only by naming its work in a tag.
-  if (read.spec.work === undefined && !ask.message.mentioned) return no('it neither mentions the bot nor names its work in a tag');
+  // A spawn command is addressed by its first word (NM-3856).
+  if (read.spec.work === undefined && !ask.message.mentioned && !from) return no('it neither mentions the bot nor names its work in a tag');
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);

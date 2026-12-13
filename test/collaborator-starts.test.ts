@@ -401,10 +401,10 @@ test('a collaborator spawns a child run only in their own run\'s thread; the own
     const owner = say(t, 'spawn Add the card tests #ui', PETER, mine.id);
     await startsNothing(t, owner);
     await until(() => t.repliesIn(mine.id).some(r => /This thread has no run of yours that BB confirmed to spawn from/.test(r)));
-    // A spawn still needs its work tag.
+    // With no classifier, nothing routes an untagged spawn to one kind of work: it is told to add a tag (NM-3856).
     const untagged = say(t, 'spawn Add the card tests', AK, mine.id);
     await startsNothing(t, untagged);
-    await until(() => t.repliesIn(mine.id).some(r => /A spawn needs a work tag/.test(r)));
+    await until(() => t.repliesIn(mine.id).some(r => /add a work tag at its end/.test(r)));
 
     // AK in AK's own thread: a child of AK's run, on AK's machine, attributed to AK.
     const command = say(t, 'spawn Add the card tests #ui', AK, mine.id);

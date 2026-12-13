@@ -117,20 +117,8 @@ export async function classify(ctx: IntakeContext, input: {
   const parsed = { ...read, spec: { ...read.spec, dry: input.dry ? true : askedDry } };
   const version = ledger.activeVersion();
 
-  let jev: JevAnswers | null = null;
-  let jevError: string | null = null;
   const images = input.images ?? 0;
-  if (ctx.jev && parsed.problems.length === 0 && parsed.text.trim()) {
-    try {
-      const state = buildState(parsed.text, channel, hintsFor(ctx, parsed), images);
-      const questions = buildQuestions(Object.keys(registry.work), ctx.criteria, examplesOf(version.content));
-      const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), input.signal);
-      jev = answers;
-    } catch (error) {
-      if (!(error instanceof JevError)) throw error;
-      jevError = error.message;
-    }
-  }
+  const { jev, jevError } = await askJev(ctx, parsed, channel, images, input.signal);
 
   const person = input.author === null ? null : ctx.personOf(input.author);
   const taskProject = parsed.spec.task && !parsed.spec.project ? input.taskProject ?? null : null;
@@ -150,6 +138,24 @@ export async function classify(ctx: IntakeContext, input: {
     if (input.record === true) ledger.record(row);
   }
   return { messageId, channel: { id: channel.id, name: channel.name }, text, parsed, jev, jevError, taskProject, outcome, askedDry, plans, version: version.id, row: input.record === 'later' ? row : null };
+}
+
+/**
+ * The classifier's answers for a parsed request, or why there are none: no classifier, a grammar
+ * problem, no words, or the classifier's own error (`JevError`). Asked with the sealed state only.
+ * A message's classification and an untagged spawn command (`spawn.ts`) both ask it here.
+ */
+export async function askJev(ctx: Pick<IntakeContext, 'jev' | 'registry' | 'criteria' | 'ledger' | 'seal'>, parsed: Parsed, channel: Channel, images: number, signal?: AbortSignal): Promise<{ jev: JevAnswers | null; jevError: string | null }> {
+  if (!ctx.jev || parsed.problems.length > 0 || !parsed.text.trim()) return { jev: null, jevError: null };
+  try {
+    const state = buildState(parsed.text, channel, hintsFor(ctx, parsed), images);
+    const questions = buildQuestions(Object.keys(ctx.registry.work), ctx.criteria, examplesOf(ctx.ledger.activeVersion().content));
+    const { cached: _cached, ...answers } = await ctx.jev.ask(ctx.seal.data({ state, questions }), signal);
+    return { jev: answers, jevError: null };
+  } catch (error) {
+    if (!(error instanceof JevError)) throw error;
+    return { jev: null, jevError: error.message };
+  }
 }
 
 /** What routing reads besides the message and the classifier's answer: the records and settings, as the caller has them. */
