@@ -366,45 +366,22 @@ test('a sample that an earlier build marked in the key-value store is not posted
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test('a run\'s screenshots come from its task and its visual-render attestation; oversized ones are never downloaded', async () => {
-  const { collectScreenshots } = await import('../src/discord/screenshots.ts');
-  const { createHash } = await import('node:crypto');
+test('the formatter attaches readable screenshots and skips an unreadable or oversized one with a note, never a link', async () => {
+  // Which media may be uploaded at all is decided before formatting, from its provenance (`src/evidence/`).
   const { formatEvent } = await import('../src/discord/format.ts');
   const before = syntheticScreenshot('before', 480, 300);
   const after = syntheticScreenshot('after', 480, 300);
-  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
-  const reads: string[] = [];
-  const source = {
-    list: async () => [
-      { id: 'A1', fileName: 'dashboard-before.png', mime: 'image/png', sizeBytes: before.length, createdAt: '2026-12-01T10:00:00Z' },
-      { id: 'A2', fileName: 'dashboard-after.png', mime: 'image/png', sizeBytes: after.length, createdAt: '2026-12-01T11:00:00Z' },
-      { id: 'A3', fileName: 'full-page.png', mime: 'image/png', sizeBytes: 50 * 1024 * 1024, createdAt: '2026-12-01T12:00:00Z' },
-      { id: 'A4', fileName: 'broken.png', mime: 'image/png', sizeBytes: 100, createdAt: '2026-12-01T09:00:00Z' },
-      { id: 'A5', fileName: 'notes.pdf', mime: 'application/pdf', sizeBytes: 100, createdAt: '2026-12-01T09:00:00Z' },
-    ],
-    read: async (id: string) => {
-      reads.push(id);
-      if (id === 'A1') return before;
-      if (id === 'A2') return after;
-      throw new Error('gone');
-    },
-  };
-  const { shots, images } = await collectScreenshots(source, { taskKey: 'NM-1', attestedSha256: [sha(after), 'f'.repeat(64)], maxFileBytes: 20 * 1024 * 1024 }, new AbortController().signal);
-  assert.deepEqual(reads.sort(), ['A1', 'A2', 'A4'], 'the oversized image is not downloaded');
-  assert.deepEqual(shots.map(s => [s.fileName, s.label, s.bytes === null ? null : s.bytes > 0]), [
-    ['dashboard-after.png', 'after', true],
-    [`visual-render-${'f'.repeat(12)}.png`, null, null],
-    ['full-page.png', null, true],
-    ['dashboard-before.png', 'before', true],
-    ['broken.png', null, null],
-  ]);
-  assert.match(shots[0]!.alt, /visual-render check/);
-  assert.deepEqual([...images.keys()].sort(), [sha(after), sha(before)].sort());
+  const shots = [
+    { ref: 'a'.repeat(64), fileName: 'dashboard-after.png', contentType: 'image/png', bytes: after.length, alt: 'After', label: 'after' as const },
+    { ref: 'missing:1', fileName: 'broken.png', contentType: 'image/png', bytes: null, alt: 'Broken', label: null },
+    { ref: 'b'.repeat(64), fileName: 'full-page.png', contentType: 'image/png', bytes: 50 * 1024 * 1024, alt: 'Full page', label: null },
+    { ref: 'c'.repeat(64), fileName: 'dashboard-before.png', contentType: 'image/png', bytes: before.length, alt: 'Before', label: 'before' as const },
+  ];
   const [payload] = formatEvent({ kind: 'run.message', run, markdown: 'UI change.', screenshots: shots, at: 0 }, { capabilities: webhookCapabilities('forum-post'), seal });
   assert.deepEqual(payload!.files.map(f => f.filename), ['dashboard-before.png', 'dashboard-after.png']);
-  assert.match(payload!.body.content!, /Skipped visual-render-f{12}\.png: the image could not be read\./);
   assert.match(payload!.body.content!, /Skipped full-page\.png: 50 MiB is over the 20 MiB upload limit\./);
   assert.match(payload!.body.content!, /Skipped broken\.png: the image could not be read\./);
+  assert.doesNotMatch(payload!.body.content!, /https?:\/\//);
 });
 
 test('a root create Discord may have received is never sent again, and later writes for that run post no second root', async () => {

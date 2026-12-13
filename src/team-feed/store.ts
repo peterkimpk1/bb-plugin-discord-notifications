@@ -19,6 +19,12 @@
  * leaves no row, so once nothing else is queued for the run it has no post, and its next event
  * creates one. Card writes after a confirmed create are edit-only, so a post the queue later forgets
  * (it prunes `discord_runs` after 30 days) is never made twice.
+ *
+ * Run evidence (FV-18, `src/evidence/`): each event of a run with a task also marks its evidence due,
+ * in the same transaction (`team_feed_evidence`). After the read, `evidence` reads the task's
+ * attachments for each run marked due and queues what is new as a message in the run's post, in the
+ * run's lane, so it follows the card and reply it came with. Reading the task never holds a card: a
+ * task BB Tasks cannot read now is tried again on the next read, a few times.
  */
 import { z } from 'zod';
 import type { Db } from '../db.ts';
@@ -29,6 +35,8 @@ import type { Limiter } from '../discord/limiter.ts';
 import { laneFor, type Answer } from '../discord/queue.ts';
 import type { DiscordPayload, FormatEvent } from '../discord/types.ts';
 import { validateWebhook, webhookId, webhookTransport } from '../discord/webhook.ts';
+import type { RunEvidence } from '../evidence/collect.ts';
+import { TASK_KEY } from '../intake/tasks.ts';
 import {
   asksOf, DECIDING_SOURCES, FEED_STATUSES, feedEvents, feedRunId, feedStatus, readRuns, transition,
   type Emit, type FeedRun, type FeedState,
@@ -46,6 +54,20 @@ export const TEAM_FEED_MIGRATIONS: string[] = [
      pr_url TEXT, seen TEXT NOT NULL DEFAULT '[]', posted INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS team_feed_baseline (id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL)`,
 ];
+
+/**
+ * Appended after `EVIDENCE_MIGRATIONS` in `db.ts`; it can run again and change nothing. One row per
+ * run whose evidence is due under webhook `webhook_id`: `seq` is the event that marked it, `since`
+ * when the run started (Factory's clock), and `tries` the reads of its task that failed.
+ */
+export const TEAM_FEED_EVIDENCE_MIGRATIONS: string[] = [
+  `CREATE TABLE IF NOT EXISTS team_feed_evidence (root_id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL, task_key TEXT NOT NULL,
+     since INTEGER NOT NULL, seq INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0)`,
+];
+/** Reads of a run's task that may fail before its due evidence is dropped. */
+const EVIDENCE_TRIES = 3;
+/** Runs whose evidence is read per pass; the rest wait for the next read of Factory. */
+const EVIDENCE_PER_PASS = 5;
 
 const statusSchema = z.enum(FEED_STATUSES).nullable().catch(null);
 const rowSchema = z.object({
@@ -80,7 +102,11 @@ export interface Observed {
   unavailable: string[];
 }
 
-export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<DiscordDelivery, 'postPayloads'>; webhookId: () => string | null }) {
+export function createTeamFeed(d: {
+  db: Db; seal: Sealer; delivery: Pick<DiscordDelivery, 'postPayloads'>; webhookId: () => string | null;
+  /** Run evidence (FV-18). Without it, or while it is off, no task is read. */
+  evidence?: Pick<RunEvidence, 'on' | 'gather' | 'record'>;
+}) {
   const { db } = d;
   const options = { capabilities: webhookCapabilities('forum-post'), seal: d.seal };
 
@@ -134,7 +160,43 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
       .map(p => (posted && p.write.kind === 'run-root' ? { ...p, write: { ...p.write, editOnly: true } } : p));
     let added = queue(eventId, card, cardPayloads) ? 1 : 0;
     if (reply && queue(`${eventId}:reply`, reply, formatEvent(reply, options))) added++;
+    if (added > 0 && run.taskKey && TASK_KEY.test(run.taskKey) && d.evidence?.on()) {
+      db.prepare(`INSERT INTO team_feed_evidence(root_id, webhook_id, task_key, since, seq, tries) VALUES(?,?,?,?,?,0)
+        ON CONFLICT(root_id) DO UPDATE SET webhook_id=excluded.webhook_id, task_key=excluded.task_key, since=excluded.since, seq=excluded.seq, tries=0`)
+        .run(run.rootId, hook, run.taskKey, run.startedAt, emit.seq);
+    }
     return added;
+  }
+
+  const dueSchema = z.object({ root_id: z.string(), task_key: z.string(), since: z.number(), seq: z.number(), tries: z.number() });
+
+  /**
+   * One run's due evidence: its task read, and what is new queued in the run's post after the event
+   * that marked it. Queued, remembered and cleared in one transaction, and only while no later event
+   * marked it again; a failed read is counted and tried on the next pass.
+   */
+  async function evidenceOf(due: z.infer<typeof dueSchema>, hook: string, signal: AbortSignal): Promise<number> {
+    const runId = feedRunId(hook, due.root_id);
+    const still = () => db.prepare('SELECT 1 FROM team_feed_evidence WHERE root_id=? AND webhook_id=? AND seq=?').get(due.root_id, hook, due.seq);
+    let message;
+    try {
+      message = await d.evidence!.gather({ taskKey: due.task_key, since: due.since, place: runId, write: { kind: 'post-in-run', runId }, capabilities: options.capabilities }, signal);
+    } catch {
+      if (signal.aborted) return 0;
+      db.prepare('UPDATE team_feed_evidence SET tries=tries+1 WHERE root_id=? AND webhook_id=? AND seq=?').run(due.root_id, hook, due.seq);
+      db.prepare('DELETE FROM team_feed_evidence WHERE root_id=? AND tries>=?').run(due.root_id, EVIDENCE_TRIES);
+      return 0;
+    }
+    if (signal.aborted) return 0;
+    return db.transaction((): number => {
+      if (!still()) return 0;
+      db.prepare('DELETE FROM team_feed_evidence WHERE root_id=?').run(due.root_id);
+      if (!message) return 0;
+      const eventId = `${runId}:${due.seq}:evidence`;
+      const added = d.delivery.postPayloads(eventId, `run:${runId}`, teamFeedDestination(hook), message.payloads, message.blobs);
+      if (added) d.evidence!.record(runId, message);
+      return added ? 1 : 0;
+    })();
   }
 
   return {
@@ -162,9 +224,31 @@ export function createTeamFeed(d: { db: Db; seal: Sealer; delivery: Pick<Discord
         return { ok: true, reason: null, queued, unavailable };
       })();
     },
+    /**
+     * Reads the task of each run whose evidence is due and queues what is new in its post (FV-18).
+     * How many messages it queued. Due evidence of another webhook's posts, or with evidence off, is
+     * dropped: those runs start over under the new webhook, and nothing is read while it is off.
+     */
+    async evidence(signal: AbortSignal): Promise<number> {
+      const hook = d.webhookId();
+      if (!hook || !d.evidence?.on()) {
+        db.prepare('DELETE FROM team_feed_evidence').run();
+        return 0;
+      }
+      db.prepare('DELETE FROM team_feed_evidence WHERE webhook_id<>?').run(hook);
+      const due = z.array(dueSchema).parse(db.prepare('SELECT root_id, task_key, since, seq, tries FROM team_feed_evidence WHERE webhook_id=? ORDER BY rowid LIMIT ?')
+        .all(hook, EVIDENCE_PER_PASS));
+      let queued = 0;
+      for (const row of due) {
+        if (signal.aborted || d.webhookId() !== hook || !d.evidence.on()) break;
+        queued += await evidenceOf(row, hook, signal);
+      }
+      return queued;
+    },
     /** The feed is off or has no webhook: the next read after it comes back is a baseline again. */
     disarm() {
       db.prepare('DELETE FROM team_feed_baseline').run();
+      db.prepare('DELETE FROM team_feed_evidence').run();
     },
     /** Counts only: no run, title or destination is named. `posts` counts runs with a post Discord confirmed under the current webhook. */
     status() {

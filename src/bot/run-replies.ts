@@ -32,6 +32,11 @@
  * Every write is an ordinary bot row in the outbox: the delivery service sends it through the
  * shared limiter with the token the bot has when it goes, and `sendable` checks it like any reply
  * (the channel record, the pause, the request's own thread).
+ *
+ * Evidence (FV-18, `src/evidence/`): when "Post verified run evidence" is on and the run's start
+ * named a task, the task's verified screenshots, clips and demo file follow the reply, as more full
+ * parts of the same reply. A channel that shows summaries gets none of them. Reading the task never
+ * holds the reply: when BB Tasks cannot be read in time the reply goes without evidence.
  */
 import { z } from 'zod';
 import type { Db } from '../db.ts';
@@ -40,10 +45,12 @@ import type { DiscordDelivery } from '../discord/delivery.ts';
 import { LIMITS } from '../discord/limits.ts';
 import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
 import type { DiscordPayload } from '../discord/types.ts';
+import type { EvidenceMessage, RunEvidence } from '../evidence/collect.ts';
 import type { Intake } from '../intake/service.ts';
+import { TASK_KEY } from '../intake/tasks.ts';
 import { bounded } from '../lifecycle.ts';
 import { runFailed, runFinished } from './replies.ts';
-import { BOT, replyLane, replyPayloads, runReplyEventId } from './seam.ts';
+import { BOT, BOT_CAPABILITIES, replyLane, replyPayloads, runReplyEventId } from './seam.ts';
 import { AT_REST, isGone } from './starts.ts';
 
 /**
@@ -78,6 +85,8 @@ export interface RunSource {
 
 /** The longest one read of BB may take. */
 const HOST_MS = 10_000;
+/** The longest reading a run's evidence may hold its reply: its task, its files, and a clip's re-encoding. */
+const EVIDENCE_MS = 120_000;
 const HEAD = '**Finished.**';
 const CONTINUES = '…the reply continues in BB.';
 
@@ -134,6 +143,13 @@ function runReplyPayloads(output: string, pullRequest: string | null, threadId: 
 
 const failurePayloads = (threadId: string, at: number, seal: Sealer) => replyPayloads(runFailed(), at, { threadId, under: null }, seal);
 
+/** The reply's full parts, then the evidence as more full parts, then its summary: one reply, in one form or the other. */
+function withEvidence(reply: DiscordPayload[], evidence: DiscordPayload[]): DiscordPayload[] {
+  const full = reply.filter(p => p.shows === 'full');
+  const summary = reply.filter(p => p.shows !== 'full');
+  return [...full, ...evidence.map(p => ({ ...p, shows: 'full' as const })), ...summary].map((p, part) => ({ ...p, part }));
+}
+
 export function createRunReplies(d: {
   db: Db; seal: Sealer; runs: RunSource; channels: Pick<Intake['channels'], 'get'>;
   delivery: Pick<DiscordDelivery, 'postPayloads'>;
@@ -143,12 +159,20 @@ export function createRunReplies(d: {
   paused(): boolean;
   /** Called after reply rows were committed, so the delivery service sends them now. */
   queued(): void;
+  /** Run evidence (FV-18). Without it, or while it is off, no task is read. */
+  evidence?: Pick<RunEvidence, 'on' | 'gather' | 'record'>;
   now?: () => number;
 }) {
   const now = d.now ?? (() => Date.now());
-  /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
-  type Row = { discord_id: string; origin: string; run_id: string; archive: string | null; channel: string; parent_channel_id: string };
-  type Decided = { outcome: Outcome; payloads: DiscordPayload[] | null };
+  /**
+   * A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's),
+   * and its run; the task its start named and when Discord says it was sent, when there is a start.
+   */
+  type Row = {
+    discord_id: string; origin: string; run_id: string; archive: string | null; channel: string; parent_channel_id: string;
+    task: string | null; sent_at: number | null;
+  };
+  type Decided = { outcome: Outcome; payloads: DiscordPayload[] | null; evidence?: EvidenceMessage | null };
 
   /** What to do with a run now, or null to look again later: it works, or BB could not be read. */
   async function decide(row: Row, signal: AbortSignal): Promise<Decided | null> {
@@ -164,7 +188,18 @@ export function createRunReplies(d: {
     const output = (await bounded(d.runs.output({ threadId: row.run_id }), signal, HOST_MS)).output;
     if (typeof output !== 'string' || !output.trim()) return null;
     const pr = thread.data.environmentId ? await pullRequestOf(thread.data.environmentId, signal) : null;
-    return { outcome: 'reply', payloads: runReplyPayloads(output, pr, row.discord_id, now(), d.seal) };
+    return { outcome: 'reply', payloads: runReplyPayloads(output, pr, row.discord_id, now(), d.seal), evidence: await evidenceOf(row, signal) };
+  }
+
+  /** The verified evidence on the run's task that its thread has not shown, or null. A failed or slow read never holds the reply. */
+  async function evidenceOf(row: Row, signal: AbortSignal): Promise<EvidenceMessage | null> {
+    if (!d.evidence?.on() || !row.task || !TASK_KEY.test(row.task) || row.sent_at === null) return null;
+    try {
+      return await bounded(d.evidence.gather({
+        taskKey: row.task, since: row.sent_at, place: replyLane(row.discord_id),
+        write: { kind: 'thread', threadId: row.discord_id, under: null }, capabilities: BOT_CAPABILITIES,
+      }, signal), signal, EVIDENCE_MS);
+    } catch { return null; }
   }
 
   /** The environment's pull request link on GitHub, or null. A failed read never holds up the reply. */
@@ -181,7 +216,12 @@ export function createRunReplies(d: {
       const fresh = d.db.prepare('INSERT INTO bot_run_replies(run_id, discord_id, outcome, at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO NOTHING')
         .run(row.run_id, row.discord_id, decided.outcome, now()).changes === 1;
       // One reply per request, in the run's own thread: a spawned run's is the thread opened for it (`spawn.ts`).
-      if (fresh && decided.payloads) d.delivery.postPayloads(runReplyEventId(row.origin), replyLane(row.discord_id), BOT, decided.payloads, new Map());
+      if (fresh && decided.payloads) {
+        const evidence = decided.evidence ?? null;
+        d.delivery.postPayloads(runReplyEventId(row.origin), replyLane(row.discord_id), BOT,
+          evidence ? withEvidence(decided.payloads, evidence.payloads) : decided.payloads, evidence?.blobs ?? new Map());
+        if (evidence) d.evidence?.record(replyLane(row.discord_id), evidence);
+      }
       return fresh;
     })();
     if (added && decided.payloads) d.queued();
@@ -189,8 +229,10 @@ export function createRunReplies(d: {
 
   async function pass(current: () => boolean, signal: AbortSignal) {
     // Only a thread the bot opened for this run is posted to: under its request, or for a spawned run (`spawn.ts`).
-    const rows = d.db.prepare(`SELECT a.discord_id, t.origin_message_id AS origin, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id
+    const rows = d.db.prepare(`SELECT a.discord_id, t.origin_message_id AS origin, a.run_id, a.outcome AS archive, t.channel, t.parent_channel_id,
+        s.task, s.sent_at
       FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
+      LEFT JOIN bot_starts s ON s.request_id=t.origin_message_id
       WHERE a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM bot_run_replies r WHERE r.run_id=a.run_id)
         AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)
       ORDER BY a.rowid`).all() as Row[];

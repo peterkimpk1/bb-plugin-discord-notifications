@@ -40,6 +40,7 @@ import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPl
 import { createBotStore, tokenHash } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createRunReplies, type RunSource } from './run-replies.ts';
+import type { AttachmentSource, ClipShrinker, RunEvidence } from '../evidence/collect.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
 import { knownWork } from './role-names.ts';
@@ -75,6 +76,8 @@ export interface LiveDeps {
   tasks: TaskSource;
   /** What a finished run's reply is read from (`run-replies.ts`). Without it no run reply is posted. */
   runs?: RunSource;
+  /** A finished run's verified evidence, which follows its reply (`src/evidence/`). Without it none is read. */
+  evidence?: RunEvidence;
   /** What steering calls in BB (`steer.ts`). Without it nothing is steered, whatever the setting says. */
   steer?: SteerSource;
 }
@@ -106,6 +109,11 @@ export interface BotDeps {
   cardDebounceMs?: number;
   /** The longest one steering call to BB may take (`steer.ts`). */
   steerMs?: number;
+  /**
+   * Where run evidence is read from (`src/evidence/`): a run's task attachments, and the re-encoder
+   * for a clip over the upload limit (null: none). Production uses BB Tasks and the host's ffmpeg.
+   */
+  evidence?: { attachments: AttachmentSource; shrink?: ClipShrinker | null };
 }
 
 /** The role keeper brings every server in step this often when nothing changed, and sooner after a problem. */
@@ -139,6 +147,7 @@ export function createBot(
   const runReplies = live?.runs && createRunReplies({
     db: intake.db, seal: intake.seal, runs: live.runs, channels: intake.channels, delivery: outbox.delivery,
     on: () => settings.current().starts.replies, paused: () => settings.current().paused, queued: () => outbox.wake?.(),
+    ...(live.evidence ? { evidence: live.evidence } : {}),
   });
   /** Looks at the runs for a final reply now, while the bot runs; null while it does not. */
   let checkReplies: (() => void) | null = null;
