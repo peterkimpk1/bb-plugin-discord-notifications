@@ -40,7 +40,6 @@ const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', wor
 const STARTED = /^\*\*Started\.\*\* chore → /;
 const ASKED_DRY = /^\*\*Dry run\.\*\* #dry was given, so nothing was started\./;
 const TAG_PLACE = /^\*\*Dry run\.\*\* It has a tag before its end, so nothing was started\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\./;
-const NO_TAG = /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./;
 const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
 const REFUSED = /^\*\*No route\.\*\* Nothing was started\./;
 
@@ -154,14 +153,14 @@ test('tags are read only at the end of the message: a tag inside a link, a title
     assert.match((await reply(t, 'Fix the login #chore please project:npi-manager')).text, TAG_PLACE);
     // Only tags: no word of the owner's own.
     for (const content of ['#chore', '#chore work:chore', 'work:chore']) assert.match((await reply(t, content)).text, NO_WORD, content);
-    // No tag at all: the classifier is sure, and nothing starts.
-    assert.match((await reply(t, 'Fix the login')).text, NO_TAG);
-    assert.equal(t.world.spawns.length, 0, 'nothing started without a work tag at the end');
+    // No tag at all: the classifier is sure, and the run starts on its route (NM-3854).
+    assert.match((await reply(t, 'Fix the login')).text, STARTED);
+    assert.equal(t.world.spawns.length, 1, 'only the untagged request the classifier routed started');
     // The same words with the tag after the last word start, whatever stands before it.
     for (const content of ['Fix the login #chore', 'Login [reference label](https://example.test/fixture) #chore', 'Fix the login in `auth.ts` work:chore', 'Fix the login\n#chore']) {
       assert.match((await reply(t, content)).text, STARTED, content);
     }
-    assert.equal(t.world.spawns.length, 4);
+    assert.equal(t.world.spawns.length, 5);
   } finally { await t.stop(); }
 });
 

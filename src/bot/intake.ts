@@ -116,6 +116,8 @@ export interface BotIntakeDeps {
   kinds: Kinds;
   /** The registry work type a role is a tag for now (`GateView.workRole`), or null. Without it no role is a tag. */
   workRole?(guildId: string, roleId: string): string | null;
+  /** A text channel's name in a server now (`GateView.channelName`), or null. Without it no channel mention is read as a hashtag. */
+  channelName?(guildId: string, channelId: string): string | null;
   starts?: StartDeps;
   /**
    * Steering a run from its Discord thread (`steer.ts`). It decides the owner's reply in their run's
@@ -253,6 +255,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       channelByDiscordId: id => d.intake.channels.byDiscordId(id), channel: id => d.intake.channels.get(id),
       thread: id => d.store.thread(id), person: id => d.intake.people.get(id),
       ...(d.workRole ? { workRole: d.workRole } : {}),
+      ...(d.channelName ? { channelName: d.channelName } : {}),
     };
   };
   /** Whether starting runs is on right now. Off without the start dependencies. */
@@ -549,9 +552,12 @@ export function createBotIntake(d: BotIntakeDeps) {
     const run = bound && d.starts ? d.starts.store.get(bound.originMessageId) : null;
     // Why this message starts nothing, when starting is on. Only the owner's own channel message may
     // start a run, and only one that holds a word of the owner's own before its tags (`hasRequest`),
-    // names its work in a tag at its end, and has no tag anywhere else: a tag typed before the end was
-    // not read, so the message named something it would not get. None of this is the classifier's to
-    // decide: what it reads the words as is not asked. The start gate reads all of it again.
+    // is addressed to the bot, and has no tag anywhere but at its end: a tag typed before the end was
+    // not read, so the message named something it would not get. No work tag is needed (NM-3854): the
+    // run goes where routing sends it, a tag first, then a learned rule, then the classifier. A
+    // message is addressed to the bot when it mentions the bot or names its work in a tag, so where a
+    // channel reads every message, people talking to each other start nothing. The start gate reads
+    // all of it again.
     //
     // All of it is read from the stored text, which the seal may have changed: a link only this
     // machine opens, a secret, an escape. What the seal took out could be a `#dry` or a tag, so a
@@ -568,13 +574,13 @@ export function createBotIntake(d: BotIntakeDeps) {
               : !unchanged ? 'redacted'
                 : !hasRequest(c.parsed.text) ? 'no-request'
                   : c.parsed.misplaced.length ? 'tag-place'
-                    : c.parsed.spec.work === undefined ? 'no-tag' : null;
+                    : e.mentioned !== true && c.parsed.spec.work === undefined ? 'unaddressed' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
-    // starts it. One with no tag of its own is exactly that message: the tag is what it lacks.
-    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'no-tag'), why, plain, reach: reachFor(channel) }, signal);
+    // starts it. One not addressed to the bot is exactly that message: the tag addresses it.
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'unaddressed'), why, plain, reach: reachFor(channel) }, signal);
     if (bound) {
       // A correction counts only once the work it names has passed the registry and every route check:
       // the reply shows a route for exactly that work. A refused or unknown `#work` teaches nothing.

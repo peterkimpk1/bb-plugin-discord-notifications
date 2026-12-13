@@ -234,6 +234,10 @@ export function createBot(
       const reg = intake.registry();
       return work && reg && !(reg instanceof RegistryError) && own(reg.work, work) ? work : null;
     },
+    channelName: (guildId, channelId) => {
+      const s = settings.current();
+      return s.token && isBotToken(s.token) ? directory.channelName(tokenHash(s.token), guildId, channelId) : null;
+    },
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };

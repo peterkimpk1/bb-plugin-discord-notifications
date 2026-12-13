@@ -12,7 +12,9 @@ export interface HistoryPlace { id: string; parent: string }
 // decide how far a reconnect pages, so catch-up asks Discord for exactly main's pages.
 // `proof_bound`, `unproven` and `upgrade_baseline` decide coverage and admission and nothing else:
 // only a returned message strictly older than a verified boundary proves coverage, and a live
-// checkpoint never stands in for an unknown one (NM-3700).
+// checkpoint never stands in for an unknown one (NM-3700). A bound thread has one more verified
+// boundary, its creation: its ID is that snowflake and nothing in it is older, so reaching its first
+// message proves coverage to its start (FV-35). A channel has none.
 type Row = { enrollment: number; window_start: string | null; enrolled_from: string | null; pending: number; lower_bound: string | null; proof_bound: string | null; upgrade_baseline: number };
 const key = (id: string) => id.padStart(20, '0');
 
@@ -131,9 +133,10 @@ export function createHistory(db: Db, hash: string) {
       const boundary = frozen.lower_bound === null ? null : BigInt(frozen.lower_bound);
       const proof = frozen.proof_bound === null ? null : BigInt(frozen.proof_bound);
       const floor = proof === null ? null : (proof >> 22n) << 22n;
+      const created = id === parent ? null : BigInt(id);
       let before: string | null = null;
       const batch: DiscordMessage[] = [];
-      let foundOlder = false, provedOlder = false, admittedAll = false;
+      let foundOlder = false, provedOlder = false, reachedStart = false, admittedAll = false;
       let pageGuild: string | null = null;
       let problem: string | null = 'Five-page limit';
       try {
@@ -181,10 +184,13 @@ export function createHistory(db: Db, hash: string) {
               const snowflake = BigInt(m.id);
               if (boundary !== null && snowflake < boundary) foundOlder = true;
               if (proof !== null && snowflake < proof) provedOlder = true;
+              if (created !== null && snowflake <= created) reachedStart = true;
               if (floor === null || snowflake >= floor) batch.push(m);
             }
           })();
           if (foundOlder || page.messages.length === 0) {
+            // Nothing older than the cursor: a thread's history ends at its first message.
+            if (created !== null && page.messages.length === 0) reachedStart = true;
             problem = null;
             break;
           }
@@ -212,7 +218,7 @@ export function createHistory(db: Db, hash: string) {
       if (signal.aborted || performance.now() >= end) { problem = 'Time limit'; admittedAll = false; }
       const complete = foundOlder && problem === null;
       // Pages main reads past the proving page cannot undo it; a failed admission can.
-      const covered = provedOlder && admittedAll;
+      const covered = (provedOlder || reachedStart) && admittedAll;
       db.prepare('UPDATE bot_history SET pending=?,problem=?,unproven=? WHERE token_hash=? AND enrollment=? AND pending=1')
         .run(complete ? 0 : 1, problem, covered ? 0 : 1, hash, frozen.enrollment);
     }
