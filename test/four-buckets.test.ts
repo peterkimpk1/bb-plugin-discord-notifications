@@ -50,8 +50,7 @@ function jev(work: Record<string, number>, intent: Record<string, number> = { re
 function input(reg: Registry, text: string, overrides: Partial<RouteInput> = {}): RouteInput {
   const channel = overrides.channel ?? channelFor(reg);
   return {
-    registry: reg, channel, parsed: parseMessage(text, { workKeys: Object.keys(reg.work), keywords: channel.keywords }), author: PETER, owner: PETER, person: personFor(reg),
-    usage: { userToday: 0, channelToday: 0 }, jev: null, rules: [], threshold: 0.7, questionWork: BASE_CRITERIA.questionWork,
+    registry: reg, channel, parsed: parseMessage(text, { workKeys: Object.keys(reg.work), keywords: channel.keywords }), author: PETER, owner: PETER, person: personFor(reg), jev: null, rules: [], threshold: 0.7, questionWork: BASE_CRITERIA.questionWork,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }], ...overrides,
   };
 }

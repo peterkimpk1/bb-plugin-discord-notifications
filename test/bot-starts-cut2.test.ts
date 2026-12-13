@@ -291,39 +291,6 @@ test('only BB\'s own answer that a thread does not exist reads as gone: its thre
   ]) assert.equal(isGone(other), false, String(other));
 });
 
-test('a day\'s caps count that day\'s starts and no other day\'s: a start just after midnight uses nothing of the day before, for the plugin\'s cap, the channel\'s and the sender\'s (cut read 2, P1)', async () => {
-  const caps: [string, Record<string, number>, Record<string, number>][] = [
-    ['runs a day', { startsPerDay: 1 }, { perUserDailyCap: 9, channelDailyCap: 9 }],
-    // A person's cap is never above the channel's, and the channel's is read first.
-    ['runs a day for the channel', { startsPerDay: 9 }, { perUserDailyCap: 1, channelDailyCap: 1 }],
-    ['runs a day per person', { startsPerDay: 9 }, { perUserDailyCap: 1, channelDailyCap: 9 }],
-  ];
-  for (const [cap, settings, channel] of caps) {
-    const t = await live({ startsAtOnce: 9, ...settings }, { runsAtOnce: 9, ...channel });
-    try {
-      // The window stays open across midnight. It is ten seconds past it now.
-      const now = Date.now();
-      const next = new Date(now);
-      next.setHours(24, 0, 10, 0);
-      t.step(next.getTime() - now);
-      const today = await started(t, 'Tidy the fixture records #chore');
-      // A request sent ten seconds before midnight arrives now: its day has no start in it.
-      const yesterday = await started(t, 'Tidy the other fixture records #chore', t.idSentAt(-20_000));
-      assert.equal(t.world.spawns.length, 2, cap);
-      // Each day's cap still holds for that day: one more request of either day starts nothing.
-      const more = await refused(t, 'Tidy the third fixture records #chore', /today's 1 runs/i);
-      assert.match(stateOf(t, more.m)!.detail, new RegExp(`\\(cap: ${cap}\\)`));
-      const moreYesterday = await refused(t, 'Tidy the fourth fixture records #chore', /today's 1 runs/i, t.idSentAt(-15_000));
-      assert.match(stateOf(t, moreYesterday.m)!.detail, new RegExp(`\\(cap: ${cap}\\)`));
-      assert.equal(t.world.spawns.length, 2, cap);
-      // What the status counts as today is today's one start, not both.
-      const status = await t.status() as unknown as { intake: { bot: { starts: Record<string, number> } } };
-      assert.equal(Object.values(status.intake.bot.starts).reduce((a, b) => a + b, 0), 1, 'the status counts one day');
-      assert.notEqual(today.m, yesterday.m);
-    } finally { await t.stop(); }
-  }
-});
-
 test('a reference in any form, with the labels that name it, is no word of the owner\'s own: it asks for nothing and starts nothing (cut read 2, read 1 finding 7 still open)', async () => {
   const nothing = [
     // The three forms read 2 started runs with.

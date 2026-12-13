@@ -152,8 +152,8 @@ test('one start per message: a duplicate, a resume replay, a restart and a crash
   } finally { await t.stop(); }
 });
 
-test('a spawn whose answer is lost is found in BB and still counts against the cap; it never releases the reservation (finding 12)', async () => {
-  const t = await live({}, { perUserDailyCap: 1, channelDailyCap: 1, runsAtOnce: 5 });
+test('a spawn whose answer is lost is found in BB and still counts as a run going; it never releases the reservation (finding 12)', async () => {
+  const t = await live({}, { runsAtOnce: 1 });
   try {
     t.world.bb.spawn = 'lost';
     const first = await said(t, 'Fix the dated marketing test #chore');
@@ -161,8 +161,8 @@ test('a spawn whose answer is lost is found in BB and still counts against the c
     t.world.bb.spawn = 'ok';
     const second = await said(t, 'Tidy the old fixtures #chore');
     assert.equal(spawned(t).length, 1);
-    assert.match(second.reply, /^\*\*Not started\.\*\* #factory has used today's 1 runs\./);
-    assert.match(stateOf(t, second.m)!.detail, /cap: runs a day for the channel/);
+    assert.match(second.reply, /^\*\*Not started\.\*\* #factory already has 1 run going, its most at once\./);
+    assert.match(stateOf(t, second.m)!.detail, /cap: runs at once for the channel/);
   } finally { await t.stop(); }
 });
 
@@ -235,8 +235,8 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
   } finally { await t.stop(); }
 });
 
-test('a run past a cap starts nothing, and the reply names the cap; a run counts as going only while BB shows its thread working', async () => {
-  const t = await live({ startsPerDay: 2, startsAtOnce: 1 }, { perUserDailyCap: 3, channelDailyCap: 3, runsAtOnce: 3 });
+test('a run past a runs-at-once cap starts nothing, and the reply names the cap; there is no daily cap; a run counts as going only while BB shows its thread working', async () => {
+  const t = await live({ startsAtOnce: 1 }, { perUserDailyCap: 0, channelDailyCap: 0, runsAtOnce: 3 });
   try {
     await said(t, 'Fix the dated marketing test #chore');
     const atOnce = await said(t, 'Tidy the old fixtures #chore');
@@ -247,18 +247,15 @@ test('a run past a cap starts nothing, and the reply names the cap; a run counts
     const second = await said(t, 'Tidy the old fixtures #chore');
     assert.match(second.reply, /^\*\*Started\.\*\*/);
     t.world.bb.threads[1]!.status = 'error';
-    const perDay = await said(t, 'Rename the helper #chore');
-    assert.match(perDay.reply, /^\*\*Not started\.\*\* Today's 2 runs from Discord are used\./);
-    assert.match(stateOf(t, perDay.m)!.detail, /cap: runs a day\)/);
-    await t.setChannel({ perUserDailyCap: 2 });
-    await t.harness.behavior.setSettings({ startsPerDay: 10 });
-    const perPerson = await said(t, 'Rename the helper #chore');
-    assert.match(perPerson.reply, /You have used today's 2 runs in #factory\./);
-    await t.setChannel({ perUserDailyCap: 3, runsAtOnce: 0 });
+    // No daily cap: the channel's stored daily numbers (0 here) are read by nothing.
+    const third = await said(t, 'Rename the helper #chore');
+    assert.match(third.reply, /^\*\*Started\.\*\*/);
+    t.world.bb.threads[2]!.status = 'idle';
+    await t.setChannel({ runsAtOnce: 0 });
     const channel = await said(t, 'Rename the helper #chore');
     assert.match(channel.reply, /#factory already has 0 runs going, its most at once\./);
     assert.match(stateOf(t, channel.m)!.detail, /cap: runs at once for the channel/);
-    assert.equal(spawned(t).length, 2);
+    assert.equal(spawned(t).length, 3);
   } finally { await t.stop(); }
 });
 

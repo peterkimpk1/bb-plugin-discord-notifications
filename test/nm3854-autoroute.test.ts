@@ -70,7 +70,7 @@ test('a tag still outranks Jev: the tagged work runs, whatever Jev reads (NM-385
   } finally { await t.stop(); }
 });
 
-test('with no tag every other check still holds: the owner rule, caps, runs at once and ceiling keys (NM-3854, 1)', async () => {
+test('with no tag every other check still holds: the owner rule, runs at once and ceiling keys (NM-3854, 1)', async () => {
   const t = await live();
   try {
     sure(t);
@@ -83,11 +83,8 @@ test('with no tag every other check still holds: the owner rule, caps, runs at o
     // Runs at once for the channel.
     await t.setChannel({ runsAtOnce: 0 });
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /^\*\*Not started\.\*\* #factory already has 0 runs going, its most at once/);
-    // Runs a day per person.
-    await t.setChannel({ runsAtOnce: 5, perUserDailyCap: 0 });
-    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /^\*\*(Not started|No route)\.\*\*[^\n]*today's 0 runs/);
     // The channel's ceiling: a seat it does not allow is refused.
-    await t.setChannel({ perUserDailyCap: 5, ceiling: { seats: ['ui-author'], permissionMode: 'accept-edits', pullRequest: 'ready' } });
+    await t.setChannel({ runsAtOnce: 5, ceiling: { seats: ['ui-author'], permissionMode: 'accept-edits', pullRequest: 'ready' } });
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /cannot start chores-reviews work/);
     assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }
@@ -173,8 +170,7 @@ const jev = (needsDecision: number, intent: Record<string, number> = { request: 
 });
 const routed = (text: string, j: JevAnswers) => {
   const input: RouteInput = {
-    registry: REG, channel, parsed: parseMessage(text, { workKeys: Object.keys(REG.work), keywords: [] }), author: PETER, owner: PETER, person,
-    usage: { userToday: 0, channelToday: 0 }, jev: j, rules: [], threshold: 0.7, questionWork: 'triage', projects: [{ id: 'proj_npi', name: 'npi-manager' }],
+    registry: REG, channel, parsed: parseMessage(text, { workKeys: Object.keys(REG.work), keywords: [] }), author: PETER, owner: PETER, person, jev: j, rules: [], threshold: 0.7, questionWork: 'triage', projects: [{ id: 'proj_npi', name: 'npi-manager' }],
   };
   const o = route(input);
   assert.equal(o.kind, 'route', JSON.stringify(o));
@@ -224,4 +220,20 @@ test('a collaborator\'s Discord brief tells the run to write no BB Tasks record 
   assert.match(b, /Do not create, update or comment on BB Tasks/);
   assert.match(b, /final reply/);
   assert.doesNotMatch(brief(), /Do not create, update or comment on BB Tasks/);
+});
+
+// No daily cap (Peter, 2026-12-13: "Remove the run cap on discord").
+
+test('there is no daily run cap: a channel\'s stored daily numbers stop nothing; runs at once still do', async () => {
+  const t = await live({ perUserDailyCap: 0, channelDailyCap: 0 });
+  try {
+    sure(t);
+    for (const content of ['Tidy the dated fixture records', 'Tidy the other fixture records #chore', 'Tidy the third fixture records']) {
+      assert.match(await reply(t, t.send({ content })), STARTED, content);
+    }
+    assert.equal(t.world.spawns.length, 3);
+    await t.setChannel({ runsAtOnce: 3 });
+    assert.match(await reply(t, t.send({ content: 'Tidy the fourth fixture records' })), /^\*\*Not started\.\*\* #factory already has 3 runs going, its most at once/);
+    assert.equal(t.world.spawns.length, 3);
+  } finally { await t.stop(); }
 });

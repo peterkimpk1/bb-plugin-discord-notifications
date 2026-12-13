@@ -156,15 +156,6 @@ export function createLedger(db: Db, seal: Sealer) {
     all(limit = 5000) {
       return (db.prepare('SELECT * FROM intake_messages ORDER BY created_at DESC LIMIT ?').all(limit)).map(r => messageRow.parse(r));
     },
-    /** Runs started today. Nothing in this plugin starts a run, so these stay at zero. */
-    usageToday(channel: string, author: string | null, now = Date.now()) {
-      const since = startOfLocalDay(now);
-      const count = (sql: string, ...args: unknown[]) => (db.prepare(sql).get(...args) as { n: number }).n;
-      return {
-        channelToday: count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND spawned=1 AND created_at>=?', channel, since),
-        userToday: author === null ? 0 : count('SELECT count(*) AS n FROM intake_messages WHERE channel=? AND author=? AND spawned=1 AND created_at>=?', channel, author, since),
-      };
-    },
     counts() {
       return z.object({ messages: z.number(), labelled: z.number(), signals: z.number() }).parse(db.prepare(`SELECT
         (SELECT count(*) FROM intake_messages) AS messages,

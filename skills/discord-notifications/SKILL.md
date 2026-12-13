@@ -593,13 +593,10 @@ when all of these hold, read again just before the spawn call:
   second reading began is not seen. BB has no read that is one step with the
   spawn call, so no check before the spawn can close that; it is at most 5
   seconds.
-- Caps: runs a day for the channel and per person (Ceiling card), runs at once
-  for the channel, and across channels `startsPerDay` and `startsAtOnce`.
-  A refusal names the cap. A run belongs to the day of its request, by
-  Discord's time for the request (the machine's time zone, never its clock),
-  and a day's caps count that day's runs only, from midnight to the next
-  midnight: a run started just after midnight uses nothing of the day before,
-  for a request of that day delivered late.
+- Caps: runs at once for the channel, and across channels `startsAtOnce`. A
+  refusal names the cap. There is no daily cap (Peter, 2026-12-13): the
+  per-day setting and the channel's per-day numbers are gone, and a channel
+  saved with them keeps them unread.
 
 Which runs are going is BB's to say, read each time a start is decided: a
 thread this plugin started counts while BB lists it, not archived, in any
@@ -962,8 +959,8 @@ is not sent to the run, and the reply says spawning is off.
   the parent run's BB thread. It runs in the parent run's project unless
   `project:` names another the channel allows (a task tag in another project
   moves it as in a channel start). It is an ordinary start from Discord: the
-  same gate, the channel's ceiling, the caps (`startsPerDay`, `startsAtOnce`
-  and the channel's caps all count it), the same claim and reconciliation, and
+  same gate, the channel's ceiling, the caps (`startsAtOnce` and the channel's
+  runs at once both count it), the same claim and reconciliation, and
   the same start window. The start record is keyed by the command's message.
 - Its own thread: once BB confirmed the child, the bot opens a public Discord
   thread for it in the parent's channel (Start Thread without Message), named
@@ -1170,7 +1167,7 @@ incrementally and classifies new seed messages.
 
 ### Order of decisions
 
-Refusals first (grammar, allow-list, project, daily caps, production), then an
+Refusals first (grammar, allow-list, project, production), then an
 explicit specifier, then a message that is only images (the person picks, see
 **Images**), then an applied keyword rule, then Jev. Below the
 `routeThreshold` setting (default 0.7) it offers the two most likely routes
@@ -1338,7 +1335,7 @@ bot off) and `intakePaused` (one switch that stops all intake: the bot reads
 and replies to nothing, a message sent before the pause ended is never
 answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
-(default off), `startsPerDay` (5), `startsAtOnce` (1)
+(default off), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
 **Starting runs**, `discordRunReplies` (default on) under **A finished
 run's reply**, `discordSteering` (default off), `trackerMirrorCache` and

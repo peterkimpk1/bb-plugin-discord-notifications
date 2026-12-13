@@ -205,7 +205,6 @@ export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | '
 export interface StartSettings {
   /** Starting runs from Discord. Off by default, separate from the pause switch. */
   on: boolean;
-  perDay: number;
   atOnce: number;
   /** Each project's environment command, or an Error when the setting cannot be read. */
   environments: ProjectEnvironments | Error;
@@ -555,12 +554,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (facts.changed) return no('the machine, its logins, the task or the runs going changed while BB was being read; nothing was started, so send it again');
   if (facts.stale) return no(SLOW);
 
-  // Caps. The day's are counted from the start records, by Discord's time for each request. The
-  // runs going are BB's working threads from this plugin, and the starts BB has not shown yet.
-  const today = v.starts.today(channel.id, ask.message.authorId, dayOf(sent));
-  if (today.channel >= channel.channelDailyCap) return no(`${here} has used today's ${channel.channelDailyCap} runs`, 'runs a day for the channel');
-  if (today.author >= channel.perUserDailyCap) return no(`you have used today's ${channel.perUserDailyCap} runs in ${here}`, 'runs a day per person');
-  if (today.all >= v.settings.perDay) return no(`today's ${v.settings.perDay} runs from Discord are used`, 'runs a day');
+  // Runs at once. There is no daily cap (Peter, 2026-12-13). The runs going are BB's working threads
+  // from this plugin, and the starts BB has not shown yet.
   const going = v.starts.going(channel.id, facts.working);
   if (going.channel >= channel.runsAtOnce) return no(`${here} already has ${runs(going.channel)} going, its most at once`, 'runs at once for the channel');
   if (going.all >= v.settings.atOnce) return no(`${going.all} run${going.all === 1 ? ' is' : 's are'} already going from Discord, the most at once`, 'runs at once');
@@ -729,17 +724,6 @@ export function createStartStore(db: Db, seal: Sealer) {
       if (unshown) return { requestId: unshown.requestId, threadId: null };
       const thread = working.find(w => w.taskId === taskId);
       return thread ? { requestId: thread.request ?? '', threadId: thread.threadId } : null;
-    },
-    /**
-     * Starts whose request Discord dates within `day`, whatever became of them: an unconfirmed or
-     * cleared one still used its place in the day. A start of another day, earlier or later, is not counted.
-     */
-    today(channel: string, author: string, day: Day) {
-      return {
-        all: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<?', day.from, day.to),
-        channel: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? AND channel=?', day.from, day.to, channel),
-        author: count('SELECT count(*) AS n FROM bot_starts WHERE sent_at>=? AND sent_at<? AND channel=? AND author_id=?', day.from, day.to, channel, author),
-      };
     },
     /**
      * The runs going now. Across channels: every thread of this plugin BB shows working, and every

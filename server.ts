@@ -100,8 +100,6 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
     discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
       description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), within the channel\'s ceiling and the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and, when "Post a finished run\'s reply" is on, once more with the run\'s final reply when it finishes. A message starts a run only when it was sent at least a minute after this came on, a pause ended or the plugin loaded. Separate from pause.' },
-    startsPerDay: { type: 'number', label: 'Runs from Discord a day, across channels', default: 5,
-      experimental_schema: z.number().int().min(0).max(100) },
     discordRunReplies: { type: 'boolean', label: 'Post a finished run\'s reply in its Discord thread', default: true,
       description: 'When a run started from Discord finishes, its final reply is posted once in the Discord thread the bot opened for it: redacted, cut to one Discord message with a note that it continues in BB, with the run\'s pull request link and no mention. A run that fails gets a short failure line instead. A run that finishes while this is off is never posted later.' },
     // Steering a run from its Discord thread (FV-16). Off: a reply in a run's thread gets the dry reply, as before.
@@ -143,7 +141,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
+    starts: { on: s.discordStarts, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering,
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
@@ -495,7 +493,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
             : current.discordStarts && current.discordCollaboratorStarts ? 'B step 2: the owner\'s own message, and a collaborator\'s with a People record, in a configured channel can start one BB thread on the sender\'s assigned machine, for any work type, within both ceilings and the caps; anyone else gets the route only'
             : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, for any work type, within the channel\'s ceiling and the caps; everyone else gets the route only'
               : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
-        starts: { on: current.discordStarts, collaborators: current.discordCollaboratorStarts, perDay: current.startsPerDay, atOnce: current.startsAtOnce,
+        starts: { on: current.discordStarts, collaborators: current.discordCollaboratorStarts, atOnce: current.startsAtOnce,
           environments: (() => { const e = parseProjectEnvironments(current.projectEnvironments); return e instanceof Error ? e.message : Object.keys(e); })() },
         askedByChannel: intake.channels.list().map(c => ({ channel: c.name, ...intake.askedRate(c.id) })),
         bot: bot.status(),

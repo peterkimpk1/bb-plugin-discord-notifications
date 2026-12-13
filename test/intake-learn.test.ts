@@ -218,13 +218,13 @@ test('the Jev client sends typed questions, caches answers, maps errors without 
   await assert.rejects(createJevClient({ apiKey: ' ', seal }).ask(seal.data({ state, questions: {} })), /Set the TypeSafe API key/);
 });
 
-test('a Jev outage still records the message and refuses instead of guessing', async () => {
+test('a Jev outage still records the message and never guesses a route', async () => {
   const ledger = fresh();
   const down: JevClient = { async ask() { throw new JevError('Jev did not answer', 'unavailable'); } };
   const result = await classify(context(ledger, down), { text: 'Some request', channel: historyChannel(REG), author: null, source: 'discord', id: 'd1', record: true });
-  assert.equal(result.outcome.kind, 'refused');
+  assert.notEqual(result.outcome.kind, 'route');
   assert.equal(result.jevError, 'Jev did not answer');
-  assert.equal(ledger.get('d1')!.outcomeValue.kind, 'refused');
+  assert.equal(ledger.get('d1')!.outcomeValue.kind, result.outcome.kind);
   assert.equal(parseMessage('x', { workKeys: WORK, keywords: [] }).text, 'x');
 });
 

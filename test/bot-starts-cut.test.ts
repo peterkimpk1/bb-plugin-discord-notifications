@@ -108,8 +108,8 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
   } finally { await t.stop(); }
 });
 
-test('whether a message was sent after starting came on is decided by Discord\'s time for both, and a day\'s runs by Discord\'s time for each request: setting this machine\'s clock back or forward changes neither (cut read 1, finding 2)', async () => {
-  const t = await live({ discordStarts: false, startsAtOnce: 9, startsPerDay: 1 }, { runsAtOnce: 9 });
+test('whether a message was sent after starting came on is decided by Discord\'s time for both: setting this machine\'s clock back or forward changes nothing (cut read 1, finding 2)', async () => {
+  const t = await live({ discordStarts: false, startsAtOnce: 9 }, { runsAtOnce: 9 });
   try {
     // A message is created in Discord while starts are off. Discord has not delivered it yet.
     const late = t.idSentAt(0);
@@ -141,12 +141,10 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     t.step(61_000);
     const first = await started(t, 'Fix the dated marketing test #chore');
 
-    // The day's one run is used. This machine's clock set a day forward, or back, gives no second one.
-    for (const hours of [26, -52]) {
-      t.wallStep(hours * 3_600_000);
-      await refused(t, 'Tidy the old fixtures #chore', /Today's 1 runs from Discord are used/);
-    }
-    assert.equal(spawned(t).length, 1);
+    // There is no daily cap: this machine's clock set a day forward changes nothing, and a second run starts.
+    t.wallStep(26 * 3_600_000);
+    await started(t, 'Tidy the old fixtures #chore');
+    assert.equal(spawned(t).length, 2);
     assert.equal(startOf(t, first.m)!.state, 'confirmed');
   } finally { await t.stop(); }
 });

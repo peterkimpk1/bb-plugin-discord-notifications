@@ -288,7 +288,7 @@ const api: Api = {
         const jev = parsed.problems.length ? null : simulatedJev(parsed.text);
         const author = String(i.user) || null;
         const o = route({
-          registry: REG, channel, parsed, author, owner: OWNER, usage: { userToday: 0, channelToday: view.stats.today }, jev, rules: versions.find(v => v.id === activeId)!.rules,
+          registry: REG, channel, parsed, author, owner: OWNER, jev, rules: versions.find(v => v.id === activeId)!.rules,
           threshold: 0.7, questionWork: 'triage', projects, person: author ? people.find(p => p.discordUserId === author) ?? null : null,
         });
         const seats = o.kind === 'route' ? o.seats : o.kind === 'choose' ? o.options.map(x => x.seats[0]!) : [];
