@@ -16,6 +16,12 @@ export const botStatusSchema = z.object({
   paused: z.boolean(),
   /** Starting runs from Discord. Off: the bot replies with routes only. */
   startsOn: z.boolean(),
+  /**
+   * Spawning a child run from a run's Discord thread (`discordThreadSpawns`, `spawn.ts`): `on` is the
+   * setting, `active` whether a spawn can start now (it, starting runs from Discord, the bot running
+   * and intake not paused).
+   */
+  threadSpawns: z.object({ on: z.boolean(), active: z.boolean() }),
   /** Discord channels the bot reads. */
   channels: z.number(),
   today: z.record(z.string(), z.number()),
@@ -242,6 +248,19 @@ export const contributorThreadSchema = z.object({
 const contributorThreadsResult = z.union([z.object({ available: z.literal(true), threads: z.array(contributorThreadSchema) }).strict(), unavailableSchema]);
 const startAuthorsResult = z.union([unavailableSchema, z.record(threadIdSchema, authorSchema)]);
 
+/**
+ * The team feed (FV-4) in counts: whether it is on and has a webhook, whether its baseline is taken,
+ * the runs it follows and how many have a forum post, its outbox rows by state, and its last read of
+ * Factory. No run, title or webhook is named.
+ */
+export const teamFeedStatusSchema = z.object({
+  enabled: z.boolean(), configured: z.boolean(), baselined: z.boolean(), trackedRuns: z.number(), posts: z.number(),
+  deliveries: z.array(z.object({ status: z.string(), count: z.number() })),
+  /** `unavailable`: the sources that decide events (Tasks, Trail, Pull requests) Factory could not read. */
+  lastPoll: z.object({ at: z.number(), ok: z.boolean(), error: z.string().nullable(), unavailable: z.array(z.string()) }).nullable(),
+});
+export type TeamFeedStatus = z.infer<typeof teamFeedStatusSchema>;
+
 export const rpcContract = defineRpcContract({
   overview: { input: z.null(), output: overviewSchema },
   'channels.list': { input: z.null(), output: z.object({ channels: z.array(channelViewSchema) }) },
@@ -289,5 +308,6 @@ export const rpcContract = defineRpcContract({
   'learning.revert': { input: z.object({ id: z.number().int() }).strict(), output: versionResult },
   /** One stored image copy by its generated name. */
   'learning.image': { input: z.object({ file: z.string().regex(GENERATED_NAME) }).strict(), output: imageResultSchema },
+  'teamFeed.status': { input: z.null(), output: teamFeedStatusSchema },
 });
 export type RpcContract = typeof rpcContract;

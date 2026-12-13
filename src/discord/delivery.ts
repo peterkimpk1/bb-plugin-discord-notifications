@@ -6,6 +6,13 @@ import type { DiscordPayload, FormatEvent } from './types.ts';
 
 /** The destination backed by the plugin's own webhook setting. */
 export const NOTIFICATIONS = 'notifications';
+/** The team feed's forum webhook (`src/team-feed/`): one forum post per Factory run. */
+export const TEAM_FEED = 'team-feed';
+/**
+ * The team feed destination for one webhook, named by its id alone. A row queued for one webhook
+ * never goes out through another, which could not edit the first one's messages.
+ */
+export const teamFeedDestination = (webhookId: string) => `${TEAM_FEED}:${webhookId}`;
 
 /**
  * Formats events and sends them through the outbox. A producer (the team

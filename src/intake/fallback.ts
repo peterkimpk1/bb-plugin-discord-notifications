@@ -29,7 +29,7 @@ import type { Catalog } from './seats.ts';
 /** The fixed order the last resort tries providers in; any other provider BB has comes after, in BB's order. */
 export const LAST_RESORT_PROVIDERS: readonly string[] = ['claude-code', 'codex', 'acp-antigravity'];
 /** A provider or model id a reply and a brief may name. */
-const PLAIN_ID = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}$/;
+export const PLAIN_ID = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}$/;
 
 export interface RunTarget { provider: string; model: string; effort: string | null; serviceTier: string | null }
 /** What decides availability, read just before the gate: BB's providers and models, and the sender's machine's logins and usage. */

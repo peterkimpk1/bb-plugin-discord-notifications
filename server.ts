@@ -25,8 +25,10 @@ import { createIntake } from './src/intake/service.ts';
 import { rpcContract } from './src/rpc.ts';
 import { createDiscordDelivery, NOTIFICATIONS } from './src/discord/delivery.ts';
 import { webhookCapabilities } from './src/discord/format.ts';
-import { webhookTransport } from './src/discord/webhook.ts';
+import { webhookId, webhookTransport } from './src/discord/webhook.ts';
 import { PREVIEW_KINDS, runPreview, runSample, sdkPreviewIo } from './src/discord/cli.ts';
+import { runsListSchema } from './src/team-feed/engine.ts';
+import { createTeamFeed, teamFeedTarget, type Observed } from './src/team-feed/store.ts';
 
 export { rpcContract };
 
@@ -37,6 +39,16 @@ export const PLUGIN_ID = 'discord-notifications';
 const SETTLE_MS = 500;
 /** The longest an event handler waits on one call to the host. */
 const HOST_MS = 10_000;
+/** The team feed reads Factory's runs this often. */
+const TEAM_FEED_POLL_MS = 30_000;
+/** Why a read of Factory changed nothing, for the team feed's `status`. */
+const TEAM_FEED_READ_ERRORS: Record<NonNullable<Observed['reason']>, string> = {
+  'no-webhook': 'The team feed webhook is not set',
+  unreadable: 'Factory answered in a form the team feed cannot read',
+  loading: 'Factory is still building its first index',
+};
+/** Factory, whose `runs_list` the team feed reads. */
+const FACTORY_PLUGIN_ID = 'factory-views';
 
 export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const settings = bb.settings.define({
@@ -90,6 +102,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       experimental_schema: z.number().int().min(0).max(100) },
     discordRunReplies: { type: 'boolean', label: 'Post a finished run\'s reply in its Discord thread', default: true,
       description: 'When a run started from Discord finishes, its final reply is posted once in the Discord thread the bot opened for it: redacted, cut to one Discord message with a note that it continues in BB, with the run\'s pull request link and no mention. A run that fails gets a short failure line instead. A run that finishes while this is off is never posted later.' },
+    // Steering a run from its Discord thread (FV-16). Off: a reply in a run's thread gets the dry reply, as before.
+    discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: false,
+      description: 'Each run started from Discord gets a card in its Discord thread with its state, its task\'s GitHub issue, its pull request, the question it waits on as buttons, and Stop. Only the owner\'s typed reply in the thread reaches the run, as their next message or as the answer to its question; only the owner\'s presses count. A reply asking to merge, deploy or touch production, and any approval, is refused: do those in BB. The owner is mentioned once when a run needs them and once when it is ready.' },
+    // Spawning a child run from a run's Discord thread (FV-44). Off: a spawn command starts nothing and is told so.
+    discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: false,
+      description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request> #work" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling and the caps, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. A spawn needs a work tag; one without, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. Turning it on or off restarts the one-minute wait before any run can start from Discord. Separate from steering and pause.' },
+    trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
+      description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
+    githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
+      description: 'owner/repo, the repository the tracker mirror opens issues in.',
+      experimental_schema: z.string().regex(/^(?:[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})?$/, 'Enter owner/repo or leave blank') },
     startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
       description: 'A run counts as going while BB shows its thread working. A start BB never confirmed counts until BB shows its thread or you clear it.',
       experimental_schema: z.number().int().min(0).max(20) },
@@ -102,19 +125,27 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     intakeImageMaxMiB: { type: 'number', label: 'Largest image the bot keeps (MiB)', default: DEFAULT_IMAGE_MAX_MIB,
       description: `An image over this is skipped and named in the reply. The default is Discord's own upload limit per file (${DEFAULT_IMAGE_MAX_MIB} MiB); the most is ${IMAGE_MAX_MIB_CEILING}, under the 35 MB a BB project attachment can hold.`,
       experimental_schema: z.number().int().min(1).max(IMAGE_MAX_MIB_CEILING) },
+    // Team feed (FV-4): one forum post per Factory run in a team channel. One way: a forum webhook, no bot.
+    teamFeedEnabled: { type: 'boolean', label: 'Post run events to the team feed', default: false,
+      description: 'Each Factory run gets one post in the team feed\'s forum channel. The post is updated when the run starts, needs a decision, has a pull request ready, is merged or fails, and nothing else is posted. Posts link to no BB page and mention no one. Runs that already exist when this comes on are posted only when they next change.' },
+    teamFeedWebhookUrl: { type: 'string', label: 'Team feed webhook URL (forum channel)', secret: true,
+      description: 'A webhook for a Discord forum channel, used only for the team feed. Separate from the Discord webhook URL and the bot.',
+      experimental_schema: z.string().refine(value => value === '' || validateWebhook(value), 'Enter an HTTPS Discord webhook URL') },
   });
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies },
+    starts: { on: s.discordStarts, perDay: s.startsPerDay, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns },
     imageMaxMiB: s.intakeImageMaxMiB,
+    steering: s.discordSteering,
+    mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
   });
   /**
    * What the sealer removes and relabels, from the current settings: every secret this plugin holds
    * (and the token half of each webhook URL), and the hosts that need BB to open.
    */
   const egressOf = (s: typeof current) => ({
-    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
+    secrets: configuredSecrets([s.webhookUrl, s.typesafeApiKey, s.discordBotToken, s.teamFeedWebhookUrl, ...Object.values(parseWebhookMap(s.channelWebhooks))]),
     bbHosts: [s.appUrl, bb.server.experimental_appUrl].flatMap(u => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } }),
   });
   let egress = egressOf(current);
@@ -128,13 +159,21 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   const outbox = createOutbox(bb, seal);
   /** Discord's rate limits, shared by every sender in this plugin and kept across reloads. */
   const limiter = createLimiter(openDatabase(bb));
+  const teamFeedConfigured = () => !!current.teamFeedWebhookUrl && validateWebhook(current.teamFeedWebhookUrl);
+  const teamFeedOn = () => current.teamFeedEnabled && teamFeedConfigured();
+  /** The team feed webhook's id, which is not a secret; its URL and token stay in the settings. */
+  const teamFeedWebhookId = () => (current.teamFeedWebhookUrl && teamFeedConfigured() ? webhookId(current.teamFeedWebhookUrl) : null);
   // The plugin's own webhook is the `notifications` destination: a text channel, or the thread its URL names.
   const discord = createDiscordDelivery(bb, outbox, {
     seal,
     resolve: (name, row) => name === BOT ? bot.outbound(row)
-      : name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
-        ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null,
+      : teamFeedTarget(name, { enabled: current.teamFeedEnabled, url: current.teamFeedWebhookUrl }, limiter)
+        ?? (name === NOTIFICATIONS && current.enabled && current.webhookUrl && validateWebhook(current.webhookUrl)
+          ? webhookTransport(current.webhookUrl, webhookCapabilities('channel-message'), limiter) : null),
   });
+  const teamFeed = createTeamFeed({ db: openDatabase(bb), seal, delivery: discord, webhookId: teamFeedWebhookId });
+  /** The team feed's last read of Factory, for `status`; null while the feed is off. */
+  let teamFeedPoll: { at: number; ok: boolean; error: string | null; unavailable: string[] } | null = null;
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flushing: Promise<boolean> | null = null;
@@ -149,6 +188,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }),
     set: patch => settings.experimental_set(patch),
   }, seal);
+  /** The pull request on an environment's branch, from the GitHub PR Status plugin, BB's source for it now. */
+  const pullRequest = async ({ environmentId }: { environmentId: string }) => {
+    const rows = await bb.sdk.plugins.callRpc({
+      pluginId: 'bb--github-pr-status', method: 'pullRequests', input: { keys: [environmentId] } as never, outputSchema: z.record(z.string(), z.unknown()),
+    });
+    return rows[environmentId];
+  };
   // BB is read only when a member is called: the host's SDK is not ready while the plugin loads.
   const live: LiveDeps = {
     threads: {
@@ -175,12 +221,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     runs: {
       get: args => bb.sdk.threads.get(args),
       output: args => bb.sdk.threads.output(args),
-      pullRequest: async ({ environmentId }) => {
-        const rows = await bb.sdk.plugins.callRpc({
-          pluginId: 'bb--github-pr-status', method: 'pullRequests', input: { keys: [environmentId] } as never, outputSchema: z.record(z.string(), z.unknown()),
-        });
-        return rows[environmentId];
-      },
+      pullRequest,
+    },
+    // Steering (FV-16): the owner's reply as the run's next message, an answer to its question, Stop.
+    // Called only while `discordSteering` is on, each right after the gate's check (`steer.ts`).
+    steer: {
+      get: args => bb.sdk.threads.get(args),
+      interactions: args => bb.sdk.threads.interactions.list(args),
+      resolve: args => bb.sdk.threads.interactions.resolve(args as never),
+      send: args => bb.sdk.threads.send(args as never),
+      stop: args => bb.sdk.threads.stop(args),
+      pullRequest,
     },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
@@ -239,6 +290,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }
 
   bb.events.on('interaction.pending', ({ thread, interaction }) => {
+    // A run the bot started asks something: its card in Discord shows it (`steer.ts`).
+    if (thread.originPluginId === BOT_PLUGIN_ID) bot.runChanged();
     if (!current.notifyQuestions) return;
     const detail = questionDetail(interaction);
     if (detail === null) return;
@@ -305,6 +358,43 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     }
   } });
 
+  /**
+   * One read of Factory's runs for the team feed (`src/team-feed/`). Off, or with no webhook, it reads
+   * nothing and drops the baseline. Factory not installed, stopped or answering in another shape is
+   * recorded for `status` and changes nothing.
+   */
+  async function pollTeamFeed(signal: AbortSignal) {
+    if (!teamFeedOn()) {
+      teamFeed.disarm();
+      teamFeedPoll = null;
+      return;
+    }
+    let answer: unknown;
+    try {
+      answer = await bounded(bb.sdk.plugins.callRpc({ pluginId: FACTORY_PLUGIN_ID, method: 'runs_list', input: null, outputSchema: runsListSchema, signal }), signal, HOST_MS);
+    } catch {
+      if (!signal.aborted) teamFeedPoll = { at: Date.now(), ok: false, error: 'Factory did not answer: it may not be installed or running', unavailable: [] };
+      return;
+    }
+    // The feed may have been turned off while Factory answered.
+    if (signal.aborted || !teamFeedOn()) return;
+    try {
+      const result = teamFeed.observe(answer);
+      teamFeedPoll = { at: Date.now(), ok: result.ok, error: result.reason && TEAM_FEED_READ_ERRORS[result.reason], unavailable: result.unavailable };
+      if (result.queued > 0) wakeDelivery?.();
+    } catch {
+      teamFeedPoll = { at: Date.now(), ok: false, error: 'The team feed could not record Factory\'s runs', unavailable: [] };
+      bb.log.warn('The team feed could not record Factory\'s runs');
+    }
+  }
+  bb.background.service('team-feed', { async start(signal) {
+    while (!signal.aborted) {
+      // A read that fails in a way not foreseen above costs this read only, never the service.
+      await pollTeamFeed(signal).catch(() => undefined);
+      await delay(TEAM_FEED_POLL_MS, undefined, { signal }).catch(() => undefined);
+    }
+  } });
+
   // Learning is a schedule, never an agent turn. In the default `propose` mode it only proposes.
   bb.background.schedule('learn', '23 4 * * *', async () => {
     const result = await intake.runLearning(Date.now(), lifecycle.signal);
@@ -357,7 +447,12 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     'learning.apply': ({ id }) => intake.applyVersion(id),
     'learning.revert': ({ id }) => intake.revertVersion(id),
     'learning.image': ({ file }) => intake.image(file),
+    'teamFeed.status': () => teamFeedStatus(),
   });
+
+  function teamFeedStatus() {
+    return { enabled: current.teamFeedEnabled, configured: teamFeedConfigured(), ...teamFeed.status(), lastPoll: teamFeedPoll };
+  }
 
   function status(test: { status: string; error: string | null } | null) {
     const r = intake.registry();
@@ -366,6 +461,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       enabled: current.enabled, configured: !!current.webhookUrl && validateWebhook(current.webhookUrl),
       notifyQuestions: current.notifyQuestions, notifyStops: current.notifyStops, notifyFailures: current.notifyFailures,
       mentionsEnabled: !!current.mentionUserId, deliveries: outbox.stats(), ...(test ? { test } : {}),
+      teamFeed: teamFeedStatus(),
       intake: {
         phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'

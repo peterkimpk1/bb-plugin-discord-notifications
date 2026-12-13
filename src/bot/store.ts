@@ -249,6 +249,15 @@ export function createBotStore(db: Db, seal: Sealer) {
       const row = db.prepare('SELECT * FROM bot_threads WHERE discord_thread_id=?').get(discordThreadId);
       return row ? toThread(row) : null;
     },
+    /**
+     * The thread the bot opened for the run a spawn command started (`spawn.ts`): bound to the
+     * command's message, which is in another thread. Null for any other message, a request in a
+     * channel included: its thread has its own id.
+     */
+    childThread(originMessageId: string): BoundThread | null {
+      const row = db.prepare('SELECT * FROM bot_threads WHERE origin_message_id=? AND discord_thread_id<>origin_message_id').get(originMessageId);
+      return row ? toThread(row) : null;
+    },
     setChoice(discordThreadId: string, choice: OpenChoice | null) {
       db.prepare('UPDATE bot_threads SET choice=? WHERE discord_thread_id=?').run(choice ? JSON.stringify(open(seal.data(choice))) : null, discordThreadId);
     },

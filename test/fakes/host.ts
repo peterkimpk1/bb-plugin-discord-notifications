@@ -78,8 +78,18 @@ export interface FakeBb {
   /** Called with the number of each machine-list read, before it answers: a test holds one read, or moves a clock inside it. */
   hostsGate: ((call: number) => Promise<void> | void) | null;
   hostsCalls: number;
-  /** Every call that would stop a thread. The bot makes none. */
+  /** Every call that would stop a thread. The bot makes none unless steering is on (`extra.steer`). */
   stops: string[];
+  /** When each stop call was made (`performance.now()`), in the order of `stops`. */
+  stopsAt: number[];
+  /** While set, a stop waits for it before BB answers. */
+  stopHold: Promise<void> | null;
+  /** Every answer given to a pending interaction (`threads.interactions.resolve`), with when it was given. */
+  resolves: { threadId: string; interactionId: string; resolution: unknown; at: number }[];
+  /** Every call that would answer a pending interaction, taken or not. */
+  resolveCalls: number;
+  /** While set, an answer waits for it before BB takes it: BB answers late, and still takes it. */
+  resolveHold: Promise<void> | null;
   /** While set, every free text BB supplies about a machine, a project or a provider carries it: names, display names, login commands. */
   planted: string | null;
   /** Called with each thread id BB is asked about one by one (`threads.get`), before it answers. */
@@ -88,8 +98,8 @@ export interface FakeBb {
   getDown: Set<string>;
   /** Machines BB shows disconnected. */
   offline: Set<string>;
-  /** Pending interactions per thread, as `threads.interactions.list` reports them. */
-  interactions: Record<string, { id: string; status: string }[]>;
+  /** Pending interactions per thread, as `threads.interactions.list` reports them: an id, a status and BB's payload. */
+  interactions: Record<string, ({ id: string; status: string } & Record<string, unknown>)[]>;
   /** While set, a task's facts (`getTaskByKey`) wait for it. */
   tasksHold: Promise<void> | null;
   /** While set, the provider states wait for it. */
@@ -179,14 +189,18 @@ interface FakeHost {
 }
 type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record<string, string | number | boolean>; experimental_callHostRpc?: (call: never) => Promise<unknown> }) => unknown;
 
-type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number };
+/**
+ * `steer`: BB takes sends, stops and answers to a thread's questions, and records each (FV-16). Without
+ * it every such call throws, and `stop()` asserts none was made.
+ */
+type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number; steerMs?: number };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
 
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: Extra) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopsAt: [], stopHold: null, resolves: [], resolveCalls: 0, resolveHold: null, planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
@@ -263,7 +277,20 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       },
     },
     threads: {
-      interactions: { list: ({ threadId }: { threadId: string }) => (world.dead.interactions ? never() : Promise.resolve(bbWorld.interactions[threadId] ?? [])) },
+      interactions: {
+        list: ({ threadId }: { threadId: string }) => (world.dead.interactions ? never() : Promise.resolve((bbWorld.interactions[threadId] ?? []).filter(i => i.status === 'pending' || i.status === 'resolving'))),
+        // As BB does: an answer settles the interaction, and an interaction that is no longer pending takes none.
+        resolve: async ({ threadId, interactionId, resolution }: { threadId: string; interactionId: string; resolution: unknown }) => {
+          if (!extra.steer) throw new Error('the bot must never answer a thread\'s question');
+          bbWorld.resolveCalls += 1;
+          if (bbWorld.resolveHold) await bbWorld.resolveHold;
+          const found = (bbWorld.interactions[threadId] ?? []).find(i => i.id === interactionId);
+          if (!found || found.status !== 'pending') throw Object.assign(new Error('HTTP 409: Interaction is not pending'), { name: 'BbHttpError', status: 409, code: 'interaction_not_pending' });
+          bbWorld.resolves.push({ threadId, interactionId, resolution, at: performance.now() });
+          found.status = 'resolved';
+          return { ...found };
+        },
+      },
       spawn: async (args: { projectId: string; title: string; pluginMetadata?: Record<string, unknown> }) => {
         world.spawns.push(args);
         (world.spawnedAt ??= []).push(performance.now());
@@ -304,8 +331,21 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         if (!t) throw Object.assign(new Error('HTTP 404: Thread not found'), { name: 'BbHttpError', status: 404, code: 'thread_not_found', body: { code: 'thread_not_found', message: 'Thread not found' } });
         return { output: t.output ?? null };
       },
-      stop: async ({ threadId }: { threadId: string }) => { bbWorld.stops.push(threadId); throw new Error('the bot must never stop a thread'); },
-      send: async (args: unknown) => { world.sends.push(args); throw new Error('the bot must never send into a thread'); },
+      stop: async ({ threadId }: { threadId: string }) => {
+        bbWorld.stops.push(threadId);
+        bbWorld.stopsAt.push(performance.now());
+        if (!extra.steer) throw new Error('the bot must never stop a thread');
+        if (bbWorld.stopHold) await bbWorld.stopHold;
+        // As BB does: a stopped thread comes to rest.
+        const t = bbWorld.threads.find(x => x.id === threadId);
+        if (t) { t.status = 'idle'; t.updatedAt = Date.now(); }
+        return { ok: true };
+      },
+      send: async (args: unknown) => {
+        world.sends.push(args);
+        if (!extra.steer) throw new Error('the bot must never send into a thread');
+        return { kind: 'sent' };
+      },
     },
   };
   const fake = createFakePluginHost({
@@ -322,7 +362,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     const write = fake.bb.log[level].bind(fake.bb.log);
     fake.bb.log[level] = ((message: string, ...rest: unknown[]) => { logs.push(String(message)); return write(message, ...rest as []); }) as typeof fake.bb.log[typeof level];
   }
-  const { live: _live, ...seams } = extra;
+  const { live: _live, steer: _steer, ...seams } = extra;
   // The forward-only clock a start times its reads of BB on. A test moves it on; nothing moves it back.
   let monoAhead = 0;
   const mono = () => performance.now() + monoAhead;
@@ -458,6 +498,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       await host.harness.lifecycle.dispose();
       globalThis.fetch = realFetch;
       Date.now = realNow;
+      if (extra.steer) return;
       if (extra.live) assert.deepEqual([world.sends, bbWorld.stops], [[], []], 'the bot sent into no BB thread and stopped none');
       else assert.deepEqual([world.spawns, world.sends], [[], []], 'the bot started nothing and sent into nothing');
     },

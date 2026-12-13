@@ -138,7 +138,14 @@ export type PayloadWrite =
    * comes back `ambiguous` is never repeated: the run's root stays unconfirmed
    * and every later write for that run fails instead of posting a second root.
    */
-  | { kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean }
+  | {
+      kind: 'run-root'; runId: string; threadName: string; editOnly?: boolean;
+      /**
+       * Create the root as a message in this thread (bot only: a run's card in the Discord thread the
+       * bot opened for it), and edit it there. Without it the root goes where the destination points.
+       */
+      threadId?: string;
+    }
   /**
    * A new message in the thread `threadId` (bot only). With `under`, the thread is the one on the
    * channel message with that same id, and it is started first when it does not exist yet. Starting
@@ -185,6 +192,14 @@ export interface WebhookBody {
   flags?: number;
   attachments?: AttachmentMeta[];
   username?: string;
+  /** Rows of buttons (bot only): a run's card (`src/bot/card.ts`). An edit with an empty list takes every button off. */
+  components?: ActionRowBody[];
+}
+
+/** One row of a message's buttons. Every button names something of this plugin's in its `custom_id`. */
+export interface ActionRowBody {
+  type: 1;
+  components: { type: 2; style: 1 | 3 | 4; label: string; custom_id: string; disabled?: boolean }[];
 }
 
 export type FileSource =

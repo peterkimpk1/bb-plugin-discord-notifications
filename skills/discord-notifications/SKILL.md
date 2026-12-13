@@ -74,6 +74,22 @@ operator ping and the **Open in BB web** link are unchanged. A detail that does
 not fit one embed whole, such as a long code fence cut off at 1,800
 characters, is shown as plain lines instead of being dropped.
 
+### Team feed
+
+`teamFeedEnabled` (off by default) and the secret `teamFeedWebhookUrl` (a
+forum channel webhook) post Factory runs to a team channel: one forum post per
+run, for five events only (started, needs a decision, pull request ready,
+merged, failed). It reads Factory's `runs_list` every 30 seconds and never
+uses the bot. The first read after it comes on posts nothing. Posts carry no
+BB link and no mention. `status --json` shows a `teamFeed` block with counts
+only, and `lastPoll.unavailable` names Tasks, Trail or Pull requests while
+Factory cannot read them; runs hold their event until they answer. A stopped
+plugin is not listed, so each decision task, Trail gate (by its words), merge
+and ready pull request is announced once per run; questions every time. A run with no
+post yet was there before the baseline, has not reached one of the five events,
+or had its create refused and is waiting for its next event. Replacing the
+webhook gives each active run a new post on its next event.
+
 ### Delivery
 
 Payloads go through the plugin's outbox, one row per payload in a lane per
@@ -314,8 +330,8 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
   in, or a reaction on the request itself. Any other place is refused.
 - Every reply that asks for a message (the same one again, a new one, or an
   answer) says, in a channel that answers only a mention, that the message has
-  to mention the bot. That includes a route shown because the request carried
-  no work tag, and a note that a file has to be sent again.
+  to mention the bot. That includes a route shown because a tag stood before
+  the end of the request, and a note that a file has to be sent again.
 
 The **Where** card lists the text channels the bot can see, by server. The list
 comes from the bot's own gateway connection (`GUILD_CREATE`, channel and role
@@ -419,11 +435,15 @@ when all of these hold, read again just before the spawn call:
   it needs. No other seat or provider is tried. A dry-run reply or question
   adds the same `Login:` line, so a collaborator with only a Claude login hears
   it before starting runs is on.
-- The message names its work in a tag of its own, at its end: `#<work>` (a
-  registry work key, or one of the channel's keywords as a hashtag) or
-  `work:<key>`. A
-  keyword in the words, or the classifier's reading alone, starts nothing: the
-  reply shows the route and says to send it again with the tag.
+- The message is addressed to the bot: it mentions the bot, or names its work
+  in a tag at its end (`#<work>`, a channel keyword as a hashtag, or
+  `work:<key>`). No work tag is needed (NM-3854). The run starts on the route
+  routing gives: a tag first, then a learned rule, then the classifier's
+  reading (or the registry's fallback work type when the classifier is
+  unsure). A classifier that cannot pick one route still asks which. In a
+  channel that reads every message, a message that neither mentions the bot
+  nor carries a tag starts nothing, so people talking to each other start no
+  run: the reply shows the route and says to mention the bot or add a tag.
 - Tags are read only at the end of the message: write `Fix the login #chore`,
   not `Fix #chore the login`. The tags are the unbroken run of whole tokens
   after the last word (see Message grammar). A work tag or a specifier key
@@ -645,7 +665,16 @@ ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
 it to stop at the channel's pull-request limit; **nothing enforces that**. The
 brief also tells it to keep out of customer data, consultation records and
 Cultivera data, to use no production access, and to work on seeded preview data
-only. That too is an instruction to the run; nothing enforces it.
+only. That too is an instruction to the run; nothing enforces it. Results go
+on the tagged task, or in the run's final reply when the request tags none. The
+brief says that a BB Tasks or tracker project the machine does not have
+(`project not found: NM`) is skipped and is not a blocker. A collaborator's
+brief tells the run to write no BB Tasks record and to hand over in its final
+reply.
+
+A review, an audit, a check, an investigation or a question reads and reports,
+so it never stops at a decision task, whatever the classifier's decision score
+(`readsOnly` in `route.ts`). A request that leaves a choice open still does.
 
 Each start happens at most once. Its record is written under the message's
 claim in the same turn as the spawn call. BB's spawn takes no idempotency key,
@@ -835,6 +864,131 @@ Discord thread the bot opened for its request (`src/bot/run-replies.ts`, FV-40).
 With the setting on, the started reply says the final reply will follow in the
 thread; with it off, it says what it always said.
 
+### Steering a run
+
+`discordSteering` (off by default) lets the owner steer a run from its Discord
+thread (`src/bot/steer.ts`, `src/bot/card.ts`, FV-16). With it off nothing
+below happens: no card, no send, no answer to a press, and a reply in a run's
+thread gets the dry reply.
+
+- The card: each going run this plugin started from Discord has one message in
+  the Discord thread the bot opened for it, edited in place. It shows the
+  run's state, its task, the task's GitHub issue when the tracker mirror made
+  one (`trackerMirrorCache`, the absolute path to the mirror's
+  `mirror-cache.json`, and `githubIssueRepo`, `owner/repo`; the link is
+  rebuilt and checked as `https://github.com/owner/repo/issues/N`, never a BB
+  link), its pull request once it is ready, the question it waits on with one
+  button per option, and Stop. A run that finished before it had a card never
+  gets one. Run text, the question, its option labels and an answer quoted on
+  the card, goes through `runText` (`redactRunText` after the sealer) and the
+  formatter's last pass. A summary-only channel's card shows fixed words and typed values only:
+  no title, no question, no names.
+- Edits: a change waits `cardDebounceMs` (2 seconds) after the last change, so
+  a burst is one edit. A newer card replaces an edit still waiting, a
+  rate-limited one included: the outbox waits out `retry_after` through
+  `src/discord/limiter.ts` and sends only the newest. An unchanged card is not
+  sent again, even after Discord refused it, until it changes or the settings do.
+- Mentions: the owner is mentioned once when the run first needs them and once
+  when it is ready, each as its own message with `allowed_mentions.users` set
+  to the owner. The bot transport keeps a user there only when it is the owner
+  in settings at that moment (`trustedPing`). Everything else it sends, the
+  card and every edit included, has `allowed_mentions` empty.
+- Replies: the owner's typed reply in their run's thread goes to the run as
+  their next message (`threads.send`, mode `steer-if-active`), or answers the
+  run's question when it is the only one and takes text. Nothing classifies it.
+  Anyone else's reply, an edit, a Discord reply, a forward and a quote are not
+  read (`gate.ts`). A reply to a finished run, one with images only, one the
+  sealer changed, and one while the run waits on a question with options or on
+  an approval send nothing, and the reply says why.
+- Approvals stay in BB: a reply that asks to merge, deploy, approve or touch
+  production (`asksApproval`) is refused with a line saying to do it in BB. An
+  approval the run waits on gets no button, and neither does a question whose
+  text is about those.
+- Presses: only the owner's press counts, on the run's current card, in the
+  run's thread. Anyone else gets a private line (`flags: 64`). A press is
+  answered within Discord's three seconds, before any call to BB: a deferred
+  update (`type: 6`) or the private line. The answers have their own limiter
+  scope beside the bot's, and a 429 holds every press after it until
+  `retry_after` is over. A press whose answer Discord did not take does
+  nothing. Stop ends the run once and the card says who stopped it. A pick
+  answers the question once, then the buttons lock and say who answered.
+  Presses come over the gateway, so the Discord application must have no
+  Interactions Endpoint URL.
+- Authorization at each send: before every call to BB the gate's check runs
+  again with the settings of that moment (`allowed`): a pause, a removed
+  channel record or one that points elsewhere, the owner off the channel's
+  list, another owner, or the switch turned off stops it. A paused bot answers
+  no press at all. Each call is claimed first (`discord_claims`), so a press or
+  a reply handled again never repeats one. A claim is given back only when BB
+  refused the call. When BB does not answer in time, or the bot shuts down
+  first, BB may still make the call, so the claim stays: Stop is not offered
+  again and the card says who stopped the run once it rests, and a pick keeps
+  the buttons locked on it, with a line that BB has not confirmed it yet while
+  BB still lists the question.
+
+### Spawning a child run
+
+`discordThreadSpawns` (off by default) lets the owner start a child run from
+the Discord thread of a run that is still going (`src/bot/spawn.ts`, FV-44).
+It needs `discordStarts` on too. With it off, a spawn command starts nothing,
+is not sent to the run, and the reply says spawning is off.
+
+```text
+@factory-bot spawn Add the card tests #ui model:claude-sonnet-5-5 effort:high
+```
+
+- The grammar: `spawn` is the first word, after the mention the channel's
+  trigger asks for. The rest is a request as a channel message is: the owner's
+  own words, then the tags, read only at the end. `#work` (or `work:`) is
+  required. A command without one is refused and falls back to nothing.
+  `model:<id>`, `effort:<level>`, `task:<key>` and `project:<name>` are
+  optional. Any other message in the thread goes to steering exactly as before.
+- With no override, the child runs as the work tag routes: the registry's
+  seat, model and effort, with its fallbacks.
+- `model:` names a model BB lists now (`catalogFrom`), run on the routed seat's
+  work in place of the seat's own model. It is not a registry seat, as it is in
+  a channel message. It is refused when BB lists no such model, when the model
+  is retired (Codex, and the gpt-6 sol and astra models), when its provider is
+  not signed in on the owner's machine or is at its usage limit, and when it
+  takes no effort this work can use. Refusals name the tag, never the value.
+- `effort:` is read as in a channel message: a level of the registry's order,
+  at or above the work's floor. With `model:`, the model must take it; without
+  `effort:`, the routed effort is used when the model takes it, else BB's
+  default for the model.
+- What a spawn creates: a new visible BB thread with `parentThreadId` set to
+  the parent run's BB thread. It runs in the parent run's project unless
+  `project:` names another the channel allows (a task tag in another project
+  moves it as in a channel start). It is an ordinary start from Discord: the
+  same gate, the channel's ceiling, the caps (`startsPerDay`, `startsAtOnce`
+  and the channel's caps all count it), the same claim and reconciliation, and
+  the same start window. The start record is keyed by the command's message.
+- Its own thread: once BB confirmed the child, the bot opens a public Discord
+  thread for it in the parent's channel (Start Thread without Message), named
+  as every request thread is, with no word of the request. The open is claimed
+  first (`spawn:thread:<message id>`): a command handled again never opens a
+  second, and one Discord may have opened is never opened again. The child's
+  thread gets its Started message with a link back to the parent's thread, its
+  card, its final reply, and takes steering, Stop and presses like any run's
+  thread. The parent's thread gets one confirmation with the route, the model
+  and a link to the child's thread, and no BB link. A spawn BB did not confirm
+  gets the usual Not confirmed reply and no thread.
+- Only the owner's typed text reaches the child, in the brief as a channel
+  start's does. Images on the command are handled as on a channel message;
+  none reaches the run.
+- Authorization at the gateway event, read again from the settings of that
+  moment before the spawn call: `discordThreadSpawns`, `discordStarts`,
+  `intakePaused`, `ownerDiscordUserId`, the channel record and its list, and
+  the parent run still going in BB (by the rule a steering reply is held to).
+  Anyone else's command, an edit, a Discord reply, a forward or a quote, a
+  command in the thread of a finished run, one while paused, one in a revoked
+  channel and one with the switch off start nothing. A command that asks to
+  merge, deploy, approve or touch production is refused with a line saying to
+  do it in BB. Turning `discordThreadSpawns` on or off restarts the one-minute
+  wait before any run can start from Discord, so a command sent while it was
+  off never spawns.
+- `status` shows `threadSpawns`: `on` (the setting) and `active` (it, starting
+  runs from Discord, the bot running and intake not paused).
+
 ### Message grammar
 
 ```text
@@ -849,7 +1003,13 @@ fix the stale runway scroll #ui-small model:opus effort:max task:NM-3163
   key with a value it cannot have. Write `Fix the login #chore`, not `Fix
   #chore the login`.
 - `#<work>` picks the work type: a registry work key (`#chore`, `#ui-small`)
-  or one of the channel's keywords as a hashtag (`#css`).
+  or one of the channel's keywords as a hashtag (`#css`). Discord turns a
+  typed `#general` into a mention of a channel named general (`<#id>`) when
+  the server has one. The bot reads such a channel mention in the run of tags
+  as the `#<name>` that was typed, by the channel's name in this session's
+  directory. A channel mention in the request's words is a link to that
+  channel and is not read as a tag. A channel named like `#dry` counts as
+  `#dry` wherever it stands.
 - `seat:`, `model:`, `effort:`, `project:`, `task:` and `work:` take one value
   each. A model outside the registry, an effort below the registry's floor for
   that work type, or a seat that does not take that work is refused with the
@@ -1177,8 +1337,10 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
 (default off), `startsPerDay` (5), `startsAtOnce` (1)
 and `projectEnvironments` (empty: BB's own worktree) are described under
-**Starting runs**, and `discordRunReplies` (default on) under **A finished
-run's reply**. Channels and their webhooks are managed on
+**Starting runs**, `discordRunReplies` (default on) under **A finished
+run's reply**, `discordSteering` (default off), `trackerMirrorCache` and
+`githubIssueRepo` (both empty) under **Steering a run**, and
+`discordThreadSpawns` (default off) under **Spawning a child run**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.
@@ -1206,9 +1368,15 @@ classified, stored, logged, or quoted in a reply or a dry run's brief. Secrets
 set in the plugin's settings are removed from everything that leaves for
 Discord, the classifier, the logs or the plugin's tables, as are credential
 patterns, the signed query of a Discord attachment link, and BB, local and
-`file:` links. That holds for the brief of a started run too: a message the
-sealer changed starts no run, so a brief holds only a message the sealer left
-as typed (see **Starting runs**).
+`file:` links. A Discord webhook URL is read the way a URL parser and Discord
+read it, so it is removed in any spelling: no `//` after the scheme, dot
+segments, backslashes, doubled slashes, any case, `%XX` escapes, a port, a
+trailing dot, `discordapp.com`, the canary and PTB hosts, `/api/v<N>`. After
+`webhooks/`, an id and a token in the shapes Discord issues are removed on any
+host too, as on a webhook proxy. Ordinary Discord message and channel links
+stay. That holds for the brief of a started run too: a message the sealer
+changed starts no run, so a brief holds only a message the sealer left as
+typed (see **Starting runs**).
 
 The bot needs a Discord application invited with the `bot` scope and View
 Channel, Read Message History, Create Public Threads, Send Messages in Threads
