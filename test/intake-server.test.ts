@@ -75,7 +75,7 @@ test('a dry run from the page and the classify command print the route and start
     const routed = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix the dated marketing test #chore', user: '' });
     assert.equal(routed.kind, 'route');
     assert.match(routed.headline, /^chore → chores-reviews/);
-    assert.match(routed.commands[0]!, /^bb thread spawn --project proj_npi .*--model gpt-6\.2-sol --reasoning-level high .*--permission-mode accept-edits/);
+    assert.match(routed.commands[0]!, /^bb thread spawn --project proj_npi .*--model gpt-6\.2-sol --reasoning-level high .*--permission-mode auto/);
 
     const over = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Rework the pricing math #complex-backend', user: '' });
     assert.equal(over.kind, 'refused');

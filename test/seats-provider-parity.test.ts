@@ -76,9 +76,9 @@ for (const [label, edit] of [
     const t = await setup({ discordStarts: true, registryPath: registryAt(reg), startsAtOnce: 5 }, { runsAtOnce: 5 }, { live: true });
     try {
       const codex = await startOne(t, 'Fix the dated marketing test #chore');
-      assert.deepEqual(codex.spawn, sent({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', m: codex.m, work: 'chore', permissionMode: 'accept-edits' }));
+      assert.deepEqual(codex.spawn, sent({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', m: codex.m, work: 'chore', permissionMode: 'auto' }));
       const claude = await startOne(t, 'Rebuild the orders table header #ui');
-      assert.deepEqual(claude.spawn, sent({ provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', m: claude.m, work: 'ui', permissionMode: 'accept-edits' }));
+      assert.deepEqual(claude.spawn, sent({ provider: 'claude-code', model: 'claude-opus-5-5', effort: 'max', m: claude.m, work: 'ui', permissionMode: 'auto' }));
     } finally { await t.stop(); }
   });
 }
@@ -311,9 +311,9 @@ test('a typed effort: on a Claude Code or Codex seat starts as main starts it', 
   const t = await setup({ discordStarts: true, startsAtOnce: 5 }, { runsAtOnce: 5 }, { live: true });
   try {
     const codex = await startOne(t, 'Fix the dated marketing test effort:xhigh #chore');
-    assert.deepEqual(codex.spawn, sent({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', m: codex.m, work: 'chore', permissionMode: 'accept-edits' }));
+    assert.deepEqual(codex.spawn, sent({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', m: codex.m, work: 'chore', permissionMode: 'auto' }));
     const claude = await startOne(t, 'Rebuild the orders table header effort:high #ui');
-    assert.deepEqual(claude.spawn, sent({ provider: 'claude-code', model: 'claude-opus-5-5', effort: 'high', m: claude.m, work: 'ui', permissionMode: 'accept-edits' }));
+    assert.deepEqual(claude.spawn, sent({ provider: 'claude-code', model: 'claude-opus-5-5', effort: 'high', m: claude.m, work: 'ui', permissionMode: 'auto' }));
     const low = t.send({ content: 'Fix the dated marketing test effort:medium #chore' });
     await until(() => t.repliesIn(low).length === 1);
     assert.equal(t.world.spawns.length, 2);

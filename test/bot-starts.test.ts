@@ -50,7 +50,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
     const s = spawned(t)[0]!;
     assert.equal(s.projectId, 'proj_npi');
     assert.deepEqual(s.environment, { type: 'host', hostId: 'host_peter', workspace: { type: 'managed-worktree', baseBranch: { kind: 'default' } } });
-    assert.deepEqual([s.providerId, s.model, s.reasoningLevel, s.permissionMode], ['codex', 'gpt-6.2-sol', 'high', 'accept-edits']);
+    assert.deepEqual([s.providerId, s.model, s.reasoningLevel, s.permissionMode], ['codex', 'gpt-6.2-sol', 'high', 'auto']);
     assert.equal(s.title, `Discord chore #factory`, 'the title comes from trusted fields, never the request');
     assert.equal(s.pluginMetadata.discordRequest, m);
     const brief = s.input[0]!.text!;
@@ -60,7 +60,7 @@ test('the owner\'s own message starts one ordinary BB thread on the owner\'s mac
 
     assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\./);
     assert.match(reply, new RegExp(`BB thread: Discord chore #factory \\(\`?thr_run1\`?\\)`));
-    assert.match(reply, /ordinary BB thread with the accept-edits permission mode/);
+    assert.match(reply, /ordinary BB thread with the auto permission mode/);
     assert.match(reply, /When the run finishes, its final reply is posted here; until then, follow the run in BB\./);
     assert.doesNotMatch(reply, /Task:/, 'no task was tagged');
     assert.doesNotMatch(reply, /https?:\/\//, 'no BB link');

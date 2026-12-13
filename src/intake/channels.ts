@@ -4,6 +4,11 @@ import { z } from 'zod';
 export const PERMISSION_MODES = ['accept-edits', 'auto', 'full'] as const;
 export const PULL_REQUEST_LIMITS = ['none', 'draft', 'ready'] as const;
 export type PermissionMode = typeof PERMISSION_MODES[number];
+/**
+ * The permission mode of every run started from Discord, for every provider (Peter, 2026-12-13).
+ * Only the machine's own most can lower it. A ceiling's `permissionMode` is still stored but not read.
+ */
+export const RUN_PERMISSION_MODE: PermissionMode = 'auto';
 export type PullRequestLimit = typeof PULL_REQUEST_LIMITS[number];
 
 export const DEFAULT_CHANNEL_ID = 'default';
