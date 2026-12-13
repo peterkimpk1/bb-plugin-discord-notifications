@@ -40,7 +40,8 @@ async function live(registry: string, channel: Partial<ChannelInput> = {}, setti
   return t;
 }
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
-const titles = (t: Host) => (t.world.spawns as { title: string }[]).map(s => s.title);
+/** The work each start was routed as, from its brief. */
+const works = (t: Host) => (t.world.spawns as { input: { text: string }[] }[]).map(s => /Routed as ([\w-]+)/.exec(s.input[0]!.text)?.[1]);
 const said = async (t: Host, content: string, m: Record<string, unknown> = {}) => {
   // A message given its own id (one sent earlier, by Discord's clock) is followed by that id.
   const sent = t.send({ content, ...m });
@@ -65,7 +66,7 @@ async function startsEvery(t: Host, registry: string, channel: { name: string; d
     }
     assert.doesNotMatch(reply, /starts no work|starts only|Channels page/, `${work}: ${reply}`);
     assert.equal(t.world.spawns.length, before + 1, `${work} started in #${channel.name}: ${reply}`);
-    assert.match(titles(t).at(-1)!, new RegExp(`^Discord ${work} #${channel.name}$`));
+    assert.equal(works(t).at(-1), work);
   }
 }
 
@@ -87,7 +88,7 @@ test('a new channel, saved as the Channels page saves it, starts every registry 
     t.ageCaches();
     assert.ok(Object.keys(registryWork(registry)).length >= 10);
     await startsEvery(t, registry, { name: 'fresh', discordId: FRESH });
-    assert.ok(titles(t).includes(`Discord ${ADDED} #fresh`), 'the work type added after the save started');
+    assert.ok(works(t).includes(ADDED), 'the work type added after the save started');
   } finally { await t.stop(); }
 });
 

@@ -45,6 +45,8 @@ import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
 import { AT_REST, isGone, type StartStore } from './starts.ts';
+import { runName } from '../intake/title.ts';
+import { createHash } from 'node:crypto';
 import type { BotStore, BoundThread, Settled } from './store.ts';
 
 /** What steering calls in BB, each only when called. */
@@ -114,7 +116,7 @@ const pressSchema = z.object({
 }).passthrough();
 const threadSchema = z.object({
   id: z.string(), status: z.string(), deletedAt: z.number().nullish(),
-  queuedMessageCount: z.number().optional(), environmentId: z.string().nullish(),
+  queuedMessageCount: z.number().optional(), environmentId: z.string().nullish(), title: z.string().nullish(),
 }).passthrough();
 const pendingSchema = z.array(z.object({ id: z.string(), status: z.string(), payload: z.unknown().optional() }).passthrough());
 const questionSchema = z.object({
@@ -151,6 +153,8 @@ interface RunRead {
   environmentId: string | null;
   queued: number;
   waiting: Waiting[];
+  /** The run's title in BB now. */
+  title: string | null;
 }
 
 /** What a question that was answered from Discord showed, kept while the card still shows it. */
@@ -161,8 +165,10 @@ const answerKey = (runId: string, interactionId: string) => `steer:answer:${runI
 const sendKey = (messageId: string) => `steer:send:${messageId}`;
 const finalKey = (discordId: string) => `steer:final:${discordId}`;
 const cardRunId = (discordId: string) => `card:${discordId}`;
-/** A steering row's id: the run's card, or one of its two pings, in the run's Discord thread. */
-const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs|ready)#\d{3}$/;
+/** A steering row's id: the run's card, one of its two pings, or a new name for the run's Discord thread. */
+const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs|ready|name[0-9a-f]{12})#\d{3}$/;
+/** One rename of a run's Discord thread to `name`: a name is asked for once per thread. */
+const nameId = (name: string) => createHash('sha256').update(name).digest('hex').slice(0, 12);
 
 /** A People name as a card shows it, or a plain word when it is not shaped like a name. */
 function nameOf(person: { name: string } | null): string {
@@ -231,16 +237,16 @@ export function createSteering(d: SteerDeps) {
     let read: unknown;
     try { read = await bounded(d.bb.get({ threadId: runId }), signal, hostMs); }
     catch (error) {
-      if (isGone(error)) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
+      if (isGone(error)) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [], title: null };
       throw error;
     }
     const thread = threadSchema.safeParse(read);
     if (!thread.success || thread.data.id !== runId) throw new Error('BB answered with another thread');
-    if (thread.data.deletedAt) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [] };
+    if (thread.data.deletedAt) return { gone: true, status: 'gone', environmentId: null, queued: 0, waiting: [], title: null };
     const listed = pendingSchema.safeParse(await bounded(d.bb.interactions({ threadId: runId }), signal, hostMs));
     if (!listed.success) throw new Error('BB answered with no interactions');
     const waiting = listed.data.filter(i => i.status === 'pending').map(waitingOf);
-    return { gone: false, status: thread.data.status, environmentId: thread.data.environmentId ?? null, queued: thread.data.queuedMessageCount ?? 0, waiting };
+    return { gone: false, status: thread.data.status, environmentId: thread.data.environmentId ?? null, queued: thread.data.queuedMessageCount ?? 0, waiting, title: thread.data.title ?? null };
   }
 
   /** How a stop asked from Discord stands for a run: asked and not yet answered by BB, done, or none. */
@@ -270,7 +276,8 @@ export function createSteering(d: SteerDeps) {
 
   /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
   type Row = { discord_id: string; origin: string; run_id: string; channel: string; parent_channel_id: string; author_id: string };
-  interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean }
+  /** `name`: the Discord thread's new name, when BB now has the run under another title than the one it started with. */
+  interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean; name: string | null }
 
   /** What the card shows now, from BB and from what was done here. */
   async function decide(row: Row, level: 'full' | 'summary', signal: AbortSignal): Promise<Decided | null> {
@@ -326,7 +333,8 @@ export function createSteering(d: SteerDeps) {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
       options: full ? options : [], open, stop: !finished && stop === null, level, at: record.sentAt,
     };
-    return { view, finished, needs: status === 'needs_input', ready: status === 'pr_ready' || status === 'done' };
+    const name = run.title && run.title !== record.title ? runName(run.title) : null;
+    return { view, finished, needs: status === 'needs_input', ready: status === 'pr_ready' || status === 'done', name };
   }
 
   async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
@@ -359,13 +367,16 @@ export function createSteering(d: SteerDeps) {
     const id = row.discord_id;
     const lane = replyLane(id);
     return d.db.transaction(() => {
+      // The run's Discord thread follows its BB title, once for each new name.
+      const named = decided.name === null ? false : d.delivery.postOnce(`steer:name:${id}:${nameId(decided.name)}`, false, null, `steer:${id}~name${nameId(decided.name)}`, lane, BOT,
+        [{ part: 0, write: { kind: 'rename', threadId: id, name: decided.name }, body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null }], new Map()).queued;
       const root = cardRoot(id);
       // A run that finished before it had a card gets none, and is never looked at again.
-      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); return false; }
+      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); return named; }
       // Discord may show a card the outbox never heard back about: it is not posted again, and nothing
       // can edit it, so the run is left as it is.
-      if (root === 'unconfirmed') { if (decided.finished) queue.claim(finalKey(id), 'unconfirmed', now()); return false; }
-      let added = false;
+      if (root === 'unconfirmed') { if (decided.finished) queue.claim(finalKey(id), 'unconfirmed', now()); return named; }
+      let added = named;
       const payload = cardPayload(id, decided.view);
       const shown = JSON.stringify(payload.body);
       const before = last.get(id);
@@ -620,7 +631,8 @@ export function createSteering(d: SteerDeps) {
     const card = m[2]!.startsWith('card');
     const aims = card
       ? row.write.kind === 'run-root' && row.write.runId === cardRunId(id) && row.write.threadId === id
-      : row.write.kind === 'thread' && row.write.threadId === id && row.write.under === null;
+      : m[2]!.startsWith('name') ? row.write.kind === 'rename' && row.write.threadId === id
+        : row.write.kind === 'thread' && row.write.threadId === id && row.write.under === null;
     if (!aims) return { refuse: 'Not sent: it is aimed somewhere other than the run\'s own thread' };
     if (card && row.shows === 'full' && d.channels.get(at.bound.channel)?.level === 'summary') return { skip: 'Not sent in full: this channel shows summaries only' };
     return null;

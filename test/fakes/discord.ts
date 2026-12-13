@@ -225,6 +225,9 @@ export function fakeDiscordHttp() {
       created.push({ id, channel: bare[1]!, name: String(body?.name ?? ''), type: Number(body?.type ?? 0) });
       return json({ id, type: 11, parent_id: bare[1], guild_id: GUILD_ID });
     }
+    // Modify Channel: a thread the bot started is renamed.
+    const rename = method === 'PATCH' && path.match(/^\/channels\/(\d+)$/);
+    if (rename) return json({ id: rename[1], type: 11, name: String(body?.name ?? ''), ...(started.has(rename[1]!) ? { parent_id: started.get(rename[1]!) } : {}) });
     const channel = method === 'GET' && path.match(/^\/channels\/(\d+)$/);
     if (channel) return json({ id: channel[1], type: typeOf(channel[1]!), ...(started.has(channel[1]!) ? { parent_id: started.get(channel[1]!) } : {}) });
     const post = path.match(/^\/channels\/(\d+)\/messages$/);
@@ -243,6 +246,8 @@ export function fakeDiscordHttp() {
     /** Requests to Discord's attachment hosts, and to any host that is not Discord's API or Jev. */
     downloads: () => calls.filter(c => c.host !== 'discord.com' && c.host !== 'api.typesafe.ai'),
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
+    /** Renames of a thread (Modify Channel with a name), in order. */
+    renames: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+$/.test(c.path)).map(c => ({ thread: c.path.split('/')[2]!, name: String(c.body?.name ?? '') })),
     /** `message` is the id the fake answered the post with, unless a test scripted the answer. */
     replies: () => calls.flatMap((c, i) => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path)
       ? [{ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files, message: String(800000000000000000n + BigInt(i + 1)) }] : []),

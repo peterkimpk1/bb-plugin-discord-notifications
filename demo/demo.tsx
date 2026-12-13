@@ -1,8 +1,9 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import registryJson from '../test/fixtures/registry.json' with { type: 'json' };
-import { requestLabel, shellQuote, spawnArgs } from '../src/intake/brief.ts';
-import type { Channel, ChannelInput } from '../src/intake/channels.ts';
+import { shellQuote, spawnArgs } from '../src/intake/brief.ts';
+import { requestTitle } from '../src/intake/title.ts';
+import { RUN_PERMISSION_MODE, type Channel, type ChannelInput } from '../src/intake/channels.ts';
 import type { JevAnswers } from '../src/intake/jev.ts';
 import { parseMessage } from '../src/intake/parse.ts';
 import { parseRegistry, shapeOf } from '../src/intake/registry.ts';
@@ -297,7 +298,7 @@ const api: Api = {
         const result: TryResult = {
           kind: o.kind, headline: headline(o), why: o.why,
           jev: jev?.work ? Object.entries(jev.work.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([work, p]) => ({ work, p })) : [],
-          commands: seats.map(s => shellQuote(spawnArgs(s, { projectId, permissionMode: channel.ceiling.permissionMode, title: requestLabel({ channel: channel.name, work: o.kind === 'route' ? o.work : null, task: parsed.spec.task ?? null }), machine }))),
+          commands: seats.map(s => shellQuote(spawnArgs(s, { projectId, permissionMode: RUN_PERMISSION_MODE, title: requestTitle({ text: parsed.text, channel: channel.name, task: parsed.spec.task ?? null }), machine }))),
         };
         if (o.kind === 'route' && shapeOf(REG, o.work, o.seats[0]!.seat) !== 'one-thread') result.why = [...result.why, `shape: ${shapeOf(REG, o.work, o.seats[0]!.seat)}`];
         return result;

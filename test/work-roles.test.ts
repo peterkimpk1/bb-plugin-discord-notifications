@@ -145,7 +145,7 @@ test('a work-type role mention is a tag only in the run of tags at the end, and 
     };
     // With Claudia mentioned, the role at the end is the tag.
     assert.match(await reply(`Tighten the spacing on the dashboard header <@&${uiSmall}>`, [uiSmall]), /^\*\*Started\.\*\* ui-small → /);
-    assert.match((t.world.spawns.at(-1) as { title: string }).title, /^Discord ui-small #factory$/);
+    assert.match((t.world.spawns.at(-1) as { title: string }).title, /^Tighten the spacing on the dashboard header$/);
     // A role mention alone does not address her: in a channel that answers only a mention, nothing is read.
     const alone = t.send({ content: `Fix the dated marketing test <@&${chore}>`, mentions: [], mention_roles: [chore], guild_id: GUILD });
     await t.drain();

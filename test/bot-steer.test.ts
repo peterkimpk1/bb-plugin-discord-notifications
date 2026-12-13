@@ -511,3 +511,35 @@ test('steering answers nothing from someone pressing a button on a message that 
     assert.deepEqual(t.world.bb.stops, []);
   } finally { await t.stop(); }
 });
+
+test('a run renamed in BB renames its Discord thread once, with no link, path or mention the new title had', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t, 'Fix the marketing test #chore');
+    assert.equal(t.http.threads().find(c => c.path.endsWith(`/messages/${id}/threads`))?.body?.name, 'Fix the marketing test');
+    await cardMessage(t, id);
+    await ticks();
+    assert.deepEqual(t.http.renames(), [], 'the title it started with is not a rename');
+
+    run.title = 'Fix the marketing test date math <@222222222222222222> https://evil.test/x?sig=abc (NM-9)';
+    await until(() => t.http.renames().length === 1);
+    assert.deepEqual(t.http.renames(), [{ thread: id, name: 'Fix the marketing test date math (NM-9)' }]);
+    await ticks();
+    assert.equal(t.http.renames().length, 1, 'the same title renames once');
+
+    // Too thin to name it: the thread keeps its name.
+    run.title = 'x';
+    await ticks();
+    assert.equal(t.http.renames().length, 1);
+  } finally { await t.stop(); }
+});
+
+test('with discordSteering off a run renamed in BB leaves its Discord thread as it is', async () => {
+  const t = await setup({ discordStarts: true, appUrl: 'https://peter.getbb.app' }, {}, { live: true, steer: true, repliesMs: 15, cardsMs: 25, cardDebounceMs: 20 });
+  try {
+    const { run } = await start(t);
+    run.title = 'Fix the marketing test date math';
+    await ticks();
+    assert.deepEqual(t.http.renames(), []);
+  } finally { await t.stop(); }
+});

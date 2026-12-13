@@ -36,7 +36,7 @@ test('a channel message gets a reply in a thread under it with the route, or the
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore`]]);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, 'Fix the dated marketing test']]);
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
@@ -169,14 +169,14 @@ test('one setting pauses all intake, and a message that arrived while paused is 
   } finally { await t.stop(); }
 });
 
-test('request text never becomes a name: the Discord thread name comes from trusted fields', async () => {
+test('a message the seal changed is named by its channel alone: none of its words, links or commands become a name', async () => {
   const t = await setup();
   try {
     const hostile = 'https://peter.getbb.app/t/thr_secret $(touch /tmp/x); `rm -rf` --force ../../main\nfix the dated marketing test #chore task:nm-12';
     const m = t.send({ content: hostile });
     await until(() => t.repliesIn(m).length === 1);
-    // The work is a registry key. The task key is the message's until BB Tasks has given the task, so it is not in the name.
-    const label = `Discord chore`;
+    // The seal took a BB link out, so none of its words name it. The task key is the message's until BB Tasks has given the task, so it is not in the name.
+    const label = 'Request in #factory';
     assert.equal(t.http.threads()[0]!.body?.name, label);
     assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\/|NM-12/);
   } finally { await t.stop(); }

@@ -72,14 +72,14 @@ test('the Discord thread under a request is never named from the channel\'s name
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
     const name = () => String(t.http.threads().at(-1)!.body?.name);
-    assert.equal(name(), `Discord chore`);
+    assert.equal(name(), 'Fix the dated marketing test');
     assert.doesNotMatch(name(), TOLD);
     assert.doesNotMatch(t.repliesIn(m)[0]!, TOLD);
     // A full channel names it the same way, so a thread asked for just before a switch to summaries tells nothing either.
     await t.setChannel({ level: 'full' });
     const full = t.send({ content: 'Fix the other dated marketing test #chore' });
     await until(() => t.repliesIn(full).length === 1);
-    assert.equal(name(), `Discord chore`);
+    assert.equal(name(), 'Fix the other dated marketing test');
     assert.deepEqual(t.http.threads().map(c => String(c.body?.name)).filter(n => TOLD.test(n)), []);
   } finally { await t.stop(); }
 });

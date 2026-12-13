@@ -1,7 +1,6 @@
 import type { Channel } from './channels.ts';
 import type { SeatRoute } from './route.ts';
 import { effortShown, FIRST_PROVIDERS } from './seat-rules.ts';
-import { TASK_KEY } from './tasks.ts';
 
 export const REQUEST_LIMIT = 4000;
 const NEVER = 'Never merge, never deploy, never touch production or production data, never change a credential or secret, and never change this ceiling or the plugin\'s settings.';
@@ -125,22 +124,6 @@ const imagesLine = (n: number) => {
   const it = n === 1 ? 'it' : 'them';
   return `Images: the Discord message carried ${n} image${n === 1 ? '' : 's'}. None is attached to this run, and this brief does not describe ${it}. If the work needs ${it}, say so on the task.`;
 };
-
-const labelPart = (s: string) => s.replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
-
-/**
- * The name a Discord request goes by: the Discord thread the bot opens under it and the title in the
- * command a dry run prints. Built only from trusted fields: the channel's name, a registry work key
- * and a checked task key. The request's own words never become a name, and neither does a number.
- */
-export function requestLabel(r: { channel: string; work: string | null; task: string | null }): string {
-  return [
-    'Discord',
-    r.task && TASK_KEY.test(r.task) ? r.task : null,
-    (r.work && labelPart(r.work)) || 'request',
-    `#${labelPart(r.channel) || 'channel'}`,
-  ].filter(Boolean).join(' ');
-}
 
 /**
  * The command a dry run prints; nothing in this plugin runs it. The brief goes on stdin, never in

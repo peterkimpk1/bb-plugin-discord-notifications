@@ -5,6 +5,7 @@ import type { Sealed } from '../egress.ts';
 import { workNamed } from '../bot/role-names.ts';
 import { API, messageSchema as intakeMessageSchema, gatewayBotSchema, originDate, sentAt, THREAD_ALREADY_EXISTS, THREAD_ARCHIVE_MINUTES } from '../bot/discord.ts';
 import { GLOBAL_BUCKET, PUBLIC_DISCORD_SCOPE, type Limiter } from './limiter.ts';
+import { LIMITS } from './limits.ts';
 import type { DeliveryCapabilities, DiscordTransport, ReactionRequest, ResolvedFile, TransportResult, WebhookBody } from './types.ts';
 
 /** A generic client name; Discord asks for one, and it names nothing about the user. */
@@ -287,6 +288,19 @@ export function botTransport(options: {
       }
       // A message has at most one thread and its id is the message's id, so "already exists" is success.
       if (outcome.ok || outcome.code === THREAD_ALREADY_EXISTS) return { ok: true, message: { id: messageId, channelId: messageId }, pauseMs: outcome.pauseMs };
+      return failed(outcome);
+    },
+    /**
+     * Modify Channel: `PATCH /channels/{thread}` with a new `name`, for a thread the bot opened. The
+     * thread's creator may rename it without Manage Threads.
+     */
+    async renameThread(request, signal) {
+      const { threadId, name } = open(request);
+      const clean = name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.threadName);
+      if (!SNOWFLAKE.test(threadId) || !clean) return { ok: false, retryMs: null, error: 'Stored thread rename is invalid', code: null };
+      if (options.isChannel?.(threadId) || !options.opened?.(threadId)) return { ok: false, retryMs: null, error: 'Not sent: the bot renames only a thread it opened', code: null };
+      const outcome = await discordRequest(new URL(`${API}/channels/${threadId}`), 'PATCH', { name: clean }, [], signal, sender(`rename:${threadId}`));
+      if (outcome.ok) return { ok: true, message: { id: threadId, channelId: threadId }, pauseMs: outcome.pauseMs };
       return failed(outcome);
     },
     react: (request, signal) => reaction('PUT', request, signal),
