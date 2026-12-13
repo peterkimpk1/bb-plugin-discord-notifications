@@ -657,8 +657,9 @@ writes; bringing a run's results back to Discord is NM-3459. Questions and
 failures of these runs never raise the legacy webhook alert either. The owner
 follows the run in BB.
 
-A run started this way is an ordinary BB thread with the permission mode its
-ceilings allow (the lower of the ceiling's and the machine's). Its brief asks
+A run started this way is an ordinary BB thread in the auto permission mode,
+for every provider, Codex and Claude Code alike; only a machine that allows
+less lowers it. A ceiling no longer sets the permission mode. Its brief asks
 it to stop at the channel's pull-request limit; **nothing enforces that**. The
 brief also tells it to keep out of customer data, consultation records and
 Cultivera data, to use no production access, and to work on seeded preview data

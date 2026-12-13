@@ -6,11 +6,6 @@ import { current, pickerNote, pickerOptions } from './picker.ts';
 import { effortShown } from '../intake/seat-rules.ts';
 import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
-export const PERMISSION: Record<string, Option<'accept-edits' | 'auto' | 'full'>> = {
-  'accept-edits': { value: 'accept-edits', label: 'Accept edits', detail: 'Edits files; asks before other commands' },
-  auto: { value: 'auto', label: 'Auto', detail: 'Runs what the provider judges safe' },
-  full: { value: 'full', label: 'Full', detail: 'Runs any command without asking' },
-};
 export const TRIGGER: Option<ChannelInput['trigger']>[] = [
   { value: 'mention', label: 'Only when mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
   { value: 'every', label: 'Every message', detail: 'A message from someone on the list, whether or not it mentions the bot' },
@@ -458,10 +453,7 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
         <Field label="Seats it can route to" wide hint="Each seat's model and effort are set on the Seats tab">
           <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
         </Field>
-        <Field label="Permission mode">
-          <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => d.set('ceiling', { ...c, permissionMode: v })} />
-        </Field>
-        <Field label="Pull request limit" hint="Asked in the run's brief; nothing enforces it. A run has the same permissions as a BB thread.">
+        <Field label="Pull request limit" hint="Asked in the run's brief; nothing enforces it. Every run starts in the auto permission mode.">
           <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
         </Field>
       </div>

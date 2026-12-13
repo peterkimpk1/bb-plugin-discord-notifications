@@ -99,6 +99,8 @@ export interface FakeBb {
   getDown: Set<string>;
   /** Machines BB shows disconnected. */
   offline: Set<string>;
+  /** A machine's most permission mode, where a test lowers it from `full`. */
+  maxMode: Record<string, string>;
   /** Pending interactions per thread, as `threads.interactions.list` reports them: an id, a status and BB's payload. */
   interactions: Record<string, ({ id: string; status: string } & Record<string, unknown>)[]>;
   /** While set, a task's facts (`getTaskByKey`) wait for it. */
@@ -203,7 +205,7 @@ export type Host = Awaited<ReturnType<typeof setupWith>>;
 
 async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<string, string | number | boolean>, channel: Partial<ChannelInput>, extra: Extra) {
   const bbWorld: FakeBb = {
-    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopsAt: [], stopHold: null, resolves: [], resolveCalls: 0, resolveHold: null, planted: null, getGate: null, getDown: new Set(), offline: new Set(), interactions: {}, tasksHold: null, loginsHold: null,
+    threads: [], spawn: 'ok', hold: null, hostsHold: null, hostsGate: null, hostsCalls: 0, stops: [], stopsAt: [], stopHold: null, resolves: [], resolveCalls: 0, resolveHold: null, planted: null, getGate: null, getDown: new Set(), offline: new Set(), maxMode: {}, interactions: {}, tasksHold: null, loginsHold: null,
     projects: [{ id: 'proj_npi', name: 'npi-manager' }, { id: 'proj_other', name: 'other' }], projectCalls: 0, projectsDown: false,
     trackers: [{ id: 'trk_nm', prefix: 'NM', linkedBbProjectId: 'proj_npi' }, { id: 'trk_ot', prefix: 'OT', linkedBbProjectId: 'proj_other' }, { id: 'trk_x', prefix: 'X', linkedBbProjectId: 'proj_npi' }],
     tasks: {}, tasksDown: false, paths: new Set(), hostCalls: [], logins: {}, loginsDown: false, loginReads: [],
@@ -217,7 +219,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   const http = fakeDiscordHttp();
   const planted = () => (bbWorld.planted ? ` ${bbWorld.planted}` : '');
   const hosts = () => [
-    { id: 'host_peter', name: `Peter's mini${planted()}`, status: bbWorld.offline.has('host_peter') ? 'disconnected' : 'connected', maxPermissionMode: 'full' },
+    { id: 'host_peter', name: `Peter's mini${planted()}`, status: bbWorld.offline.has('host_peter') ? 'disconnected' : 'connected', maxPermissionMode: bbWorld.maxMode.host_peter ?? 'full' },
     { id: 'host_ak', name: `AK's mini${planted()}`, status: 'connected', maxPermissionMode: 'full' },
   ];
   const tasksRpc = (method: string, input: Record<string, unknown>) => {

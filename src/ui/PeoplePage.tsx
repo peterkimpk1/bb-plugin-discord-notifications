@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { blankPerson, GITHUB_LOGIN, GITHUB_LOGIN_RULE, type PersonInput } from '../intake/people.ts';
 import type { Overview, PersonView } from '../rpc.ts';
 import { useApi } from './api.ts';
-import { PERMISSION, PR_LIMIT, SeatPicker } from './ChannelsPage.tsx';
+import { PR_LIMIT, SeatPicker } from './ChannelsPage.tsx';
 import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast } from './kit.tsx';
 
 const toInput = (p: PersonView): PersonInput => ({
@@ -170,9 +170,6 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
           <Field label="Seats they can be routed to" wide hint="Their ceiling narrows each channel's: both must allow a seat">
             <SeatPicker seats={overview.registry.seats} selected={c.seats}
               onToggle={seat => set('ceiling', { ...c, seats: c.seats.includes(seat) ? c.seats.filter(s => s !== seat) : [...c.seats, seat] })} />
-          </Field>
-          <Field label="Permission mode">
-            <Listbox label="Permission mode" value={c.permissionMode} options={overview.options.permissionModes.map(m => PERMISSION[m]!)} onChange={v => set('ceiling', { ...c, permissionMode: v })} />
           </Field>
           <Field label="Pull request limit">
             <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => set('ceiling', { ...c, pullRequest: v })} />

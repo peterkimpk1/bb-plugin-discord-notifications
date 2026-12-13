@@ -305,8 +305,8 @@ the parent's thread gets a confirmation linking to it, with no BB link.
 With `discordCollaboratorStarts` on too (off by default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,
-within its ceiling and the channel's together (the lower permission mode, the
-stricter pull-request limit), and within the same caps. A record with no
+within its ceiling and the channel's together (the stricter pull-request
+limit), and within the same caps. A record with no
 machine, or one that is offline, starts nothing. The brief names them from
 their People record and quotes their message whole. Only they and the owner can
 steer, answer or stop their run, and only they can spawn from its thread; no one
@@ -345,8 +345,8 @@ text is the typed one, and the plugin keeps no second copy of it.
 A refusal names the key and never the value: `project: names no BB project`,
 `task: has a value that is not a task key like NM-123`. No reply, log line or
 ledger reason repeats a value or a word from the message. The reply
-goes only to the request's own thread, never to the channel itself. The run has the permission mode its
-ceilings allow; its pull-request limit is a line in its brief, and nothing
+goes only to the request's own thread, never to the channel itself. Every run starts in the auto permission
+mode, for every provider, unless its machine allows less; its pull-request limit is a line in its brief, and nothing
 enforces it. The bot never sends into a BB thread. A project can name its own
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
 in a process group of its own, which is killed whole when the call answers;

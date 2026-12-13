@@ -1,6 +1,6 @@
 /**
  * Starting a BB thread from the owner's Discord message (FV-20, NM-3472), limited as NM-3458
- * decided: a run started here is an ordinary BB thread with the permission mode its ceilings allow.
+ * decided: a run started here is an ordinary BB thread in the auto permission mode, or less if its machine allows less.
  * The pull-request limit is a line in its brief, and nothing in this plugin enforces it. With
  * `collaborators` on too (FV-14, NM-3455), a collaborator's own message starts one the same way, on
  * that collaborator's machine, under their People record's ceiling and the channel's together.
@@ -67,7 +67,7 @@ import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
 import { buildBrief, requestLabel, startTier } from '../intake/brief.ts';
-import { PERMISSION_MODES, PULL_REQUEST_LIMITS, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
+import { PERMISSION_MODES, PULL_REQUEST_LIMITS, RUN_PERMISSION_MODE, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, floorFor, isEffort, type Registry } from '../intake/registry.ts';
 import { movedWhy, pickRun, seatEffortProblem, type RunTarget } from '../intake/fallback.ts';
@@ -560,8 +560,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (going.channel >= channel.runsAtOnce) return no(`${here} already has ${runs(going.channel)} going, its most at once`, 'runs at once for the channel');
   if (going.all >= v.settings.atOnce) return no(`${going.all} run${going.all === 1 ? ' is' : 's are'} already going from Discord, the most at once`, 'runs at once');
 
-  // Both ceilings and the machine's: the lowest permission mode of the three, and the stricter pull-request limit.
-  const permissionMode = lowerMode(seen.ceiling.permissionMode, host.maxPermissionMode);
+  // Every run is auto unless the machine allows less; the pull-request limit is the ceilings' stricter one.
+  const permissionMode = lowerMode(RUN_PERMISSION_MODE, host.maxPermissionMode);
   return {
     kind: 'start',
     plan: {
