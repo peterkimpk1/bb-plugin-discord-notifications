@@ -154,7 +154,7 @@ export async function classify(ctx: IntakeContext, input: {
 export type RouteContext = Pick<IntakeContext, 'registry' | 'criteria' | 'ledger' | 'threshold' | 'projects' | 'owner' | 'personOf'>;
 
 /** One call of `route`, with everything it reads from the records taken from `ctx` at the moment of the call. */
-function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; addressed?: boolean | undefined }): Outcome {
+export function routeWith(ctx: RouteContext, m: { channel: Channel; parsed: Parsed; author: string | null; jev: JevAnswers | null; jevError: string | null; replay: boolean; images: number; taskProject: string | null; addressed?: boolean | undefined }): Outcome {
   return route({
     registry: ctx.registry, channel: m.channel, parsed: m.parsed, author: m.author, owner: ctx.owner, person: m.author === null ? null : ctx.personOf(m.author),
     usage: ctx.ledger.usageToday(m.channel.id, m.author), jev: m.jev, jevError: m.jevError, rules: ctx.ledger.activeVersion().content.rules,

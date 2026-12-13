@@ -108,12 +108,12 @@ test('a start needs the owner\'s own message, an explicit work tag and one word 
       assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\. Send it again with at least one word of your own; a short title is enough\.\n/, content);
       assert.doesNotMatch(r.text, /instruction|verb/i, content);
     }
-    // No tag: the classifier is sure it is a chore, and still nothing starts. The same words with the tag start.
+    // No tag: the classifier is sure it is a chore, and that is the route it starts on (NM-3854). The same words with the tag start too.
     for (const content of ['Tidy the fixture records', 'Login fix']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\. [^\n]*\nRoute: chore → /, content);
+      assert.match(r.text, /^\*\*Started\.\*\* chore → /, content);
     }
-    assert.equal(t.world.spawns.length, 6, 'nothing but the six tagged titles started');
+    assert.equal(t.world.spawns.length, 8, 'the six tagged titles and the two the classifier routed started');
     await started(t, 'Tidy the fixture records #chore');
   } finally { await t.stop(); }
 });

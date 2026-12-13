@@ -5,6 +5,8 @@ import type { SocketFactory, SocketLike } from '../../src/bot/gateway.ts';
 
 type Payload = { op: number; d?: unknown; s?: number | null; t?: string | null };
 export const BOT_USER = { id: '999999999999999999', username: 'factory-bot' };
+/** The one Discord server the fake knows: presses come from it, and threads it starts are in it. */
+export const GUILD_ID = '666666666666666666';
 
 export class FakeSocket implements SocketLike {
   onopen: SocketLike['onopen'] = null;
@@ -108,6 +110,23 @@ export class FakeGateway {
     this.dispatch('MESSAGE_CREATE', { channel_id: '123456789012345678', author: { id: '111111111111111111' }, type: 0, edited_timestamp: null, ...m, ...mention });
   }
 
+  /**
+   * A button press on a message, as Discord's gateway delivers it (INTERACTION_CREATE, type 3). Who
+   * pressed it comes from `member.user.id`, as in a server. Pass `user` for anyone other than Peter.
+   */
+  interaction(i: { id?: string; token?: string; channel: string; message: string; custom: string; user?: string; name?: string }) {
+    const id = i.id ?? String(900000000000000000n + BigInt(++this.pressed));
+    this.dispatch('INTERACTION_CREATE', {
+      id, application_id: '555555555555555555', type: 3, token: i.token ?? `itok-${id}`, version: 1,
+      guild_id: GUILD_ID, channel_id: i.channel,
+      member: { user: { id: i.user ?? '111111111111111111', username: i.name ?? 'peter' } },
+      message: { id: i.message, channel_id: i.channel },
+      data: { custom_id: i.custom, component_type: 2 },
+    });
+    return id;
+  }
+  private pressed = 0;
+
   async until(cond: () => boolean, ms = 2000) {
     const end = Date.now() + ms;
     while (!cond()) {
@@ -118,6 +137,7 @@ export class FakeGateway {
 }
 
 const REACTION_PATH = /^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/;
+const CALLBACK_PATH = /^\/interactions\/(\d+)\/([^/]+)\/callback$/;
 export interface DiscordCall {
   method: string; host: string; path: string; body: Record<string, unknown> | null; auth: string | null; files: string[];
   /** The whole URL and the redirect mode, for requests to the attachment hosts. */
@@ -150,6 +170,8 @@ export function fakeDiscordHttp() {
   const control: { hang: RegExp | null; dead: RegExp | null; respond: ((call: DiscordCall, signal?: AbortSignal | null) => Response | Promise<Response> | undefined) | null; clock: () => number; types: Map<string, number> } = { hang: null, dead: null, respond: null, clock: () => Date.now(), types: new Map() };
   /** Threads started under a message: each has its message's id, and the channel it is in. */
   const started = new Map<string, string>();
+  /** Threads started with no message under them (Start Thread without Message), in order: each has an id of its own. */
+  const created: { id: string; channel: string; name: string; type: number }[] = [];
   const typeOf = (id: string) => control.types.get(id) ?? (started.has(id) ? 11 : 0);
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetch: typeof globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
@@ -194,6 +216,15 @@ export function fakeDiscordHttp() {
       started.set(thread[2]!, thread[1]!);
       return json({ id: thread[2], type: 11, parent_id: thread[1] });
     }
+    // Start Thread without Message: a public thread (type 11) in a text channel, with an id of its own and its server's id.
+    const bare = method === 'POST' && path.match(/^\/channels\/(\d+)\/threads$/);
+    if (bare) {
+      if (![0, 5].includes(typeOf(bare[1]!))) return json({ message: 'Cannot execute action on this channel type', code: 50024 }, 400);
+      const id = String(700000000000000000n + BigInt(calls.length));
+      started.set(id, bare[1]!);
+      created.push({ id, channel: bare[1]!, name: String(body?.name ?? ''), type: Number(body?.type ?? 0) });
+      return json({ id, type: 11, parent_id: bare[1], guild_id: GUILD_ID });
+    }
     const channel = method === 'GET' && path.match(/^\/channels\/(\d+)$/);
     if (channel) return json({ id: channel[1], type: typeOf(channel[1]!), ...(started.has(channel[1]!) ? { parent_id: started.get(channel[1]!) } : {}) });
     const post = path.match(/^\/channels\/(\d+)\/messages$/);
@@ -201,17 +232,27 @@ export function fakeDiscordHttp() {
     const edit = method === 'PATCH' && path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
     if (edit) return json({ id: edit[2], channel_id: edit[1] });
     if ((method === 'PUT' || method === 'DELETE') && REACTION_PATH.test(path)) return new Response(null, { status: 204 });
+    // Create Interaction Response: Discord answers 204 with no body.
+    if (method === 'POST' && CALLBACK_PATH.test(path)) return new Response(null, { status: 204 });
     return json({ message: 'Unknown route', code: 0 }, 404);
   }) as typeof fetch;
   return {
     calls, fetch, control, cdn,
+    /** Threads the bot started with no message under them, in order. */
+    created: () => [...created],
     /** Requests to Discord's attachment hosts, and to any host that is not Discord's API or Jev. */
     downloads: () => calls.filter(c => c.host !== 'discord.com' && c.host !== 'api.typesafe.ai'),
     threads: () => calls.filter(c => c.path.endsWith('/threads')),
-    replies: () => calls.filter(c => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path))
-      .map(c => ({ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files })),
+    /** `message` is the id the fake answered the post with, unless a test scripted the answer. */
+    replies: () => calls.flatMap((c, i) => c.method === 'POST' && /^\/channels\/\d+\/messages$/.test(c.path)
+      ? [{ thread: c.path.split('/')[2]!, content: String(c.body?.content ?? ''), body: c.body!, files: c.files, message: String(800000000000000000n + BigInt(i + 1)) }] : []),
     edits: () => calls.filter(c => c.method === 'PATCH' && /^\/channels\/\d+\/messages\/\d+$/.test(c.path))
       .map(c => ({ thread: c.path.split('/')[2]!, message: c.path.split('/')[4]!, body: c.body! })),
+    /** Answers to button presses (Create Interaction Response), in order, by interaction id. */
+    callbacks: () => calls.flatMap(c => {
+      const m = c.method === 'POST' ? c.path.match(CALLBACK_PATH) : null;
+      return m ? [{ interaction: m[1]!, token: m[2]!, body: c.body!, at: c.at, auth: c.auth }] : [];
+    }),
     /** Reactions the bot set (`+`) and took off (`-`), in order, with the emoji decoded. */
     reactions: (message?: string) => calls.flatMap(c => {
       const m = c.path.match(REACTION_PATH);
