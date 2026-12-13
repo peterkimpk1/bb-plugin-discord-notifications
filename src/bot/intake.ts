@@ -53,12 +53,12 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Channel, Level } from '../intake/channels.ts';
 import { FIRST_PROVIDERS } from '../intake/seat-rules.ts';
-import { classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
+import { askJev, classify, routeNow, type Classification, type IntakeContext } from '../intake/classify.ts';
 import { keptCount, MAX_WAITING_IMAGES, type MessageImage, type NewImage, type SkipReason } from '../intake/images.ts';
-import { criteriaFor, JevError, type JevClient } from '../intake/jev.ts';
+import { criteriaFor, JevError, type JevAnswers, type JevClient } from '../intake/jev.ts';
 import type { MessageRecord } from '../intake/ledger.ts';
 import type { Intake } from '../intake/service.ts';
-import { hasRequest, parseMessage } from '../intake/parse.ts';
+import { hasRequest, parseMessage, type Parsed } from '../intake/parse.ts';
 import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
@@ -669,13 +669,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (read.spec.dry) return refuse('asked-dry');
     if (!hasRequest(read.text)) return refuse('no-request');
     if (read.misplaced.length) return refuse('tag-place');
-    if (read.spec.work === undefined) return refuse('no-tag');
     const taskProject = await taskProjectOf(read.spec, signal);
     const images = keptCount(d.intake.images.of(e.id));
-    const o = spawnRoute(context, body, { channel, author: e.authorId, images, taskProject, roles }).outcome;
-    // A work tag routes to one work type or is refused (`explicitRoute`); nothing asks which.
+    // No work tag is needed (NM-3856): an untagged command's request is read by the classifier, as a
+    // channel message's is, within the same deadline. A tag routes on its own and asks it nothing.
+    const was = read.spec.work === undefined ? await jevInTime(context, read, channel, images, signal) : { jev: null, jevError: null };
+    const o = spawnRoute(context, body, { channel, author: e.authorId, images, taskProject, roles }, was).outcome;
+    // A spawn starts one child: a route to one work type, or nothing. Nothing asks which.
     if (o.kind !== 'route') {
-      const why = o.kind === 'refused' ? o.why : ['it does not route to one kind of work'];
+      const why = o.kind === 'refused' ? o.why : ['nothing picked one kind of work for it; add a work tag at its end, such as #ui'];
       return { state: 'refused', why: why.join('; '), reply: say.refused(why, true, reach, o.kind === 'refused' ? o.route : undefined), label: none, row: null };
     }
     // The child's thread is opened in the channel the parent's thread is in: Discord's word for it, as for a new request.
@@ -683,7 +685,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (signal.aborted) throw new Stopped('stopped');
     const ask: StartAsk = {
       message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt, route: o, projectTagged: read.spec.project !== undefined,
-      classified: { text: body, jev: null, jevError: null, images, taskProject, addressed: true },
+      classified: { text: body, jev: was.jev, jevError: was.jevError, images, taskProject, addressed: true },
       ...(e.roles ? { roles: e.roles } : {}),
       spawn: { thread: bound.discordThreadId, origin: bound.originMessageId, runId: parent.runThreadId, projectId: parent.projectId },
     };
@@ -801,7 +803,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // keeps the project it was routed under, so the gate's own check of the task says what is wrong with it.
     const taskNow = facts.task === undefined ? null : facts.task === null || facts.task === 'unreadable' ? ask.classified.taskProject : facts.task.bbProjectId;
     const under = channelNow && { channel: channelNow, author: ask.message.authorId, images: ask.classified.images, taskProject: taskNow, roles: tagRoles(ask.roles, view()) };
-    const routeAgain = routing && under ? (ask.spawn ? spawnRoute(routing, ask.classified.text, under).outcome : routeNow(routing, ask.classified, under)) : null;
+    const routeAgain = routing && under ? (ask.spawn ? spawnRoute(routing, ask.classified.text, under, ask.classified).outcome : routeNow(routing, ask.classified, under)) : null;
     // A spawn's thread is opened in the channel its parent's thread is in: that is the channel Discord's word is needed for.
     const where = ask.spawn ? placeOf(ask.message.channelId, view()).bound?.parentChannelId ?? ask.message.channelId : ask.message.channelId;
     const verdict = startGate(ask, facts, {
@@ -939,6 +941,18 @@ export function createBotIntake(d: BotIntakeDeps) {
     const first = await read();
     const second = await read();
     return { facts: { ...second.facts, changed: first.shown !== second.shown, stale: second.took > FRESH_MS }, began: second.began };
+  }
+
+  /** The classifier's answers for an untagged spawn command, within the deadline a classification has; none past it. */
+  async function jevInTime(context: IntakeContext, parsed: Parsed, channel: Channel, images: number, signal: AbortSignal): Promise<{ jev: JevAnswers | null; jevError: string | null }> {
+    const call = new AbortController();
+    try {
+      return await bounded(askJev(context, parsed, channel, images, AbortSignal.any([signal, call.signal])), signal, d.classifyMs ?? CLASSIFY_MS);
+    } catch (error) {
+      if (!(error instanceof Stopped) || error.reason !== 'deadline') throw error;
+      call.abort();
+      return { jev: null, jevError: 'Jev did not answer in time' };
+    }
   }
 
   /**

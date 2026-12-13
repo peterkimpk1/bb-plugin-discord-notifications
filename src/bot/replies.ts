@@ -70,11 +70,10 @@ const DRY_WHY: Record<DryWhy, string> = {
  * Why a spawn command (`spawn.ts`) started nothing before the start gate was asked. Every one starts
  * nothing and sends nothing to the run the thread follows.
  */
-export type SpawnWhy = 'off' | 'no-run' | 'no-tag' | 'tag-place' | 'no-request' | 'asked-dry' | 'redacted' | 'approval';
+export type SpawnWhy = 'off' | 'no-run' | 'tag-place' | 'no-request' | 'asked-dry' | 'redacted' | 'approval';
 const SPAWN_WHY: Record<SpawnWhy, string> = {
   off: 'Spawning runs from Discord is off, so nothing was started and nothing was sent to the run.',
   'no-run': 'This thread has no run of yours that BB confirmed to spawn from, so nothing was started.',
-  'no-tag': 'A spawn needs a work tag at its end, such as #ui, so nothing was started. For example: `spawn Add the card tests #ui`.',
   'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message: `spawn Add the card tests #ui effort:high`.',
   'no-request': 'A spawn needs a request in your own words before its tags, so nothing was started.',
   'asked-dry': '#dry was given, so nothing was started.',
@@ -431,7 +430,7 @@ export function started(s: { work: string; seat: string; model: string; effort: 
 
 /** A spawn command that started nothing before the start gate was asked (`spawn.ts`). One that asks for the command again says how it reaches the bot. */
 export const spawnRefused = (why: SpawnWhy, r: Reach = null): Reply =>
-  join(fixed(`spawn-${why}`), why === 'no-tag' || why === 'tag-place' || why === 'no-request' || why === 'redacted' ? reach(r) : join());
+  join(fixed(`spawn-${why}`), why === 'tag-place' || why === 'no-request' || why === 'redacted' ? reach(r) : join());
 
 /**
  * What a spawn command started, said in the thread it was typed in: the route and what runs it, and

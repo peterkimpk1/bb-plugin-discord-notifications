@@ -7,11 +7,12 @@
  *     spawn <request> #<work> [model:<id>] [effort:<level>] [task:<key>] [project:<name>]
  *
  * `spawn` is the first word, after the mention a channel's trigger asks for. The rest is a request as
- * a channel message is: the owner's own words, then the tags, each read only at the end. The work tag
- * is required: a command without one starts nothing and falls back to nothing. Any other message in
- * the thread is steering's, exactly as before (`steer.ts`).
+ * a channel message is: the owner's own words, then the tags, each read only at the end. No work tag
+ * is needed (NM-3856): the request routes as a channel message does, a tag first, then a learned rule,
+ * then the classifier. One that nothing routes to a single kind of work starts nothing, and is told
+ * to add a tag. Any other message in the thread is steering's, exactly as before (`steer.ts`).
  *
- * With no override the child runs as the work tag routes, on the registry's seat, model and effort.
+ * With no override the child runs as its request routes, on the registry's seat, model and effort.
  * `model:` names a model BB lists now (`catalogFrom`) to run that seat's work on instead: not a
  * registry seat, as it does in a channel message. It is refused when BB lists no such model, when the
  * model is retired, when its provider is not signed in on the owner's machine or is at its usage
@@ -28,6 +29,7 @@ import type { Channel } from '../intake/channels.ts';
 import { LAST_RESORT_PROVIDERS, PLAIN_ID, type Availability, type EffortRules, type RunTarget } from '../intake/fallback.ts';
 import { startTier } from '../intake/brief.ts';
 import { parseMessage, type Parsed } from '../intake/parse.ts';
+import type { JevAnswers } from '../intake/jev.ts';
 import type { Outcome } from '../intake/route.ts';
 import { effortChoices, effortShown, type CatalogModel } from '../intake/seat-rules.ts';
 import { own } from '../own.ts';
@@ -49,15 +51,16 @@ const RETIRED = 'the model: tag names a retired model (Codex, and the gpt-6 sol 
 
 /**
  * The route of a spawn command's request, under the records as `ctx` has them now: read as a channel
- * message is, without its `model:` (the override is the gate's to apply, not a seat to pick), with no
- * classifier and as a dry run. Nothing is awaited and nothing is written, so the start gate can route
- * it again in the turn it decides.
+ * message is, without its `model:` (the override is the gate's to apply, not a seat to pick), with the
+ * classifier's answers when it was asked (`was`, an untagged command) and as a dry run. Nothing is
+ * awaited and nothing is written, so the start gate can route it again in the turn it decides, with
+ * the answers already given.
  */
-export function spawnRoute(ctx: RouteContext, body: string, now: { channel: Channel; author: string; images: number; taskProject: string | null; roles?: Record<string, string> }): { outcome: Outcome; parsed: Parsed } {
+export function spawnRoute(ctx: RouteContext, body: string, now: { channel: Channel; author: string; images: number; taskProject: string | null; roles?: Record<string, string> }, was: { jev: JevAnswers | null; jevError: string | null } = { jev: null, jevError: null }): { outcome: Outcome; parsed: Parsed } {
   const parsed = parseMessage(body, { workKeys: Object.keys(ctx.registry.work), keywords: now.channel.keywords, roles: now.roles ?? {} });
   const { model: _override, ...spec } = parsed.spec;
   const outcome = routeWith(ctx, {
-    channel: now.channel, parsed: { ...parsed, spec: { ...spec, dry: true } }, author: now.author, jev: null, jevError: null,
+    channel: now.channel, parsed: { ...parsed, spec: { ...spec, dry: true } }, author: now.author, jev: was.jev, jevError: was.jevError,
     replay: false, images: now.images, taskProject: now.taskProject, addressed: true,
   });
   return { outcome, parsed };

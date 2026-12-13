@@ -939,11 +939,14 @@ is not sent to the run, and the reply says spawning is off.
 
 - The grammar: `spawn` is the first word, after the mention the channel's
   trigger asks for. The rest is a request as a channel message is: the owner's
-  own words, then the tags, read only at the end. `#work` (or `work:`) is
-  required. A command without one is refused and falls back to nothing.
-  `model:<id>`, `effort:<level>`, `task:<key>` and `project:<name>` are
+  own words, then the tags, read only at the end. No work tag is needed
+  (NM-3856): the request routes as a channel message does, `#work` (or
+  `work:`) first, then a learned rule, then the classifier, asked within the
+  same deadline. A command that nothing routes to one kind of work (no
+  classifier, or an unsure one with no fallback work type) is refused, says to
+  add a work tag, and falls back to nothing. `model:<id>`, `effort:<level>`, `task:<key>` and `project:<name>` are
   optional. Any other message in the thread goes to steering exactly as before.
-- With no override, the child runs as the work tag routes: the registry's
+- With no override, the child runs as its request routes: the registry's
   seat, model and effort, with its fallbacks.
 - `model:` names a model BB lists now (`catalogFrom`), run on the routed seat's
   work in place of the seat's own model. It is not a registry seat, as it is in
