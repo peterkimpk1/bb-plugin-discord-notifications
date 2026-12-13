@@ -104,6 +104,7 @@ const FIXED = {
   'possible-routes': '**Possible routes.** Send it again in the channel with the hashtag of the one you mean.',
   'routes-dry-off': `Dry run: ${NOTHING_STARTED}`,
   'routes-dry-on': `Dry run: ${DRY_WHY['not-owner']}`,
+  'routes-dry-resend': `Dry run: ${NOTHING_WAS_STARTED}`,
   'no-route-off': `**No route.** ${NOTHING_STARTED}`,
   'no-route-on': `**No route.** ${NOTHING_WAS_STARTED}`,
   'reason-in-bb': REASON_IN_BB,
@@ -357,8 +358,10 @@ export function pickKind(options: Candidate[], plain: (work: string) => string, 
 /**
  * The same options for a sender whose answer the bot would not read: only the owner's replies in
  * the owner's own threads are. It asks for the request again, in the channel, with the work named.
+ * `resend`: the sender may start runs (a collaborator, NM-3455) and every option runs on one seat, so
+ * the request sent again with its tag starts it; it does not say only the owner's messages start runs.
  */
-export function twoRoutes(options: Candidate[], machine: MachineNote, live = false, r: Reach = null): Reply {
+export function twoRoutes(options: Candidate[], machine: MachineNote, live = false, r: Reach = null, resend = false): Reply {
   const two = options.length === 2;
   const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
   return join(
@@ -366,7 +369,7 @@ export function twoRoutes(options: Candidate[], machine: MachineNote, live = fal
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`], summary: [{ option: i + 1, route: routeOf(c) }] })),
     fullOnly(machineLine(machine)),
-    fixed(live ? 'routes-dry-on' : 'routes-dry-off'),
+    fixed(resend ? 'routes-dry-resend' : live ? 'routes-dry-on' : 'routes-dry-off'),
   );
 }
 

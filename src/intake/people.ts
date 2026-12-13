@@ -3,8 +3,10 @@
  * Discord user id to one BB machine, the projects that person may use and a ceiling. A run always
  * goes to the sender's own machine and never falls back to anyone else's.
  *
- * In steps 1 and 2 only the owner's record can start a run. Every other record stays dry run: the
- * reply names the machine their run would use. Starting collaborators' runs is FV-13 (NM-3452).
+ * The owner's record can start a run. Every other record stays dry run, the reply naming the machine
+ * their run would use, unless `discordCollaboratorStarts` is on (FV-14, NM-3455): then a
+ * collaborator's own message starts a run on their record's machine, in its projects, within its
+ * ceiling and the channel's together.
  */
 import { z } from 'zod';
 import type { Db } from '../db.ts';

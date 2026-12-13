@@ -31,6 +31,8 @@ export interface IntakeSettings {
   learningMode: LearningMode;
   learningMinDiscord: number;
   ownerDiscordUserId: string;
+  /** Collaborators may start runs: `discordCollaboratorStarts`, with `discordStarts` on too (NM-3455). Unset is false. */
+  collaboratorStarts?: boolean;
 }
 
 type Api = Pick<BbPluginApi, 'storage' | 'sdk' | 'log' | 'storage'>;
@@ -132,7 +134,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     return {
       seal,
       registry: requireRegistry(), criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects: await projects(signal),
-      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id), images: images.of,
+      owner: s.ownerDiscordUserId || null, collaboratorStarts: s.collaboratorStarts === true, personOf: id => people.get(id), images: images.of,
       jev: s.typesafeApiKey ? createJevClient({ apiKey: s.typesafeApiKey, seal, cache: ledger.cache() }) : null,
     };
   }
@@ -149,7 +151,7 @@ export function createIntake(bb: Api, settings: { current(): IntakeSettings; set
     const s = settings.current();
     return {
       registry: reg, criteria: BASE_CRITERIA, ledger, threshold: s.routeThreshold, projects,
-      owner: s.ownerDiscordUserId || null, personOf: id => people.get(id),
+      owner: s.ownerDiscordUserId || null, collaboratorStarts: s.collaboratorStarts === true, personOf: id => people.get(id),
     };
   }
 

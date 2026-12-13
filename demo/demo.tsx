@@ -39,7 +39,7 @@ const overview: Overview = {
   jevConfigured: true, threshold: 0.7, learning: { mode: 'propose', minDiscord: 100 }, ownerSet: true, projects,
   options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'] },
   hosts: [{ id: 'host_mini', name: 'Owner\'s Mac mini', status: 'connected' }, { id: 'host_ana', name: 'Ana\'s laptop', status: 'disconnected' }],
-  bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: false, threadSpawns: { on: false, active: false }, channels: 2, today: { replied: 4, asked: 1 }, starts: {}, roles: { state: 'ok', checkedAt: NOW - 60_000, servers: [] } },
+  bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: false, threadSpawns: { on: false, active: false }, collaboratorStarts: { on: false, active: false }, channels: 2, today: { replied: 4, asked: 1 }, starts: {}, roles: { state: 'ok', checkedAt: NOW - 60_000, servers: [] } },
 };
 
 let people: PersonView[] = [
@@ -329,6 +329,11 @@ const api: Api = {
       case 'people.remove': {
         people = people.filter(x => x.discordUserId !== i.id);
         return { ok: true, problems: [] };
+      }
+      case 'starts.collaborators': {
+        const on = i.on === true;
+        overview.bot = { ...overview.bot, collaboratorStarts: { on, active: on && overview.bot.startsOn } };
+        return { on };
       }
       case 'learning.get': return learning();
       case 'learning.image': return i.file === '1311000000000000009-1.png' ? { ok: true, type: 'image/png', base64: SCREENSHOT } : { ok: false, problems: ['That image is no longer kept.'] };

@@ -11,11 +11,14 @@ const toInput = (p: PersonView): PersonInput => ({
 /** The login as it is saved: trimmed and lowercase, and an empty box is no login. */
 const loginOf = (typed: string | null | undefined) => typed?.trim().toLowerCase() || null;
 const hostName = (o: Overview, id: string | null) => (id ? o.hosts.find(h => h.id === id)?.name ?? id : null);
+/** Whether this person's own messages can start runs: the owner's when starting is on, a collaborator's when collaborator starts are on too. */
+const starts = (o: Overview, p: PersonView) => o.bot.startsOn && (p.isOwner || o.bot.collaboratorStarts.on);
 
 /**
  * One record per Discord sender: their own BB machine, the projects they may use and their ceiling.
  * A dry run names that machine and never anyone else's. With starting runs on, the owner's own run goes to
- * the owner's machine and nowhere else; nobody else's message starts one.
+ * the owner's machine and nowhere else. A collaborator's message starts one only with collaborator starts
+ * on too, and only on that collaborator's own machine.
  */
 export function PeoplePage({ overview, people, selected, creating, onSelect, onSaved, onRemoved, onCreated, onCancelCreate }: {
   overview: Overview; people: PersonView[]; selected: string | null; creating: boolean;
@@ -36,7 +39,7 @@ export function PeoplePage({ overview, people, selected, creating, onSelect, onS
                 <span className="min-w-0">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{p.name}</span>
-                    {p.isOwner ? <Badge tone="good">Owner</Badge> : <Badge>Dry run</Badge>}
+                    {p.isOwner ? <Badge tone="good">Owner</Badge> : <Badge>{starts(overview, p) ? 'Collaborator' : 'Dry run'}</Badge>}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">{hostName(overview, p.hostId) ?? 'No machine'}</span>
                 </span>
@@ -129,11 +132,11 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
         <p className="mt-0.5 font-mono text-xs text-muted-foreground">{person.discordUserId}</p>
       </div>
       <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-        {overview.bot.startsOn && person.isOwner
-          ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling and caps.`
-          : `${person.name}'s messages get a dry run that names this machine. They start nothing.`}
+        {!starts(overview, person) ? `${person.name}'s messages get a dry run that names this machine. They start nothing.`
+          : person.isOwner ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling and caps.`
+            : `${person.name}'s own messages can start a run on this machine, in the projects below, within both this ceiling and each channel's, and the caps.`}
       </p>
-      <Card title="Their machine" description={overview.bot.startsOn && person.isOwner ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}
+      <Card title="Their machine" description={starts(overview, person) ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}
         dirty={dirty} saving={saving} onSave={() => void save()} onDiscard={() => { setDraft(saved); setProblems([]); }}>
         <Problems problems={problems} />
         <div className="grid gap-3 sm:grid-cols-2">

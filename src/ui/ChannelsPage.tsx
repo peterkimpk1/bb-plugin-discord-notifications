@@ -216,7 +216,7 @@ function RepliesCard({ overview, channel, onSaved }: { overview: Overview; chann
   const bot = overview.bot.user ? `@${overview.bot.user}` : 'the bot';
   return (
     <Card title="Replies" description={overview.bot.startsOn
-      ? 'The bot reacts to a message as soon as it reads it, then replies in a thread under it. The owner\'s own message can start a run (see Starting runs); everyone else gets the route it would take.'
+      ? `The bot reacts to a message as soon as it reads it, then replies in a thread under it. ${overview.bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own messages' : 'The owner\'s own message'} can start a run (see Starting runs); everyone else gets the route it would take.`
       : 'The bot reacts to a message as soon as it reads it, then replies in a thread under it with the route it would take. It starts nothing.'}
       dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
@@ -474,7 +474,8 @@ function CeilingCard({ overview, channel, onSaved }: { overview: Overview; chann
 
 const STARTS = ['runsAtOnce'] as const;
 /**
- * What the owner's message here may start when starting runs from Discord is on: every work type in
+ * What the owner's message here may start when starting runs from Discord is on (and a collaborator's,
+ * with collaborator starts on too): every work type in
  * the routing registry, including ones added later. Channels separate concerns, not work types, so
  * there is nothing to pick. Runs at once is the one per-channel switch; 0 starts nothing.
  */
@@ -485,7 +486,7 @@ function StartsCard({ overview, channel, onSaved }: { overview: Overview; channe
   const work = overview.registry.work;
   const listId = useId();
   return (
-    <Card title="Starting runs" description={`${state} Only the owner's own typed message starts a run, as an ordinary BB thread on the owner's machine.`} dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
+    <Card title="Starting runs" description={`${state} ${overview.bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own typed messages start runs, each as an ordinary BB thread on the sender\'s own machine.' : 'Only the owner\'s own typed message starts a run, as an ordinary BB thread on the owner\'s machine.'}`} dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
       <Problems problems={d.problems} />
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
