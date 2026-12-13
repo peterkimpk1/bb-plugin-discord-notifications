@@ -239,7 +239,7 @@ in the plugin database. Later polls, events and restarts post only what is new.
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,
-Discord channel, keywords, allowed Discord users, ceiling, daily caps,
+Discord channel, keywords, allowed Discord users, ceiling, runs at once,
 outbound webhook), people (each sender's own machine, projects and ceiling)
 and the learning ledger: versions with their replay scores, apply and revert,
 accuracy by work type, and recent corrections.

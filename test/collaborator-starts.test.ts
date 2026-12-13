@@ -103,8 +103,7 @@ test('the route a collaborator gets is refused at routing unless collaborator st
   };
   const akPerson: Person = { discordUserId: AK, name: 'AK', hostId: 'host_ak', projectIds: ['proj_npi'], ceiling: { seats: ['chores-reviews'], permissionMode: 'full', pullRequest: 'ready' }, githubLogin: null, updatedAt: 1 };
   const input = (text: string, over: Partial<RouteInput> = {}): RouteInput => ({
-    registry: REG, channel: ch, parsed: parseMessage(text, { workKeys: Object.keys(REG.work), keywords: [] }), author: AK, owner: PETER, person: akPerson,
-    usage: { userToday: 0, channelToday: 0 }, jev: null, rules: [], threshold: 0.7, questionWork: 'triage', projects: [{ id: 'proj_npi', name: 'npi-manager' }], ...over,
+    registry: REG, channel: ch, parsed: parseMessage(text, { workKeys: Object.keys(REG.work), keywords: [] }), author: AK, owner: PETER, person: akPerson, jev: null, rules: [], threshold: 0.7, questionWork: 'triage', projects: [{ id: 'proj_npi', name: 'npi-manager' }], ...over,
   });
   const ONLY_OWNER = { kind: 'refused', why: ['Only the owner\'s messages start runs; everyone else stays dry run'] };
   assert.deepEqual(route(input('Repair the date test #chore')), ONLY_OWNER, 'left out: false');
@@ -118,7 +117,6 @@ test('the route a collaborator gets is refused at routing unless collaborator st
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, person: { ...akPerson, projectIds: [] } })).why.join(' '), /AK may not start work in project proj_npi/);
   assert.match(route(input('Polish the toast #ui-small', { collaboratorStarts: true })).why.join(' '), /AK cannot start ui-author work; their ceiling allows chores-reviews/);
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, channel: { ...ch, allowedUserIds: [PETER] } })).why.join(' '), /is not allowed to start work in #factory/);
-  assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, usage: { userToday: ch.perUserDailyCap, channelToday: 0 } })).why.join(' '), new RegExp(`you have used today's ${ch.perUserDailyCap} runs in #factory`));
 });
 
 // ---- The start window ----------------------------------------------------------------------------
@@ -306,13 +304,13 @@ test('a collaborator\'s message starts nothing without every check: the list, a 
   } finally { await t.stop(); }
 });
 
-test('a collaborator\'s starts count against the same caps: runs a day per person, runs at once and runs a day', async () => {
-  const t = await setup({ ...ON, startsPerDay: 2, startsAtOnce: 1 }, { perUserDailyCap: 1, runsAtOnce: 2, allowedUserIds: LIST }, { live: true });
+test('a collaborator\'s starts count against the same runs-at-once caps, and no daily cap applies to anyone', async () => {
+  const t = await setup({ ...ON, startsAtOnce: 1 }, { perUserDailyCap: 0, runsAtOnce: 2, allowedUserIds: LIST }, { live: true });
   try {
     await t.rpc('people.save', { person: bea, expectedUpdatedAt: null });
     const { run } = await startAs(t, AK);
     const again = say(t, 'Fix the README #chore', AK);
-    assert.match(await firstReply(t, again), /You have used today's 1 runs in #factory/);
+    assert.match(await firstReply(t, again), /1 run is already going from Discord, the most at once/);
     await startsNothing(t, again);
     const peter = say(t, 'Fix the README #chore', PETER);
     assert.match(await firstReply(t, peter), /1 run is already going from Discord, the most at once/);
@@ -320,10 +318,8 @@ test('a collaborator\'s starts count against the same caps: runs a day per perso
     run.status = 'idle';
     await startAs(t, PETER, 'Fix the README #chore');
     t.world.bb.threads.at(-1)!.status = 'idle';
-    const third = say(t, 'Fix the docs #chore', BEA);
-    assert.match(await firstReply(t, third), /Today's 2 runs from Discord are used/);
-    await startsNothing(t, third);
-    assert.equal(spawned(t).length, 2);
+    await startAs(t, BEA, 'Fix the docs #chore');
+    assert.equal(spawned(t).length, 3);
   } finally { await t.stop(); }
 });
 
