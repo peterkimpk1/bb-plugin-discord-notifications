@@ -143,6 +143,8 @@ export class FakeElement extends FakeNode {
   focus() { this.ownerDocument!.activeElement = this; }
   blur() { if (this.ownerDocument!.activeElement === this) this.ownerDocument!.activeElement = this.ownerDocument!.body; }
   click() { if (!this.hasAttribute('disabled')) this.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true })); }
+  /** There is no layout here, so nothing scrolls. A test that needs a list to scroll gives it rows (`listbox-keyboard.test.ts`). */
+  scrollIntoView(_options?: unknown) {}
   /** Every element under this one that passes the test, in document order. */
   findAll(test: (e: FakeElement) => boolean): FakeElement[] {
     return this.childNodes.flatMap(c => c instanceof FakeElement ? [...(test(c) ? [c] : []), ...c.findAll(test)] : []);

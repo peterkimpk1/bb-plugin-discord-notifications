@@ -82,6 +82,12 @@ export interface GateView {
    * (a start record is kept for it). Without it only the owner's replies in the owner's threads are read.
    */
   runs?: { collaborators: boolean; started(originMessageId: string): boolean };
+  /**
+   * A text channel's name in a server, as the gateway last sent it in this session, or null
+   * (`directory.ts`). Discord turns a typed `#general` into a mention of a channel named general
+   * (`<#id>`); this is how the gate gives back what was typed (`typedChannelTags`).
+   */
+  channelName?(guildId: string, channelId: string): string | null;
 }
 
 /**
@@ -207,6 +213,46 @@ export function workRolesOf(m: Pick<DiscordMessage, 'mention_roles' | 'guild_id'
   return ids.length ? { guildId: m.guild_id, ids } : undefined;
 }
 
+const CHANNEL_MENTION = /^<#(\d{1,20})>$/;
+/** A token that may stand in the run of tags at the end (`parseMessage`): a hashtag, a mention of a channel or a role, or a key and its value. */
+const TAG_SHAPED = /^(?:#\S+|<#\d{1,20}>|<@&\d{1,20}>|[A-Za-z]+:\S+)$/;
+/** A channel name that reads back as one whole hashtag. */
+const CHANNEL_NAME = /^[\p{L}\p{N}_-]{1,100}$/u;
+/** `#dry` and the names it goes by (`parse.ts`). A channel with one of these names was typed as a dry run, wherever it stands. */
+const DRY_NAMES = new Set(['dry', 'dry-run', 'dry_run', 'dryrun']);
+
+/**
+ * The text as it was typed, where Discord turned a hashtag into a channel mention. Discord replaces a
+ * typed `#general` with `<#id>` when the server has a channel named general, so the message the bot
+ * gets has lost its tag. Two places give the hashtag back, `#<name>` for a channel this session's
+ * directory names in the message's server:
+ * - a channel mention in the run of tag-shaped tokens at the end of the text, where tags are read;
+ * - a channel named like `#dry`, wherever it stands, since a dry run counts anywhere.
+ * Any other channel mention is a link to a channel in the sentence, and stays as it is. A channel
+ * name holds no colon, so it never becomes a key the channel ceiling owns. Which hashtag is a work tag
+ * is still the grammar's to say (`parseMessage`).
+ */
+export function typedChannelTags(text: string, guildId: string | null | undefined, view: Pick<GateView, 'channelName'>): string {
+  if (!guildId || !view.channelName || !text.includes('<#')) return text;
+  const nameOf = (token: string): string | null => {
+    const id = CHANNEL_MENTION.exec(token)?.[1];
+    const name = id === undefined ? null : view.channelName!(guildId, id);
+    return name !== null && CHANNEL_NAME.test(name) ? name.toLowerCase() : null;
+  };
+  const tokens = [...text.matchAll(/\S+/g)];
+  let first = tokens.length;
+  while (first > 0 && TAG_SHAPED.test(tokens[first - 1]![0])) first--;
+  let out = '';
+  let at = 0;
+  tokens.forEach((t, i) => {
+    const name = nameOf(t[0]);
+    if (name === null || (i < first && !DRY_NAMES.has(name))) return;
+    out += `${text.slice(at, t.index)}#${name}`;
+    at = t.index + t[0].length;
+  });
+  return out + text.slice(at);
+}
+
 export function gate(m: DiscordMessage, view: GateView): Admission {
   // The same order as `placeOf`: a thread the bot opened first, so its id is never read as a channel's.
   const bound = view.thread(m.channel_id);
@@ -220,7 +266,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   const named = namedBy(m, view);
   const mentioned = mentions(m, view.self) || !!named;
   if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
-  const content = named ? m.content.replace(named, '') : withoutMention(m.content, view.self);
+  const content = typedChannelTags(named ? m.content.replace(named, '') : withoutMention(m.content, view.self), m.guild_id, view);
 
   const settle = (state: Refusal, why: string, notice: Extract<Admission, { kind: 'settle' }>['notice'] = null): Admission => ({ kind: 'settle', state, why, mentioned, notice });
   const no = allowed({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned }, view);

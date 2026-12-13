@@ -4,7 +4,7 @@
  * Turning it on or off restarts the start window, so nothing a collaborator sent while it was off
  * starts later. A collaborator's start passes every check the owner's does, read from their own
  * People record: the channel's list, the machine the owner assigned them, their projects, both
- * ceilings, the work tag, the grammar, the sealer and the caps. They act on their own run only: its
+ * ceilings, the grammar, the sealer and the caps. They act on their own run only: its
  * steering, its question, its Stop and a spawn from its thread. The owner acts on every run.
  * Driven through the fake BB, the fake gateway and the fake Discord HTTP side.
  */
@@ -19,7 +19,7 @@ import type { Person, PersonInput } from '../src/intake/people.ts';
 import { parseRegistry } from '../src/intake/registry.ts';
 import { route, type RouteInput } from '../src/intake/route.ts';
 import { png } from './fakes/images.ts';
-import { AK, CH, NO_RECORD, PETER, STRANGER, ak, hostSetup, until, type Host } from './fakes/host.ts';
+import { AK, CH, JEV_KEY, NO_RECORD, PETER, STRANGER, ak, hostSetup, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 /** A second collaborator, assigned to the same machine as AK by the owner. */
@@ -247,9 +247,26 @@ test('images on a collaborator\'s start go through intake\'s guards and never re
   } finally { await t.stop(); }
 });
 
+test('a collaborator\'s mentioned request with no work tag starts on the classifier\'s route, and its brief keeps it out of BB Tasks (NM-3854 with NM-3455)', async () => {
+  const t = await setup({ ...ON, typesafeApiKey: JEV_KEY }, { allowedUserIds: LIST }, { live: true });
+  try {
+    t.http.control.respond = call => (call.path === '/v1/systemone' ? Response.json({ model: 'jev-1.14.0', answers: {
+      work: { type: 'choice', choice: 'chore', confidence: 0.99, probabilities: { chore: 0.99, 'ui-small': 0.01 } },
+      intent: { type: 'choice', choice: 'request', confidence: 0.97, probabilities: { request: 0.97, question: 0.02, chatter: 0.01 } },
+      needs_decision: { type: 'noul', noul: 0.99 }, production: { type: 'noul', noul: 0.01 },
+    }, usage: { input_tokens: 40, output_tokens: 0 } }) : undefined);
+    const { id } = await startAs(t, AK, 'Review whether everything is set up for us to make changes through the correct workflow');
+    assert.match(await firstReply(t, id), /^\*\*Started\.\*\* chore → /);
+    const brief = spawned(t)[0]!.input[0]!.text;
+    assert.match(brief, /Do not create, update or comment on BB Tasks/);
+    assert.doesNotMatch(brief, /decision task/, 'a review stops at no decision task');
+    assert.equal(hostOf(spawned(t)[0]!), 'host_ak');
+  } finally { await t.stop(); }
+});
+
 // ---- Refusals ------------------------------------------------------------------------------------
 
-test('a collaborator\'s message starts nothing without every check: the list, a People record, a machine, the project, the ceiling, the tag, the grammar and the sealer', async () => {
+test('a collaborator\'s message starts nothing without every check: the list, a People record, a machine, the project, the ceiling, a ceiling key, the grammar and the sealer', async () => {
   const t = await setup({ ...ON }, { allowedUserIds: LIST, unknownSenders: 'dry-run' }, { live: true });
   try {
     await t.rpc('people.save', { person: bea, expectedUpdatedAt: null });
@@ -267,7 +284,8 @@ test('a collaborator\'s message starts nothing without every check: the list, a 
       [{ hostId: null }, 'Fix the marketing test #chore', /Not started\.\*\* Your People record names no machine/],
       [{ projectIds: ['proj_other'] }, 'Fix the marketing test #chore', /No route\.[\s\S]*Bea may not start work in project proj_npi/],
       [{ ceiling: { seats: ['ui-author'], permissionMode: 'full', pullRequest: 'ready' } }, 'Fix the marketing test #chore', /No route\.[\s\S]*Bea cannot start chores-reviews work; their ceiling allows ui-author/],
-      [{}, 'Fix the marketing test seat:chores-reviews', /^\*\*Dry run\.\*\* It carries no work tag, so nothing was started\./],
+      // No work tag is needed since NM-3854; a key the channel ceiling owns is still refused.
+      [{}, 'Fix the marketing test mode:full #chore', /^\*\*No route\.\*\*[\s\S]*a message cannot set mode; the channel ceiling decides it/],
       [{}, 'Fix the marketing test #chore #dry', /^\*\*Dry run\.\*\* #dry was given, so nothing was started\./],
       [{}, 'Fix #chore the marketing test #chore', /^\*\*Dry run\.\*\* It has a tag before its end/],
       [{}, 'Fix login in /Users/bea/notes/todo.md #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./],
