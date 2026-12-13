@@ -36,7 +36,7 @@ test('a channel message gets a reply in a thread under it with the route, or the
   try {
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore ${m.slice(-6)}`]]);
+    assert.deepEqual(t.http.threads().map(c => [c.path, c.body?.name]), [[`/channels/${CH}/messages/${m}/threads`, `Discord chore`]]);
     const [reply] = t.repliesIn(m);
     assert.match(reply!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
     assert.match(reply!, /Route: chore → chores-reviews \(gpt-6\.2-sol, high\)/);
@@ -176,7 +176,7 @@ test('request text never becomes a name: the Discord thread name comes from trus
     const m = t.send({ content: hostile });
     await until(() => t.repliesIn(m).length === 1);
     // The work is a registry key. The task key is the message's until BB Tasks has given the task, so it is not in the name.
-    const label = `Discord chore ${m.slice(-6)}`;
+    const label = `Discord chore`;
     assert.equal(t.http.threads()[0]!.body?.name, label);
     assert.doesNotMatch(label, /getbb|thr_secret|touch|rm -rf|\.\.\/|NM-12/);
   } finally { await t.stop(); }

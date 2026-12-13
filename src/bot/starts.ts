@@ -570,7 +570,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
       serviceTier: run.serviceTier, moved,
       permissionMode, pullRequest: seen.ceiling.pullRequest,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
-      title: requestLabel({ channel: channel.name, work: o.work, task, messageId: ask.message.id }),
+      title: requestLabel({ channel: channel.name, work: o.work, task }),
       brief: buildBrief({
         channel: seen, seat: { seat: route.seat, shape: route.shape, provider: run.provider, model: run.model, effort: run.effort }, work: o.work, why: moved ? [...o.why, `moved to ${run.model} (${effortShown(run.effort)}) ${moved}`] : o.why, task, needsDecision: o.needsDecision, author: ask.message.authorId,
         collaborator, request: ask.classified.text, startedFromDiscord: true, whole: true, permissionMode,

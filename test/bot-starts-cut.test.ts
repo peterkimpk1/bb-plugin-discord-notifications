@@ -66,7 +66,7 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
     await refused(t, 'Fix the dated marketing test task:NM-7 #chore', /^\*\*Not started\.\*\* NM-7 is held by BB thread `thr_other`, which BB shows working\.\nRoute: /);
     // Started. Then BB, or the run, gives the thread another title.
     const first = await started(t, 'Fix the dated marketing test task:NM-8 #chore');
-    assert.match(first.text, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\.\nTask: NM-8\nBB thread: Discord NM-8 chore #factory \d{6} \(`thr_run1`\)\n/);
+    assert.match(first.text, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\.\nTask: NM-8\nBB thread: Discord NM-8 chore #factory \(`thr_run1`\)\n/);
     runOf(t, first.m).title = `Renamed ${planted}`;
     // A task held by one of the bot's own runs: named by the thread's id.
     await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a run this bot started, BB thread `thr_run1`, which BB shows working\./);
@@ -92,7 +92,7 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
     // A start BB does not confirm: the machine by its id, the thread by the name the plugin gave it.
     t.world.bb.spawn = 'error';
     const unsure = await reply(t, 'Drop the unused helper #chore');
-    assert.match(unsure.text, /^\*\*Not confirmed\.\*\* [^\n]*It may still have started on your machine `host_peter`\.[^\n]*Look in BB for the thread "Discord chore #factory \d{6}"\./);
+    assert.match(unsure.text, /^\*\*Not confirmed\.\*\* [^\n]*It may still have started on your machine `host_peter`\.[^\n]*Look in BB for the thread "Discord chore #factory"\./);
     t.world.bb.spawn = 'ok';
     // That start holds its task's place by its request id, when it has a task.
     task(t, 'NM-12', 'trk_nm');
@@ -162,7 +162,7 @@ test('a task is the one BB Tasks resolves the tag to: another spelling of its ke
     // Free again, a run started by the other spelling is for NM-7 by its own key, in every place it is named.
     runOf(t, first.m).status = 'idle';
     const second = await started(t, 'Tidy the old fixtures task:NM-007 #chore');
-    assert.match(second.text, /\nTask: NM-7\nBB thread: Discord NM-7 chore #factory \d{6} /);
+    assert.match(second.text, /\nTask: NM-7\nBB thread: Discord NM-7 chore #factory /);
     assert.equal(startOf(t, second.m)!.task, 'NM-7');
     assert.equal(spawned(t)[1]!.title.startsWith('Discord NM-7 chore'), true);
     assert.match(spawned(t)[1]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end for NM-7\./);

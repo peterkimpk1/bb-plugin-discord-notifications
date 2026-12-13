@@ -130,16 +130,15 @@ const labelPart = (s: string) => s.replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|
 
 /**
  * The name a Discord request goes by: the Discord thread the bot opens under it and the title in the
- * command a dry run prints. Built only from trusted fields: the channel's name, a registry work key,
- * a checked task key and the message id. The request's own words never become a name.
+ * command a dry run prints. Built only from trusted fields: the channel's name, a registry work key
+ * and a checked task key. The request's own words never become a name, and neither does a number.
  */
-export function requestLabel(r: { channel: string; work: string | null; task: string | null; messageId?: string }): string {
+export function requestLabel(r: { channel: string; work: string | null; task: string | null }): string {
   return [
     'Discord',
     r.task && TASK_KEY.test(r.task) ? r.task : null,
     (r.work && labelPart(r.work)) || 'request',
     `#${labelPart(r.channel) || 'channel'}`,
-    r.messageId && /^\d+$/.test(r.messageId) ? r.messageId.slice(-6) : null,
   ].filter(Boolean).join(' ');
 }
 

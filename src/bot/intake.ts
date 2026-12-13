@@ -340,7 +340,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const first = d.store.transaction(() => {
       if (!d.store.dispose({ id: m.id, channelId: m.channel_id, authorId: m.author.id, mentioned: a.mentioned }, a.state, a.why, now())) return false;
       if (a.notice) {
-        const under = a.notice.under && { channelId: a.notice.under.channelId, label: { work: null, task: null, messageId: m.id } };
+        const under = a.notice.under && { channelId: a.notice.under.channelId, label: { work: null, task: null } };
         const home = homeOf({ channelId: m.channel_id, where: a.notice.under ? 'channel' : 'thread' });
         // The message is not read, and the sender is told to send it again. A tag before its end is
         // named here too, so the message sent again is one whose tags are read: only the names of
@@ -701,7 +701,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const later = plan.later;
     if (later) return { ...plan, later: async () => withChild(e, bound, await later(), signal) };
     if (plan.start?.outcome.kind !== 'confirmed' || allowed(askedOf(e), view()) || !d.openChild) return { ...plan, spawned: { parent: bound, child: null } };
-    const name = say.threadName({ work: plan.label.work, task: plan.label.task, messageId: e.id });
+    const name = say.threadName({ work: plan.label.work, task: plan.label.task });
     const child = await d.openChild(e.id, bound.parentChannelId, name, signal);
     if (signal.aborted) throw new Stopped('stopped');
     return { ...plan, spawned: { parent: bound, child } };
@@ -1114,7 +1114,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // The thread's name is a summary line: never the channel's name, which someone wrote.
       const target: ReplyTarget = place.bound
         ? { threadId: place.bound.discordThreadId, under: null }
-        : { threadId: e.id, under: { channelId: e.channelId, label: { ...plan.label, messageId: e.id } } };
+        : { threadId: e.id, under: { channelId: e.channelId, label: plan.label } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
       if (!place.bound && d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now())) {
         afterCommit = enrollment?.([e.id]);
