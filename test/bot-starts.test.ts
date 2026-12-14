@@ -92,15 +92,14 @@ test('the owner\'s text reaches the owner\'s run as typed: the brief is the stor
   } finally { await t.stop(); }
 });
 
-test('the reply names the pull-request limit the brief gives, and nothing describes it or any line of the brief as enforced (finding 1)', async () => {
+test('every run may open a ready pull request, whatever limit a ceiling once stored; nothing describes it or any line of the brief as enforced (finding 1; Peter, 2026-12-14)', async () => {
   for (const limit of ['ready', 'draft', 'none'] as const) {
     const t = await live({}, { ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: limit } });
     try {
       const { reply } = await said(t, 'Fix the dated marketing test #chore');
-      const asked = { ready: 'open a ready pull request at most', draft: 'open a draft pull request at most', none: 'commit on its branch and open no pull request' }[limit];
-      assert.match(reply, new RegExp(`Its brief asks it to ${asked} and stop there; nothing enforces that\\.`), limit);
+      assert.match(reply, /Its brief asks it to open a ready pull request at most and stop there; nothing enforces that\./, limit);
       const brief = spawned(t)[0]!.input[0]!.text!;
-      assert.match(brief, { ready: /a ready pull request at most/, draft: /a draft pull request at most/, none: /open no pull request/ }[limit], `${limit}: the brief asks the same`);
+      assert.match(brief, /Ceiling: open a ready pull request at most, and stop there\./, `${limit}: the brief asks the same`);
       const all = JSON.stringify([reply, spawned(t)[0]!.input, await t.status()]);
       for (const claim of all.match(/[^.]*\benforc[^.]*/gi) ?? []) assert.match(claim, /nothing enforces|not enforced/i, `an enforcement claim: ${claim}`);
     } finally { await t.stop(); }
@@ -152,17 +151,17 @@ test('one start per message: a duplicate, a resume replay, a restart and a crash
   } finally { await t.stop(); }
 });
 
-test('a spawn whose answer is lost is found in BB and still counts as a run going; it never releases the reservation (finding 12)', async () => {
-  const t = await live({}, { runsAtOnce: 1 });
+test('a spawn whose answer is lost is found in BB and counts as started; the next request starts beside it (finding 12)', async () => {
+  const t = await live();
   try {
     t.world.bb.spawn = 'lost';
     const first = await said(t, 'Fix the dated marketing test #chore');
     assert.match(first.reply, /^\*\*Started\.\*\*/, 'BB showed the thread the lost answer created');
+    assert.equal(spawned(t).length, 1, 'the lost answer is not spawned again');
     t.world.bb.spawn = 'ok';
     const second = await said(t, 'Tidy the old fixtures #chore');
-    assert.equal(spawned(t).length, 1);
-    assert.match(second.reply, /^\*\*Not started\.\*\* #factory already has 1 run going, its most at once\./);
-    assert.match(stateOf(t, second.m)!.detail, /cap: runs at once for the channel/);
+    assert.match(second.reply, /^\*\*Started\.\*\*/);
+    assert.equal(spawned(t).length, 2);
   } finally { await t.stop(); }
 });
 
@@ -235,26 +234,13 @@ test('a tagged task outside the channel\'s projects, unknown, or held by another
   } finally { await t.stop(); }
 });
 
-test('a run past a runs-at-once cap starts nothing, and the reply names the cap; there is no daily cap; a run counts as going only while BB shows its thread working', async () => {
-  const t = await live({ startsAtOnce: 1 }, { perUserDailyCap: 0, channelDailyCap: 0, runsAtOnce: 3 });
+test('no cap stops a start: runs at once and stored daily numbers are read by nothing (Peter, 2026-12-13 and 2026-12-14)', async () => {
+  const t = await live({}, { perUserDailyCap: 0, channelDailyCap: 0, runsAtOnce: 0 });
   try {
-    await said(t, 'Fix the dated marketing test #chore');
-    const atOnce = await said(t, 'Tidy the old fixtures #chore');
-    assert.match(atOnce.reply, /^\*\*Not started\.\*\* 1 run is already going from Discord, the most at once\./);
-    assert.match(stateOf(t, atOnce.m)!.detail, /cap: runs at once\)/);
-    // BB shows the thread at rest. No event reaches the plugin, and none is needed.
-    t.world.bb.threads[0]!.status = 'idle';
-    const second = await said(t, 'Tidy the old fixtures #chore');
-    assert.match(second.reply, /^\*\*Started\.\*\*/);
-    t.world.bb.threads[1]!.status = 'error';
-    // No daily cap: the channel's stored daily numbers (0 here) are read by nothing.
-    const third = await said(t, 'Rename the helper #chore');
-    assert.match(third.reply, /^\*\*Started\.\*\*/);
-    t.world.bb.threads[2]!.status = 'idle';
-    await t.setChannel({ runsAtOnce: 0 });
-    const channel = await said(t, 'Rename the helper #chore');
-    assert.match(channel.reply, /#factory already has 0 runs going, its most at once\./);
-    assert.match(stateOf(t, channel.m)!.detail, /cap: runs at once for the channel/);
+    for (const content of ['Fix the dated marketing test #chore', 'Tidy the old fixtures #chore', 'Rename the helper #chore']) {
+      assert.match((await said(t, content)).reply, /^\*\*Started\.\*\*/, content);
+    }
+    assert.ok(t.world.bb.threads.every(x => x.status !== 'idle'), 'all three are going at once');
     assert.equal(spawned(t).length, 3);
   } finally { await t.stop(); }
 });

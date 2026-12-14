@@ -10,6 +10,11 @@ export type PermissionMode = typeof PERMISSION_MODES[number];
  */
 export const RUN_PERMISSION_MODE: PermissionMode = 'auto';
 export type PullRequestLimit = typeof PULL_REQUEST_LIMITS[number];
+/**
+ * The pull-request limit of every run started from Discord: a ready pull request (Peter, 2026-12-14).
+ * A ceiling's `pullRequest` is still stored but not read.
+ */
+export const RUN_PULL_REQUEST: PullRequestLimit = 'ready';
 
 export const DEFAULT_CHANNEL_ID = 'default';
 export const discordId = z.string().regex(/^\d{17,20}$/, 'Discord ids are 17 to 20 digits');
@@ -75,9 +80,9 @@ export const channelInputSchema = z.object({
   channelDailyCap: z.number().int().min(0).max(500),
   unknownSenders: z.enum(UNKNOWN_SENDERS).default('silent'),
   /**
-   * Runs this channel's messages may have going at once. 0: this channel starts nothing. A channel
-   * names no work types: it may start every work type in the registry, including ones added later.
-   * Channels separate concerns (area, project, keywords), not which work may start.
+   * The runs at once a channel once had. There is no limit on runs at once (Peter, 2026-12-14):
+   * nothing reads this. It is kept so a channel saved before loads and saves as it did. A channel
+   * names no work types either: it may start every work type in the registry.
    */
   runsAtOnce: z.number().int().min(0).max(20).default(1),
   trigger: z.enum(TRIGGERS).default('mention'),

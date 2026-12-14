@@ -125,7 +125,7 @@ test('a save that still sends a work-type list is refused: there is no per-chann
   } finally { await t.stop(); }
 });
 
-test('with every work type allowed, the ceiling, the caps, owner-only, the start window and the seal still refuse', async () => {
+test('with every work type allowed, the ceiling, owner-only, the start window and the seal still refuse', async () => {
   const registry = registryCopy();
   const t = await live(registry, { ceiling: { seats: ['ui-author', 'chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' } }, { typesafeApiKey: JEV_KEY });
   try {
@@ -151,11 +151,8 @@ test('with every work type allowed, the ceiling, the caps, owner-only, the start
     await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord came on/, { id: t.idSentAt(-60_000) });
     // The seal: a message it changed starts nothing.
     await none('Fix the dated marketing test, log at http://127.0.0.1:3000/log #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./);
-    // The cap: runs at once for the channel. There is no daily cap.
+    // No cap: a stored runs-at-once of 0 stops nothing, and there is no daily cap.
     await t.setChannel({ runsAtOnce: 0 });
-    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* #factory already has 0 runs going, its most at once/);
-    // And with the cap open again, the same channel starts that work.
-    await t.setChannel({ runsAtOnce: 5 });
     const before = t.world.spawns.length;
     await said(t, 'Fix the dated marketing test #chore');
     assert.equal(t.world.spawns.length, before + 1);

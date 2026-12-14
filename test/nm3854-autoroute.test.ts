@@ -70,7 +70,7 @@ test('a tag still outranks Jev: the tagged work runs, whatever Jev reads (NM-385
   } finally { await t.stop(); }
 });
 
-test('with no tag every other check still holds: the owner rule, runs at once and ceiling keys (NM-3854, 1)', async () => {
+test('with no tag every other check still holds: the owner rule, #dry and ceiling keys (NM-3854, 1)', async () => {
   const t = await live();
   try {
     sure(t);
@@ -80,25 +80,39 @@ test('with no tag every other check still holds: the owner rule, runs at once an
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records mode:full' })), /^\*\*No route\.\*\*/);
     // `#dry` anywhere.
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records #dry' })), /^\*\*Dry run\.\*\* #dry was given/);
-    // Runs at once for the channel.
-    await t.setChannel({ runsAtOnce: 0 });
-    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /^\*\*Not started\.\*\* #factory already has 0 runs going, its most at once/);
     // The channel's ceiling: a seat it does not allow is refused.
-    await t.setChannel({ runsAtOnce: 5, ceiling: { seats: ['ui-author'], permissionMode: 'accept-edits', pullRequest: 'ready' } });
+    await t.setChannel({ ceiling: { seats: ['ui-author'], permissionMode: 'accept-edits', pullRequest: 'ready' } });
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /cannot start chores-reviews work/);
     assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }
 });
 
-test('in a channel that reads every message, a request that neither mentions the bot nor names its work starts nothing (NM-3854, 1)', async () => {
+test('in a channel that reads every message, a pasted request starts with no mention and no tag; chatter gets nothing (Peter, 2026-12-14)', async () => {
   const t = await live({ trigger: 'every' });
   try {
     sure(t);
+    assert.match(await reply(t, t.send({ content: 'Tidy the dated fixture records', mentions: [] })), STARTED);
+    assert.equal(t.world.spawns.length, 1);
+    sure(t, { intent: { type: 'choice', choice: 'chatter', confidence: 0.97, probabilities: { request: 0.02, question: 0.01, chatter: 0.97 } } });
+    const chat = t.send({ content: 'Nice work on the fixtures today', mentions: [] });
+    await until(() => !['queued', 'handling', undefined].includes(stateOf(t, chat)?.state), 8000);
+    await t.drain();
+    assert.equal(stateOf(t, chat)?.state, 'ignored');
+    assert.deepEqual(t.repliesIn(chat), [], 'chatter gets no reply');
+    assert.equal(t.world.spawns.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('in a channel that answers only a mention, an unmentioned request is not read, and a mention still starts it (NM-3854, 1)', async () => {
+  const t = await live();
+  try {
+    sure(t);
     const plain = t.send({ content: 'Tidy the dated fixture records', mentions: [] });
-    assert.match(await reply(t, plain), /^\*\*Dry run\.\*\* It neither mentions me nor names its work/);
-    assert.equal(t.world.spawns.length, 0);
-    // The same words with a tag are addressed, and start.
-    assert.match(await reply(t, t.send({ content: 'Tidy the dated fixture records #chore', mentions: [] })), STARTED);
+    const m = t.send({ content: 'Tidy the dated fixture records' });
+    assert.match(await reply(t, m), STARTED);
+    await t.drain();
+    assert.deepEqual(t.repliesIn(plain), []);
+    assert.equal(t.world.spawns.length, 1);
   } finally { await t.stop(); }
 });
 
@@ -224,7 +238,7 @@ test('a collaborator\'s Discord brief tells the run to write no BB Tasks record 
 
 // No daily cap (Peter, 2026-12-13: "Remove the run cap on discord").
 
-test('there is no daily run cap: a channel\'s stored daily numbers stop nothing; runs at once still do', async () => {
+test('there is no daily cap and no limit on runs at once: a channel\'s stored numbers stop nothing (Peter, 2026-12-14)', async () => {
   const t = await live({ perUserDailyCap: 0, channelDailyCap: 0 });
   try {
     sure(t);
@@ -232,8 +246,8 @@ test('there is no daily run cap: a channel\'s stored daily numbers stop nothing;
       assert.match(await reply(t, t.send({ content })), STARTED, content);
     }
     assert.equal(t.world.spawns.length, 3);
-    await t.setChannel({ runsAtOnce: 3 });
-    assert.match(await reply(t, t.send({ content: 'Tidy the fourth fixture records' })), /^\*\*Not started\.\*\* #factory already has 3 runs going, its most at once/);
-    assert.equal(t.world.spawns.length, 3);
+    await t.setChannel({ runsAtOnce: 0 });
+    assert.match(await reply(t, t.send({ content: 'Tidy the fourth fixture records' })), STARTED);
+    assert.equal(t.world.spawns.length, 4);
   } finally { await t.stop(); }
 });

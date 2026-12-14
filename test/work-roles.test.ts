@@ -58,7 +58,8 @@ function server(t: Host, o: { manage?: boolean; refuse?: boolean; theirTriage?: 
   const writes: Write[] = [];
   const reads: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const gatewayRole = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions, position: r.position, managed: r.managed });
+  // Discord tags the role it made for a bot with that bot's user id.
+  const gatewayRole = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions, position: r.position, managed: r.managed, ...(r.id === BOT_ROLE ? { tags: { bot_id: BOT_USER.id } } : {}) });
   t.http.control.respond = call => {
     if (!/^\/guilds\/\d+\/(roles|members)/.test(call.path)) return undefined;
     if (call.method === 'GET') { reads.push(call.path); return o.holdList ? o.holdList.then(() => json(roles)) : json(roles); }
@@ -128,6 +129,22 @@ test('Claudia creates one mentionable role with no permissions per registry work
 
     // Only creates, one per work type, ever: nothing is edited, renamed, assigned or deleted.
     assert.deepEqual(g.writes.map(w => `${w.method} ${w.path}`), Array(WORK.length + 1).fill(`POST /guilds/${GUILD}/roles`));
+  } finally { await t.stop(); }
+});
+
+test('a mention of the role Discord made for Claudia addresses her as a mention of her user does: `@Claudia` can pick that role (Peter, 2026-12-14)', async () => {
+  const t = await setup(...STARTS);
+  try {
+    server(t);
+    await allMade(t);
+    const m = t.send({ content: `<@&${BOT_ROLE}> Fix the dated marketing test #chore`, mentions: [], mention_roles: [BOT_ROLE], guild_id: GUILD });
+    await until(() => t.repliesIn(m).length === 1, 8000);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Started\.\*\* chore → /);
+    assert.match((t.world.spawns.at(-1) as { title: string }).title, /^Fix the dated marketing test$/, 'the role mention is not part of the request');
+    // Another role Claudia did not make addresses nobody.
+    const other = t.send({ content: `<@&${DESIGNERS}> Fix the dated marketing test #chore`, mentions: [], mention_roles: [DESIGNERS], guild_id: GUILD });
+    await t.drain();
+    assert.deepEqual([t.repliesIn(other), stateOf(t, other)], [[], undefined]);
   } finally { await t.stop(); }
 });
 

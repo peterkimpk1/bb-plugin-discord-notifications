@@ -75,13 +75,13 @@ test('the list is the server\'s channels by category; a renamed channel keeps it
   assert.deepEqual([offline.live, offline.groups, offline.deleted, offline.unlinked.length], [false, [], [], routes.length]);
 });
 
-test('intake turns on with the default project, every seat, the owner only, when mentioned, one run at once and a draft PR', () => {
+test('intake turns on with the default project, every seat, the owner only, every message and a ready PR', () => {
   const live = { ...ch('100000000000000003', 'chores', 'Factory'), guild: 'NPI Factory', guildId: '900000000000000001' };
   const made = defaultRoute(live, [{ ...notifications, projectId: 'proj_other' }, route('chores', 'chores', '1')], overview, people);
   assert.deepEqual(made, {
     id: 'chores-2', name: 'chores', area: '', projectId: 'proj_other', otherProjectIds: [], discordChannelId: '100000000000000003', keywords: [], allowedUserIds: [PETER],
-    ceiling: { seats: ['general', 'light'], permissionMode: 'auto', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10,
-    unknownSenders: 'silent', runsAtOnce: 1, trigger: 'mention', level: 'full',
+    ceiling: { seats: ['general', 'light'], permissionMode: 'auto', pullRequest: 'ready' }, perUserDailyCap: 3, channelDailyCap: 10,
+    unknownSenders: 'silent', runsAtOnce: 20, trigger: 'every', level: 'full',
   });
   assert.equal(routeId('Ünïcode Room!!', new Set()), 'n-code-room');
   assert.equal(routeId('', new Set()), 'channel');
@@ -138,7 +138,7 @@ test('the page lists the server\'s channels with a switch each, and no field for
   const page = await mount([route('factory-test', 'factory-test', '100000000000000001'), notifications]);
   try {
     const text = page.text();
-    for (const words of ['Factory', 'Team', '#factory-test', '#ui', '#general', 'NPI Factory', 'Intake off', 'npi-manager · Peter · when mentioned · 1 at once · draft PR']) assert.ok(text.includes(words), words);
+    for (const words of ['Factory', 'Team', '#factory-test', '#ui', '#general', 'NPI Factory', 'Intake off', 'npi-manager · Peter · when mentioned']) assert.ok(text.includes(words), words);
     assert.doesNotMatch(text, /channel ID|Copy Channel ID/i);
     assert.equal(page.byLabel('Intake in #factory-test').getAttribute('aria-checked'), 'true');
     assert.equal(page.byLabel('Intake in #ui').getAttribute('aria-checked'), 'false');
@@ -152,8 +152,8 @@ test('one click turns intake on with the defaults, and turning it off asks first
   try {
     await page.click(page.byLabel('Intake in #ui'));
     const saved = page.calls.find(c => c[0] === 'channels.save')!;
-    assert.deepEqual([saved[1].expectedUpdatedAt, saved[1].channel.id, saved[1].channel.discordChannelId, saved[1].channel.allowedUserIds, saved[1].channel.runsAtOnce],
-      [null, 'ui', '100000000000000002', [PETER], 1]);
+    assert.deepEqual([saved[1].expectedUpdatedAt, saved[1].channel.id, saved[1].channel.discordChannelId, saved[1].channel.allowedUserIds, saved[1].channel.trigger],
+      [null, 'ui', '100000000000000002', [PETER], 'every']);
     assert.equal(page.byLabel('Intake in #ui').getAttribute('aria-checked'), 'true');
 
     await page.click(page.byLabel('Intake in #ui'));
@@ -172,14 +172,14 @@ test('a route is edited in one drawer with pickers and one Save, and Test shows 
     assert.ok(page.byLabel('Route for #factory-test'));
     assert.ok(page.button('Save').hasAttribute('disabled'), 'nothing to save yet');
     await page.click(page.find(e => e.getAttribute('role') === 'radio' && e.textContent === 'Every message')!);
-    await page.click(page.find(e => e.getAttribute('role') === 'radio' && e.textContent === 'Ready PR')!);
-    await page.click(page.byLabel('More runs at once'));
+    await page.click(page.find(e => e.getAttribute('role') === 'radio' && e.textContent === 'A summary')!);
+    assert.doesNotMatch(page.text(), /Pull request limit|Runs at once/, 'no limit on pull requests or runs is offered');
     assert.match(page.text(), /Not saved/);
     await page.click(page.button('Save'));
     const saved = page.calls.filter(c => c[0] === 'channels.save').at(-1)![1];
     assert.equal(saved.expectedUpdatedAt, 5);
-    assert.deepEqual([saved.channel.trigger, saved.channel.ceiling.pullRequest, saved.channel.runsAtOnce], ['every', 'ready', 2]);
-    assert.match(page.text(), /every message · 2 at once · ready PR/);
+    assert.deepEqual([saved.channel.trigger, saved.channel.level], ['every', 'summary']);
+    assert.match(page.text(), /npi-manager · Peter · every message/);
 
     await page.click(page.find(e => e.getAttribute('role') === 'tab' && e.textContent === 'Test')!);
     assert.match(page.text(), /A dry run of a message through this route/);

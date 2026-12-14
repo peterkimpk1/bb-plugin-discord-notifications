@@ -15,16 +15,11 @@ import { Badge, Button, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Probl
 
 export const TRIGGER: Option<ChannelInput['trigger']>[] = [
   { value: 'mention', label: 'When mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
-  { value: 'every', label: 'Every message', detail: 'A message from someone picked, whether or not it mentions the bot' },
+  { value: 'every', label: 'Every message', detail: 'A request needs no @; the classifier skips chatter' },
 ];
 export const LEVEL: Option<ChannelInput['level']>[] = [
   { value: 'full', label: 'Everything', detail: 'The route, its reasons, the machine and the BB thread a run started' },
   { value: 'summary', label: 'A summary', detail: 'The state, the route and the task key' },
-];
-export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
-  { value: 'none', label: 'No PR', detail: 'The brief asks for commits on the branch only' },
-  { value: 'draft', label: 'Draft PR', detail: 'The brief asks for a draft at most' },
-  { value: 'ready', label: 'Ready PR', detail: 'The brief asks for a ready pull request at most' },
 ];
 
 const toInput = (c: ChannelView): ChannelInput => ({
@@ -271,20 +266,6 @@ function Segmented<T extends string>({ label, value, options, onChange }: { labe
   );
 }
 
-function Stepper({ label, value, min, max, hint, onChange }: { label: string; value: number; min: number; max: number; hint: string; onChange: (v: number) => void }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1">
-      <span className="text-xs font-medium text-muted-foreground">{label}</span>
-      <div className="inline-flex w-fit items-center rounded-md border border-border">
-        <button type="button" aria-label={`Fewer ${label.toLowerCase()}`} disabled={value <= min} onClick={() => onChange(value - 1)} className="grid size-7 place-items-center text-muted-foreground hover:bg-accent disabled:opacity-40">−</button>
-        <span className="w-8 text-center text-sm tabular-nums" aria-live="polite">{value}</span>
-        <button type="button" aria-label={`More ${label.toLowerCase()}`} disabled={value >= max} onClick={() => onChange(value + 1)} className="grid size-7 place-items-center text-muted-foreground hover:bg-accent disabled:opacity-40">+</button>
-      </div>
-      <span className="text-xs text-muted-foreground">{hint}</span>
-    </div>
-  );
-}
-
 /** One route, edited in one drawer with one Save; Test runs a dry run through it. */
 function RouteDrawer({ overview, channel, live, people, directory, onClose, onSaved, onRemove }: {
   overview: Overview; channel: ChannelView; live: LiveChannel | null; people: PersonView[]; directory: DirectoryView | null;
@@ -378,10 +359,7 @@ function RouteDrawer({ overview, channel, live, people, directory, onClose, onSa
               <PeoplePicker people={people} value={draft.allowedUserIds} onChange={v => set('allowedUserIds', v)} startsOn={overview.bot.startsOn} collaborators={overview.bot.collaboratorStarts.on} />
               <div className="grid gap-4 sm:grid-cols-2">
                 <Segmented label="Answers" value={draft.trigger} options={TRIGGER} onChange={v => set('trigger', v)} />
-                <Segmented label="Pull request limit" value={draft.ceiling.pullRequest} options={PR_LIMIT} onChange={v => set('ceiling', { ...draft.ceiling, pullRequest: v })} />
                 <Segmented label="Replies show" value={draft.level} options={LEVEL} onChange={v => set('level', v)} />
-                <Stepper label="Runs at once" value={draft.runsAtOnce} min={0} max={20} onChange={v => set('runsAtOnce', v)}
-                  hint={draft.runsAtOnce === 0 ? '0: this channel starts nothing' : 'Every run starts in the auto permission mode'} />
               </div>
               <details className="rounded-md border border-border">
                 <summary className="cursor-pointer select-none px-3 py-2 text-sm font-medium">More options</summary>

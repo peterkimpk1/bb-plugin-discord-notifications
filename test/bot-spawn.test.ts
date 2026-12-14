@@ -192,24 +192,15 @@ test('a spawn command without a work tag, or with an unknown or retired model or
   } finally { await t.stop(); }
 });
 
-test('a child counts against the runs at once, and no daily cap; with no override it runs as the work tag routes', async () => {
-  const t = await live({ startsAtOnce: 1 });
+test('no cap stops a child; with no override it runs as the work tag routes (Peter, 2026-12-14)', async () => {
+  const t = await live({}, { runsAtOnce: 0 });
   try {
     const { id, run } = await start(t);
-    const capped = reply(t, id, 'spawn Add the card tests #ui');
-    await settled(t, capped);
-    await said(t, id, /most at once/);
-    assert.equal(spawned(t).length, 1);
-
-    await t.harness.behavior.setSettings({ startsAtOnce: 3 });
     reply(t, id, 'spawn Add the card tests #ui');
     await until(() => spawned(t).length === 2);
     const args = spawned(t)[1]!;
     assert.deepEqual([args.parentThreadId, args.providerId, args.model, args.reasoningLevel], [run.id, 'claude-code', 'claude-opus-5-5', 'max'], 'the ui seat as the registry routes it');
     await said(t, id, /Spawned/);
-
-    // No daily cap: a third run starts while the runs at once allow it.
-    await t.setChannel({ runsAtOnce: 3 });
     reply(t, id, 'spawn Add the dialog tests #ui');
     await until(() => spawned(t).length === 3);
     await until(() => t.http.created().length === 2);

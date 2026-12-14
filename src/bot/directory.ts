@@ -59,7 +59,9 @@ const channelSchema = z.object({
   id: snowflake, type: z.number().int(), name: z.string().nullish(), position: z.number().nullish(), parent_id: snowflake.nullish(),
   permission_overwrites: z.array(overwriteSchema).nullish(), flags: z.number().int().nullish(), guild_id: snowflake.nullish(),
 });
-const roleSchema = z.object({ id: snowflake, name: z.string().optional(), permissions: z.string().regex(/^\d+$/) });
+const roleSchema = z.object({ id: snowflake, name: z.string().optional(), permissions: z.string().regex(/^\d+$/), tags: z.object({ bot_id: snowflake.optional() }).nullish() });
+/** Role id to the bot user Discord made it for (`tags.bot_id`), for each such role. */
+const botRolesOf = (roles: z.infer<typeof roleSchema>[]) => Object.fromEntries(roles.flatMap(r => (r.tags?.bot_id ? [[r.id, r.tags.bot_id]] : [])));
 
 const memberSchema = z.object({ user: z.object({ id: snowflake }).optional(), roles: z.array(snowflake) });
 const guildSchema = z.object({
@@ -69,10 +71,10 @@ const guildSchema = z.object({
 
 /**
  * The format a server's row is written in. Rows before 2 kept role names, raw or sealed; 2 keeps only
- * the work key a role's name equals (`roleWork`, `role-names.ts`). Raise it whenever what a row holds
+ * the work key a role's name equals (`roleWork`, `role-names.ts`); 3 adds the bot's own role (`botRoles`). Raise it whenever what a row holds
  * changes, so no row of an older format is ever used.
  */
-export const DIRECTORY_FORMAT = 2;
+export const DIRECTORY_FORMAT = 3;
 
 interface StoredChannel { id: string; name: string; type: number; position: number; parentId: string | null; overwrites: z.infer<typeof overwriteSchema>[]; obfuscated: boolean }
 const storedSchema = z.object({
@@ -83,6 +85,11 @@ const storedSchema = z.object({
    * roles whose name equals one. Never the name.
    */
   roleWork: z.record(z.string(), z.number().int()),
+  /**
+   * Role id to the bot user Discord made the role for when the bot joined (a managed role, named like
+   * the bot). Typing `@Claudia` can pick that role instead of the bot's user. Since format 3.
+   */
+  botRoles: z.record(z.string(), z.string()),
   /** The session whose GUILD_CREATE this is from; null once Discord reported the server unavailable. Absent in a row kept before sessions were. */
   session: z.string().nullable().optional(),
   channels: z.record(z.string(), z.object({
@@ -238,6 +245,7 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
             format: DIRECTORY_FORMAT, id: g.data.id, name: g.data.name, ownerId: g.data.owner_id,
             roles: Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])),
             roleWork: roleWorkOf(g.data.roles),
+            botRoles: botRolesOf(g.data.roles),
             myRoles: me ? me.roles : session && before?.session === session ? before.myRoles : null,
             channels: Object.fromEntries((g.data.channels ?? []).map(c => [c.id, toChannel(c)])),
             session,
@@ -250,7 +258,7 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
         case 'GUILD_UPDATE': {
           const g = guildSchema.safeParse(data);
           if (!g.success) return;
-          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleWork = roleWorkOf(g.data.roles); });
+          change(hash, g.data.id, now, x => { x.name = g.data.name; x.ownerId = g.data.owner_id; x.roles = Object.fromEntries(g.data.roles.map(r => [r.id, r.permissions])); x.roleWork = roleWorkOf(g.data.roles); x.botRoles = botRolesOf(g.data.roles); });
           return;
         }
         case 'GUILD_DELETE': {
@@ -268,8 +276,11 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
         case 'GUILD_ROLE_UPDATE': {
           const r = z.object({ guild_id: snowflake, role: roleSchema }).safeParse(data);
           if (r.success) change(hash, r.data.guild_id, now, x => {
-            const { id, name, permissions } = r.data.role;
+            const { id, name, permissions, tags } = r.data.role;
             x.roles[id] = permissions;
+            const bots = { ...x.botRoles };
+            if (tags?.bot_id) bots[id] = tags.bot_id; else delete bots[id];
+            x.botRoles = bots;
             const work = { ...x.roleWork };
             const named = workOfName(name, workKeys());
             if (named === null) delete work[id]; else work[id] = named;
@@ -279,7 +290,7 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
         }
         case 'GUILD_ROLE_DELETE': {
           const r = z.object({ guild_id: snowflake, role_id: snowflake }).safeParse(data);
-          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; delete x.roleWork[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
+          if (r.success) change(hash, r.data.guild_id, now, x => { delete x.roles[r.data.role_id]; delete x.roleWork[r.data.role_id]; delete x.botRoles[r.data.role_id]; if (x.myRoles) x.myRoles = x.myRoles.filter(id => id !== r.data.role_id); });
           return;
         }
         case 'CHANNEL_CREATE':
@@ -394,6 +405,13 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
       if (!g || g.session === null || g.session !== sessionOf(hash)) return null;
       const c = own(g.channels, channelId);
       return c && TEXT_TYPES.has(c.type) && c.name ? c.name : null;
+    },
+
+    /** Whether a role in a server is the one Discord made for this bot user, as this session last sent it. */
+    isBotRole(hash: string, guildId: string, roleId: string, self: string): boolean {
+      const g = guild(hash, guildId);
+      if (!g || g.session === null || g.session !== sessionOf(hash)) return false;
+      return own(g.botRoles, roleId) === self;
     },
 
     /**

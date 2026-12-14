@@ -239,7 +239,7 @@ in the plugin database. Later polls, events and restarts post only what is new.
 ## Discord intake
 
 The **Discord intake** page manages channels (name, area, BB project,
-Discord channel, keywords, allowed Discord users, ceiling, runs at once,
+Discord channel, keywords, allowed Discord users, ceiling,
 outbound webhook), people (each sender's own machine, projects and ceiling)
 and the learning ledger: versions with their replay scores, apply and revert,
 accuracy by work type, and recent corrections.
@@ -274,13 +274,13 @@ answer every message and can show summaries only; a reply's form is fixed
 when its first part is posted.
 Without a TypeSafe key, a plain request gets the registry's kinds of work that
 the channel's ceiling allows to pick from. The Channels page lists the channels the bot can see and what it is
-missing in each, from the bot's own gateway connection (`src/bot/directory.ts`). With `discordStarts` off (the default)
-**the bot starts nothing**. With it on, the owner's own typed message can start
-one ordinary BB thread on the owner's machine, within the channel's ceiling
-and the caps (`src/bot/starts.ts`). Every channel may start every work type in
+missing in each, from the bot's own gateway connection (`src/bot/directory.ts`). With `discordStarts` on (the default since
+2026-12-14), the owner's own typed message can start one ordinary BB thread on
+the owner's machine, within the channel's ceiling, with no cap on runs per day
+or at once (`src/bot/starts.ts`). With it off **the bot starts nothing**. Every channel may start every work type in
 the routing registry, including ones added later: channels separate concerns
-(area, project, keywords), not work types. "Runs going at once" set to 0 is the
-one per-channel switch that starts nothing. The bot replies once with the route and the
+(area, project, keywords), not work types. To stop a channel starting anything,
+turn its intake off. The bot replies once with the route and the
 BB thread, in fixed words over ids, registry keys and the request's name.
 A request's name says what it asks, in its own words
 (`src/intake/title.ts`): its first sentence without greetings, mentions,
@@ -295,7 +295,7 @@ once in the same Discord thread (`discordRunReplies`, on by default,
 `src/bot/run-replies.ts`): redacted, cut to one message with a plain note that
 it continues in BB, with the run's GitHub pull request link and no mention; a
 failed run gets a short failure line instead of its text. With
-`discordSteering` on (off by default, `src/bot/steer.ts`), the run also gets a
+`discordSteering` on (the default, `src/bot/steer.ts`), the run also gets a
 card in that thread with its state, its task's GitHub issue, its pull request,
 the question it waits on as buttons, and Stop. The owner's typed reply there
 goes to the run, only the owner's presses count, and merging, deploying,
@@ -310,11 +310,11 @@ one nothing routes to a single kind of work is told to add a tag.
 an effort it does not take is refused. The child gets its own linked Discord
 thread in the same channel, where steering, Stop and its final reply work, and
 the parent's thread gets a confirmation linking to it, with no BB link.
-With `discordCollaboratorStarts` on too (off by default, FV-14), a collaborator's
+With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,
-within its ceiling and the channel's together (the stricter pull-request
-limit), and within the same caps. A record with no
+within the seats its ceiling and the channel's both allow, with no cap.
+A record with no
 machine, or one that is offline, starts nothing. The brief names them from
 their People record and quotes their message whole. Only they and the owner can
 steer, answer or stop their run, and only they can spawn from its thread; no one
@@ -354,8 +354,8 @@ A refusal names the key and never the value: `project: names no BB project`,
 `task: has a value that is not a task key like NM-123`. No reply, log line or
 ledger reason repeats a value or a word from the message. The reply
 goes only to the request's own thread, never to the channel itself. Every run starts in the auto permission
-mode, for every provider, unless its machine allows less; its pull-request limit is a line in its brief, and nothing
-enforces it. The bot never sends into a BB thread. A project can name its own
+mode, for every provider, unless its machine allows less, and its brief lets it open a ready pull request; nothing
+enforces that line. The bot never sends into a BB thread. A project can name its own
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
 in a process group of its own, which is killed whole when the call answers;
 the result is the shell's own exit, and an exit seen after the deadline is a
