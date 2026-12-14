@@ -108,7 +108,10 @@ export const messageSchema = z.object({
   id: snowflake,
   channel_id: snowflake,
   guild_id: snowflake.optional(),
-  author: z.object({ id: snowflake, bot: z.boolean().optional(), system: z.boolean().optional() }),
+  /** `username` and `global_name` are kept only as the sender's name on the Channels page (`senders.ts`). */
+  author: z.object({ id: snowflake, bot: z.boolean().optional(), system: z.boolean().optional(), username: z.string().optional(), global_name: z.string().nullish() }),
+  /** The author's member record in the server; only its nickname is read, as their name (`senders.ts`). */
+  member: z.object({ nick: z.string().nullish() }).passthrough().optional(),
   webhook_id: snowflake.optional(),
   type: z.number().int(),
   content: z.string(),

@@ -57,7 +57,7 @@ export interface RouteInput {
   /**
    * The BB project of the task the request tags, when the caller resolved it in BB Tasks. A request
    * with a `task:` tag and no `project:` tag is in its task's project, and that is the project the
-   * channel's list and the sender's access are checked against. Null or absent: not resolved, and
+   * channel's projects and the sender's access are checked against. Null or absent: not resolved, and
    * the channel's own project stands.
    */
   taskProject?: string | null;
@@ -220,9 +220,8 @@ export function route(input: RouteInput): Outcome {
   // Refusals that do not depend on what the message means.
   const gate: string[] = [...parsed.problems];
   const collaborator = input.author !== null && input.author !== input.owner;
-  if (input.author !== null && !channel.allowedUserIds.includes(input.author)) {
-    gate.push(`Discord user ${input.author} is not allowed to start work in #${channel.name}`);
-  } else if (collaborator && !spec.dry && input.collaboratorStarts !== true) {
+  // Who may start work is set per person on the People page, not per channel (Peter, 2026-12-14).
+  if (collaborator && !spec.dry && input.collaboratorStarts !== true) {
     gate.push('Only the owner\'s messages start runs; everyone else stays dry run');
   }
   const person = input.person ?? null;

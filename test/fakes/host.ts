@@ -440,8 +440,15 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     const r = await rpc<{ ok: boolean; problems?: string[] }>('people.save', { person: { ...pick(input), ...patch }, expectedUpdatedAt: updatedAt });
     assert.equal(r.ok, true, r.problems?.join('; '));
   };
+  /** Removes a person's People record, as the owner does on the People page. Returns what puts it back. */
+  const removePerson = async (id: string) => {
+    const current = (await rpc<{ people: (PersonInput & { updatedAt: number })[] }>('people.list')).people.find(p => p.discordUserId === id)!;
+    const { updatedAt: _u, ...input } = current;
+    assert.equal((await rpc<{ ok: boolean }>('people.remove', { id })).ok, true);
+    return async () => { await rpc('people.save', { person: pick(input), expectedUpdatedAt: null }); };
+  };
   return {
-    world, gw, http, rpc, send, drain, repliesIn, jevCalls, pastSlack,
+    world, gw, http, rpc, send, drain, repliesIn, jevCalls, pastSlack, removePerson,
     /** Moves the forward-only clock on by `ms`, as if that much time had passed. */
     monoOn(ms: number) { monoAhead += ms; },
     /** Makes the plugin's short caches of BB's project and machine lists stale, so the next message asks BB again. */

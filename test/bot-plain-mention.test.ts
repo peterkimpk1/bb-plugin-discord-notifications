@@ -122,7 +122,8 @@ test('the gate reads a pasted name only at the start of the text: @name followed
   // Someone else's counts the same way: who is read is the channel's list's to say.
   const a = gate(message(`@${NAME} Fix it`, { author: { id: AK } }), view());
   assert.deepEqual(a.kind === 'admit' && [a.envelope.text, a.envelope.mentioned], ['Fix it', true]);
-  assert.equal(gate(message(`@${NAME} Fix it`, { author: { id: '333333333333333333' } }), view()).kind, 'settle', 'someone not on the list is not read');
+  const known = { ...view(), person: (id: string) => (id === AK ? ({ discordUserId: id, name: 'p' }) as unknown as Person : null) };
+  assert.equal(gate(message(`@${NAME} Fix it`, { author: { id: '333333333333333333' } }), known).kind, 'settle', 'someone not in People, in a channel that stays silent for them, is not read');
 
   // Through the same gates as a real mention: a pause and an edit settle it the same way.
   const same = (over: Record<string, unknown>, v: GateView) =>

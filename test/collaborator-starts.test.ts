@@ -116,7 +116,8 @@ test('the route a collaborator gets is refused at routing unless collaborator st
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, person: null })).why.join(' '), /has no People record/);
   assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, person: { ...akPerson, projectIds: [] } })).why.join(' '), /AK may not start work in project proj_npi/);
   assert.match(route(input('Polish the toast #ui-small', { collaboratorStarts: true })).why.join(' '), /AK cannot start ui-author work; their ceiling allows chores-reviews/);
-  assert.match(route(input('Repair the date test #chore', { collaboratorStarts: true, channel: { ...ch, allowedUserIds: [PETER] } })).why.join(' '), /is not allowed to start work in #factory/);
+  // A channel's stored list of people is read by nothing (Peter, 2026-12-14): who starts is set per person.
+  assert.equal(route(input('Repair the date test #chore', { collaboratorStarts: true, channel: { ...ch, allowedUserIds: [PETER] } })).kind, 'route');
 });
 
 // ---- The start window ----------------------------------------------------------------------------
@@ -264,16 +265,11 @@ test('a collaborator\'s mentioned request with no work tag starts on the classif
 
 // ---- Refusals ------------------------------------------------------------------------------------
 
-test('a collaborator\'s message starts nothing without every check: the list, a People record, a machine, the project, the ceiling, a ceiling key, the grammar and the sealer', async () => {
-  const t = await setup({ ...ON }, { allowedUserIds: LIST, unknownSenders: 'dry-run' }, { live: true });
+test('a collaborator\'s message starts nothing without every check: a People record, a machine, the project, the ceiling, a ceiling key, the grammar and the sealer', async () => {
+  const t = await setup({ ...ON }, { allowedUserIds: [], unknownSenders: 'dry-run' }, { live: true });
   try {
     await t.rpc('people.save', { person: bea, expectedUpdatedAt: null });
-    // Not on the channel's list: not read at all.
-    const stranger = say(t, 'Fix the marketing test #chore', STRANGER);
-    await startsNothing(t, stranger);
-    assert.equal(stateOf(t, stranger), 'ignored');
-    assert.deepEqual(t.repliesIn(stranger), []);
-    // On the list with no People record: no machine to run on.
+    // No People record, in a channel that gives dry runs to such senders: no machine to run on.
     const unknown = say(t, 'Fix the marketing test #chore', NO_RECORD);
     assert.match(await firstReply(t, unknown), /Not started\.\*\* You have no People record, so there is no machine to run on/);
     await startsNothing(t, unknown);

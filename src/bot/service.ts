@@ -16,6 +16,7 @@
  * gateway closes its socket, and a message being handled is left exactly as it was (nothing is done
  * before its commit) and is handled on the next start.
  */
+import { createSenders } from './senders.ts';
 import { once } from 'node:events';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
@@ -142,6 +143,7 @@ export function createBot(
   live: LiveDeps | null = null,
 ) {
   const store = createBotStore(intake.db, intake.seal);
+  const senders = createSenders(intake.db);
   const starts = createStartStore(intake.db, intake.seal);
   const sweep = live && createArchiveSweep(intake.db, live.threads, intake.channels);
   const runReplies = live?.runs && createRunReplies({
@@ -214,6 +216,7 @@ export function createBot(
   const runThreadOpened = (id: string) => { recordCreatedRunThread(intake.db, id); steering?.changed(); };
   const handler = createBotIntake({
     prepareEnrollment,
+    senders,
     ...(steering ? { steer: steering } : {}),
     ...(queue ? { openChild: (commandId: string, channelId: string, name: string, signal: AbortSignal) => openChild(queue, commandId, channelId, name, signal) } : {}),
     childBound: runThreadOpened,
@@ -788,7 +791,7 @@ export function createBot(
       // refused intent, any fatal close), connecting or waiting to reconnect, what was kept is what an
       // earlier session saw, and no server or channel of it is given out as current.
       const view = shown.kind === 'ready' && s.token && isBotToken(s.token) ? directory.view(tokenHash(s.token), self?.id ?? null) : { inviteUrl: null, guilds: [], waiting: 0 };
-      return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name) };
+      return { state: shown.kind, user: self?.username ?? null, ...view, needed: NEEDED.map(n => n.name), senders: senders.recent(Date.now()) };
     },
     /** The latest starts, newest first, each with what became in Discord of the one reply that names it. */
     recentStarts(limit: number) {

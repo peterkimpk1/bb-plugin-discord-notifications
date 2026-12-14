@@ -218,9 +218,16 @@ and told to send it again in the channel with `#work`. A number answers the
 question for the request it was asked about, which may be a follow-up in the
 thread; `#work` in a thread relabels the thread's first request.
 
-A sender on a channel's list who has no People record gets no reply by default,
-because in a shared channel their own BB's bot answers them. The channel's
-**People without a record** setting can switch that to a dry-run reply.
+Who the bot answers is set per person, not per channel (Peter, 2026-12-14): the
+owner, and everyone with a People record, in every channel the bot reads. A
+channel keeps no list of people; a list saved before is not read. A sender with
+no People record gets no reply by default, because in a shared channel their
+own BB's bot answers them. The channel's **Someone not in People** setting can
+switch that to a dry-run reply. Each route's drawer shows **Who posts here**:
+everyone the gateway saw post in that channel in the last 30 days, by the name
+Discord shows (`src/bot/senders.ts`), with what the bot does for each. Another
+bot there is most likely a collaborator's own BB. A person not in People is
+added with **Add to People**, which opens their new record to pick a machine.
 
 Seat, model and effort come only from the routing registry named in the
 `registryPath` setting (the routing skill's `registry.json`). Never copy its
@@ -426,7 +433,7 @@ when all of these hold, read again just before the spawn call:
   a `task:` tag for a task in another project, nothing starts and the reply
   names both. A request with a `task:` tag and no `project:` tag is in its
   task's project. BB Tasks is asked for that project before the request is
-  routed, so the channel's list and the owner's People record are checked
+  routed, so the owner's People record is checked
   against the task's project and not the channel's own: a free task in a
   project the channel lists second starts there with no `project:` tag. A task
   in a project the channel does not use gets **No route**.
@@ -1211,8 +1218,8 @@ it. The answer is recorded in that same step and never changes:
   message was sent (the time is in the message id). So a message sent during a
   pause and delivered after it ended is not answered, and neither is one that
   was still waiting when a pause came and went. It is never answered later.
-- `ignored`: the author is not on the channel's list, has no People record in
-  a channel that stays silent for them, is not the owner in a bot thread, or
+- `ignored`: the author has no People record in a channel that stays silent
+  for them, is not the owner in a bot thread, or
   the message was edited or has neither text nor any attachment. What a file
   is, is decided from its bytes, never from what the sender declared.
 - `refused`: a Discord reply, a forwarded message or a quote (`>` outside
@@ -1236,7 +1243,7 @@ Handling a queued message:
   binding, the reply rows in the outbox and the message's settled state.
   Before that commit nothing has happened, so a stop or a crash only means it
   is handled again (three times at most, then `failed`).
-- Pause, the channel's list and Discord channel, and the People record are
+- Pause, the channel's Discord channel, and the People record are
   read again at the commit and once more when the reply is about to be sent.
   A reply queued before a pause or a removal is dropped, not sent later,
   also when the pause has ended by the time the reply would go out.

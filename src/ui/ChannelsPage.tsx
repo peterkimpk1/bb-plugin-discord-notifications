@@ -4,6 +4,7 @@ import type { ChannelView, DirectoryView, Overview, PersonView, TryResult } from
 import { useApi, useLoad } from './api.ts';
 import { defaultRoute, liveChannels, routeProblems, routeSummary, syncChannels, type ChannelRow, type LiveChannel } from './channel-sync.ts';
 import { pickerNote } from './picker.ts';
+import { blankPerson } from '../intake/people.ts';
 import { effortShown } from '../intake/seat-rules.ts';
 import { Badge, Button, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
 
@@ -40,9 +41,11 @@ function writeSeen(ids: string[]) {
   try { localStorage.setItem(SEEN_KEY, JSON.stringify(ids)); } catch { /* a private window keeps nothing */ }
 }
 
-export function ChannelsPage({ overview, channels, people, selected, onSelect, onSaved, onRemoved }: {
+export function ChannelsPage({ overview, channels, people, selected, onSelect, onSaved, onRemoved, onPersonAdded }: {
   overview: Overview; channels: ChannelView[]; people: PersonView[]; selected: string | null;
   onSelect: (id: string | null) => void; onSaved: (c: ChannelView) => void; onRemoved: (id: string) => void;
+  /** A sender added to People from a channel: their record is opened to pick a machine. */
+  onPersonAdded: (p: PersonView) => void;
 }) {
   const api = useApi();
   const toast = useToast();
@@ -59,7 +62,7 @@ export function ChannelsPage({ overview, channels, people, selected, onSelect, o
   const turnOn = async (c: LiveChannel) => {
     setBusy(c.id);
     try {
-      const r = await api.call('channels.save', { channel: defaultRoute(c, channels, overview, people), expectedUpdatedAt: null });
+      const r = await api.call('channels.save', { channel: defaultRoute(c, channels, overview), expectedUpdatedAt: null });
       if (!r.ok) { toast(r.problems.join('; ')); return; }
       onSaved(r.channel);
       toast(`#${c.name} is on with the defaults`, () => void remove(r.channel, true));
@@ -120,12 +123,12 @@ export function ChannelsPage({ overview, channels, people, selected, onSelect, o
       )}
       {open && (
         <RouteDrawer key={open.id} overview={overview} channel={open} live={live} people={people} directory={dir.data ?? null}
-          onClose={() => onSelect(null)} onSaved={onSaved} onRemove={() => setOff(open)} />
+          onClose={() => onSelect(null)} onSaved={onSaved} onRemove={() => setOff(open)} onPersonAdded={onPersonAdded} />
       )}
       <ConfirmDialog
         open={off !== null}
         title={`Turn intake off in #${off?.name ?? ''}?`}
-        body={<>The bot stops reading this channel, and its route ({off ? routeSummary(off, overview, people) : ''}) is deleted. Messages already recorded stay in the ledger.</>}
+        body={<>The bot stops reading this channel, and its route ({off ? routeSummary(off, overview) : ''}) is deleted. Messages already recorded stay in the ledger.</>}
         confirm="Turn off"
         onCancel={() => setOff(null)}
         onConfirm={() => { const c = off!; setOff(null); if (selected === c.id) onSelect(null); void remove(c); }}
@@ -229,7 +232,7 @@ function ChannelLine({ row, overview, people, busy, onToggle, onOpen }: {
             {row.fresh && <Badge tone="info">New</Badge>}
             {row.renamedFrom && <span className="text-xs font-normal text-muted-foreground">was #{row.renamedFrom}</span>}
           </span>
-          <span className="block truncate text-xs text-muted-foreground">{r ? routeSummary(r, overview, people) : 'Intake off'}</span>
+          <span className="block truncate text-xs text-muted-foreground">{r ? routeSummary(r, overview) : 'Intake off'}</span>
           {top && <span className={cx('mt-0.5 flex items-center gap-1 text-xs', top.tone === 'bad' ? 'text-destructive' : 'text-amber-600 dark:text-amber-400')}><Icon name="alert" className="size-3" />{top.text}</span>}
         </span>
         {r && <Icon name="chevron" className="-rotate-90 text-muted-foreground" />}
@@ -267,9 +270,9 @@ function Segmented<T extends string>({ label, value, options, onChange }: { labe
 }
 
 /** One route, edited in one drawer with one Save; Test runs a dry run through it. */
-function RouteDrawer({ overview, channel, live, people, directory, onClose, onSaved, onRemove }: {
+function RouteDrawer({ overview, channel, live, people, directory, onClose, onSaved, onRemove, onPersonAdded }: {
   overview: Overview; channel: ChannelView; live: LiveChannel | null; people: PersonView[]; directory: DirectoryView | null;
-  onClose: () => void; onSaved: (c: ChannelView) => void; onRemove: () => void;
+  onClose: () => void; onSaved: (c: ChannelView) => void; onRemove: () => void; onPersonAdded: (p: PersonView) => void;
 }) {
   const api = useApi();
   const toast = useToast();
@@ -356,7 +359,8 @@ function RouteDrawer({ overview, channel, live, people, directory, onClose, onSa
                 </div>
                 <span className="text-xs text-muted-foreground">With project:&lt;name&gt; in the message</span>
               </div>
-              <PeoplePicker people={people} value={draft.allowedUserIds} onChange={v => set('allowedUserIds', v)} startsOn={overview.bot.startsOn} collaborators={overview.bot.collaboratorStarts.on} />
+              <WhoIsHere overview={overview} people={people} unknown={draft.unknownSenders}
+                senders={(directory?.senders ?? []).filter(x => x.channelId === draft.discordChannelId)} onPersonAdded={onPersonAdded} />
               <div className="grid gap-4 sm:grid-cols-2">
                 <Segmented label="Answers" value={draft.trigger} options={TRIGGER} onChange={v => set('trigger', v)} />
                 <Segmented label="Replies show" value={draft.level} options={LEVEL} onChange={v => set('level', v)} />
@@ -372,7 +376,7 @@ function RouteDrawer({ overview, channel, live, people, directory, onClose, onSa
                       onToggle={s => set('ceiling', { ...draft.ceiling, seats: draft.ceiling.seats.includes(s) ? draft.ceiling.seats.filter(x => x !== s) : [...draft.ceiling.seats, s] })} />
                   </Field>
                   <Keywords overview={overview} value={draft.keywords} onChange={v => set('keywords', v)} />
-                  <Segmented label="Someone picked with no People record" value={draft.unknownSenders}
+                  <Segmented label="Someone not in People" value={draft.unknownSenders}
                     options={[{ value: 'silent', label: 'Stay silent', detail: 'In a shared channel their own BB\'s bot answers them' }, { value: 'dry-run', label: 'Dry run', detail: 'They get the route their message would take' }]}
                     onChange={v => set('unknownSenders', v)} />
                   {live && !channel.isDefault && (
@@ -406,35 +410,62 @@ function RouteDrawer({ overview, channel, live, people, directory, onClose, onSa
   );
 }
 
-/** Who the bot answers here, picked from People by name; someone not in People by their Discord user id. */
-function PeoplePicker({ people, value, onChange, startsOn, collaborators }: { people: PersonView[]; value: string[]; onChange: (v: string[]) => void; startsOn: boolean; collaborators: boolean }) {
-  const [typing, setTyping] = useState(false);
-  const [id, setId] = useState('');
-  const valid = /^\d{17,20}$/.test(id);
-  const add = (v: string) => { if (!value.includes(v)) onChange([...value, v]); };
-  const options = people.filter(p => !value.includes(p.discordUserId)).map(p => ({ value: p.discordUserId, label: p.name, detail: p.isOwner ? 'Owner' : p.hostId ? 'Has a machine' : 'No machine' }));
-  const hint = !startsOn ? 'Starting runs from Discord is off, so everyone here gets dry runs.'
-    : collaborators ? 'The owner and collaborators with a machine start runs; anyone else gets a dry run.'
-      : 'The owner starts runs; anyone else gets a dry run.';
+/**
+ * Who posts in this channel, as the gateway saw them, and what the bot does for each. Who is answered
+ * is set per person on the People page, the same in every channel (Peter, 2026-12-14): the owner,
+ * and anyone with a People record. Anyone else gets silence or a dry run, as the channel says, so a
+ * collaborator with their own BB is answered by their own bot.
+ */
+function WhoIsHere({ overview, people, unknown, senders, onPersonAdded }: {
+  overview: Overview; people: PersonView[]; unknown: ChannelInput['unknownSenders'];
+  senders: DirectoryView['senders']; onPersonAdded: (p: PersonView) => void;
+}) {
+  const api = useApi();
+  const [adding, setAdding] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const machine = (p: PersonView) => {
+    const host = overview.hosts.find(h => h.id === p.hostId);
+    if (!host) return { tone: 'warn' as const, text: 'No machine in People, so their requests start nothing' };
+    if (host.status !== 'connected') return { tone: 'warn' as const, text: `${host.name} is offline, so their requests start nothing until it is back` };
+    return { tone: 'ok' as const, text: `Starts runs on ${host.name}` };
+  };
+  const add = async (id: string, name: string) => {
+    setAdding(id);
+    try {
+      const r = await api.call('people.save', { person: blankPerson(id, name), expectedUpdatedAt: null });
+      if (r.ok) { setProblem(null); onPersonAdded(r.person); } else setProblem(r.problems.join('; '));
+    } finally { setAdding(null); }
+  };
+  const owner = people.find(p => p.isOwner);
+  const others = senders.filter(x => x.id !== owner?.discordUserId);
+  const off = !overview.bot.startsOn ? 'Starting runs from Discord is off, so everyone gets dry runs.'
+    : !overview.bot.collaboratorStarts.on ? 'Only your messages start runs; collaborators in People get dry runs.' : null;
+  const row = (key: string, name: ReactNode, detail: ReactNode, tone: 'ok' | 'warn' | 'muted', action?: ReactNode) => (
+    <li key={key} className="flex items-center gap-2 px-3 py-2">
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-2 text-sm">{name}</span>
+        <span className={cx('block text-xs', tone === 'warn' ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')}>{detail}</span>
+      </span>
+      {action}
+    </li>
+  );
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <span className="text-xs font-medium text-muted-foreground">Who the bot answers here</span>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {value.map(v => {
-          const p = people.find(x => x.discordUserId === v);
-          return <Chip key={v} label={p ? p.name : v} mono={!p} onRemove={() => onChange(value.filter(x => x !== v))} />;
+      <span className="text-xs font-medium text-muted-foreground">Who posts here</span>
+      <ul className="divide-y divide-border rounded-md border border-border" aria-label="Who posts here">
+        {owner ? row('owner', <>{owner.name}<Badge>You</Badge></>, machine(owner).text, machine(owner).tone === 'warn' ? 'warn' : 'muted')
+          : row('owner', 'You', 'No People record yet, so your messages start nothing. Add yourself on the People tab.', 'warn')}
+        {others.map(x => {
+          if (x.bot) return row(x.id, <>{x.name}<Badge>Bot</Badge></>, 'Another bot. A collaborator running their own BB answers their own messages through it.', 'muted');
+          const p = people.find(q => q.discordUserId === x.id);
+          if (p) { const m = machine(p); return row(x.id, p.name, m.text, m.tone === 'warn' ? 'warn' : 'muted'); }
+          return row(x.id, x.name, unknown === 'dry-run' ? 'Not in People, so they get dry runs here.' : 'Not in People, so the bot stays silent for them. Their own BB can answer them.', 'muted',
+            <Button size="sm" disabled={adding !== null} onClick={() => void add(x.id, x.name)}><Icon name="plus" className="size-3.5" />Add to People</Button>);
         })}
-        {options.length > 0 && <div className="w-44"><Listbox label="Add a person" value="" placeholder="Add a person" options={options} onChange={add} /></div>}
-        {!typing && <Button size="sm" variant="ghost" onClick={() => setTyping(true)}>Someone not in People</Button>}
-      </div>
-      {typing && (
-        <div className="flex gap-1.5">
-          <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={id} invalid={id.length > 0 && !valid}
-            onChange={e => setId(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter' && valid) { e.preventDefault(); add(id); setId(''); setTyping(false); } }} />
-          <Button disabled={!valid} onClick={() => { add(id); setId(''); setTyping(false); }}><Icon name="plus" className="size-3.5" />Add</Button>
-        </div>
-      )}
-      <span className="text-xs text-muted-foreground">{hint}</span>
+      </ul>
+      {others.length === 0 && <span className="text-xs text-muted-foreground">Nobody else has posted here in the last 30 days.</span>}
+      {problem && <span className="text-xs text-destructive">{problem}</span>}
+      <span className="text-xs text-muted-foreground">The bot answers you and everyone in People, in every channel. {off ?? 'Add someone to People to run their requests on a machine you pick.'}</span>
     </div>
   );
 }

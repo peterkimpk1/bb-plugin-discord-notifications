@@ -70,6 +70,10 @@ export const channelInputSchema = z.object({
   otherProjectIds: z.array(z.string().regex(/^proj_[a-z0-9]+$/)).max(10),
   discordChannelId: discordId.or(z.literal('')),
   keywords: z.array(keywordSchema).max(100),
+  /**
+   * The people a channel once listed. Who is read is set per person on the People page now (Peter,
+   * 2026-12-14): nothing reads this. It is kept so a channel saved before loads and saves as it did.
+   */
   allowedUserIds: z.array(discordId).max(50),
   ceiling: ceilingSchema,
   /**

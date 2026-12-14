@@ -28,7 +28,7 @@ export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; on
     return (
       <span role="group" aria-label="Let collaborators start runs?" className="flex flex-wrap items-center gap-2 rounded-md border border-border px-2 py-1">
         <span className="max-w-xl">
-          A collaborator on a channel's list starts a BB thread from their own message without asking you, on the machine you assigned them in People,
+          A collaborator in People starts a BB thread from their own message without asking you, on the machine you assigned them in People,
           only in projects their record allows, within the channel's and their own ceiling, with no cap. They can steer, answer, stop
           and spawn from their own run's thread only. Messages they sent before this start nothing.
         </span>

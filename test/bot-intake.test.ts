@@ -113,7 +113,7 @@ test('a message id is answered at most once: a duplicate delivery, a resume repl
   } finally { await t.stop(); }
 });
 
-test('the author comes from the gateway event, never the text, and only a listed person\'s new message is answered', async () => {
+test('the author comes from the gateway event, never the text, and only a person\'s own new message is answered; anyone not in People gets what the channel says (Peter, 2026-12-14)', async () => {
   const t = await setup({}, { unknownSenders: 'dry-run' });
   try {
     const a = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
@@ -130,6 +130,8 @@ test('the author comes from the gateway event, never the text, and only a listed
     assert.match(t.repliesIn(a)[0]!, /^\*\*Dry run\.\*\* This bot starts nothing\.[\s\S]*Machine: `host_ak`/);
     assert.match(t.repliesIn(posing)[0]!, /Machine: `host_ak`/, 'the machine is the sender\'s, whoever the text names');
     assert.match(t.repliesIn(none)[0]!, /Machine: none\. You have no People record/);
+    // There is no per-channel list: someone not in People gets a dry run here, as this channel says.
+    assert.match(t.repliesIn(stranger)[0]!, /^\*\*Dry run\.\*\*[\s\S]*You have no People record/);
 
     // The owner answering a collaborator's thread does not act on the collaborator's request.
     const akAsks = t.send({ content: 'Fix the css cleanup on the dashboard', author: { id: AK } });
@@ -137,8 +139,8 @@ test('the author comes from the gateway event, never the text, and only a listed
     t.send({ content: '2', channel_id: akAsks });
     await t.drain();
     assert.equal(t.repliesIn(akAsks).length, 1);
-    for (const id of [stranger, bot, hook, edited, join]) assert.deepEqual(t.repliesIn(id), [], `no reply to ${id}`);
-    assert.ok(!t.http.threads().some(c => [stranger, bot, hook, edited, join].some(id => c.path.includes(id))), 'no thread for them either');
+    for (const id of [bot, hook, edited, join]) assert.deepEqual(t.repliesIn(id), [], `no reply to ${id}`);
+    assert.ok(!t.http.threads().some(c => [bot, hook, edited, join].some(id => c.path.includes(id))), 'no thread for them either');
   } finally { await t.stop(); }
 });
 
@@ -562,14 +564,15 @@ test('a classifier that does not answer in time is cut off and the message is ro
 
 test('a setting changed while a message is being classified applies at the commit, with no reload', async () => {
   const t = await setup({ typesafeApiKey: JEV_KEY });
+  let restore = async () => undefined as unknown;
   try {
     for (const change of [
       { name: 'paused', apply: () => t.harness.behavior.setSettings({ intakePaused: true }), undo: () => t.harness.behavior.setSettings({ intakePaused: false }), state: 'paused' },
-      { name: 'sender removed', apply: () => t.setChannel({ allowedUserIds: [AK] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), state: 'ignored' },
+      { name: 'sender removed from People', apply: async () => { restore = await t.removePerson(AK); }, undo: () => restore(), state: 'ignored' },
     ]) {
       const answer = deferred<Response>();
       t.http.control.respond = call => (call.path === '/v1/systemone' ? answer.promise : undefined);
-      const m = t.send({ content: 'Fix the dated marketing test #chore' });
+      const m = t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK } });
       await until(() => messageRow(t, m)?.state === 'handling');
       await change.apply();
       // The classifier answers; nothing was stopped or reloaded in between.
@@ -584,11 +587,12 @@ test('a setting changed while a message is being classified applies at the commi
   } finally { await t.stop(); }
 });
 
-test('a reply is checked once more when it is sent: a sender removed, or a channel moved, after it was queued gets nothing', async () => {
+test('a reply is checked once more when it is sent: a sender removed from People, or a channel moved, after it was queued gets nothing', async () => {
   const t = await setup();
+  let restore = async () => undefined as unknown;
   try {
     for (const change of [
-      { apply: () => t.setChannel({ allowedUserIds: [PETER] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), error: 'Not sent: the author is not on this channel\'s list' },
+      { apply: async () => { restore = await t.removePerson(AK); }, undo: () => restore(), error: 'Not sent: the sender has no People record and the channel stays silent for them' },
       { apply: () => t.setChannel({ discordChannelId: '777777777777777777' }), undo: () => t.setChannel({ discordChannelId: CH }), error: 'Not sent: not a channel the bot reads' },
       // A pause that came and went while the reply waited: ending it does not release the reply.
       { apply: async () => { await t.harness.behavior.setSettings({ intakePaused: true }); await t.harness.behavior.setSettings({ intakePaused: false }); }, undo: async () => undefined, error: 'Not sent: intake was paused after it was sent' },
@@ -648,10 +652,11 @@ test('work left without a holder is settled while the plugin runs, not only at t
 
 test('a reply is checked again before every request it makes: a pause or a removal while Discord is creating the thread stops the post (read 3, finding 18)', async () => {
   const t = await setup();
+  let restore = async () => undefined as unknown;
   try {
     for (const change of [
       { name: 'paused', apply: () => t.harness.behavior.setSettings({ intakePaused: true }), undo: () => t.harness.behavior.setSettings({ intakePaused: false }), error: 'Not sent: intake is paused' },
-      { name: 'sender removed', apply: () => t.setChannel({ allowedUserIds: [PETER] }), undo: () => t.setChannel({ allowedUserIds: [PETER, AK] }), error: 'Not sent: the author is not on this channel\'s list' },
+      { name: 'sender removed from People', apply: async () => { restore = await t.removePerson(AK); }, undo: () => restore(), error: 'Not sent: the sender has no People record and the channel stays silent for them' },
       { name: 'channel moved', apply: () => t.setChannel({ discordChannelId: '777777777777777777' }), undo: () => t.setChannel({ discordChannelId: CH }), error: 'Not sent: not a channel the bot reads' },
     ]) {
       // The reply's first request, the thread, is out and Discord has not answered.
@@ -1306,5 +1311,24 @@ test('a carried-over place without a verified end gets its baseline from the fir
     t.gw.current.push({ op: 7 });
     await until(async () => !(await t.status()).intake.bot.reason?.includes(CH));
     assert.equal(messageRow(t, old), undefined);
+  } finally { await t.stop(); }
+});
+
+test('everyone who posts in a channel the bot reads is recorded by name for the Channels page, read or not; a stranger in a silent channel gets nothing (Peter, 2026-12-14)', async () => {
+  const t = await setup();
+  try {
+    const stranger = t.send({ content: 'Anyone seen the build?', author: { id: STRANGER, username: 'jordan', global_name: 'Jordan' } });
+    t.send({ content: 'Fix it #chore', author: { id: '444444444444444444', bot: true, username: 'jordans-claudia' } });
+    t.send({ content: 'Fix the dated marketing test #chore', author: { id: AK, username: 'ak' }, member: { nick: 'AK in the server' } });
+    t.send({ content: 'Fix it #chore', webhook_id: '555555555555555555' });
+    t.send({ content: 'Fix it #chore', channel_id: '777777777777777777', author: { id: '666666666666666666', username: 'elsewhere' } });
+    await t.drain();
+    const { senders } = await t.rpc<{ senders: { channelId: string; id: string; name: string; bot: boolean }[] }>('discord.channels');
+    assert.deepEqual(senders.map(x => [x.channelId, x.id, x.name, x.bot]).sort(), [
+      [CH, '444444444444444444', 'jordans-claudia', true],
+      [CH, AK, 'AK in the server', false],
+      [CH, STRANGER, 'Jordan', false],
+    ].sort(), 'by nickname, then display name, then username; no webhook and no channel the bot does not read');
+    assert.deepEqual(t.repliesIn(stranger), [], 'not in People, and the channel stays silent for them');
   } finally { await t.stop(); }
 });

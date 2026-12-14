@@ -231,22 +231,12 @@ test('Peter is mentioned exactly once when the run needs him and once when it is
   } finally { await t.stop(); }
 });
 
-test('a revoked allow-list entry, a pause or steering turned off blocks the next reply and the next press', async () => {
+test('a pause, steering turned off or another owner blocks the next reply and the next press', async () => {
   const t = await live();
   try {
     const { id, run } = await start(t);
     await cardMessage(t, id);
 
-    await t.setChannel({ allowedUserIds: [AK, NO_RECORD] });
-    const revoked = reply(t, id, 'Keep going');
-    await settled(t, revoked);
-    const pressRevoked = await press(t, id, 'Stop');
-    await until(() => !!callbackOf(t, pressRevoked));
-    assert.equal(((callbackOf(t, pressRevoked)!.body as { data?: { flags?: number } }).data?.flags ?? 0) & 64, 64);
-    await ticks();
-    assert.deepEqual([t.world.sends, t.world.bb.stops], [[], []]);
-
-    await t.setChannel({ allowedUserIds: [PETER, AK, NO_RECORD] });
     await t.harness.behavior.setSettings({ intakePaused: true });
     const paused = reply(t, id, 'Keep going');
     await settled(t, paused);
@@ -276,7 +266,7 @@ test('a revoked allow-list entry, a pause or steering turned off blocks the next
   } finally { await t.stop(); }
 });
 
-test('authorization is read again at the moment of the send: a revoke while the run is read stops the reply', async () => {
+test('authorization is read again at the moment of the send: a pause while the run is read stops the reply', async () => {
   const t = await live();
   try {
     const { id, run } = await start(t);
@@ -290,7 +280,7 @@ test('authorization is read again at the moment of the send: a revoke while the 
     reads = 0;
     const m = reply(t, id, 'Keep going');
     await until(() => reads >= 1);
-    await t.setChannel({ allowedUserIds: [AK, NO_RECORD] });
+    await t.harness.behavior.setSettings({ intakePaused: true });
     release();
     await settled(t, m);
     await ticks();
