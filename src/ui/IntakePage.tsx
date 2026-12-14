@@ -9,14 +9,13 @@ import { SeatsPage } from './SeatsPage.tsx';
 import { SEATS_START, type SeatsState } from './seats.ts';
 import { Badge, Button, Icon, Problems, cx, useToast } from './kit.tsx';
 
-/** Routes inside the panel: "" or "channels/<id>", "channels/new", "people", "people/<id>", "people/new", "seats", "learning". */
+/** Routes inside the panel: "" or "channels/<id>" (its route open), "people", "people/<id>", "people/new", "seats", "learning". */
 export type IntakeRoute = { tab: 'channels' | 'people'; id: string | null; creating: boolean } | { tab: 'seats' } | { tab: 'learning' };
 export function parseRoute(subPath: string): IntakeRoute {
   const [head, rest] = subPath.split('/').map(decodeURIComponent);
   if (head === 'learning') return { tab: 'learning' };
   if (head === 'seats') return { tab: 'seats' };
   if (head === 'people') return { tab: 'people', id: rest && rest !== 'new' ? rest : null, creating: rest === 'new' };
-  if (head === 'channels' && rest === 'new') return { tab: 'channels', id: null, creating: true };
   return { tab: 'channels', id: head === 'channels' && rest ? rest : null, creating: false };
 }
 
@@ -66,9 +65,6 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
           <h1 className="text-lg font-semibold">Discord intake</h1>
           <StatusLine o={o} onChange={() => void overview.reload()} />
         </div>
-        {route.tab === 'channels' && !route.creating && (
-          <Button variant="primary" onClick={() => navigate('channels/new')}><Icon name="plus" className="size-3.5" />New channel</Button>
-        )}
         {route.tab === 'people' && !route.creating && (
           <Button variant="primary" onClick={() => navigate('people/new')}><Icon name="plus" className="size-3.5" />Add person</Button>
         )}
@@ -87,13 +83,11 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
         <ChannelsPage
           overview={o}
           channels={list}
+          people={folks}
           selected={route.id}
-          creating={route.creating}
-          onSelect={id => navigate(`channels/${id}`)}
+          onSelect={id => navigate(id ? `channels/${id}` : '')}
           onSaved={replace}
-          onRemoved={id => { channels.set(list.filter(c => c.id !== id)); navigate('', true); }}
-          onCreated={c => { replace(c); navigate(`channels/${c.id}`, true); }}
-          onCancelCreate={() => navigate('', true)}
+          onRemoved={id => channels.set(list.filter(c => c.id !== id))}
         />
       ) : route.tab === 'people' ? (
         <PeoplePage

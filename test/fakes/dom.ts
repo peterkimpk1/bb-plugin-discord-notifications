@@ -145,6 +145,12 @@ export class FakeElement extends FakeNode {
   click() { if (!this.hasAttribute('disabled')) this.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true })); }
   /** There is no layout here, so nothing scrolls. A test that needs a list to scroll gives it rows (`listbox-keyboard.test.ts`). */
   scrollIntoView(_options?: unknown) {}
+  /** Only `[attribute]` selectors, the one shape the page's dialogs ask for. */
+  querySelector(selector: string): FakeElement | null {
+    const m = /^\[([\w-]+)\]$/.exec(selector);
+    if (!m) throw new Error(`The fake DOM takes only [attribute] selectors, not ${selector}`);
+    return this.findAll(e => e.hasAttribute(m[1]!))[0] ?? null;
+  }
   /** Every element under this one that passes the test, in document order. */
   findAll(test: (e: FakeElement) => boolean): FakeElement[] {
     return this.childNodes.flatMap(c => c instanceof FakeElement ? [...(test(c) ? [c] : []), ...c.findAll(test)] : []);

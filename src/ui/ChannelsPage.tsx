@@ -1,23 +1,30 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ChannelInput } from '../intake/channels.ts';
-import type { ChannelView, DirectoryView, Overview, TryResult } from '../rpc.ts';
+import type { ChannelView, DirectoryView, Overview, PersonView, TryResult } from '../rpc.ts';
 import { useApi, useLoad } from './api.ts';
-import { current, pickerNote, pickerOptions } from './picker.ts';
+import { defaultRoute, liveChannels, routeProblems, routeSummary, syncChannels, type ChannelRow, type LiveChannel } from './channel-sync.ts';
+import { pickerNote } from './picker.ts';
 import { effortShown } from '../intake/seat-rules.ts';
-import { Badge, Button, Card, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
+import { Badge, Button, ConfirmDialog, ExternalLink, Field, Icon, Listbox, Problems, TextInput, cx, useToast, type Option } from './kit.tsx';
+
+/**
+ * The Channels page (NM-3860): the Discord server's own channels, synced from the bot's connection,
+ * each with a switch that turns intake on with sane defaults. A route is edited in one drawer with
+ * pickers and one Save. No channel id is typed anywhere.
+ */
 
 export const TRIGGER: Option<ChannelInput['trigger']>[] = [
-  { value: 'mention', label: 'Only when mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
-  { value: 'every', label: 'Every message', detail: 'A message from someone on the list, whether or not it mentions the bot' },
+  { value: 'mention', label: 'When mentioned', detail: 'A message that mentions the bot, in the channel or in one of its threads' },
+  { value: 'every', label: 'Every message', detail: 'A message from someone picked, whether or not it mentions the bot' },
 ];
 export const LEVEL: Option<ChannelInput['level']>[] = [
   { value: 'full', label: 'Everything', detail: 'The route, its reasons, the machine and the BB thread a run started' },
   { value: 'summary', label: 'A summary', detail: 'The state, the route and the task key' },
 ];
 export const PR_LIMIT: Option<'none' | 'draft' | 'ready'>[] = [
-  { value: 'none', label: 'No pull request', detail: 'The brief asks for commits on the branch only' },
-  { value: 'draft', label: 'Draft pull request', detail: 'The brief asks for a draft at most' },
-  { value: 'ready', label: 'Ready pull request', detail: 'The brief asks for a ready pull request at most' },
+  { value: 'none', label: 'No PR', detail: 'The brief asks for commits on the branch only' },
+  { value: 'draft', label: 'Draft PR', detail: 'The brief asks for a draft at most' },
+  { value: 'ready', label: 'Ready PR', detail: 'The brief asks for a ready pull request at most' },
 ];
 
 const toInput = (c: ChannelView): ChannelInput => ({
@@ -27,361 +34,549 @@ const toInput = (c: ChannelView): ChannelInput => ({
   runsAtOnce: c.runsAtOnce, trigger: c.trigger, level: c.level,
 });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+const list = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
-export function ChannelsPage({ overview, channels, selected, onSelect, onSaved, onRemoved, creating, onCreated, onCancelCreate }: {
-  overview: Overview; channels: ChannelView[]; selected: string | null; onSelect: (id: string) => void;
-  onSaved: (c: ChannelView) => void; onRemoved: (id: string) => void;
-  creating: boolean; onCreated: (c: ChannelView) => void; onCancelCreate: () => void;
+/** The Discord channel ids listed on the last visit, kept in this browser only. Nothing depends on it but the "New" badge. */
+const SEEN_KEY = 'discord-intake:seen-channels';
+function readSeen(): Set<string> | null {
+  try { const raw = localStorage.getItem(SEEN_KEY); return raw ? new Set(JSON.parse(raw) as string[]) : null; } catch { return null; }
+}
+function writeSeen(ids: string[]) {
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(ids)); } catch { /* a private window keeps nothing */ }
+}
+
+export function ChannelsPage({ overview, channels, people, selected, onSelect, onSaved, onRemoved }: {
+  overview: Overview; channels: ChannelView[]; people: PersonView[]; selected: string | null;
+  onSelect: (id: string | null) => void; onSaved: (c: ChannelView) => void; onRemoved: (id: string) => void;
 }) {
-  const channel = channels.find(c => c.id === selected) ?? channels[0] ?? null;
-  return (
-    <div className="flex flex-col gap-4 md:flex-row md:items-start">
-      <nav aria-label="Channels" className="md:sticky md:top-0 md:w-64 md:shrink-0">
-        <ul className="flex gap-2 overflow-x-auto pb-1 md:flex-col md:gap-1 md:overflow-visible md:pb-0">
-          {channels.map(c => (
-            <li key={c.id} className="shrink-0 md:shrink">
-              <button
-                type="button"
-                aria-current={c.id === channel?.id ? 'page' : undefined}
-                onClick={() => onSelect(c.id)}
-                className={cx(
-                  'grid w-full grid-cols-[16px_1fr] items-start gap-x-2.5 rounded-md border px-3 py-2 text-left',
-                  c.id === channel?.id ? 'border-border bg-accent' : 'border-transparent hover:bg-accent/60',
-                )}
-              >
-                <Icon name="hash" className="mt-0.5 text-muted-foreground" />
-                <span className="min-w-0">
-                  <span className="flex items-center gap-2 text-sm font-medium">
-                    <span className="truncate">{c.name}</span>
-                    {c.isDefault && <Badge>Default</Badge>}
-                  </span>
-                  <span className="block truncate text-xs text-muted-foreground">{summaryLine(c, overview)}</span>
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </nav>
-      <div className="min-w-0 flex-1">
-        {creating ? <NewChannel overview={overview} channels={channels} onCreated={onCreated} onCancel={onCancelCreate} />
-          : channel ? <ChannelDetail key={channel.id} overview={overview} channel={channel} onSaved={onSaved} onRemoved={onRemoved} />
-            : <p className="text-sm text-muted-foreground">No channels yet.</p>}
-      </div>
-    </div>
-  );
-}
-
-function summaryLine(c: ChannelView, overview: Overview) {
-  const project = overview.projects.find(p => p.id === c.projectId)?.name;
-  const people = c.allowedUserIds.length;
-  return [project ?? 'No project', `${people} ${people === 1 ? 'person' : 'people'}`, c.webhookSet ? null : 'no webhook'].filter(Boolean).join(' · ');
-}
-
-function NewChannel({ overview, channels, onCreated, onCancel }: { overview: Overview; channels: ChannelView[]; onCreated: (c: ChannelView) => void; onCancel: () => void }) {
-  const api = useApi();
-  const [name, setName] = useState('');
-  const [area, setArea] = useState('');
-  const [projectId, setProjectId] = useState('');
-  const [problems, setProblems] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
-  const id = slugify(name);
-  const create = async () => {
-    setSaving(true);
-    const blank: ChannelInput = {
-      id, name: name.trim(), area: area.trim(), projectId, otherProjectIds: [], discordChannelId: '', keywords: [], allowedUserIds: [],
-      ceiling: { seats: [], permissionMode: 'accept-edits', pullRequest: 'draft' }, perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', runsAtOnce: 1, trigger: 'mention', level: 'full',
-    };
-    const r = await api.call('channels.save', { channel: blank, expectedUpdatedAt: null });
-    setSaving(false);
-    if (r.ok) onCreated(r.channel); else setProblems(r.problems);
-  };
-  const taken = channels.some(c => c.id === id);
-  return (
-    <Card title="New channel" description="It starts closed: the bot answers nobody here until you add people and seats.">
-      <Problems problems={problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Name" hint={id ? `Type --channel ${id} to dry-run it` : 'Lowercase letters, digits and dashes work best'} error={taken ? 'A channel with this name exists' : undefined}>
-          <TextInput autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="storefront" invalid={taken} />
-        </Field>
-        <Field label="Area" hint="One line Jev reads as context">
-          <TextInput value={area} onChange={e => setArea(e.target.value)} placeholder="Shopify storefront and checkout" />
-        </Field>
-        <Field label="BB project">
-          <Listbox label="BB project" value={projectId} onChange={setProjectId} options={overview.projects.map(p => ({ value: p.id, label: p.name }))} />
-        </Field>
-      </div>
-      <div className="mt-4 flex justify-end gap-2">
-        <Button variant="ghost" onClick={onCancel}>Cancel</Button>
-        <Button variant="primary" disabled={!id || taken || saving} onClick={create}>{saving ? 'Adding…' : 'Add channel'}</Button>
-      </div>
-    </Card>
-  );
-}
-
-/** One card's draft over the saved channel. Each card saves only its own fields. */
-function useDraft<K extends keyof ChannelInput>(channel: ChannelView, keys: readonly K[], onSaved: (c: ChannelView) => void) {
   const api = useApi();
   const toast = useToast();
-  const saved = useMemo(() => {
-    const picked = {} as Pick<ChannelInput, K>;
-    for (const k of keys) picked[k] = channel[k];
-    return picked;
-  }, [channel, keys]);
-  const [draft, setDraft] = useState(saved);
-  const [problems, setProblems] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
-  // Reset only when this card's own saved fields change, so saving one card keeps another card's edits.
-  const savedKey = JSON.stringify(saved);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { setDraft(saved); setProblems([]); }, [savedKey]);
-  const dirty = keys.filter(k => !same(draft[k], saved[k])).length;
-  return {
-    draft, problems, saving, dirty,
-    set<F extends K>(key: F, value: ChannelInput[F]) { setDraft(d => ({ ...d, [key]: value })); },
-    discard() { setDraft(saved); setProblems([]); },
-    async save() {
-      setSaving(true);
-      const r = await api.call('channels.save', { channel: { ...toInput(channel), ...draft }, expectedUpdatedAt: channel.updatedAt });
-      setSaving(false);
-      if (!r.ok) { setProblems(r.problems); return; }
-      setProblems([]);
+  const dir = useLoad(a => a.call('discord.channels', null));
+  const [seen] = useState(readSeen);
+  const synced = useMemo(() => syncChannels(dir.data ?? null, channels, seen), [dir.data, channels, seen]);
+  const ids = liveChannels(dir.data ?? null).map(c => c.id);
+  useEffect(() => { if (ids.length) writeSeen(ids); }, [ids.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [busy, setBusy] = useState<string | null>(null);
+  const [off, setOff] = useState<ChannelView | null>(null);
+  const open = channels.find(c => c.id === selected) ?? null;
+  const live = open ? liveChannels(dir.data ?? null).find(c => c.id === open.discordChannelId) ?? null : null;
+
+  const turnOn = async (c: LiveChannel) => {
+    setBusy(c.id);
+    try {
+      const r = await api.call('channels.save', { channel: defaultRoute(c, channels, overview, people), expectedUpdatedAt: null });
+      if (!r.ok) { toast(r.problems.join('; ')); return; }
       onSaved(r.channel);
-      toast('Saved');
-    },
+      toast(`#${c.name} is on with the defaults`, () => void remove(r.channel, true));
+    } finally { setBusy(null); }
   };
-}
+  const remove = async (c: ChannelView, quiet = false) => {
+    const r = await api.call('channels.remove', { id: c.id });
+    if (!r.ok) { toast(r.problems.join('; ')); return; }
+    onRemoved(c.id);
+    if (!quiet) toast(`Intake is off in #${c.name}`);
+  };
+  const takeNames = async () => {
+    for (const row of synced.renamed) {
+      const r = await api.call('channels.save', { channel: { ...toInput(row.route!), name: row.live!.name }, expectedUpdatedAt: row.route!.updatedAt });
+      if (r.ok) onSaved(r.channel); else toast(r.problems.join('; '));
+    }
+  };
 
-function ChannelDetail({ overview, channel, onSaved, onRemoved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void; onRemoved: (id: string) => void }) {
-  const api = useApi();
-  const toast = useToast();
-  const [confirm, setConfirm] = useState(false);
-  const s = channel.stats;
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="flex items-center gap-2 text-xl font-semibold"><Icon name="hash" className="size-5 text-muted-foreground" />{channel.name}</h2>
-          <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-            {s.today} today · {s.messages} recorded · {s.routed} routed · {s.asked} asked · {s.refused} refused
-          </p>
-        </div>
-      </div>
-      {channel.isDefault && (
-        <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          The default channel is the existing notifications webhook. Questions, completions, stops and failures keep posting there unchanged.
-        </p>
+    <div className="flex flex-col gap-4">
+      <ServerBar directory={dir.data ?? null} error={dir.error} reloading={dir.data === undefined} onSync={() => void dir.reload()} />
+      {(synced.renamed.length > 0 || synced.deleted.length > 0 || synced.fresh.length > 0) && (
+        <Changes synced={synced} onTakeNames={() => void takeNames()} onRemove={c => void remove(c)} />
       )}
-      <RepliesCard overview={overview} channel={channel} onSaved={onSaved} />
-      <WhereCard overview={overview} channel={channel} onSaved={onSaved} />
-      <PeopleCard overview={overview} channel={channel} onSaved={onSaved} />
-      <CeilingCard overview={overview} channel={channel} onSaved={onSaved} />
-      <StartsCard overview={overview} channel={channel} onSaved={onSaved} />
-      <KeywordsCard overview={overview} channel={channel} onSaved={onSaved} />
-      <WebhookCard channel={channel} onSaved={onSaved} />
-      <TryCard channel={channel} />
-      {!channel.isDefault && (
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-4 py-3">
-          <div className="min-w-0">
-            <h3 className="text-sm font-semibold">Remove this channel</h3>
-            <p className="text-xs text-muted-foreground">Deletes its settings and its webhook. Messages already recorded stay in the ledger.</p>
-          </div>
-          <Button variant="danger" size="sm" onClick={() => setConfirm(true)}>Remove #{channel.name}</Button>
+      {!overview.jevConfigured && <NoKeyNote />}
+      {synced.groups.map(g => (
+        <section key={g.title} aria-label={g.title}>
+          <h3 className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{g.title}</h3>
+          <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+            {g.rows.map(row => (
+              <ChannelLine key={row.live!.id} row={row} overview={overview} people={people} busy={busy === row.live!.id}
+                onToggle={() => (row.route ? setOff(row.route) : void turnOn(row.live!))}
+                onOpen={() => row.route && onSelect(row.route.id)} />
+            ))}
+          </ul>
+        </section>
+      ))}
+      {synced.unlinked.length > 0 && (
+        <section aria-label="Not linked to a Discord channel">
+          <h3 className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Not linked to a channel the bot can see</h3>
+          <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+            {synced.unlinked.map(r => (
+              <li key={r.id}>
+                <button type="button" onClick={() => onSelect(r.id)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-accent/60">
+                  <Icon name="hash" className="text-muted-foreground" />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2 text-sm font-medium">{r.name}{r.isDefault && <Badge>Notifications</Badge>}</span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {r.isDefault ? 'The notifications webhook. Questions, completions, stops and failures post here.' : r.discordChannelId ? 'Its Discord channel is not listed yet.' : 'Link it to a Discord channel to read messages there.'}
+                    </span>
+                  </span>
+                  <Icon name="chevron" className="-rotate-90 text-muted-foreground" />
+                </button>
+              </li>
+            ))}
+          </ul>
         </section>
       )}
+      {open && (
+        <RouteDrawer key={open.id} overview={overview} channel={open} live={live} people={people} directory={dir.data ?? null}
+          onClose={() => onSelect(null)} onSaved={onSaved} onRemove={() => setOff(open)} />
+      )}
       <ConfirmDialog
-        open={confirm}
-        title={`Remove #${channel.name}?`}
-        body={<>Its settings and its webhook are deleted. Messages already recorded stay in the ledger. This cannot be undone.</>}
-        confirm="Remove channel"
-        onCancel={() => setConfirm(false)}
-        onConfirm={async () => {
-          setConfirm(false);
-          const r = await api.call('channels.remove', { id: channel.id });
-          if (r.ok) { onRemoved(channel.id); toast(`Removed #${channel.name}`); } else toast(r.problems.join('; '));
-        }}
+        open={off !== null}
+        title={`Turn intake off in #${off?.name ?? ''}?`}
+        body={<>The bot stops reading this channel, and its route ({off ? routeSummary(off, overview, people) : ''}) is deleted. Messages already recorded stay in the ledger.</>}
+        confirm="Turn off"
+        onCancel={() => setOff(null)}
+        onConfirm={() => { const c = off!; setOff(null); if (selected === c.id) onSelect(null); void remove(c); }}
       />
     </div>
   );
 }
 
-const REPLIES = ['trigger', 'level', 'unknownSenders'] as const;
-function RepliesCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, REPLIES, onSaved);
-  const bot = overview.bot.user ? `@${overview.bot.user}` : 'the bot';
+/** The server the list comes from, whether it is live, and Sync now. With no list, what to do first. */
+function ServerBar({ directory, error, reloading, onSync }: { directory: DirectoryView | null; error: string | null; reloading: boolean; onSync: () => void }) {
+  const note = pickerNote(directory, error);
+  const servers = directory?.guilds.map(g => g.name) ?? [];
   return (
-    <Card title="Replies" description={overview.bot.startsOn
-      ? `The bot reacts to a message as soon as it reads it, then replies in a thread under it. ${overview.bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own messages' : 'The owner\'s own message'} can start a run (see Starting runs); everyone else gets the route it would take.`
-      : 'The bot reacts to a message as soon as it reads it, then replies in a thread under it with the route it would take. It starts nothing.'}
-      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
-      <Problems problems={d.problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Answers" hint={d.draft.trigger === 'mention' ? `Mention ${bot}, the bot's user. Mentioning one of its roles does not count.` : 'Every message from someone on the list, mentioned or not'}>
-          <Listbox<ChannelView['trigger']> label="Answers" value={d.draft.trigger} options={TRIGGER} onChange={v => d.set('trigger', v)} />
-        </Field>
-        <Field label="Replies show" hint={d.draft.level === 'summary' ? 'No reasons, machine names, BB thread names, repository paths or file names' : 'Use a summary in a channel people outside the team can read'}>
-          <Listbox<ChannelView['level']> label="Replies show" value={d.draft.level} options={LEVEL} onChange={v => d.set('level', v)} />
-        </Field>
-        <Field label="People without a record" hint="Someone on the list who has no People record. In a shared channel their own BB's bot answers them.">
-          <Listbox<ChannelView['unknownSenders']>
-            label="People without a record"
-            value={d.draft.unknownSenders}
-            options={[{ value: 'silent', label: 'Stay silent' }, { value: 'dry-run', label: 'Reply with a dry run' }]}
-            onChange={v => d.set('unknownSenders', v)}
-          />
-        </Field>
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm text-muted-foreground">
+          {note === null || note === 'waiting'
+            ? <>Channels in <span className="font-medium text-foreground">{list(servers)}</span>, as Discord has them now. Turn intake on for a channel to have the bot read it.</>
+            : 'Channels come from the Discord server the bot is in.'}
+        </p>
+        {directory && directory.state !== 'off' && (
+          <Button size="sm" onClick={onSync} disabled={reloading}><Icon name="undo" className="size-3.5" />Sync now</Button>
+        )}
       </div>
-      {!overview.jevConfigured && <NoKeyNote every={d.draft.trigger === 'every'} />}
-    </Card>
+      {note === 'error' && <Note tone="warn">The channel list did not load: {error}</Note>}
+      {note === 'reading' && <p className="text-xs text-muted-foreground">Reading the server's channels…</p>}
+      {note === 'off' && <Steps directory={directory} first="Set the bot token in plugin settings." />}
+      {note === 'stopped' && <Note tone="warn">The bot has stopped, so the channel list is not current. The status line above says why.</Note>}
+      {note === 'not-online' && <Note tone="info">The bot is connecting. Sync once it is online.</Note>}
+      {note === 'waiting' && directory && <Note tone="info">Discord has not sent {directory.waiting === 1 ? 'one of the bot\'s servers' : `${directory.waiting} of the bot's servers`} yet, so some channels may be missing. Sync in a moment.</Note>}
+      {note === 'no-text-channels' && <Note tone="info">The bot's server has no text channel it can use. Add one in Discord, then sync.</Note>}
+      {note === 'no-server' && directory && <Steps directory={directory} />}
+    </div>
   );
 }
 
-/** What changes without the TypeSafe key, said once on the Channels page and once on the Intake page. */
-export function NoKeyNote({ every }: { every?: boolean }) {
+/** The set-up steps, from no token or no server to a channel the bot reads. */
+function Steps({ directory, first }: { directory: DirectoryView | null; first?: string }) {
+  return (
+    <ol className="list-decimal space-y-1 rounded-md border border-border bg-muted/40 py-3 pl-8 pr-3 text-sm text-muted-foreground">
+      {first && <li>{first}</li>}
+      <li>
+        {directory?.inviteUrl ? <><ExternalLink href={directory.inviteUrl}>Invite the bot</ExternalLink> to your server. </> : 'Invite the bot to your server from the Discord developer portal (OAuth2, bot scope). '}
+        You need Manage Server there.
+      </li>
+      <li>In the developer portal, turn on Message Content Intent on the bot's page.</li>
+      <li>Sync, then turn intake on for a channel.</li>
+      <li>Open the channel and use Test to send a dry run.</li>
+    </ol>
+  );
+}
+
+function Changes({ synced, onTakeNames, onRemove }: { synced: ReturnType<typeof syncChannels>; onTakeNames: () => void; onRemove: (c: ChannelView) => void }) {
+  return (
+    <section aria-label="Changed in Discord" className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-4 py-3">
+      <h3 className="text-sm font-semibold">Changed in Discord</h3>
+      <ul className="mt-2 space-y-2 text-sm">
+        {synced.fresh.length > 0 && (
+          <li className="flex flex-wrap items-center gap-2">
+            <Badge tone="info">New</Badge>
+            <span>{list(synced.fresh.map(r => `#${r.live!.name}`))}. Intake is off until you turn it on.</span>
+          </li>
+        )}
+        {synced.renamed.length > 0 && (
+          <li className="flex flex-wrap items-center gap-2">
+            <Badge tone="warn">Renamed</Badge>
+            <span className="min-w-0">{list(synced.renamed.map(r => `#${r.renamedFrom} is now #${r.live!.name}`))}. The bot still reads {synced.renamed.length === 1 ? 'it' : 'them'}.</span>
+            <Button size="sm" onClick={onTakeNames}>Use Discord's {synced.renamed.length === 1 ? 'name' : 'names'}</Button>
+          </li>
+        )}
+        {synced.deleted.map(c => (
+          <li key={c.id} className="flex flex-wrap items-center gap-2">
+            <Badge tone="bad">Deleted</Badge>
+            <span className="min-w-0">#{c.name} is gone from Discord. Its route reads nothing.</span>
+            <Button size="sm" variant="danger" onClick={() => onRemove(c)}>Remove route</Button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function ChannelLine({ row, overview, people, busy, onToggle, onOpen }: {
+  row: ChannelRow; overview: Overview; people: PersonView[]; busy: boolean; onToggle: () => void; onOpen: () => void;
+}) {
+  const c = row.live!;
+  const r = row.route;
+  const top = r ? routeProblems(toInput(r), c, overview, people, null)[0]
+    : c.missing.includes('View Channel') ? { tone: 'bad' as const, text: 'The bot cannot see this channel. Allow it View Channel in Discord to turn intake on.' }
+    : c.missing.length ? { tone: 'bad' as const, text: `The bot is missing ${list(c.missing)} here` } : undefined;
+  const name = c.label;
+  return (
+    <li className="flex items-center gap-3 px-3 py-2.5">
+      <Switch on={!!r} label={`Intake in ${name}`} disabled={busy || (!r && c.missing.includes('View Channel'))} onChange={onToggle} />
+      <button type="button" onClick={onOpen} disabled={!r} className={cx('flex min-w-0 flex-1 items-center gap-3 text-left', r && 'rounded hover:bg-accent/60')}>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+            <span className="truncate">{name}</span>
+            {c.kind === 'announcement' && <Badge>Announcement</Badge>}
+            {r?.isDefault && <Badge>Notifications</Badge>}
+            {row.fresh && <Badge tone="info">New</Badge>}
+            {row.renamedFrom && <span className="text-xs font-normal text-muted-foreground">was #{row.renamedFrom}</span>}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">{r ? routeSummary(r, overview, people) : 'Intake off'}</span>
+          {top && <span className={cx('mt-0.5 flex items-center gap-1 text-xs', top.tone === 'bad' ? 'text-destructive' : 'text-amber-600 dark:text-amber-400')}><Icon name="alert" className="size-3" />{top.text}</span>}
+        </span>
+        {r && <Icon name="chevron" className="-rotate-90 text-muted-foreground" />}
+      </button>
+    </li>
+  );
+}
+
+function Switch({ on, label, disabled, onChange }: { on: boolean; label: string; disabled?: boolean; onChange: () => void }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} aria-label={label} title={on ? 'Turn intake off' : 'Turn intake on'} disabled={disabled} onClick={onChange}
+      className={cx('relative h-5 w-9 shrink-0 rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50',
+        on ? 'border-primary bg-primary' : 'border-border bg-muted')}>
+      <span className={cx('absolute left-0 top-0.5 size-3.5 rounded-full bg-background shadow transition-transform', on ? 'translate-x-4' : 'translate-x-0.5')} />
+    </button>
+  );
+}
+
+function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: Option<T>[]; onChange: (v: T) => void }) {
+  const detail = options.find(o => o.value === value)?.detail;
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <div role="radiogroup" aria-label={label} className="inline-flex w-fit rounded-md border border-border p-0.5">
+        {options.map(o => (
+          <button key={o.value} type="button" role="radio" aria-checked={o.value === value} onClick={() => onChange(o.value)}
+            className={cx('h-7 rounded px-2.5 text-xs', o.value === value ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground')}>
+            {o.label}
+          </button>
+        ))}
+      </div>
+      {detail && <span className="text-xs text-muted-foreground">{detail}</span>}
+    </div>
+  );
+}
+
+function Stepper({ label, value, min, max, hint, onChange }: { label: string; value: number; min: number; max: number; hint: string; onChange: (v: number) => void }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <div className="inline-flex w-fit items-center rounded-md border border-border">
+        <button type="button" aria-label={`Fewer ${label.toLowerCase()}`} disabled={value <= min} onClick={() => onChange(value - 1)} className="grid size-7 place-items-center text-muted-foreground hover:bg-accent disabled:opacity-40">−</button>
+        <span className="w-8 text-center text-sm tabular-nums" aria-live="polite">{value}</span>
+        <button type="button" aria-label={`More ${label.toLowerCase()}`} disabled={value >= max} onClick={() => onChange(value + 1)} className="grid size-7 place-items-center text-muted-foreground hover:bg-accent disabled:opacity-40">+</button>
+      </div>
+      <span className="text-xs text-muted-foreground">{hint}</span>
+    </div>
+  );
+}
+
+/** One route, edited in one drawer with one Save; Test runs a dry run through it. */
+function RouteDrawer({ overview, channel, live, people, directory, onClose, onSaved, onRemove }: {
+  overview: Overview; channel: ChannelView; live: LiveChannel | null; people: PersonView[]; directory: DirectoryView | null;
+  onClose: () => void; onSaved: (c: ChannelView) => void; onRemove: () => void;
+}) {
+  const api = useApi();
+  const toast = useToast();
+  const saved = useMemo(() => toInput(channel), [channel]);
+  const [draft, setDraft] = useState(saved);
+  const [tab, setTab] = useState<'route' | 'test'>('route');
+  const [problems, setProblems] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const dirty = !same(draft, saved);
+  const set = <K extends keyof ChannelInput>(k: K, v: ChannelInput[K]) => setDraft(d => ({ ...d, [k]: v }));
+  const issues = routeProblems(draft, live, overview, people, directory?.user ?? null);
+  const blocking = issues.filter(i => i.blocks);
+  const close = () => (dirty ? setConfirmClose(true) : onClose());
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    ref.current?.focus();
+    return () => document.removeEventListener('keydown', onKey);
+  });
+  const save = async () => {
+    setSaving(true);
+    try {
+      const r = await api.call('channels.save', { channel: draft, expectedUpdatedAt: channel.updatedAt });
+      if (!r.ok) { setProblems(r.problems); return; }
+      setProblems([]);
+      onSaved(r.channel);
+      toast(`Saved #${r.channel.name}`);
+    } finally { setSaving(false); }
+  };
+  const projects = overview.projects.map(p => ({ value: p.id, label: p.name }));
+  const others = projects.filter(p => p.value !== draft.projectId && !draft.otherProjectIds.includes(p.value));
+  const linkable = liveChannels(directory).map(c => ({ value: c.id, label: c.label, group: c.category ?? c.guild, detail: c.missing.length ? `Missing ${c.missing.join(', ')}` : 'Ready' }));
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/30" onPointerDown={e => { if (e.target === e.currentTarget) close(); }}>
+      <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Route for #${channel.name}`}
+        className="flex h-full w-full max-w-xl flex-col border-l border-border bg-background text-foreground shadow-xl focus:outline-none">
+        <header className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-base font-semibold"><Icon name="hash" className="text-muted-foreground" /><span className="truncate">{live?.name || channel.name}</span></h2>
+            <p className="text-xs text-muted-foreground tabular-nums">
+              {live ? `${live.category ?? 'No category'} · ${live.kind === 'announcement' ? 'Announcement channel' : 'Text channel'}` : channel.isDefault ? 'Notifications channel' : 'Not linked'}
+              {' · '}{channel.stats.today} today · {channel.stats.messages} recorded
+            </p>
+          </div>
+          <Button size="sm" variant="ghost" aria-label="Close" onClick={close}><Icon name="x" /></Button>
+        </header>
+        <div role="tablist" aria-label="Route" className="flex gap-1 border-b border-border px-4">
+          {(['route', 'test'] as const).map(t => (
+            <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
+              className={cx('-mb-px h-9 border-b-2 px-3 text-sm', tab === t ? 'border-primary font-medium' : 'border-transparent text-muted-foreground hover:text-foreground')}>
+              {t === 'route' ? 'Route' : 'Test'}
+            </button>
+          ))}
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          {tab === 'test' ? <TryPanel channel={channel} /> : (
+            <div className="flex flex-col gap-4">
+              <Problems problems={problems} />
+              {issues.length > 0 && (
+                <ul className="space-y-1.5">
+                  {issues.map(i => (
+                    <li key={i.text} className={cx('flex gap-2 rounded-md border px-3 py-2 text-xs', i.tone === 'bad' ? 'border-destructive/40 bg-destructive/5 text-destructive' : 'border-amber-500/40 bg-amber-500/10 text-muted-foreground')}>
+                      <Icon name="alert" className="mt-px size-3.5" />{i.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!live && !channel.isDefault && (
+                <Field label="Discord channel" hint="The bot reads messages from this channel">
+                  <Listbox label="Discord channel" value={draft.discordChannelId} placeholder="Pick a channel" options={linkable} onChange={v => set('discordChannelId', v)} />
+                </Field>
+              )}
+              <Field label="BB project" hint="Runs start in this project unless a message names another one allowed here">
+                <Listbox label="BB project" value={draft.projectId} options={projects} invalid={!draft.projectId} onChange={v => set('projectId', v)} />
+              </Field>
+              <div className="flex min-w-0 flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">Other projects a message may name</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {draft.otherProjectIds.map(id => <Chip key={id} label={overview.projects.find(p => p.id === id)?.name ?? id} onRemove={() => set('otherProjectIds', draft.otherProjectIds.filter(x => x !== id))} />)}
+                  {others.length > 0 && <div className="w-44"><Listbox label="Add a project" value="" placeholder="Add a project" options={others} onChange={v => set('otherProjectIds', [...draft.otherProjectIds, v])} /></div>}
+                </div>
+                <span className="text-xs text-muted-foreground">With project:&lt;name&gt; in the message</span>
+              </div>
+              <PeoplePicker people={people} value={draft.allowedUserIds} onChange={v => set('allowedUserIds', v)} startsOn={overview.bot.startsOn} collaborators={overview.bot.collaboratorStarts.on} />
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Segmented label="Answers" value={draft.trigger} options={TRIGGER} onChange={v => set('trigger', v)} />
+                <Segmented label="Pull request limit" value={draft.ceiling.pullRequest} options={PR_LIMIT} onChange={v => set('ceiling', { ...draft.ceiling, pullRequest: v })} />
+                <Segmented label="Replies show" value={draft.level} options={LEVEL} onChange={v => set('level', v)} />
+                <Stepper label="Runs at once" value={draft.runsAtOnce} min={0} max={20} onChange={v => set('runsAtOnce', v)}
+                  hint={draft.runsAtOnce === 0 ? '0: this channel starts nothing' : 'Every run starts in the auto permission mode'} />
+              </div>
+              <details className="rounded-md border border-border">
+                <summary className="cursor-pointer select-none px-3 py-2 text-sm font-medium">More options</summary>
+                <div className="flex flex-col gap-4 border-t border-border px-3 py-3">
+                  <Field label="Context for the classifier" hint="One line Jev reads about what people ask for here">
+                    <TextInput value={draft.area} onChange={e => set('area', e.target.value)} placeholder="Shopify storefront and checkout" />
+                  </Field>
+                  <Field label="Seats it can route to" hint="Each seat's model and effort are on the Seats tab">
+                    <SeatPicker seats={overview.registry.seats} selected={draft.ceiling.seats}
+                      onToggle={s => set('ceiling', { ...draft.ceiling, seats: draft.ceiling.seats.includes(s) ? draft.ceiling.seats.filter(x => x !== s) : [...draft.ceiling.seats, s] })} />
+                  </Field>
+                  <Keywords overview={overview} value={draft.keywords} onChange={v => set('keywords', v)} />
+                  <Segmented label="Someone picked with no People record" value={draft.unknownSenders}
+                    options={[{ value: 'silent', label: 'Stay silent', detail: 'In a shared channel their own BB\'s bot answers them' }, { value: 'dry-run', label: 'Dry run', detail: 'They get the route their message would take' }]}
+                    onChange={v => set('unknownSenders', v)} />
+                  {live && !channel.isDefault && (
+                    <Field label="Discord channel" hint="Move this route to another channel">
+                      <Listbox label="Discord channel" value={draft.discordChannelId} options={linkable} onChange={v => set('discordChannelId', v)} />
+                    </Field>
+                  )}
+                  <Webhook channel={channel} onSaved={onSaved} />
+                  {!channel.isDefault && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">Turning intake off deletes this route. Recorded messages stay.</span>
+                      <Button size="sm" variant="danger" onClick={onRemove}>Turn intake off</Button>
+                    </div>
+                  )}
+                </div>
+              </details>
+            </div>
+          )}
+        </div>
+        {tab === 'route' && (
+          <footer className="flex items-center justify-end gap-2 border-t border-border px-4 py-3">
+            {dirty && <span className="mr-auto flex items-center gap-1.5 text-xs text-muted-foreground"><span className="size-1.5 rounded-full bg-amber-500" />Not saved</span>}
+            <Button variant="ghost" disabled={!dirty || saving} onClick={() => { setDraft(saved); setProblems([]); }}>Discard</Button>
+            <Button variant="primary" disabled={!dirty || saving || blocking.length > 0} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</Button>
+          </footer>
+        )}
+      </div>
+      <ConfirmDialog open={confirmClose} title="Discard changes?" body="This route has changes that are not saved." confirm="Discard"
+        onCancel={() => setConfirmClose(false)} onConfirm={() => { setConfirmClose(false); onClose(); }} />
+    </div>
+  );
+}
+
+/** Who the bot answers here, picked from People by name; someone not in People by their Discord user id. */
+function PeoplePicker({ people, value, onChange, startsOn, collaborators }: { people: PersonView[]; value: string[]; onChange: (v: string[]) => void; startsOn: boolean; collaborators: boolean }) {
+  const [typing, setTyping] = useState(false);
+  const [id, setId] = useState('');
+  const valid = /^\d{17,20}$/.test(id);
+  const add = (v: string) => { if (!value.includes(v)) onChange([...value, v]); };
+  const options = people.filter(p => !value.includes(p.discordUserId)).map(p => ({ value: p.discordUserId, label: p.name, detail: p.isOwner ? 'Owner' : p.hostId ? 'Has a machine' : 'No machine' }));
+  const hint = !startsOn ? 'Starting runs from Discord is off, so everyone here gets dry runs.'
+    : collaborators ? 'The owner and collaborators with a machine start runs; anyone else gets a dry run.'
+      : 'The owner starts runs; anyone else gets a dry run.';
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-xs font-medium text-muted-foreground">Who the bot answers here</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {value.map(v => {
+          const p = people.find(x => x.discordUserId === v);
+          return <Chip key={v} label={p ? p.name : v} mono={!p} onRemove={() => onChange(value.filter(x => x !== v))} />;
+        })}
+        {options.length > 0 && <div className="w-44"><Listbox label="Add a person" value="" placeholder="Add a person" options={options} onChange={add} /></div>}
+        {!typing && <Button size="sm" variant="ghost" onClick={() => setTyping(true)}>Someone not in People</Button>}
+      </div>
+      {typing && (
+        <div className="flex gap-1.5">
+          <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={id} invalid={id.length > 0 && !valid}
+            onChange={e => setId(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter' && valid) { e.preventDefault(); add(id); setId(''); setTyping(false); } }} />
+          <Button disabled={!valid} onClick={() => { add(id); setId(''); setTyping(false); }}><Icon name="plus" className="size-3.5" />Add</Button>
+        </div>
+      )}
+      <span className="text-xs text-muted-foreground">{hint}</span>
+    </div>
+  );
+}
+
+function Keywords({ overview, value, onChange }: { overview: Overview; value: ChannelInput['keywords']; onChange: (v: ChannelInput['keywords']) => void }) {
+  const work = overview.registry.work.map(w => ({ value: w.key, label: w.key, detail: w.seats.join(' + ') }));
+  const update = (i: number, patch: Partial<{ word: string; work: string }>) => onChange(value.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-xs font-medium text-muted-foreground">Keywords</span>
+      {value.map((r, i) => (
+        <div key={i} className="grid grid-cols-[1fr_1fr_28px] items-center gap-2">
+          <TextInput aria-label="Keyword" placeholder="migration" value={r.word} invalid={r.word.trim().length < 2} onChange={e => update(i, { word: e.target.value })} />
+          <Listbox label="Work type" value={r.work} options={work} invalid={!r.work} onChange={v => update(i, { work: v })} placeholder="Work type" />
+          <button type="button" aria-label={`Remove ${r.word || 'keyword'}`} onClick={() => onChange(value.filter((_, j) => j !== i))}
+            className="grid size-7 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"><Icon name="x" /></button>
+        </div>
+      ))}
+      <div><Button size="sm" variant="ghost" onClick={() => onChange([...value, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button></div>
+      <span className="text-xs text-muted-foreground">A word hints the work type to Jev. As a hashtag at the end of a message it picks the work outright.</span>
+    </div>
+  );
+}
+
+function Webhook({ channel, onSaved }: { channel: ChannelView; onSaved: (c: ChannelView) => void }) {
+  const api = useApi();
+  const toast = useToast();
+  const [url, setUrl] = useState('');
+  const [problems, setProblems] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const write = async (value: string | null) => {
+    setBusy(true);
+    try {
+      const r = await api.call('channels.setWebhook', { id: channel.id, url: value });
+      if (!r.ok) { setProblems(r.problems); return; }
+      setProblems([]); setUrl('');
+      onSaved({ ...channel, webhookSet: r.webhookSet });
+      toast(value ? 'Webhook saved' : 'Webhook cleared');
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+        Outbound webhook {channel.webhookSet ? <Badge tone="good">Set</Badge> : <Badge>Not set</Badge>}
+      </span>
+      <Problems problems={problems} />
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <TextInput type="password" autoComplete="off" aria-label="Webhook URL" placeholder={channel.webhookSet ? 'Paste a new URL to replace it' : 'https://discord.com/api/webhooks/…'} value={url} onChange={e => setUrl(e.target.value.trim())} />
+        <div className="flex gap-2">
+          <Button disabled={!url || busy} onClick={() => void write(url)}>{channel.webhookSet ? 'Replace webhook' : 'Save webhook'}</Button>
+          {channel.webhookSet && <Button variant="ghost" disabled={busy} onClick={() => void write(null)}>Clear</Button>}
+        </div>
+      </div>
+      <span className="text-xs text-muted-foreground">{channel.isDefault ? 'Notifications post here. Stored as a secret, never shown again.' : 'Optional. Stored as a secret, never shown again.'}</span>
+    </div>
+  );
+}
+
+function TryPanel({ channel }: { channel: ChannelView }) {
+  const api = useApi();
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<TryResult | null>(null);
+  const run = async () => {
+    setBusy(true);
+    try { setResult(await api.call('channels.try', { id: channel.id, text, user: '' })); }
+    finally { setBusy(false); }
+  };
+  const tone = { route: 'good', choose: 'warn', ignore: 'neutral', refused: 'bad' } as const;
+  const label = { route: 'Routes', choose: 'Asks', ignore: 'Ignores', refused: 'Refuses' } as const;
+  const title = result?.commands[0]?.match(/--title '([^']*)'/)?.[1] ?? null;
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-sm text-muted-foreground">A dry run of a message through this route. Nothing is recorded and nothing starts.</p>
+      <Field label="Message">
+        <textarea rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="Fix the stale scroll on the runway breakdown"
+          onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && text.trim()) { e.preventDefault(); void run(); } }}
+          className="w-full resize-y rounded-md border border-border bg-background px-2.5 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+      </Field>
+      <div><Button disabled={!text.trim() || busy} onClick={() => void run()}><Icon name="play" className="size-3.5" />{busy ? 'Testing…' : 'Test'}</Button></div>
+      {result && (
+        <div className="space-y-3 border-t border-border pt-3" aria-live="polite">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={tone[result.kind]}>{label[result.kind]}</Badge>
+            <span className="font-mono text-sm">{result.headline}</span>
+          </div>
+          {title && <p className="text-sm">Run title: <span className="font-medium">{title}</span></p>}
+          {result.jev.length > 0 && (
+            <dl className="grid max-w-md grid-cols-[8rem_1fr_3rem] items-center gap-x-2 gap-y-1 text-xs">
+              {result.jev.map(j => (
+                <Row key={j.work} label={j.work}>
+                  <div className="h-1.5 rounded-full bg-muted"><div className="h-1.5 rounded-full bg-primary" style={{ width: `${Math.round(j.p * 100)}%` }} /></div>
+                  <span className="text-right tabular-nums text-muted-foreground">{Math.round(j.p * 100)}%</span>
+                </Row>
+              ))}
+            </dl>
+          )}
+          <ul className="space-y-0.5 text-xs text-muted-foreground">{result.why.map(w => <li key={w}>· {w}</li>)}</ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return <><dt className="truncate font-mono">{label}</dt>{children}</>;
+}
+
+/** What changes without the TypeSafe key, said once on the Channels page. */
+export function NoKeyNote() {
   return (
     <Note tone="info">
-      <span className="font-medium text-foreground">No TypeSafe key.</span> Hashtags, keywords and learned rules route as before. Nothing reads what a plain message means, so it gets this channel's kinds of work to pick from. Without the key there is also no reading of whether a request touches production or needs a decision first. The text check for merge, deploy and production words still runs on every message.
-      {every && ' In a channel that answers every message, only a message with a hashtag, a keyword or a mention of the bot is answered.'}
+      <span className="font-medium text-foreground">No TypeSafe key.</span> Hashtags, keywords and learned rules route as before. Nothing reads what a plain message means, so it gets a channel's kinds of work to pick from. The text check for merge, deploy and production words still runs on every message.
     </Note>
   );
 }
 
 function Note({ tone, children }: { tone: 'warn' | 'info'; children: ReactNode }) {
-  return (
-    <p className={cx('mt-3 rounded-md border px-3 py-2 text-xs text-muted-foreground', tone === 'warn' ? 'border-amber-500/40 bg-amber-500/10' : 'border-border bg-muted/40')}>
-      {children}
-    </p>
-  );
+  return <p className={cx('rounded-md border px-3 py-2 text-xs text-muted-foreground', tone === 'warn' ? 'border-amber-500/40 bg-amber-500/10' : 'border-border bg-muted/40')}>{children}</p>;
 }
-
-const WHERE = ['name', 'area', 'projectId', 'otherProjectIds', 'discordChannelId'] as const;
-function WhereCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, WHERE, onSaved);
-  const projects = overview.projects.map(p => ({ value: p.id, label: p.name }));
-  const others = projects.filter(p => p.value !== d.draft.projectId && !d.draft.otherProjectIds.includes(p.value));
-  return (
-    <Card title="Where" description="What this channel is for and where its work runs." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
-      <Problems problems={d.problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Name"><TextInput value={d.draft.name} onChange={e => d.set('name', e.target.value)} /></Field>
-        <Field label="Area" hint="Jev reads this as context"><TextInput value={d.draft.area} onChange={e => d.set('area', e.target.value)} placeholder="What people ask for here" /></Field>
-        <Field label="BB project" hint="A route names this project unless a message names another allowed one">
-          <Listbox label="BB project" value={d.draft.projectId} options={projects} onChange={v => d.set('projectId', v)} />
-        </Field>
-        <ChannelPicker value={d.draft.discordChannelId} onChange={id => d.set('discordChannelId', id)} />
-        <Field label="Other projects a message may name" wide hint="With project:<name> in the message">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {d.draft.otherProjectIds.map(id => (
-              <Chip key={id} label={overview.projects.find(p => p.id === id)?.name ?? id} onRemove={() => d.set('otherProjectIds', d.draft.otherProjectIds.filter(x => x !== id))} />
-            ))}
-            {others.length > 0 && (
-              <div className="w-44"><Listbox label="Add a project" value="" placeholder="Add a project" options={others} onChange={v => d.set('otherProjectIds', [...d.draft.otherProjectIds, v])} /></div>
-            )}
-          </div>
-        </Field>
-      </div>
-    </Card>
-  );
-}
-
-/**
- * The Discord channel this one reads, picked from the channels the bot can see, with what the bot
- * lacks in each. The plugin reads the list from its own Discord connection; the page gets names and
- * missing permissions, never the token. Picking only changes the draft: the Where card's Save saves it.
- */
-function ChannelPicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
-  const dir = useLoad(api => api.call('discord.channels', null));
-  const d = dir.data;
-  // Only a running session's channels are read: what a stopped or connecting bot kept is not current.
-  const all = (current(d) ? d.guilds : []).flatMap(g => g.channels.map(c => ({ ...c, guild: g.name })));
-  const options: Option<string>[] = pickerOptions(d);
-  const note = pickerNote(d, dir.error);
-  const picked = all.find(c => c.id === value) ?? null;
-  const typed = (
-    <Field label={options.length ? 'Or type the channel ID' : 'Discord channel ID'} hint="In Discord, turn on Developer Mode, right-click the channel and choose Copy Channel ID">
-      <TextInput className="font-mono" inputMode="numeric" value={value} onChange={e => onChange(e.target.value.trim())} placeholder="Not linked" />
-    </Field>
-  );
-  return (
-    <div className="flex min-w-0 flex-col gap-3 sm:col-span-2">
-      {options.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Discord channel" hint="The bot reads messages from this channel">
-            <Listbox label="Discord channel" value={picked ? value : ''} placeholder={value ? 'Not one the bot can see' : 'Pick a channel'} options={options} onChange={onChange} />
-          </Field>
-          {typed}
-        </div>
-      )}
-      {d && options.length > 0 && value && <Visibility channel={picked} id={value} bot={d.user} needed={d.needed} />}
-      {d && options.length > 0 && d.waiting > 0 && <Waiting count={d.waiting} />}
-      {note && (
-        <>
-          <div className="grid gap-3 sm:grid-cols-2">{typed}</div>
-          {note === 'error' ? <Note tone="warn">The list of channels the bot can see did not load: {dir.error}</Note>
-            : note === 'reading' || !d ? <p className="text-xs text-muted-foreground">Reading the channels the bot can see…</p>
-              : note === 'off' ? <Note tone="info">The bot is off, so there is no list of the channels it can see. Set the bot token in plugin settings, or type the channel ID.</Note>
-                : note === 'stopped' ? <Note tone="warn">The bot has stopped, so the channels it can see are not known. The Intake page says why. Type the channel ID, or reload once the bot is online.</Note>
-                  : note === 'not-online' ? <Note tone="info">The bot is not online yet, so the channels it can see are not known. Type the channel ID, or reload once it is online.</Note>
-                  : note === 'waiting' ? <Waiting count={d.waiting} />
-                    : note === 'no-text-channels' ? <Note tone="info">The bot is in {list(d.guilds.map(g => g.name))}, and none of {d.guilds.length === 1 ? 'it has' : 'them has'} a text channel it can use. Add a text channel there, or invite the bot to another server.</Note>
-                      : <NoServer directory={d} />}
-        </>
-      )}
-      {d && d.state !== 'off' && (
-        <div><Button size="sm" variant="ghost" onClick={() => void dir.reload()}><Icon name="undo" className="size-3.5" />Reload the list</Button></div>
-      )}
-    </div>
-  );
-}
-
-/** Discord listed servers in READY and has not sent them yet: their channels are not known. */
-function Waiting({ count }: { count: number }) {
-  return <Note tone="info">Discord has not sent {count === 1 ? 'one of the bot\'s servers' : `${count} of the bot's servers`} yet, so {count === 1 ? 'its' : 'their'} channels are not listed. Reload the list in a moment, or type the channel ID.</Note>;
-}
-
-/** Whether the bot can work in the picked channel, and how to fix it in Discord when it cannot. */
-function Visibility({ channel, id, bot, needed }: { channel: { label: string; guild: string; missing: string[] } | null; id: string; bot: string | null; needed: string[] }) {
-  const who = bot ? `@${bot}` : 'the bot';
-  const fix = (allow: string[]) => (
-    <>In Discord, open the channel's settings: Edit Channel, then Permissions, then Add members or roles. Add {who} or one of its roles, allow {list(allow)}, and save.</>
-  );
-  if (!channel) {
-    return (
-      <Note tone="warn">
-        <span className="font-medium text-foreground">{who} cannot see channel {id}.</span> If it is a private channel, {fix(needed)} If it is in another server, invite the bot there first.
-      </Note>
-    );
-  }
-  if (channel.missing.length === 0) {
-    return <p className="flex items-center gap-2 text-xs text-muted-foreground"><Badge tone="good"><Icon name="check" className="size-3" />Ready</Badge>{who} can read {channel.label} in {channel.guild}, react, and reply in threads.</p>;
-  }
-  const hidden = channel.missing.includes('View Channel');
-  return (
-    <Note tone="warn">
-      <span className="font-medium text-foreground">{hidden ? `${who} cannot see ${channel.label}.` : `${who} cannot work in ${channel.label} yet.`}</span>{' '}
-      Missing: {list(channel.missing)}. {fix(channel.missing)}
-    </Note>
-  );
-}
-
-/** The bot is online and in no server: the invite steps. The link asks for the bot scope and the permissions it needs. */
-function NoServer({ directory }: { directory: DirectoryView }) {
-  return (
-    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground">
-      <p className="font-medium text-foreground">The bot is in no server yet.</p>
-      <ol className="mt-1 list-decimal space-y-0.5 pl-4">
-        {directory.inviteUrl
-          ? <li><ExternalLink href={directory.inviteUrl}>Open the invite link</ExternalLink>. It asks for the bot scope and the permissions the bot needs.</li>
-          : <li>In the Discord developer portal, open the bot's application, then OAuth2. In the URL Generator tick the <span className="font-medium text-foreground">bot</span> scope and these permissions: {list(directory.needed)}. Open the URL it makes.</li>}
-        <li>Pick your server and choose Authorize. You need the Manage Server permission there.</li>
-        <li>In the developer portal, open the application's Bot page and turn on Message Content Intent under Privileged Gateway Intents. The bot needs it in every setup. Without it the bot stops and says so.</li>
-        <li>Come back and reload the list. The server's channels show up once the bot has joined.</li>
-      </ol>
-    </div>
-  );
-}
-
-const list = (items: string[]) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
 export function SeatPicker({ seats, selected, onToggle }: { seats: Overview['registry']['seats']; selected: string[]; onToggle: (seat: string) => void }) {
   return (
@@ -414,203 +609,4 @@ function Chip({ label, onRemove, mono }: { label: string; onRemove: () => void; 
       </button>
     </span>
   );
-}
-
-const PEOPLE = ['allowedUserIds'] as const;
-function PeopleCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, PEOPLE, onSaved);
-  const [adding, setAdding] = useState('');
-  const valid = /^\d{17,20}$/.test(adding);
-  const add = () => { if (valid && !d.draft.allowedUserIds.includes(adding)) { d.set('allowedUserIds', [...d.draft.allowedUserIds, adding]); setAdding(''); } };
-  return (
-    <Card title="Who can use this channel" description="The bot answers only these Discord users. Each person's machine, projects and ceiling are on the People tab."
-      dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
-      <Problems problems={d.problems} />
-      <Field label="Allowed Discord users" wide hint="Everyone here gets a dry run: the route their message would take. Nothing starts.">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {d.draft.allowedUserIds.map(id => <Chip key={id} mono label={id} onRemove={() => d.set('allowedUserIds', d.draft.allowedUserIds.filter(x => x !== id))} />)}
-          <div className="flex w-full gap-1.5 sm:w-auto">
-            <TextInput className="font-mono sm:w-52" inputMode="numeric" placeholder="Discord user ID" value={adding} invalid={adding.length > 0 && !valid}
-              onChange={e => setAdding(e.target.value.trim())} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
-            <Button size="md" disabled={!valid} onClick={add}><Icon name="plus" className="size-3.5" />Add</Button>
-          </div>
-        </div>
-      </Field>
-    </Card>
-  );
-}
-
-const CEILING = ['ceiling'] as const;
-function CeilingCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, CEILING, onSaved);
-  const c = d.draft.ceiling;
-  const toggle = (seat: string) => d.set('ceiling', { ...c, seats: c.seats.includes(seat) ? c.seats.filter(s => s !== seat) : [...c.seats, seat] });
-  return (
-    <Card title="Ceiling" description="The most a message here can ask for. Only this page changes it; a message never can." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
-      <Problems problems={d.problems} />
-      {!overview.registry.ok && <Problems problems={[`Registry: ${overview.registry.error ?? 'unavailable'}`]} />}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Seats it can route to" wide hint="Each seat's model and effort are set on the Seats tab">
-          <SeatPicker seats={overview.registry.seats} selected={c.seats} onToggle={toggle} />
-        </Field>
-        <Field label="Pull request limit" hint="Asked in the run's brief; nothing enforces it. Every run starts in the auto permission mode.">
-          <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => d.set('ceiling', { ...c, pullRequest: v })} />
-        </Field>
-      </div>
-    </Card>
-  );
-}
-
-const STARTS = ['runsAtOnce'] as const;
-/**
- * What the owner's message here may start when starting runs from Discord is on (and a collaborator's,
- * with collaborator starts on too): every work type in
- * the routing registry, including ones added later. Channels separate concerns, not work types, so
- * there is nothing to pick. Runs at once is the one per-channel switch; 0 starts nothing.
- */
-function StartsCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, STARTS, onSaved);
-  const clamp = (v: string, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.floor(Number(v) || lo)));
-  const state = overview.bot.startsOn ? 'Starting runs from Discord is on.' : 'Starting runs from Discord is off in the plugin settings, so nothing here starts yet.';
-  const work = overview.registry.work;
-  const listId = useId();
-  return (
-    <Card title="Starting runs" description={`${state} ${overview.bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own typed messages start runs, each as an ordinary BB thread on the sender\'s own machine.' : 'Only the owner\'s own typed message starts a run, as an ordinary BB thread on the owner\'s machine.'}`} dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}>
-      <Problems problems={d.problems} />
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-          <span id={listId} className="text-xs font-medium text-muted-foreground">Work types a message here can start</span>
-          {work.length > 0 ? (
-            <ul aria-labelledby={listId} className="flex flex-wrap gap-1.5">
-              {work.map(w => <li key={w.key} translate="no" className="max-w-full break-words rounded-md border border-border px-2.5 py-1 font-mono text-xs">{w.key}</li>)}
-            </ul>
-          ) : (
-            <p className="text-sm text-muted-foreground">{overview.registry.ok ? 'The routing registry lists no work types.' : 'The routing registry could not be read.'}</p>
-          )}
-          <span className="text-xs text-muted-foreground">Every channel starts every work type in the routing registry, including ones added later. Channels separate areas of work; the ceiling and caps still limit each run.</span>
-        </div>
-        <Field label="Runs going at once" hint={d.draft.runsAtOnce === 0 ? '0: this channel starts nothing' : 'A run counts while BB shows its thread working. 0 starts nothing here.'}>
-          <TextInput type="number" min={0} max={20} className="tabular-nums" value={d.draft.runsAtOnce} onChange={e => d.set('runsAtOnce', clamp(e.target.value, 0, 20))} />
-        </Field>
-      </div>
-    </Card>
-  );
-}
-
-const KEYWORDS = ['keywords'] as const;
-function KeywordsCard({ overview, channel, onSaved }: { overview: Overview; channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const d = useDraft(channel, KEYWORDS, onSaved);
-  const work = overview.registry.work.map(w => ({ value: w.key, label: w.key, detail: w.seats.join(' + ') }));
-  const rows = d.draft.keywords;
-  const update = (i: number, patch: Partial<{ word: string; work: string }>) => d.set('keywords', rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-  return (
-    <Card title="Keywords" description="A word in a message hints the work type to Jev. As a hashtag at the end of the message (#css) it picks the work outright." dirty={d.dirty} saving={d.saving} onSave={d.save} onDiscard={d.discard}
-      action={<Button size="sm" onClick={() => d.set('keywords', [...rows, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button>}>
-      <Problems problems={d.problems} />
-      {rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No keywords. Jev reads the message on its own.</p>
-      ) : (
-        <ul className="space-y-1.5">
-          {rows.map((r, i) => (
-            <li key={i} className="grid grid-cols-[1fr_1fr_28px] items-center gap-2">
-              <TextInput aria-label="Keyword" placeholder="migration" value={r.word} onChange={e => update(i, { word: e.target.value })} />
-              <Listbox label="Work type" value={r.work} options={work} onChange={v => update(i, { work: v })} placeholder="Work type" />
-              <button type="button" aria-label={`Remove ${r.word || 'keyword'}`} title="Remove" onClick={() => d.set('keywords', rows.filter((_, j) => j !== i))}
-                className="grid size-7 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"><Icon name="x" /></button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {d.dirty > 0 && rows.length > 0 && <div className="mt-2"><Button size="sm" variant="ghost" onClick={() => d.set('keywords', [...rows, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button></div>}
-    </Card>
-  );
-}
-
-function WebhookCard({ channel, onSaved }: { channel: ChannelView; onSaved: (c: ChannelView) => void }) {
-  const api = useApi();
-  const toast = useToast();
-  const [url, setUrl] = useState('');
-  const [problems, setProblems] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const write = async (value: string | null) => {
-    setBusy(true);
-    const r = await api.call('channels.setWebhook', { id: channel.id, url: value });
-    setBusy(false);
-    if (!r.ok) { setProblems(r.problems); return; }
-    setProblems([]); setUrl('');
-    onSaved({ ...channel, webhookSet: r.webhookSet });
-    toast(value ? 'Webhook saved' : 'Webhook cleared');
-  };
-  return (
-    <Card title="Outbound webhook" description={channel.isDefault ? 'The Discord webhook URL from Settings. Notifications use it.' : 'Where replies for this channel post. Stored as a secret; it is never shown again.'}
-      action={channel.webhookSet ? <Badge tone="good"><Icon name="check" className="size-3" />Set</Badge> : <Badge tone="warn">Not set</Badge>}>
-      <Problems problems={problems} />
-      <div className="flex flex-col gap-2 sm:flex-row">
-        <TextInput type="password" autoComplete="off" aria-label="Webhook URL" placeholder={channel.webhookSet ? 'Paste a new URL to replace it' : 'https://discord.com/api/webhooks/…'} value={url} onChange={e => setUrl(e.target.value.trim())} />
-        <div className="flex gap-2">
-          <Button disabled={!url || busy} onClick={() => write(url)}>{channel.webhookSet ? 'Replace' : 'Save'}</Button>
-          {channel.webhookSet && <Button variant="ghost" disabled={busy} onClick={() => write(null)}>Clear</Button>}
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-function TryCard({ channel }: { channel: ChannelView }) {
-  const api = useApi();
-  const [text, setText] = useState('');
-  const [user, setUser] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<TryResult | null>(null);
-  const run = async () => {
-    setBusy(true);
-    try { setResult(await api.call('channels.try', { id: channel.id, text, user })); }
-    finally { setBusy(false); }
-  };
-  const tone = { route: 'good', choose: 'warn', ignore: 'neutral', refused: 'bad' } as const;
-  const label = { route: 'Routes', choose: 'Asks', ignore: 'Ignores', refused: 'Refuses' } as const;
-  return (
-    <Card title="Try a message" description="A dry run through this channel's grammar, Jev and ceiling. Nothing is recorded and nothing starts.">
-      <div className="grid gap-3 sm:grid-cols-[1fr_14rem]">
-        <Field label="Message">
-          <textarea rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="Fix the stale scroll on the runway breakdown #ui-small task:NM-3163"
-            onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && text.trim()) { e.preventDefault(); void run(); } }}
-            className="w-full resize-y rounded-md border border-border bg-background px-2.5 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
-        </Field>
-        <div className="flex flex-col gap-3">
-          <Field label="As Discord user" hint="Blank: you, from BB">
-            <TextInput className="font-mono" inputMode="numeric" value={user} onChange={e => setUser(e.target.value.trim())} placeholder="Optional" invalid={user.length > 0 && !/^\d{17,20}$/.test(user)} />
-          </Field>
-          <Button disabled={!text.trim() || busy || (user.length > 0 && !/^\d{17,20}$/.test(user))} onClick={run}><Icon name="play" className="size-3.5" />{busy ? 'Classifying…' : 'Classify'}</Button>
-        </div>
-      </div>
-      {result && (
-        <div className="mt-4 space-y-3 border-t border-border pt-4" aria-live="polite">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={tone[result.kind]}>{label[result.kind]}</Badge>
-            <span className="font-mono text-sm">{result.headline}</span>
-          </div>
-          {result.jev.length > 0 && (
-            <dl className="grid max-w-md grid-cols-[8rem_1fr_3rem] items-center gap-x-2 gap-y-1 text-xs">
-              {result.jev.map(j => (
-                <Row key={j.work} label={j.work}>
-                  <div className="h-1.5 rounded-full bg-muted"><div className="h-1.5 rounded-full bg-primary" style={{ width: `${Math.round(j.p * 100)}%` }} /></div>
-                  <span className="text-right tabular-nums text-muted-foreground">{Math.round(j.p * 100)}%</span>
-                </Row>
-              ))}
-            </dl>
-          )}
-          <ul className="space-y-0.5 text-xs text-muted-foreground">{result.why.map(w => <li key={w}>· {w}</li>)}</ul>
-          {result.commands.map(c => (
-            <pre key={c} className="overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs leading-relaxed">{c} &lt;&lt;'BRIEF'</pre>
-          ))}
-          {result.commands.length > 0 && <p className="text-xs text-muted-foreground">Phase A prints this command. It does not run it.</p>}
-        </div>
-      )}
-    </Card>
-  );
-}
-
-function Row({ label, children }: { label: string; children: ReactNode }) {
-  return <><dt className="truncate font-mono">{label}</dt>{children}</>;
 }
