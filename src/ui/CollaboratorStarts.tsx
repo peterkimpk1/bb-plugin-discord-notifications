@@ -28,9 +28,8 @@ export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; on
     return (
       <span role="group" aria-label="Let collaborators start runs?" className="flex flex-wrap items-center gap-2 rounded-md border border-border px-2 py-1">
         <span className="max-w-xl">
-          A collaborator in People starts a BB thread from their own message without asking you, on the machine you assigned them in People,
-          only in projects their record allows, within the channel's and their own ceiling, with no cap. They can steer, answer, stop
-          and spawn from their own run's thread only. Messages they sent before this start nothing.
+          People with a record start runs from their own messages without asking you: on their machine, in their projects,
+          within their ceiling, with no cap. They steer and stop only their own runs.
         </span>
         <Button size="sm" variant="primary" disabled={busy} onClick={() => void set(true)}>Turn on</Button>
         <Button size="sm" disabled={busy} onClick={() => setAsking(false)}>Cancel</Button>
@@ -42,7 +41,7 @@ export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; on
       {on ? <Badge tone="warn">Collaborators start runs</Badge> : <Badge>Collaborators: dry run only</Badge>}
       <span>
         {!on ? 'Only the owner\'s messages start runs.'
-          : bot.startsOn ? 'A collaborator with a People record starts runs on the machine you assigned them, within both ceilings.'
+          : bot.startsOn ? 'People with a record start runs on their own machine.'
             : 'Nothing starts until "Start runs from Discord" is on too.'}
       </span>
       {on
