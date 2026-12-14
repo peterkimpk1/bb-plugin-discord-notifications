@@ -30,8 +30,8 @@ const BOT = BOT_USER.id;
 const IDENTIFY = 2;
 /** GUILDS, GUILD_MESSAGES and MESSAGE_CONTENT: what the bot asks Discord for, in every setup. */
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
-const MENTION = /Here I read only messages that mention @factory-bot\./;
-const SUMMARY_MENTION = /Here I read only messages that mention me\./;
+const MENTION = /In the channel I read only messages that mention @factory-bot\./;
+const SUMMARY_MENTION = /In the channel I read only messages that mention me\./;
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 // The connection: one Identify, always with message text, whatever any channel is set to.

@@ -82,7 +82,13 @@ test('a channel that answers only when mentioned skips every other message befor
   assert.equal(kind(plain), 'skip');
   assert.equal(kind({ ...plain, mentions: [{ id: AK }], content: `<@${AK}> Fix it #chore` }), 'skip', 'a mention of someone else');
   assert.equal(kind({ ...plain, mention_roles: ['555555555555555555'], content: '<@&555555555555555555> Fix it #chore' }), 'skip', 'a role mention is not the bot\'s user');
-  assert.equal(kind({ ...plain, channel_id: THREAD }), 'skip', 'in the bot\'s own threads too');
+  // In a thread the bot opened, whoever it reads there needs no mention (NM-3885). Nobody else is recorded.
+  assert.equal(kind({ ...plain, channel_id: THREAD }), 'admit', 'the owner in the owner\'s own thread');
+  assert.equal(kind({ ...plain, channel_id: THREAD, author: { id: AK } }), 'skip', 'someone the thread is not read for');
+  assert.equal(kind({ ...plain, channel_id: THREAD }, view({ thread: { ...bound, authorId: AK } })), 'skip', 'the owner in a thread that is not read for them');
+  assert.equal(kind({ ...plain, channel_id: THREAD }, view({ owner: null })), 'skip');
+  assert.equal(allowed({ id: THREAD, channelId: THREAD, authorId: OWNER, mentioned: false }, view()), null, 'and every later check agrees');
+  assert.equal(allowed({ id: CH, channelId: CH, authorId: OWNER, mentioned: false }, view())?.state, 'ignored', 'the channel itself still needs the mention');
   assert.equal(kind({}, { ...view(), self: null }), 'skip', 'before the bot knows its own user id');
   // Skipped, not settled: nothing is recorded, so no refusal notice, no ignored row and no pause row either.
   assert.equal(kind({ ...plain, author: { id: STRANGER } }), 'skip');

@@ -152,7 +152,7 @@ export function placeOf(discordChannelId: string, view: Pick<GateView, 'channelB
   return { channel, bound };
 }
 
-/** Said of a message that does not mention the bot, in a channel or thread that answers only a mention. */
+/** Said of a message that does not mention the bot, in a channel that answers only a mention, or in a thread there from someone the bot does not read. */
 export const NOT_MENTIONED = 'the channel answers only when the bot is mentioned';
 
 /**
@@ -171,8 +171,9 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
   const place = placeOf(at.channelId, view);
   if (!place.channel) return { state: 'ignored', why: place.why };
   const { channel, bound } = place;
-  // A thread follows its channel's trigger, read now.
-  if (channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
+  // A channel's trigger is read now. In a thread the bot opened, the people whose replies are read
+  // (`mayReply`) need no mention: the thread is already theirs with the bot (NM-3885).
+  if (!bound && channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
   if (bound) {
     if (!mayReply(at.authorId, bound, view)) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads, and a collaborator\'s in their own run\'s thread, are read' };
     return null;
@@ -278,12 +279,14 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (m.webhook_id) return { kind: 'skip', why: 'a webhook posted it' };
   if (m.author.bot || m.author.system) return { kind: 'skip', why: 'a bot posted it' };
   if (!PERSON_MESSAGE_TYPES.has(m.type)) return { kind: 'skip', why: `message type ${m.type} is not a request` };
-  // A thread follows its channel's setting. A thread whose channel was removed is read as the default.
+  // A thread's channel sets the trigger. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
   const named = namedBy(m, view);
   const byRole = mentions(m, view.self) ? null : botRoleMention(m, view);
   const mentioned = mentions(m, view.self) || !!named || !!byRole;
-  if ((home?.trigger ?? 'mention') === 'mention' && !mentioned) return { kind: 'skip', why: NOT_MENTIONED };
+  // In a thread the bot opened, a reply from someone it reads there needs no mention (NM-3885).
+  const inOwnThread = !!bound && mayReply(m.author.id, bound, view);
+  if ((home?.trigger ?? 'mention') === 'mention' && !mentioned && !inOwnThread) return { kind: 'skip', why: NOT_MENTIONED };
   const typed = named ? m.content.replace(named, '') : byRole ? m.content.replace(byRole, '') : withoutMention(m.content, view.self);
   const content = typedChannelTags(typed, m.guild_id, view);
 

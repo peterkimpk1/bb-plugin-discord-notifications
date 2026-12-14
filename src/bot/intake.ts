@@ -295,9 +295,10 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
   /**
    * In a channel that answers only when mentioned, every reply that asks for a message says the
-   * message has to mention the bot. A thread follows its channel; a channel no longer found, the default.
+   * message has to mention the bot. A channel no longer found reads as the default. A reply in a
+   * thread never says it: whoever is answered there is read without a mention (NM-3885).
    */
-  const reachFor = (home: Channel | null): say.Reach => say.reachOf((home?.trigger ?? 'mention') === 'mention', d.current().bot?.username ?? null);
+  const reachFor = (home: Channel | null, inThread = false): say.Reach => say.reachOf(!inThread && (home?.trigger ?? 'mention') === 'mention', d.current().bot?.username ?? null);
 
   /**
    * Queues a reply for the thread in both of its forms. Which goes is fixed when its first part is
@@ -365,7 +366,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         // The message is not read, and the sender is told to send it again. A tag before its end is
         // named here too, so the message sent again is one whose tags are read: only the names of
         // the grammar's own tags are taken from it (`Parsed.misplaced`), and none of its text.
-        const notRead = say.typedOnly(live(), reachFor(home));
+        const notRead = say.typedOnly(live(), reachFor(home, !a.notice.under));
         enqueue(m.id, home ? early(notRead, m.content, home, tagRoles(workRolesOf(m, view()), view())) : notRead, { threadId: a.notice.threadId, under });
         react({ id: m.id, channelId: m.channel_id }, a.notice.threadId, 'answered', 'refused');
       }
@@ -400,7 +401,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const enrollment = !bound || spawnBody(e.text) !== null ? d.prepareEnrollment?.() : undefined;
     const finish = (planned: Plan): Handled => {
-      const plan = withSkipped(planned, d.intake.images.of(e.id), channel);
+      const plan = withSkipped(planned, d.intake.images.of(e.id), channel, !!bound);
       if (signal.aborted) throw new Stopped('stopped');
       const done = settled(e.id, commit(e, claim, plan, { channel, bound }, enrollment));
       d.queued?.();
@@ -497,12 +498,12 @@ export function createBotIntake(d: BotIntakeDeps) {
    * file on a message nobody addressed to the bot is none of the bot's business. A note that asks for
    * the file again says how a message reaches the bot here, unless the reply already does.
    */
-  function withSkipped(plan: Plan, own: MessageImage[], channel: Channel): Plan {
+  function withSkipped(plan: Plan, own: MessageImage[], channel: Channel, inThread: boolean): Plan {
     const skipped = own.flatMap(i => (i.state === 'skipped' && i.reason !== null && i.reason !== 'retention' ? [{ name: i.name, reason: i.reason as SkipReason }] : []));
     const kept = keptCount(own);
     const tally = own.length ? `; images: ${kept} kept${skipped.length ? `, ${skipped.length} skipped` : ''}` : '';
     if (!skipped.length || plan.reply === null) return { ...plan, why: plan.why + tally };
-    const note = say.skipped(skipped, d.current().imageMaxBytes, say.saysReach(plan.reply) ? null : reachFor(channel));
+    const note = say.skipped(skipped, d.current().imageMaxBytes, say.saysReach(plan.reply) ? null : reachFor(channel, inThread));
     return { ...plan, why: plan.why + tally, reply: { full: [...plan.reply.full, '', ...note.full], summary: [...plan.reply.summary, ...note.summary] } };
   }
 
@@ -542,7 +543,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const words = e.text.trim();
     const number = /^\d{1,3}[.)]?$/.test(words) ? Number(words.replace(/[.)]$/, '')) : null;
     const pick = open && number !== null ? open.options[number - 1] : undefined;
-    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel)), e.text, channel, roles), label: none, row: null });
+    const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel, !!bound)), e.text, channel, roles), label: none, row: null });
     // A number that is none of the options, and anything that mentions the bot, is an answer that
     // missed: the question is asked again. Anything else said in the thread is a message of its own,
     // and routing decides below whether it is answered at all, as it does for every message.
@@ -562,7 +563,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Routing cannot run, so it cannot say whether this is chatter. Only a message meant for the bot is told.
       if (!meant) return { state: 'ignored', why: `${SETUP_UNAVAILABLE}, and the message was not addressed to the bot`, reply: null, label: none, row: null };
       // Fail closed, but say so: the sender is allowed here and would otherwise hear nothing.
-      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on, reachFor(channel)), text, channel, pick ? {} : roles), label: none, row: null };
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: early(say.setupUnavailable(on, reachFor(channel, !!bound)), text, channel, pick ? {} : roles), label: none, row: null };
     }
     const owner = d.current().owner || null;
     // A request that may start a run and tags a task is in its task's project unless it names one
@@ -577,9 +578,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const c = await classifyInTime(context, {
       text, images, channel, author: e.authorId, source: 'discord', id: `discord:${e.id}`, record: 'later', createdAt: now(), dry: true, taskProject,
-      // A mention is meant for the bot. A reply in its thread is not, by being there: an answer to
-      // its open question was read above, and anything else needs a mention, a hashtag or a keyword.
-      addressed: e.mentioned === true, roles: pick ? {} : roles,
+      // A mention is meant for the bot, and so is a number that answers its open question. Any
+      // other reply in its thread is not, by being there: it needs a mention, a hashtag or a keyword.
+      addressed: meant, roles: pick ? {} : roles,
     }, signal);
     // Not an answer to the open question, and not addressed to the bot by a mention: what routing
     // reads as chatter gets no reply; anything else is told how to answer the question.
@@ -616,7 +617,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One not addressed to the bot is exactly that message: the tag addresses it.
-    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'unaddressed'), why, plain, reach: reachFor(channel) }, signal);
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'unaddressed'), why, plain, reach: reachFor(channel, !!bound) }, signal);
     // Only the owner's word in the owner's own thread teaches routing: a collaborator's reply in their
     // run's thread, and the owner's in a collaborator's, label nothing.
     if (bound && bound.authorId === owner && e.authorId === owner) {
@@ -667,7 +668,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function spawnFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread, body: string, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const none = { work: null, task: null };
-    const reach = reachFor(channel);
+    const reach = reachFor(channel, true);
     const refuse = (why: say.SpawnWhy): Plan => ({ state: 'refused', why: `not spawned: ${why}`, reply: say.spawnRefused(why, reach), label: none, row: null });
     const made = s.store.get(e.id);
     if (made) return withChild(e, bound, { state: 'replied', why: 'spawned', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal);
@@ -780,7 +781,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function launch(claim: string, ask: StartAsk, plan: Plan, decided: { verdict: ReturnType<typeof startGate>; began: number }, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
-    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel))) });
+    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel), !!placeOf(ask.message.channelId, view()).bound)) });
     const { verdict, began } = decided;
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
