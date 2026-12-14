@@ -186,7 +186,7 @@ test('a route is edited in one drawer with pickers and one Save, and Test shows 
     assert.match(page.text(), /npi-manager · every message/);
 
     await page.click(page.find(e => e.getAttribute('role') === 'tab' && e.textContent === 'Test')!);
-    assert.match(page.text(), /A dry run of a message through this route/);
+    assert.match(page.text(), /Try a message. Nothing is recorded or started/);
     assert.ok(page.find(e => e.localName === 'textarea'));
   } finally { await page.unmount(); }
 });
@@ -219,7 +219,7 @@ test('a route shows who posts in its channel, from the gateway, with what the bo
     const who = page.byLabel('Who posts here').textContent;
     assert.match(who, /PeterYouStarts runs on mini/);
     assert.match(who, /AKNo machine in People, so their requests start nothing/, 'a collaborator in People is shown by their People name');
-    assert.match(who, /JordanNot in People, so the bot stays silent for them\. Their own BB can answer them\./);
+    assert.match(who, /JordanNot in People, so the bot ignores them\./);
     assert.match(who, /Jordan's ClaudiaBotAnother bot/);
     assert.doesNotMatch(who, /Elsewhere/, 'only this channel\'s senders');
     assert.doesNotMatch(page.text(), /Who the bot answers here|Discord user ID/, 'nobody is picked per channel');

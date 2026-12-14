@@ -158,8 +158,8 @@ function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
 }
 
 function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => void }) {
-  if (bot.state === 'off') return <><Badge tone="info">Bot off</Badge><span>Set the bot token in plugin settings to read Discord. Until then nothing is read.</span></>;
-  if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>The bot reads nothing and replies to nothing until you turn the pause off in plugin settings.</span></>;
+  if (bot.state === 'off') return <><Badge tone="info">Bot off</Badge><span>Set the bot token in plugin settings to read Discord.</span></>;
+  if (bot.paused) return <><Badge tone="warn">Intake paused</Badge><span>Paused. Turn the pause off in plugin settings.</span></>;
   if (bot.state === 'stopped') return <Badge tone="bad"><Icon name="alert" className="size-3" />Bot stopped</Badge>;
   if (bot.state === 'waiting') return <Badge tone="warn">Bot waiting</Badge>;
   if (bot.state === 'stale') return <Badge tone="warn">Gateway proof of life expired</Badge>;
@@ -168,8 +168,8 @@ function BotBadge({ bot, onChange }: { bot: Overview['bot']; onChange: () => voi
     <>
       <Badge tone="good">Bot online{bot.user ? ` as ${bot.user}` : ''}</Badge>
       <span>Reads {bot.channels} channel{bot.channels === 1 ? '' : 's'}. {bot.startsOn
-        ? `${bot.collaboratorStarts.on ? 'The owner\'s and collaborators\' own messages can start runs; anyone else gets a dry run.' : 'The owner\'s own messages can start runs; everyone else gets a dry run.'} Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
-        : 'Every reply is a dry run: the bot starts nothing.'}</span>
+        ? `${bot.collaboratorStarts.on ? 'You and people with a record can start runs.' : 'Only you can start runs.'} Today: ${bot.starts.confirmed ?? 0} started${bot.starts.unknown ? `, ${bot.starts.unknown} not confirmed` : ''}.`
+        : 'Dry runs only: nothing starts.'}</span>
       <RolesNote roles={bot.roles} onChange={onChange} />
     </>
   );

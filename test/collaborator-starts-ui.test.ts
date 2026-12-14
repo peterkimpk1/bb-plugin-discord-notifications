@@ -39,7 +39,7 @@ test('off, the switch says collaborators stay dry run, and turning it on asks fi
     assert.match(page.text(), /Collaborators: dry run only/);
     await page.click('Let collaborators start runs');
     assert.deepEqual(page.calls, [], 'nothing changes before the owner confirms');
-    assert.match(page.text(), /on the machine you assigned them in People/);
+    assert.match(page.text(), /on their machine, in their projects/);
     await page.click('Cancel');
     assert.deepEqual(page.calls, []);
     await page.click('Let collaborators start runs');

@@ -146,7 +146,7 @@ function ServerBar({ directory, error, reloading, onSync }: { directory: Directo
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
           {note === null || note === 'waiting'
-            ? <>Channels in <span className="font-medium text-foreground">{list(servers)}</span>, as Discord has them now. Turn intake on for a channel to have the bot read it.</>
+            ? <>Channels in <span className="font-medium text-foreground">{list(servers)}</span>. Turn intake on for each channel the bot should read.</>
             : 'Channels come from the Discord server the bot is in.'}
         </p>
         {directory && directory.state !== 'off' && (
@@ -156,10 +156,10 @@ function ServerBar({ directory, error, reloading, onSync }: { directory: Directo
       {note === 'error' && <Note tone="warn">The channel list did not load: {error}</Note>}
       {note === 'reading' && <p className="text-xs text-muted-foreground">Reading the server's channels…</p>}
       {note === 'off' && <Steps directory={directory} first="Set the bot token in plugin settings." />}
-      {note === 'stopped' && <Note tone="warn">The bot has stopped, so the channel list is not current. The status line above says why.</Note>}
+      {note === 'stopped' && <Note tone="warn">The bot has stopped, so this list may be out of date.</Note>}
       {note === 'not-online' && <Note tone="info">The bot is connecting. Sync once it is online.</Note>}
       {note === 'waiting' && directory && <Note tone="info">Discord has not sent {directory.waiting === 1 ? 'one of the bot\'s servers' : `${directory.waiting} of the bot's servers`} yet, so some channels may be missing. Sync in a moment.</Note>}
-      {note === 'no-text-channels' && <Note tone="info">The bot's server has no text channel it can use. Add one in Discord, then sync.</Note>}
+      {note === 'no-text-channels' && <Note tone="info">No text channel the bot can use. Add one in Discord, then sync.</Note>}
       {note === 'no-server' && directory && <Steps directory={directory} />}
     </div>
   );
@@ -217,7 +217,7 @@ function ChannelLine({ row, overview, people, busy, onToggle, onOpen }: {
   const c = row.live!;
   const r = row.route;
   const top = r ? routeProblems(toInput(r), c, overview, people, null)[0]
-    : c.missing.includes('View Channel') ? { tone: 'bad' as const, text: 'The bot cannot see this channel. Allow it View Channel in Discord to turn intake on.' }
+    : c.missing.includes('View Channel') ? { tone: 'bad' as const, text: 'The bot cannot see this channel. Give it View Channel in Discord.' }
     : c.missing.length ? { tone: 'bad' as const, text: `The bot is missing ${list(c.missing)} here` } : undefined;
   const name = c.label;
   return (
@@ -454,12 +454,12 @@ function WhoIsHere({ overview, people, unknown, senders, onPersonAdded }: {
       <span className="text-xs font-medium text-muted-foreground">Who posts here</span>
       <ul className="divide-y divide-border rounded-md border border-border" aria-label="Who posts here">
         {owner ? row('owner', <>{owner.name}<Badge>You</Badge></>, machine(owner).text, machine(owner).tone === 'warn' ? 'warn' : 'muted')
-          : row('owner', 'You', 'No People record yet, so your messages start nothing. Add yourself on the People tab.', 'warn')}
+          : row('owner', 'You', 'Add yourself on the People tab to start runs.', 'warn')}
         {others.map(x => {
-          if (x.bot) return row(x.id, <>{x.name}<Badge>Bot</Badge></>, 'Another bot. A collaborator running their own BB answers their own messages through it.', 'muted');
+          if (x.bot) return row(x.id, <>{x.name}<Badge>Bot</Badge></>, 'Another bot, from a collaborator\'s own BB.', 'muted');
           const p = people.find(q => q.discordUserId === x.id);
           if (p) { const m = machine(p); return row(x.id, p.name, m.text, m.tone === 'warn' ? 'warn' : 'muted'); }
-          return row(x.id, x.name, unknown === 'dry-run' ? 'Not in People, so they get dry runs here.' : 'Not in People, so the bot stays silent for them. Their own BB can answer them.', 'muted',
+          return row(x.id, x.name, unknown === 'dry-run' ? 'Not in People, so they get dry runs here.' : 'Not in People, so the bot ignores them.', 'muted',
             <Button size="sm" disabled={adding !== null} onClick={() => void add(x.id, x.name)}><Icon name="plus" className="size-3.5" />Add to People</Button>);
         })}
       </ul>
@@ -485,7 +485,7 @@ function Keywords({ overview, value, onChange }: { overview: Overview; value: Ch
         </div>
       ))}
       <div><Button size="sm" variant="ghost" onClick={() => onChange([...value, { word: '', work: '' }])}><Icon name="plus" className="size-3.5" />Add keyword</Button></div>
-      <span className="text-xs text-muted-foreground">A word hints the work type to Jev. As a hashtag at the end of a message it picks the work outright.</span>
+      <span className="text-xs text-muted-foreground">A word hints at the work type. As a hashtag at the end, it picks it.</span>
     </div>
   );
 }
@@ -539,7 +539,7 @@ function TryPanel({ channel }: { channel: ChannelView }) {
   const title = result?.commands[0]?.match(/--title '([^']*)'/)?.[1] ?? null;
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-sm text-muted-foreground">A dry run of a message through this route. Nothing is recorded and nothing starts.</p>
+      <p className="text-sm text-muted-foreground">Try a message. Nothing is recorded or started.</p>
       <Field label="Message">
         <textarea rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="Fix the stale scroll on the runway breakdown"
           onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && text.trim()) { e.preventDefault(); void run(); } }}

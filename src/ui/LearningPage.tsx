@@ -6,8 +6,8 @@ import { Badge, Button, Icon, Problems, cx, pct, useToast, when } from './kit.ts
 
 const MODE = {
   off: { label: 'Off', tone: 'neutral', text: 'Messages and corrections are recorded. Nothing is proposed.' },
-  propose: { label: 'Propose', tone: 'info', text: 'Proposals are replayed against labelled messages. Routing changes only when you apply one.' },
-  apply: { label: 'Apply', tone: 'warn', text: 'A proposal that replays no worse on Discord messages is applied on its own. History alone never applies one.' },
+  propose: { label: 'Propose', tone: 'info', text: 'Routing changes only when you apply a proposal.' },
+  apply: { label: 'Apply', tone: 'warn', text: 'A proposal that replays no worse on Discord messages applies itself.' },
 } as const;
 const STATUS = { active: 'good', proposed: 'info', retired: 'neutral', rejected: 'bad' } as const;
 const KIND = { base: 'Base', rules: 'Keyword rules', examples: 'Jev examples', revert: 'Revert' } as const;
@@ -41,8 +41,8 @@ export function LearningPage({ view, onChange, running, onRun, problems }: {
           </div>
           <p className="mt-1.5 text-xs text-muted-foreground">
             {ready < 1
-              ? `Until then a change is scored on history only, and the most it can reach is Proposed. ${view.lastRun ? `Last run ${when(view.lastRun.at)}, ${view.lastRun.created} proposed.` : 'Learning runs nightly at 04:23.'}`
-              : `Changes are judged on Discord messages; history must not get worse either. ${view.lastRun ? `Last run ${when(view.lastRun.at)}.` : ''}`}
+              ? `Until then changes are scored on history only and stay Proposed. ${view.lastRun ? `Last run ${when(view.lastRun.at)}, ${view.lastRun.created} proposed.` : 'Learning runs nightly at 04:23.'}`
+              : `Changes are judged on Discord messages and on history. ${view.lastRun ? `Last run ${when(view.lastRun.at)}.` : ''}`}
           </p>
         </div>
         {waiting && (
@@ -109,7 +109,7 @@ function Versions({ view, onChange }: { view: LearningView; onChange: () => Prom
     <section aria-labelledby="versions">
       <div className="mb-2 flex items-baseline justify-between gap-3">
         <h2 id="versions" className="text-sm font-semibold">Versions</h2>
-        <span className="text-xs text-muted-foreground">Every change is replayed first and can be reverted. Seat routing stays in the registry and is never learned.</span>
+        <span className="text-xs text-muted-foreground">Every change is replayed first and can be reverted.</span>
       </div>
       <Problems problems={problems} />
       <div className="relative overflow-x-auto rounded-lg border border-border bg-card">
@@ -219,7 +219,7 @@ function Accuracy({ view }: { view: LearningView }) {
         <span className="text-xs text-muted-foreground">Routed to the labelled work type, at {Math.round(view.threshold * 100)}% confidence or more</span>
       </div>
       {view.byWork.length === 0 ? (
-        <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">No labelled messages yet. Corrections on Discord requests and the history seed fill this in.</p>
+        <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">No labelled messages yet. Corrections on Discord requests fill this in.</p>
       ) : (
         <div className="relative overflow-x-auto rounded-lg border border-border bg-card">
           <table className="w-full min-w-[520px] text-sm">

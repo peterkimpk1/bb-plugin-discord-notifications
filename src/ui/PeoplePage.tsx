@@ -53,7 +53,7 @@ export function PeoplePage({ overview, people, selected, creating, onSelect, onS
         {creating ? <NewPerson people={people} onCreated={onCreated} onCancel={onCancelCreate} />
           : person ? <PersonDetail key={person.discordUserId} overview={overview} person={person} onSaved={onSaved} onRemoved={onRemoved} />
             : (
-              <Card title="People" description="Each person who sends requests from Discord gets one record: their own machine, the projects they may use and a ceiling.">
+              <Card title="People" description="One record per person: their machine, projects and ceiling.">
                 <p className="text-sm text-muted-foreground">Without a record, a sender's dry run says they have no machine.</p>
               </Card>
             )}
@@ -77,7 +77,7 @@ function NewPerson({ people, onCreated, onCancel }: { people: PersonView[]; onCr
     if (r.ok) onCreated(r.person); else setProblems(r.problems);
   };
   return (
-    <Card title="New person" description="Starts with no machine, no projects and no seats. Their dry runs say so until you fill them in.">
+    <Card title="New person" description="Starts empty. Fill in a machine and projects before they can start runs.">
       <Problems problems={[...problems, ...(taken ? ['This Discord user already has a record'] : [])]} />
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Discord user ID" hint="17 to 20 digits. In Discord: Developer Mode, then Copy User ID.">
@@ -132,9 +132,9 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
         <p className="mt-0.5 font-mono text-xs text-muted-foreground">{person.discordUserId}</p>
       </div>
       <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-        {!starts(overview, person) ? `${person.name}'s messages get a dry run that names this machine. They start nothing.`
-          : person.isOwner ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling.`
-            : `${person.name}'s own messages can start a run on this machine, in the projects below, within both this ceiling and each channel's.`}
+        {!starts(overview, person) ? `${person.name}'s messages get a dry run only.`
+          : person.isOwner ? `${person.name} can start runs on this machine.`
+            : `${person.name} can start runs on this machine, in the projects below.`}
       </p>
       <Card title="Their machine" description={starts(overview, person) ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}
         dirty={dirty} saving={saving} onSave={() => void save()} onDiscard={() => { setDraft(saved); setProblems([]); }}>
@@ -149,7 +149,7 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
               onChange={v => set('hostId', v === 'none' ? null : v)}
             />
           </Field>
-          <Field label="GitHub login" hint="Only you enter it. Factory's Contributors view uses it to match their pull requests and issues." error={loginInvalid ? GITHUB_LOGIN_RULE : undefined}>
+          <Field label="GitHub login" hint="Factory uses it to match their pull requests and issues." error={loginInvalid ? GITHUB_LOGIN_RULE : undefined}>
             <TextInput aria-label="GitHub login" className="font-mono" autoComplete="off" spellCheck={false} maxLength={60} placeholder="octocat"
               value={draft.githubLogin ?? ''} invalid={loginInvalid} onChange={e => set('githubLogin', e.target.value)} />
           </Field>
@@ -176,7 +176,7 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-4 py-3">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold">Remove {person.name}</h3>
-          <p className="text-xs text-muted-foreground">Their dry runs will say they have no machine. Recorded messages stay in the ledger.</p>
+          <p className="text-xs text-muted-foreground">They can no longer start runs. Recorded messages stay.</p>
         </div>
         <Button variant="danger" size="sm" onClick={() => setConfirm(true)}>Remove</Button>
       </section>

@@ -42,7 +42,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
     return (
       <Card title="Seats" description="Each seat's model and effort, from the routing registry.">
         <Problems problems={[`Routing registry: ${view.error ?? 'not set'}`]} />
-        <p className="text-xs text-muted-foreground">Set the routing registry path in plugin settings. Until it can be read, no seat can change and nothing starts from Discord.</p>
+        <p className="text-xs text-muted-foreground">Set the routing registry path in plugin settings. Nothing starts from Discord until then.</p>
       </Card>
     );
   }
@@ -69,7 +69,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
   const listErrors = view.providers.filter(p => p.error).map(p => `${p.error}. A seat on it cannot be saved until it moves to another provider.`);
 
   return (
-    <Card title="Seats" description="Each seat's model and effort, one seat at a time. The next run started from Discord uses what you save; a run already started keeps its model.">
+    <Card title="Seats" description="Each seat's model and effort. Changes apply to the next run.">
       {saving && edit && (
         <p role="status" className="mb-3 rounded-md border border-border px-3 py-2 text-xs text-muted-foreground">Saving {edit.seat}… The seats are read-only until BB answers.</p>
       )}
@@ -176,7 +176,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
               </div>
               <div className="mt-3 grid gap-2 sm:pl-[13rem]">
                 <span className="text-xs font-medium text-muted-foreground">Fallbacks</span>
-                {fallbacksOf(seat, d).length === 0 && <p className="text-xs text-muted-foreground">None. When this seat cannot run, a start takes the first model BB lists for a provider you are signed in to.</p>}
+                {fallbacksOf(seat, d).length === 0 && <p className="text-xs text-muted-foreground">None. If this seat cannot run, the first model BB lists is used.</p>}
                 {fallbacksOf(seat, d).map((f, i) => {
                   const n = i + 1;
                   const fEfforts = fallbackEffortOptions(view, seat, f);
@@ -208,7 +208,7 @@ export function SeatsPage({ view, state: [state, setState], onSaved, onReload }:
         })}
       </ul>
       <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
-        Saved to <span className="font-mono">{view.path}</span>, with the file as it was kept beside it. A start tries the seat, then its fallbacks in order, then the first model BB lists for a provider you are signed in to. Models and efforts are the ones BB lists for each provider and model; efforts the registry orders never go below its floor ({view.effortFloor ?? 'none'}). A Claude Code or Codex seat runs on its standard service tier; a seat on another provider runs on the tier picked here from BB's, or none, and BB is not asked again when it starts.
+        Saved to <span className="font-mono">{view.path}</span>, with a backup beside it. A start tries the seat, then its fallbacks, then the first model BB lists. Effort floor: {view.effortFloor ?? 'none'}.
       </p>
     </Card>
   );
