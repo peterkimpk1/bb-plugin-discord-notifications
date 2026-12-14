@@ -556,8 +556,8 @@ when all of these hold, read again just before the spawn call:
 - The bot is running when the start is decided: its service is, with a usable
   token, and Discord has not turned the token away. A request that waited
   while the bot was shut off starts nothing, and nothing is posted for it.
-- The message was sent at least a minute after that stretch began, by
-  Discord's clock for both. Discord can deliver a message late, so one sent
+- The message was sent after that stretch began, by Discord's clock for both,
+  with 2 seconds of slack for Discord's rounding (no other wait). Discord can deliver a message late, so one sent
   while starts were off can arrive in a stretch. The message's time is the one
   in its Discord id. The stretch's time is asked of Discord after the stretch
   opens: the `Date` header of Discord's answer to `GET /gateway`, a public call
@@ -735,7 +735,7 @@ still has to set by hand (**Runs going at once** at 1 or more on factory-test
 and 0 on every other channel that reads a Discord channel, since every channel
 starts every work type; the project's environment command; and last the
 switch), and prints the
-message to type. The owner types it a minute after the switch, copies the
+message to type. The owner types it after the switch, copies the
 message's link, and runs the check again with `--message <link>`. It then
 follows the start of that one message through the `starts.recent` RPC, and
 passes only when BB named the run's thread and Discord took the one reply that

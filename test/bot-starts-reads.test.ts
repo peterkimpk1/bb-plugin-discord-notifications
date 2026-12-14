@@ -98,28 +98,29 @@ test('a request waiting while starts go off and on again, or sent while they wer
   } finally { await t.stop(); }
 });
 
-test('a message sent while starts were off starts nothing, even one sent in the millisecond they came on, and neither does one sent in the first minute after (read 2, finding 1)', async () => {
+test('a message sent while starts were off starts nothing, even one sent in the millisecond they came on, and one sent a few seconds after starts: there is no minute to wait (read 2, finding 1)', async () => {
   const t = await live({ discordStarts: false, startsAtOnce: 5 }, { runsAtOnce: 5 });
   try {
     // The clock stands still: the message is created, and starts come on, in one millisecond.
     t.ageCaches();
     const sameMs = t.idSentAt(0);
     await t.harness.behavior.setSettings({ discordStarts: true });
-    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs from Discord had been on for a minute/, sameMs);
+    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs from Discord came on/, sameMs);
     assert.deepEqual(t.world.spawns, [], 'nothing started at the boundary');
-    // Half a minute on, a message is still too close to the switch for two clocks to order them.
-    step(30_000);
-    await refused(t, 'Tidy the old fixtures #chore', /had been on for a minute/);
-    // Past the minute, a message Discord delivers late, sent before the switch, is still refused by its own time.
-    step(40_000);
-    await refused(t, 'Rename the stale fixture #chore', /had been on for a minute/, t.idSentAt(-80_000));
+    // A few seconds on: a message Discord delivers late, sent before the switch, is still refused by its own time.
+    step(5_000);
+    await refused(t, 'Rename the stale fixture #chore', /sent before starting runs from Discord came on/, t.idSentAt(-10_000));
     assert.deepEqual(t.world.spawns, []);
-    await started(t, 'Rename the stale fixture #chore');
-    // A pause ends the stretch as the switch does: the minute starts again when intake comes back.
+    // One sent now starts, with no minute to wait (Peter, 2026-12-14).
+    await started(t, 'Tidy the old fixtures #chore');
+    // A pause ends the stretch as the switch does: a message sent as intake comes back is too close to order.
     await t.harness.behavior.setSettings({ intakePaused: true });
     await t.harness.behavior.setSettings({ intakePaused: false });
-    await refused(t, 'Drop the unused helper #chore', /had been on for a minute/);
+    await refused(t, 'Drop the unused helper #chore', /sent before starting runs from Discord came on/);
     assert.equal(spawned(t).length, 1);
+    step(5_000);
+    await started(t, 'Drop the unused helper #chore');
+    assert.equal(spawned(t).length, 2);
   } finally { await t.stop(); }
 });
 

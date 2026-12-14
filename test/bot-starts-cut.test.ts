@@ -132,12 +132,12 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     await t.harness.behavior.setSettings({ discordStarts: true });
     t.step(61_000);
     await refused(t, 'Fix the dated marketing test #chore', /Discord's time has not been read since starting runs from Discord came on/);
-    // Once the clocks agree again, the minute counts from Discord's next answer.
+    // Once the clocks agree again, the window counts from Discord's next answer.
     t.wallStep(-480_000);
     t.http.control.respond = null;
-    await refused(t, 'Fix the dated marketing test #chore', /had been on for a minute/);
+    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs from Discord came on/);
     assert.deepEqual(t.world.spawns, []);
-    // A request sent a minute after starts, whatever this machine's clock was set to in between.
+    // A request sent after it starts, whatever this machine's clock was set to in between.
     t.step(61_000);
     const first = await started(t, 'Fix the dated marketing test #chore');
 
@@ -339,7 +339,7 @@ test('a CDN Age of 24,300 seconds leaves the window closed to starts until a fre
     t.step(61_000);
     await refused(t, 'Check the build #chore', /Discord's time has not been read/);
     t.http.control.respond = null;
-    await refused(t, 'Check the build #chore', /had been on for a minute/);
+    await refused(t, 'Check the build #chore', /sent before starting runs from Discord came on/);
     await t.pastSlack();
     await started(t, 'Check the build #chore');
     assert.equal(spawned(t).length, 1);

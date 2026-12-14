@@ -147,8 +147,8 @@ test('with every work type allowed, the ceiling, the caps, owner-only, the start
     await none('Fix the dated marketing test #chore', /^\*\*Dry run\.\*\* Only the owner's messages start runs/, { author: { id: AK } });
     // No work tag is needed (NM-3854): a request with none of its own starts on the classifier's route, checked below like any other.
     await none('Fix the dated marketing test #dry', /^\*\*Dry run\.\*\* #dry was given/);
-    // The start window: sent before starting had been on for a minute.
-    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord had been on for a minute/, { id: t.idSentAt(-60_000) });
+    // The start window: sent before starting came on.
+    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord came on/, { id: t.idSentAt(-60_000) });
     // The seal: a message it changed starts nothing.
     await none('Fix the dated marketing test, log at http://127.0.0.1:3000/log #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./);
     // The cap: runs at once for the channel. There is no daily cap.
