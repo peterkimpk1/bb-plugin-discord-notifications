@@ -255,9 +255,9 @@ test('an unreadable routing registry gets a short fixed reply with no path, in t
     await t.harness.behavior.setSettings({ registryPath: '/nonexistent/private-dir/registry.json' });
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* The bot could not read its routing setup/);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* I could not read the routing setup/);
     t.send({ content: 'Actually #ui-small', channel_id: earlier });
-    await until(() => t.repliesIn(earlier).some(r => /could not read its routing setup/.test(r)));
+    await until(() => t.repliesIn(earlier).some(r => /could not read the routing setup/.test(r)));
     assert.ok(t.http.replies().every(r => !/nonexistent|private-dir/.test(r.content)), 'no path in any reply');
     assert.ok(t.logs.every(l => !/private-dir/.test(l)), 'no path in any log');
   } finally { await t.stop(); }
@@ -338,7 +338,7 @@ test('a Discord reply, a forward and a quote are refused on arrival and can neve
       assert.equal(messageRow(t, id)!.body, null, 'nothing of it is kept');
     }
     await until(() => t.repliesIn(q).length === 1 + inThread.length);
-    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* The bot reads only a message you typed yourself\./);
+    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* I read only what you type yourself, not replies, forwards or quotes\./);
     assert.equal(await signals(), before, 'no pick was recorded');
     // The question is still open for a typed answer.
     t.send({ content: '2', channel_id: q });
@@ -510,14 +510,14 @@ test('someone whose answer would not be read is shown both routes and is not ask
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
     // The channel answers only when mentioned, so the request sent again has to mention the bot too.
-    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again in the channel with the one you mean, for example `@factory-bot #ui-small`\.\nMention @factory-bot in your answer or any new message/);
+    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again with the one you mean, for example `@factory-bot #ui-small`\.\nHere I read only messages that mention @factory-bot/);
     assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: `host_ak`[\s\S]*starts nothing/);
     assert.doesNotMatch(reply, /Reply in this thread/);
     assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
     // The owner is asked, because the owner's answer is read.
     const own = t.send({ content: 'Fix the css cleanup on the dashboard' });
     await until(() => t.repliesIn(own).length === 1);
-    assert.match(t.repliesIn(own)[0]!, /\*\*Which is it\?\*\* Reply in this thread with the number\./);
+    assert.match(t.repliesIn(own)[0]!, /\*\*Which is it\?\*\* Reply here with the number\./);
   } finally { await t.stop(); }
 });
 
@@ -1218,7 +1218,7 @@ for (const seconds of [1, 31]) {
         assert.equal(messageRow(t, id)?.state, 'handling');
         advance(1);
         await until(() => messageRow(t, id)?.state === 'refused');
-        assert.match(messageRow(t, id)!.detail ?? '', /rate limit.*30 seconds|30 seconds.*rate limit/i);
+        assert.match(messageRow(t, id)!.detail ?? '', /rate limited the channel check/i);
         assert.equal(t.world.spawns.length, 0);
       }
     } finally { await t.stop(); }

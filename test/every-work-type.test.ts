@@ -144,13 +144,13 @@ test('with every work type allowed, the ceiling, owner-only, the start window an
     // The ceiling: a work type whose seat the channel's ceiling does not reach has no route.
     await none('Sort the incoming bug reports #triage', /^\*\*No route\.\*\*/);
     // Owner-only.
-    await none('Fix the dated marketing test #chore', /^\*\*Dry run\.\*\* Only the owner's messages start runs/, { author: { id: AK } });
+    await none('Fix the dated marketing test #chore', /^\*\*Dry run\.\*\* You are not set up to start runs\. Ask the owner\./, { author: { id: AK } });
     // No work tag is needed (NM-3854): a request with none of its own starts on the classifier's route, checked below like any other.
-    await none('Fix the dated marketing test #dry', /^\*\*Dry run\.\*\* #dry was given/);
+    await none('Fix the dated marketing test #dry', /^\*\*Dry run\.\*\* You added `#dry`\./);
     // The start window: sent before starting came on.
-    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs from Discord came on/, { id: t.idSentAt(-60_000) });
+    await none('Fix the dated marketing test #chore', /^\*\*Not started\.\*\* It was sent before starting runs came on/, { id: t.idSentAt(-60_000) });
     // The seal: a message it changed starts nothing.
-    await none('Fix the dated marketing test, log at http://127.0.0.1:3000/log #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./);
+    await none('Fix the dated marketing test, log at http://127.0.0.1:3000/log #chore', /^\*\*Dry run\.\*\* I removed a secret or private link from this message, so it cannot start a run\./);
     // No cap: a stored runs-at-once of 0 stops nothing, and there is no daily cap.
     await t.setChannel({ runsAtOnce: 0 });
     const before = t.world.spawns.length;

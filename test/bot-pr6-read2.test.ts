@@ -103,7 +103,7 @@ test('a summary of choices says to add a hashtag and shows one, and every option
     const parts = t.repliesIn(m);
     const said = parts.join('\n');
     assert.ok(parts.length >= 2, `it takes more than one message: ${parts.length}`);
-    assert.match(parts[0]!, /^\*\*Possible routes\.\*\* Send it again in the channel with the hashtag of the one you mean\./);
+    assert.match(parts[0]!, /^\*\*Possible routes\.\*\* Send it again with the hashtag of the one you mean\./);
     assert.match(parts[0]!, new RegExp(`A hashtag is \`#\` and the name, for example \`#${works[0]}\`\\.`));
     for (const [i, w] of works.entries()) assert.ok(said.includes(`${i + 1}. ${w} → ${SEAT}`), `option ${i + 1} is shown`);
     // The only parts not sent are the full form's, which a summary channel never gets.

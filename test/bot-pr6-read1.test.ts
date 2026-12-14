@@ -42,7 +42,7 @@ test('a reply queued in full and sent after its channel switched to summaries is
     assert.equal(t.repliesIn(m).length, 1, 'one reply: the summary, in place of the full one');
     const said = t.repliesIn(m)[0]!;
     assert.match(said, /^\*\*No route\.\*\*/);
-    assert.match(said, /the reason is in the plugin's log in BB/);
+    assert.match(said, /The reason is in the plugin log in BB/);
     assert.doesNotMatch(said, FULL_ONLY, said);
     assert.doesNotMatch(said, /complex-backend|ceiling|not in/, 'no reason');
   } finally { await t.stop(); }
@@ -71,10 +71,10 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   const machine = { hostId: hostile, logins: [hostile] };
   const replies: say.Reply[] = [
     say.dryRoute(route, machine, 'thread', reach), say.dryRoute(route, machine, null),
-    say.question([option], machine, reach), say.unsure([option], () => hostile, machine, reach),
+    say.question([option], machine, reach), say.unsure([option], () => hostile, reach),
     say.pickKind([option], () => hostile, machine, 'paired', true, reach),
     say.twoRoutes([option], machine, true, reach), say.refused([hostile], true, reach), say.notStarted(hostile, route, reach),
-    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', hostId: hostile, title: hostile, threadId: hostile, task: 'NM-9', permissionMode: 'full', pullRequest: 'draft' }),
+    say.started({ work: 'ui-small', seat: 'ui-author', model: 'claude-opus-5-5', effort: 'high', task: 'NM-9' }),
     say.unconfirmed({ hostId: hostile, title: hostile, task: 'NM-9', requestId: hostile }), say.bbRefused(reach),
     say.pickAgain(3, reach), say.setupUnavailable(true, reach), say.typedOnly(true, reach), say.skipped([{ name: hostile, reason: 'failed' }], 1024),
   ];
@@ -87,12 +87,12 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   for (const level of ['full', 'summary'] as const) assert.match(say.render(say.unconfirmed({ hostId: 'host_peter', title: 'Discord request', task: 'NM-9', requestId: '900000000000000301' }), level), /`bb discord-notifications clear-start 900000000000000301`/);
   // The next step the owner's question gives works as written: in a mention channel its example carries the mention,
   // and it is offered only when every kind listed runs on one seat.
-  const resend = say.render(say.unsure([option], () => 'UI work', machine, reach, 'resend'), 'full');
+  const resend = say.render(say.unsure([option], () => 'UI work', reach, 'resend'), 'full');
   assert.match(resend, /for example `@factory-bot #ui-small`/);
-  assert.match(resend, /Mention @factory-bot in your answer or any new message/);
-  const paired = say.render(say.unsure([option], () => 'UI work', machine, reach, 'paired'), 'full');
+  assert.match(resend, /Here I read only messages that mention @factory-bot/);
+  const paired = say.render(say.unsure([option], () => 'UI work', reach, 'paired'), 'full');
   assert.doesNotMatch(paired, /To start it/);
-  assert.match(paired, /Paired work starts in BB, not from Discord, so your answer shows the route and starts nothing\./);
+  assert.match(paired, /Paired work starts in BB, so your answer only shows the route\./);
   // A file the bot did not keep is named in full and left unnamed in a summary.
   assert.equal(say.render(say.skipped([{ name: 'specimen.png', reason: 'not-image' }], 1024), 'summary'), '**Skipped 1 file:**\n- not an image type (PNG, JPEG, WebP or GIF)');
   // A typed value that is not shaped as its kind is left out or named as unnamed.
@@ -154,7 +154,7 @@ test('the routes shown to a sender who is not the owner say a request sent again
     const said = t.repliesIn(m)[0]!;
     const example = /for example `(@factory-bot #[a-z-]+)`/.exec(said);
     assert.ok(example, said);
-    assert.match(said, /Mention @factory-bot in your answer or any new message/);
+    assert.match(said, /Here I read only messages that mention @factory-bot/);
     // As written: the mention and the hashtag.
     const again = t.send({ content: example[1]!.replace('@factory-bot ', 'Fix the dated marketing test '), author: { id: AK } });
     await until(() => t.repliesIn(again).length === 1);
@@ -171,7 +171,7 @@ test('a question promises a start only by sending the request again with its tag
     assert.match(asked, /^\*\*Which kind of work is this\?\*\*/);
     assert.doesNotMatch(asked, /starts the run|starts no work/);
     // Every channel starts every work type, so the way on is the request sent again with its tag.
-    assert.match(asked, /To start it, send it again in the channel with the tag of the one you mean/);
+    assert.match(asked, /To start it, send it again in the channel with its tag/);
     const answer = t.send({ content: '1', channel_id: m });
     await until(() => t.repliesIn(m).length === 2);
     assert.equal(t.world.spawns.length, 0);

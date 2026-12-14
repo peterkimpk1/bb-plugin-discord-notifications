@@ -99,7 +99,7 @@ test('a dry run from the page and the classify command print the route and start
     assert.equal(stranger.kind, 'refused');
     const friend = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: FRIEND });
     // Collaborators may start runs by default (Peter, 2026-12-14): a friend with no People record is told there is no machine.
-    assert.doesNotMatch(friend.why.join(' '), /Only the owner's messages start runs/);
+    assert.doesNotMatch(friend.why.join(' '), /You are not set up to start runs\. Ask the owner\./);
     assert.match(friend.why.join(' '), /has no People record, so there is no machine to run on/);
 
     // Nothing reads what a plain request means without the classifier, so it is offered the kinds of work instead of a guess or a dead end.

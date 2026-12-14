@@ -86,7 +86,7 @@ test('with discordCollaboratorStarts off (the default) a collaborator\'s message
   try {
     assert.deepEqual((await t.status()).intake.bot.collaboratorStarts, { on: false, active: false });
     const m = say(t, 'Fix the marketing test #chore', AK);
-    assert.match(await firstReply(t, m), /^\*\*Dry run\.\*\* Only the owner's messages start runs, so nothing was started\./);
+    assert.match(await firstReply(t, m), /^\*\*Dry run\.\*\* You are not set up to start runs\. Ask the owner\./);
     await startsNothing(t, m);
     assert.equal(spawned(t).length, 0);
     // The owner's own message still starts.
@@ -126,7 +126,7 @@ test('turning collaborator starts on restarts the start window: nothing a collab
   const t = await setup({ discordStarts: true }, {}, { live: true });
   try {
     const before = say(t, 'Fix the marketing test #chore', AK);
-    assert.match(await firstReply(t, before), /Only the owner's messages start runs/);
+    assert.match(await firstReply(t, before), /You are not set up to start runs\. Ask the owner\./);
     const windows = t.rows('SELECT seq FROM bot_start_windows').length;
 
     await t.harness.behavior.setSettings({ discordCollaboratorStarts: true });
@@ -160,7 +160,7 @@ test('turning collaborator starts on restarts the start window: nothing a collab
     assert.ok(t.rows('SELECT seq FROM bot_start_windows').length > open);
     await t.pastSlack();
     const off = say(t, 'Fix the README #chore', AK);
-    assert.match(await firstReply(t, off), /Only the owner's messages start runs/);
+    assert.match(await firstReply(t, off), /You are not set up to start runs\. Ask the owner\./);
     await startsNothing(t, off);
   } finally { await t.stop(); }
 });
@@ -198,9 +198,8 @@ test('with it on, a collaborator\'s message starts a BB thread on their assigned
     const content = `Fix the marketing test for <@${PETER}> #chore`;
     const id = say(t, content, AK);
     const reply = await firstReply(t, id);
-    assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \([^)]*\) on your machine `host_ak`\./);
-    // Every run is auto, whatever the ceilings say; the stricter pull-request limit, said as what it is.
-    assert.match(reply, /the auto permission mode\. Its brief asks it to open a ready pull request at most and stop there; nothing enforces that\./, 'every run may open a ready pull request, whatever a ceiling once said');
+    assert.match(reply, /^\*\*Started\.\*\* chore → chores-reviews \([^)]*\)\.\n/);
+    // Every run is auto, whatever the ceilings say: read from the spawn call below, since the reply no longer repeats it.
     const args = spawned(t)[0]!;
     assert.equal(hostOf(args), 'host_ak', 'never the owner\'s machine');
     assert.equal(args.permissionMode, 'auto');
@@ -280,9 +279,9 @@ test('a collaborator\'s message starts nothing without every check: a People rec
       [{ ceiling: { seats: ['ui-author'], permissionMode: 'full', pullRequest: 'ready' } }, 'Fix the marketing test #chore', /No route\.[\s\S]*Bea cannot start chores-reviews work; their ceiling allows ui-author/],
       // No work tag is needed since NM-3854; a key the channel ceiling owns is still refused.
       [{}, 'Fix the marketing test mode:full #chore', /^\*\*No route\.\*\*[\s\S]*a message cannot set mode; the channel ceiling decides it/],
-      [{}, 'Fix the marketing test #chore #dry', /^\*\*Dry run\.\*\* #dry was given, so nothing was started\./],
-      [{}, 'Fix #chore the marketing test #chore', /^\*\*Dry run\.\*\* It has a tag before its end/],
-      [{}, 'Fix login in /Users/bea/notes/todo.md #chore', /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\./],
+      [{}, 'Fix the marketing test #chore #dry', /^\*\*Dry run\.\*\* You added `#dry`\./],
+      [{}, 'Fix #chore the marketing test #chore', /^\*\*Dry run\.\*\* Tags go at the end/],
+      [{}, 'Fix login in /Users/bea/notes/todo.md #chore', /^\*\*Dry run\.\*\* I removed a secret or private link from this message, so it cannot start a run\./],
     ];
     for (const [patch, content, why] of refusals) {
       await t.setPerson(BEA, { hostId: 'host_ak', projectIds: ['proj_npi'], ceiling: { ...ak.ceiling, seats: [...ak.ceiling.seats] }, ...patch });
@@ -385,7 +384,7 @@ test('a collaborator spawns a child run only in their own run\'s thread; the own
     // The owner in AK's thread: no run of theirs to spawn from.
     const owner = say(t, 'spawn Add the card tests #ui', PETER, mine.id);
     await startsNothing(t, owner);
-    await until(() => t.repliesIn(mine.id).some(r => /This thread has no run of yours that BB confirmed to spawn from/.test(r)));
+    await until(() => t.repliesIn(mine.id).some(r => /This thread has no confirmed run of yours to spawn from/.test(r)));
     // With no classifier, nothing routes an untagged spawn to one kind of work: it is told to add a tag (NM-3856).
     const untagged = say(t, 'spawn Add the card tests', AK, mine.id);
     await startsNothing(t, untagged);
@@ -443,7 +442,7 @@ test('with steering and spawning off, a collaborator\'s reply in their own run\'
     const mine = await startAs(t, AK);
     const m = say(t, 'Also update the README #ui', AK, mine.id);
     await until(() => t.repliesIn(mine.id).length === 2);
-    assert.match(t.repliesIn(mine.id)[1]!, /Nothing here reaches this thread's run/);
+    assert.match(t.repliesIn(mine.id)[1]!, /This does not reach the run/);
     await settled(t, m);
     assert.deepEqual(t.rows('SELECT 1 FROM intake_signals'), [], 'a collaborator\'s #work in a thread relabels nothing');
     assert.deepEqual(t.world.sends, []);

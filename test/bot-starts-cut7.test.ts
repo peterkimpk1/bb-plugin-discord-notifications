@@ -61,12 +61,12 @@ function hold(t: Host) {
 
 const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', work: 'ui-small' }] };
 const STARTED = /^\*\*Started\.\*\* chore → /;
-const SAID = 'This message has a link or text the bot redacts, so it cannot start a run. Send it again without that part.';
+const SAID = 'I removed a secret or private link from this message, so it cannot start a run. Send it again without it.';
 const REDACTED = new RegExp(`^\\*\\*Dry run\\.\\*\\* ${SAID.replace(/[.]/g, '\\.')}`);
-const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
+const NO_WORD = /^\*\*Dry run\.\*\* I need a few words of your own\./;
 const REFUSED = /^\*\*No route\.\*\* Nothing was started\./;
 const DRY_OFF = /^\*\*Dry run\.\*\* This bot starts nothing\./;
-const NOT_READ = (...names: string[]) => new RegExp(`\\n\\nNot read: ${names.join(', ')}\\. Tags are read only at the end of the message, each one whole with a space before it: \`Fix the login #chore\`, not \`Fix #chore the login\`\\.`);
+const NOT_READ = (...names: string[]) => new RegExp(`\\n\\nNot read: ${names.join(', ')}\\. Tags go at the end, each after a space: \`Fix the login #chore\`\\.`);
 
 test('a message the sealer changed never starts a run, whatever it changed: the reply is fixed words, and the same message without that part starts (NM-3610, A; cut read 7)', async () => {
   const t = await live();
@@ -304,13 +304,13 @@ test('a reply made before the message is classified names a tag that was not rea
       assert.doesNotMatch(t.repliesIn(question.m)[3]!, /Not read/);
       // A message with a quoted block is settled when it arrives and never read: its one reply names the tag as well.
       const quoted = await reply(t, '> see the note above\nPlease #css fix spacing project: other #chore');
-      assert.match(quoted.text, /^\*\*Not read\.\*\* The bot reads only a message you typed yourself\./);
+      assert.match(quoted.text, /^\*\*Not read\.\*\* I read only what you type yourself, not replies, forwards or quotes\./);
       assert.match(quoted.text, NOT_READ('#css', 'project:'));
       assert.doesNotMatch((await reply(t, '> see the note above\nPlease fix spacing #css')).text, /Not read:/);
       // The routing setup cannot be read: the reply is made before any classification.
       await t.harness.behavior.setSettings({ registryPath: '/nonexistent/registry.json' });
       const down = await reply(t, 'Please #css fix spacing project: other #chore');
-      assert.match(down.text, /^\*\*No route\.\*\* The bot could not read its routing setup/);
+      assert.match(down.text, /^\*\*No route\.\*\* I could not read the routing setup/);
       assert.match(down.text, NOT_READ('#css', 'project:'));
       assert.doesNotMatch((await reply(t, 'Please fix spacing #css')).text, /Not read/);
       assert.equal(t.world.spawns.length, 0);

@@ -26,7 +26,6 @@
  * typed values (`starts.ts`): a thread, a machine or a project is named by its id, never by a name
  * or title BB or anyone else wrote.
  */
-import type { PullRequestLimit } from '../intake/channels.ts';
 import { MAX_IMAGES, MAX_PIXELS, type SkipReason } from '../intake/images.ts';
 import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 import { REDACTED, shownId } from './starts.ts';
@@ -50,7 +49,7 @@ const NOTHING_WAS_STARTED = 'Nothing was started.';
 /** What a reply says about starting, by whether starting runs from Discord is on. */
 export const nothing = (live: boolean) => (live ? NOTHING_WAS_STARTED : NOTHING_STARTED);
 /** Where a reason went in a summary channel, which shows none. */
-const REASON_IN_BB = 'This channel shows summaries only; the reason is in the plugin\'s log in BB.';
+const REASON_IN_BB = 'The reason is in the plugin log in BB.';
 
 /**
  * Why a route was shown and not started, when starting runs is on. With it off there is no reason
@@ -58,14 +57,14 @@ const REASON_IN_BB = 'This channel shows summaries only; the reason is in the pl
  */
 export type DryWhy = 'not-owner' | 'asked-dry' | 'redacted' | 'no-request' | 'tag-place' | 'unaddressed' | 'thread' | 'thread-run';
 const DRY_WHY: Record<DryWhy, string> = {
-  'no-request': 'It has no word of your own. Tags, mentions, links and references are not a request: a number, a key or a commit id, with the words that name it (PR 47, issue #47). Nothing was started. Send it again with at least one word of your own; a short title is enough.',
-  'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`. The route below was picked without the tags that were not read; send the message again with every tag after the last word.',
-  unaddressed: 'It neither mentions me nor names its work in a tag, so nothing was started. In a channel where I read every message, a run starts from a message that mentions me or ends with a work tag such as #ui. The route below is the one I would pick; send it again mentioning me, or with a tag after the last word.',
-  'not-owner': 'Only the owner\'s messages start runs, so nothing was started.',
-  'asked-dry': '#dry was given, so nothing was started.',
+  'no-request': 'I need a few words of your own. Send it again with a short description.',
+  'tag-place': 'Tags go at the end: `Fix the login #chore`. Send it again.',
+  unaddressed: 'To start it, send it again mentioning me or ending with a work tag such as `#ui`.',
+  'not-owner': 'You are not set up to start runs. Ask the owner.',
+  'asked-dry': 'You added `#dry`.',
   redacted: REDACTED,
-  thread: 'A reply in a thread starts nothing; only a new message in the channel can start a run.',
-  'thread-run': 'Nothing here reaches this thread\'s run, and a reply in a thread starts nothing. Continue the run in BB, or post a new message in the channel.',
+  thread: 'A reply in a thread starts nothing. Post a new message in the channel.',
+  'thread-run': 'This does not reach the run. Continue it in BB, or post a new message in the channel.',
 };
 
 /**
@@ -74,17 +73,17 @@ const DRY_WHY: Record<DryWhy, string> = {
  */
 export type SpawnWhy = 'off' | 'no-run' | 'tag-place' | 'no-request' | 'asked-dry' | 'redacted' | 'approval';
 const SPAWN_WHY: Record<SpawnWhy, string> = {
-  off: 'Spawning runs from Discord is off, so nothing was started and nothing was sent to the run.',
-  'no-run': 'This thread has no run of yours that BB confirmed to spawn from, so nothing was started.',
-  'tag-place': 'It has a tag before its end, so nothing was started. Tags are read only at the end of the message: `spawn Add the card tests #ui effort:high`.',
-  'no-request': 'A spawn needs a request in your own words before its tags, so nothing was started.',
-  'asked-dry': '#dry was given, so nothing was started.',
-  redacted: 'Part of your message was removed before anything read it, so nothing was started. Send it again without the secret or the link only this machine opens.',
-  approval: 'Merging, deploying, approving and anything that touches production are not done from Discord, so nothing was started. Do it in BB.',
+  off: 'Spawning from Discord is off.',
+  'no-run': 'This thread has no confirmed run of yours to spawn from.',
+  'tag-place': 'Tags go at the end: `spawn Add the card tests #ui effort:high`.',
+  'no-request': 'Say what to spawn in your own words, before the tags.',
+  'asked-dry': 'You added `#dry`.',
+  redacted: 'I removed a secret or private link from your message. Send it again without it.',
+  approval: 'Merging, deploying and approving happen in BB, not from Discord.',
 };
 
 /** Where a tag goes, said wherever a tag before the end was not read. */
-const TAG_PLACE = 'Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`.';
+const TAG_PLACE = 'Tags go at the end, each after a space: `Fix the login #chore`.';
 
 /**
  * Every sentence a summary channel can be shown. A summary line names one of these or carries a
@@ -93,16 +92,16 @@ const TAG_PLACE = 'Tags are read only at the end of the message, each one whole 
 const FIXED = {
   'dry-off': `**Dry run.** ${NOTHING_STARTED}`,
   ...Object.fromEntries((Object.keys(DRY_WHY) as DryWhy[]).map(w => [`dry-${w}`, `**Dry run.** ${DRY_WHY[w]}`])) as Record<`dry-${DryWhy}`, string>,
-  which: '**Which is it?** Reply in this thread with the number.',
+  which: '**Which is it?** Reply here with the number.',
   'which-dry': 'Dry run: your answer shows the route and starts nothing.',
   kind: '**Which kind of work is this?** Reply here with its number.',
-  'kind-unsure': '**Which kind of work is this?** I am not sure enough to pick, so nothing was started.',
-  'answer-resend': 'To start it, send it again in the channel with the hashtag of the one you mean. A number replied here shows that route and starts nothing.',
+  'kind-unsure': '**Which kind of work is this?** I could not tell, so nothing was started.',
+  'answer-resend': 'To start it, send it again in the channel with that hashtag. A number here only shows the route.',
   'answer-dry-off': `Your answer shows the route. ${NOTHING_STARTED}`,
   'answer-dry-on': 'Your answer shows the route and starts nothing.',
-  'answer-paired': 'Paired work starts in BB, not from Discord, so your answer shows the route and starts nothing.',
-  'two-routes': '**Two possible routes.** Send it again in the channel with the hashtag of the one you mean.',
-  'possible-routes': '**Possible routes.** Send it again in the channel with the hashtag of the one you mean.',
+  'answer-paired': 'Paired work starts in BB, so your answer only shows the route.',
+  'two-routes': '**Two possible routes.** Send it again with the hashtag of the one you mean.',
+  'possible-routes': '**Possible routes.** Send it again with the hashtag of the one you mean.',
   'routes-dry-off': `Dry run: ${NOTHING_STARTED}`,
   'routes-dry-on': `Dry run: ${DRY_WHY['not-owner']}`,
   'routes-dry-resend': `Dry run: ${NOTHING_WAS_STARTED}`,
@@ -111,37 +110,44 @@ const FIXED = {
   'reason-in-bb': REASON_IN_BB,
   'not-started': `**Not started.** ${REASON_IN_BB}`,
   started: '**Started.**',
-  'follow-in-bb': 'Nothing more is posted here: follow the run in BB.',
-  'reply-here': 'When the run finishes, its final reply is posted here; until then, follow the run in BB.',
-  'run-finished': '**Finished.** This channel shows summaries only, so the run\'s final reply is in BB.',
-  'run-failed': '**Failed.** The run stopped with an error. What happened is in BB.',
-  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It will not be started again. It counts as a run going, and holds its task, until BB shows its thread or you clear it; waiting does not free it.',
-  'bb-refused': '**Not started.** BB did not start the thread, and reading BB showed none for this request. Nothing is running for it. Send the request again to try once more.',
-  'setup-off': `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`,
-  'setup-on': `**No route.** The bot could not read its routing setup, so it cannot route this. ${NOTHING_WAS_STARTED} The owner can check the routing registry path in the plugin settings, then send it again.`,
-  'typed-off': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_STARTED}`,
-  'typed-on': `**Not read.** The bot reads only a message you typed yourself. A Discord reply, a forwarded message or a quoted block is not read. Send it again as a plain message. ${NOTHING_WAS_STARTED}`,
-  reach: 'Mention the bot in your answer or any new message; here it reads only messages that mention it.',
-  'not-read': `Not read: a tag before the end of the message. ${TAG_PLACE}`,
+  'follow-in-bb': 'Follow it in BB.',
+  'reply-here': 'I will post the result here.',
+  'run-finished': '**Finished.** The reply is in BB.',
+  'run-failed': '**Failed.** The run stopped with an error. Details are in BB.',
+  'not-confirmed': '**Not confirmed.** BB did not confirm the start, and I will not retry it. It holds its task until BB shows the thread or you clear it.',
+  'bb-refused': '**Not started.** BB refused the start, and nothing is running. Send it again to retry.',
+  'setup-off': `**No route.** I could not read the routing setup. ${NOTHING_STARTED} The owner can check the registry path in plugin settings.`,
+  'setup-on': `**No route.** I could not read the routing setup. ${NOTHING_WAS_STARTED} The owner can check the registry path in plugin settings.`,
+  'typed-off': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_STARTED}`,
+  'typed-on': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_WAS_STARTED}`,
+  reach: 'Here I read only messages that mention me.',
+  'not-read': `Not read: a tag before the end. ${TAG_PLACE}`,
   // Steering a run from its Discord thread (FV-16, `steer.ts`).
-  'steer-sent': 'Sent to the run as your next message.',
-  'steer-sent-text': 'Sent to the run as your next message, without its images. Add images in BB.',
-  'steer-answered': 'Sent to the run as your answer.',
-  'steer-finished': 'This run has finished, so nothing was sent. Continue it in BB, or post a new message in the channel.',
-  'steer-approval': 'Merging, deploying, approving and anything that touches production are not done from Discord, so nothing was sent. Do it in BB.',
-  'steer-approval-waiting': 'This run is waiting on an approval, which is never given from Discord, so nothing was sent. Do it in BB.',
-  'steer-question': 'This run is waiting on a question, so nothing was sent. Pick an option on the card, or answer it in BB.',
-  'steer-redacted': 'Part of your reply was removed before anything read it, so nothing was sent. Send it again without the secret or the link only this machine opens, or continue in BB.',
+  'steer-sent': 'Sent to the run.',
+  'steer-sent-text': 'Sent to the run without its images. Add images in BB.',
+  'steer-answered': 'Sent as your answer.',
+  'steer-finished': 'This run has finished. Continue it in BB, or post a new message in the channel.',
+  'steer-approval': 'Merging, deploying and approving happen in BB, so nothing was sent.',
+  'steer-approval-waiting': 'This run waits on an approval, so nothing was sent. Give it in BB.',
+  'steer-question': 'This run waits on a question, so nothing was sent. Pick an option on the card, or answer in BB.',
+  'steer-redacted': 'I removed a secret or private link from your reply, so nothing was sent. Send it again without it.',
   'steer-images': 'Images do not reach a run from Discord, so nothing was sent. Add them in BB.',
-  'steer-unread': 'BB could not be read, so nothing was sent. Try again, or continue in BB.',
-  'steer-refused': 'BB did not take it, so nothing was sent. Try again, or continue in BB.',
-  'steer-unknown': 'BB did not answer in time, so it may or may not have reached the run. Check the run in BB before you send it again.',
+  'steer-unread': 'I could not read BB, so nothing was sent. Try again.',
+  'steer-refused': 'BB did not take it, so nothing was sent. Try again.',
+  'steer-unknown': 'BB did not answer in time. Check the run in BB before you send it again.',
   // Spawning a run from a run's Discord thread (FV-44, `spawn.ts`).
-  spawned: '**Spawned.** It has a Discord thread of its own.',
-  'spawned-unthreaded': '**Spawned.** Its Discord thread could not be opened, so follow it in BB.',
+  spawned: '**Spawned.** It has its own thread.',
+  'spawned-unthreaded': '**Spawned.** Its thread could not be opened, so follow it in BB.',
   ...Object.fromEntries((Object.keys(SPAWN_WHY) as SpawnWhy[]).map(w => [`spawn-${w}`, `**Not spawned.** ${SPAWN_WHY[w]}`])) as Record<`spawn-${SpawnWhy}`, string>,
 } as const;
 type Fixed = keyof typeof FIXED;
+/**
+ * The longest a fixed reply may be, in characters. One line on a desktop and about three on a phone.
+ * `test/reply-length.test.ts` holds every fixed sentence to it, so wording cannot grow back.
+ */
+export const MAX_FIXED_REPLY = 140;
+/** Every fixed sentence the bot can say, by its key: for the length test. */
+export const FIXED_REPLIES: Readonly<Record<string, string>> = FIXED;
 
 /** One line of a summary: a fixed sentence or a typed value. */
 export type SummaryLine =
@@ -192,7 +198,7 @@ export function renderSummary(lines: SummaryLine[]): string {
       const max = Number.isSafeInteger(l.maxBytes) && l.maxBytes > 0 ? l.maxBytes : 0;
       return reasons.length ? [`**Skipped ${reasons.length === 1 ? '1 file' : `${reasons.length} files`}:**`, bullets(reasons.map(r => skipWords(r, max)))] : [];
     }
-    if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread, clear it with \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
+    if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread: \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
     if ('seatCheck' in l) return NAME.test(l.seatCheck.seat) && NAME.test(l.seatCheck.provider) ? [seatCheck(l.seatCheck)] : [];
     if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
     if ('link' in l) {
@@ -239,7 +245,7 @@ function machineLine(m: MachineNote): string {
 export type Reach = { mention: string } | null;
 export const reachOf = (mentionOnly: boolean, bot: string | null): Reach => (mentionOnly ? { mention: bot ? `@${bot}` : 'the bot' } : null);
 const reach = (r: Reach): Reply => r
-  ? { full: [`Mention ${r.mention} in your answer or any new message; here I read only messages that mention me.`], summary: [{ say: 'reach' }] }
+  ? { full: [`Here I read only messages that mention ${r.mention}.`], summary: [{ say: 'reach' }] }
   : { full: [], summary: [] };
 
 /** Joins reply pieces in order. */
@@ -279,11 +285,19 @@ export const withNotRead = (reply: Reply, misplaced: string[]): Reply => (mispla
 export const notReadInSummary = (reply: Reply, misplaced: string[], why: DryWhy | null): Reply => (misplaced.length === 0 || why === 'tag-place' ? reply
   : join(reply, summaryOnly({ say: 'not-read' })));
 
-export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null, r: Reach = null): Reply {
+/**
+ * The machine and the routing reasons are detail for someone checking the route: they are shown for
+ * a dry run that was asked for (`#dry`) and while the bot starts nothing, and left out of every
+ * reply that only says why a request did not start.
+ */
+export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: MachineNote, why: DryWhy | null = null, r: Reach = null, misplaced: string[] = []): Reply {
+  const detail = why === null || why === 'asked-dry';
   return join(
     fixed(why ? `dry-${why}` : 'dry-off'),
+    // Which tags were not read: the one detail a sender needs to send it again right.
+    why === 'tag-place' && misplaced.length ? fullOnly(`Not read: ${misplaced.join(', ')}.`) : join(),
     routeLine(o),
-    fullOnly(machineLine(machine), bullets(o.why)),
+    detail ? fullOnly(machineLine(machine), bullets(o.why)) : join(),
     why && DRY_ASKS_FOR_MESSAGE[why] ? reach(r) : join(),
   );
 }
@@ -297,7 +311,7 @@ export type AnswerDoes = 'resend' | 'dry' | 'paired';
 function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Reach): Reply {
   if (does === 'resend') {
     const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
-    return { full: [`To start it, send it again in the channel with the tag of the one you mean, for example \`${example}\`. A number replied here shows that route and starts nothing.`], summary: [{ say: 'answer-resend' }, ...hashtagOf(options)] };
+    return { full: [`To start it, send it again in the channel with its tag, for example \`${example}\`. A number here only shows the route.`], summary: [{ say: 'answer-resend' }, ...hashtagOf(options)] };
   }
   if (does === 'dry') return fixed(live ? 'answer-dry-on' : 'answer-dry-off');
   return fixed('answer-paired');
@@ -321,12 +335,11 @@ export function question(options: Candidate[], machine: MachineNote, r: Reach = 
  * what each kind of work is, in plain words. No answer starts a run: the request is sent again with
  * its tag, and the question says so only when every kind it lists runs on one seat.
  */
-export function unsure(options: Candidate[], plain: (work: string) => string, machine: MachineNote, r: Reach = null, does: AnswerDoes = 'resend'): Reply {
+export function unsure(options: Candidate[], plain: (work: string) => string, r: Reach = null, does: AnswerDoes = 'resend'): Reply {
   return join(
     fixed('kind-unsure'),
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${plain(c.work)} (\`#${c.work}\`)`], summary: [{ option: i + 1, route: { work: c.work, seats: [] } }] })),
-    fullOnly(machineLine(machine)),
     answerLine(does, true, options, r),
   );
 }
@@ -343,7 +356,7 @@ export function pickKind(options: Candidate[], plain: (work: string) => string, 
     fixed('kind'),
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${plain(c.work)} (${c.work})`], summary: [{ option: i + 1, route: { work: c.work, seats: [] } }] })),
-    fullOnly(machineLine(machine)),
+    live ? join() : fullOnly(machineLine(machine)),
     answerLine(does, live, options, r),
   );
 }
@@ -358,10 +371,10 @@ export function twoRoutes(options: Candidate[], machine: MachineNote, live = fal
   const two = options.length === 2;
   const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
   return join(
-    { full: [`**${two ? 'Two possible routes.' : 'Possible routes.'}** Send it again in the channel with the one you mean, for example \`${example}\`.`], summary: [{ say: two ? 'two-routes' : 'possible-routes' }, ...hashtagOf(options)] },
+    { full: [`**${two ? 'Two possible routes.' : 'Possible routes.'}** Send it again with the one you mean, for example \`${example}\`.`], summary: [{ say: two ? 'two-routes' : 'possible-routes' }, ...hashtagOf(options)] },
     reach(r),
     ...options.map((c, i) => ({ full: [`${i + 1}. ${c.work} → ${c.seats.map(seatLine).join(' + ')}`], summary: [{ option: i + 1, route: routeOf(c) }] })),
-    fullOnly(machineLine(machine)),
+    live ? join() : fullOnly(machineLine(machine)),
     fixed(resend ? 'routes-dry-resend' : live ? 'routes-dry-on' : 'routes-dry-off'),
   );
 }
@@ -385,39 +398,26 @@ export function notStarted(why: string, o: Extract<Outcome, { kind: 'route' }>, 
   return join(fullOnly(`**Not started.** ${sentence(why)}`), summaryOnly({ say: 'not-started' }), routeLine(o), reach(r));
 }
 
-const PR_WORDS: Record<PullRequestLimit, string> = {
-  none: 'commit on its branch and open no pull request',
-  draft: 'open a draft pull request at most',
-  ready: 'open a ready pull request at most',
-};
-
 /**
- * The one thing the bot says about a run: that it started, as what, and which BB thread it is. Fixed
- * words over typed values: the route's registry keys, the machine's id, the task key BB Tasks gave,
- * the name the plugin itself gave the thread (channel label, work key, task key and message digits)
- * and BB's id for it. No name or title BB or anyone else wrote. The permission mode is the one BB
- * runs it with. The pull-request limit is said to be what it is: a line in the brief. The machine,
- * the thread's name and its id are full-only.
- */
-/**
+ * The one thing the bot says about a start: that it started, as what, and its task. Fixed words over
+ * typed values: the route's registry keys and the task key BB Tasks gave. No name or title BB or
+ * anyone else wrote. The Discord thread already carries the run's name, and the run's card carries
+ * its state, so the reply repeats neither, and says nothing of the machine, the BB thread's id or
+ * the permission mode: those are in BB.
+ *
  * `replies`: the run's final reply will be posted in this thread when it finishes (FV-40,
- * `run-replies.ts`). Without it the reply says, as on main, that nothing more is posted.
- */
-/**
+ * `run-replies.ts`). Without it the reply says to follow the run in BB.
+ *
  * `moved`: why the run is on another provider or model than the seat's own (FV-42, `fallback.ts`):
  * then the first line names the seat routed to, the model that runs and why, in one line.
  */
-export function started(s: { work: string; seat: string; model: string; effort: string; hostId: string; task: string | null; title: string; threadId: string; permissionMode: string; pullRequest: PullRequestLimit; replies?: boolean; moved?: string | null }): Reply {
+export function started(s: { work: string; seat: string; model: string; effort: string; task: string | null; replies?: boolean; moved?: string | null }): Reply {
   const first = s.moved
-    ? `**Started.** ${s.work} → ${s.seat}, moved to ${s.model} (${s.effort}) ${s.moved}, on your machine ${shownId(s.hostId)}.`
-    : `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}) on your machine ${shownId(s.hostId)}.`;
+    ? `**Started.** ${s.work} → ${s.seat}, moved to ${s.model} (${s.effort}) ${s.moved}.`
+    : `**Started.** ${s.work} → ${s.seat} (${s.model}, ${s.effort}).`;
   return join(
     { full: [first], summary: [{ say: 'started' }, { route: { work: s.work, seats: [s.seat] } }] },
     taskLine(s.task),
-    fullOnly(
-      `BB thread: ${s.title} (${shownId(s.threadId)})`,
-      `It is an ordinary BB thread with the ${s.permissionMode} permission mode. Its brief asks it to ${PR_WORDS[s.pullRequest]} and stop there; nothing enforces that.`,
-    ),
     fixed(s.replies ? 'reply-here' : 'follow-in-bb'),
   );
 }
@@ -436,8 +436,8 @@ export function spawned(s: { work: string; seat: string; model: string; effort: 
   const link = s.link && jumpLink(s.link);
   return join(
     link
-      ? { full: [`**Spawned.** ${route}, in its own thread: ${link}`], summary: [{ say: 'spawned' }, { route: { work: s.work, seats: [s.seat] } }, { link: s.link! }] }
-      : { full: [`**Spawned.** ${route}. Its Discord thread could not be opened, so follow it in BB.`], summary: [{ say: 'spawned-unthreaded' }, { route: { work: s.work, seats: [s.seat] } }] },
+      ? { full: [`**Spawned.** ${route}: ${link}`], summary: [{ say: 'spawned' }, { route: { work: s.work, seats: [s.seat] } }, { link: s.link! }] }
+      : { full: [`**Spawned.** ${route}. Its thread could not be opened, so follow it in BB.`], summary: [{ say: 'spawned-unthreaded' }, { route: { work: s.work, seats: [s.seat] } }] },
     taskLine(s.task),
   );
 }
@@ -467,12 +467,12 @@ export const steered = (key: Steered): Reply => fixed(key);
  * the Seats page. Claude Code and Codex starts are answered as on main.
  */
 export const unconfirmed = (s: { hostId: string; title: string; task: string | null; requestId: string; check?: { seat: string; provider: string } | null }): Reply => ({
-  full: [`**Not confirmed.** BB did not confirm the start, and reading BB did not show its thread. It may still have started on your machine ${shownId(s.hostId)}. It will not be started again. It counts as a run going${s.task ? `, and holds ${s.task},` : ''} until BB shows its thread or you clear it; waiting does not free it. Look in BB for the thread "${s.title}". If there is none, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.${s.check ? ` ${seatCheck(s.check)}` : ''}`],
+  full: [`**Not confirmed.** BB did not confirm the start, and I will not retry it. It may still be running on ${shownId(s.hostId)}${s.task ? `, and it holds ${s.task}` : ''}. Look in BB for "${s.title}". If it is not there, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.${s.check ? ` ${seatCheck(s.check)}` : ''}`],
   summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }, ...(s.check ? [{ seatCheck: s.check }] : [])],
 });
 /** Made of the registry's seat name and BB's provider id, both typed values. */
 export const seatCheck = (c: { seat: string; provider: string }) =>
-  `If BB refused it, the ${c.seat} seat may name a service tier or effort BB no longer takes for ${shownId(c.provider)}: change the seat on the Seats page.`;
+  `If BB refused it, the ${c.seat} seat may name a tier or effort BB no longer takes for ${shownId(c.provider)}. Change it on the Seats page.`;
 
 /** BB answered the start with an error, and reading BB showed no thread from this request. */
 export const bbRefused = (r: Reach = null): Reply => join(fixed('bb-refused'), reach(r));

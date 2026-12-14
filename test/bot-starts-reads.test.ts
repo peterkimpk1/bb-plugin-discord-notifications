@@ -69,7 +69,7 @@ test('a channel record moved to another Discord channel while a request waits ne
     t.world.bb.hostsHold = null;
     await settled(t, m);
     assert.deepEqual(t.world.spawns, [], 'nothing started under the record that moved away');
-    assert.match(stateOf(t, m)!.detail, /channel settings for this Discord channel changed while this waited/);
+    assert.match(stateOf(t, m)!.detail, /channel's settings changed while this waited/);
   } finally { await t.stop(); }
 });
 
@@ -91,7 +91,7 @@ test('a request waiting while starts go off and on again, or sent while they wer
     t.world.bb.hostsHold = null;
     await until(() => t.repliesIn(first).length >= 1 && t.repliesIn(second).length >= 1);
     assert.deepEqual(t.world.spawns, []);
-    for (const id of [first, second]) assert.match(t.repliesIn(id)[0]!, /has not been on without a break since this arrived/);
+    for (const id of [first, second]) assert.match(t.repliesIn(id)[0]!, /was off, paused or restarted since this arrived/);
     // Sent clearly after starts came on again, a request starts.
     await t.pastSlack();
     await started(t, 'Rename the stale fixture #chore');
@@ -105,18 +105,18 @@ test('a message sent while starts were off starts nothing, even one sent in the 
     t.ageCaches();
     const sameMs = t.idSentAt(0);
     await t.harness.behavior.setSettings({ discordStarts: true });
-    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs from Discord came on/, sameMs);
+    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs came on/, sameMs);
     assert.deepEqual(t.world.spawns, [], 'nothing started at the boundary');
     // A few seconds on: a message Discord delivers late, sent before the switch, is still refused by its own time.
     step(5_000);
-    await refused(t, 'Rename the stale fixture #chore', /sent before starting runs from Discord came on/, t.idSentAt(-10_000));
+    await refused(t, 'Rename the stale fixture #chore', /sent before starting runs came on/, t.idSentAt(-10_000));
     assert.deepEqual(t.world.spawns, []);
     // One sent now starts, with no minute to wait (Peter, 2026-12-14).
     await started(t, 'Tidy the old fixtures #chore');
     // A pause ends the stretch as the switch does: a message sent as intake comes back is too close to order.
     await t.harness.behavior.setSettings({ intakePaused: true });
     await t.harness.behavior.setSettings({ intakePaused: false });
-    await refused(t, 'Drop the unused helper #chore', /sent before starting runs from Discord came on/);
+    await refused(t, 'Drop the unused helper #chore', /sent before starting runs came on/);
     assert.equal(spawned(t).length, 1);
     step(5_000);
     await started(t, 'Drop the unused helper #chore');
@@ -164,11 +164,11 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     let call = t.world.bb.hostsCalls;
     t.world.bb.hostsGate = at => { if (at === call + 2) t.world.bb.logins.host_peter = {}; };
     t.world.bb.logins.host_peter = { 'claude-code': 'expired' };
-    await refused(t, 'Fix the dated marketing test #chore', /The machine, its logins, the task or the runs going changed while BB was being read/);
+    await refused(t, 'Fix the dated marketing test #chore', /BB changed while I was reading it/);
     // 4. A second reading that takes longer than five seconds is too old to decide on; one just under is not.
     call = t.world.bb.hostsCalls;
     t.world.bb.hostsGate = at => { if (at === call + 2) t.monoOn(5_001); };
-    await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly to be sure/);
+    await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly/);
     assert.deepEqual(t.world.spawns, []);
     call = t.world.bb.hostsCalls;
     // Half a second under, which leaves the reading's own real time room: it also reads BB's provider list now (FV-42).
@@ -177,7 +177,7 @@ test('the machine, its logins, the tagged task and the runs going are read twice
     // 5. The runs going are among what is read twice: a run that rests between the two readings refuses too.
     call = t.world.bb.hostsCalls;
     t.world.bb.hostsGate = at => { if (at === call + 2) t.world.bb.threads.find(x => x.metadata.discordRequest === first)!.status = 'idle'; };
-    await refused(t, 'Tidy the old fixtures #chore', /the task or the runs going changed while BB was being read/);
+    await refused(t, 'Tidy the old fixtures #chore', /BB changed while I was reading it/);
     assert.equal(spawned(t).length, 1);
   } finally { await t.stop(); }
 });
@@ -194,7 +194,7 @@ test('the five seconds are measured on a clock that only goes forward: a wall cl
       await pause(5_250);
       step(-2_000);
     };
-    await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly to be sure of the machine, its logins, the task and the runs going/, undefined, 15_000);
+    await refused(t, 'Fix the dated marketing test #chore', /BB answered too slowly/, undefined, 15_000);
     assert.ok(performance.now() - began >= 5_250, 'the reading really took longer than the limit');
     assert.deepEqual(t.world.spawns, [], 'BB was asked for nothing');
   } finally { await t.stop(); }
@@ -232,7 +232,7 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     {
       const m = t.send({ content: 'Fix the button task:OT-5 #chore' });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Here I read only messages that mention @factory-bot\.)?$/);
     }
     await refused(t, 'Fix the button task:X-404 #chore', /The task: tag names no task in BB Tasks\./);
     // Anything that is not a key as BB Tasks writes one is no tag value, so nothing starts under a guess.
@@ -272,7 +272,7 @@ test('a request has a word of the owner\'s own: mentions, tags, task keys, code 
     for (const content of nothing) {
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /It has no word of your own/, content);
+      assert.match(t.repliesIn(m)[0]!, /I need a few words of your own/, content);
     }
     assert.deepEqual(t.world.spawns, []);
     // One word of its own beside the reference is a request.
@@ -289,7 +289,7 @@ test('a start BB never confirmed keeps its task however long ago it was, is foun
     const m = t.send({ content: 'Fix the dated marketing test task:NM-8 #chore' });
     await until(() => t.repliesIn(m).length >= 1);
     assert.match(t.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\*/);
-    assert.match(t.repliesIn(m)[0]!, new RegExp(`counts as a run going, and holds NM-8, until BB shows its thread or you clear it; waiting does not free it\\.[\\s\\S]*bb discord-notifications clear-start ${m}`));
+    assert.match(t.repliesIn(m)[0]!, new RegExp(`I will not retry it\\. It may still be running on \`host_peter\`, and it holds NM-8\\.[\\s\\S]*bb discord-notifications clear-start ${m}`));
     assert.deepEqual([startOf(t, m)!.state, stateOf(t, m)!.state], ['unknown', 'unconfirmed'], 'the message is not recorded as started');
     t.world.bb.spawn = 'ok';
     // More than a month on, through a reload, it still counts: time frees nothing.
@@ -397,7 +397,7 @@ test('no link in a request and nothing a run writes is ever sent to Discord: rep
     // The request's own words name its thread and its run (Peter, 2026-12-13); its link never does.
     assert.ok(t.http.threads().some(c => String(c.body?.name).startsWith('Fix the layout shown')), 'the thread is named by the request');
     // FV-40: the started reply, then the fixed line for the failed run, never its text.
-    assert.match(t.repliesIn(m)[1]!, /^\*\*Failed\.\*\* The run stopped with an error\. What happened is in BB\.$/);
+    assert.match(t.repliesIn(m)[1]!, /^\*\*Failed\.\*\* The run stopped with an error\. Details are in BB\.$/);
     // The owner's own run has the request as typed.
     assert.ok(spawned(t)[0]!.input[0]!.text!.includes(`> Fix the layout shown in ${link} zebra-marker #chore\n`));
     assert.equal(spawned(t).length, 1);

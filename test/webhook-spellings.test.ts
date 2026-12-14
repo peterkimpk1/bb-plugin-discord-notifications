@@ -149,7 +149,7 @@ test('every spelling is sealed in the Jev request, the ledger and the reply, and
     for (const [i, { name, url }] of cases.entries()) {
       const m = t.send({ content: request(i, url) });
       await until(() => t.repliesIn(m).length === 1, 8000).catch(() => assert.fail(`${name}: no reply`));
-      assert.match(t.repliesIn(m)[0]!, /has a link or text the bot redacts, so it cannot start a run/, `${name}: the sealer changed it, so it starts nothing`);
+      assert.match(t.repliesIn(m)[0]!, /removed a secret or private link from this message, so it cannot start a run/, `${name}: the sealer changed it, so it starts nothing`);
       await until(() => t.rows('SELECT 1 FROM intake_messages WHERE id=?', `discord:${m}`).length === 1).catch(() => assert.fail(`${name}: not in the ledger`));
       const [row] = t.rows<{ text: string }>('SELECT text FROM intake_messages WHERE id=?', `discord:${m}`);
       assert.equal(row?.text, request(i, '[redacted]'), `${name}: the ledger keeps the request with the URL sealed`);

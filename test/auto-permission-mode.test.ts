@@ -24,8 +24,7 @@ for (const mode of ['accept-edits', 'auto', 'full'] as const) {
       const codex = await start(t, 'Fix the dated marketing test #chore');
       const claude = await start(t, 'Tidy the header spacing #ui-small');
       assert.deepEqual(spawned(t).map(s => [s.providerId, s.permissionMode]), [['codex', 'auto'], ['claude-code', 'auto']]);
-      assert.match(codex, /ordinary BB thread with the auto permission mode/);
-      assert.match(claude, /ordinary BB thread with the auto permission mode/);
+      for (const reply of [codex, claude]) assert.match(reply, /^\*\*Started\.\*\*/);
     } finally { await t.stop(); }
   });
 }
@@ -36,6 +35,6 @@ test('a machine that allows only accept-edits still lowers the run to accept-edi
     t.world.bb.maxMode.host_peter = 'accept-edits';
     const reply = await start(t, 'Fix the dated marketing test #chore');
     assert.deepEqual(spawned(t).map(s => s.permissionMode), ['accept-edits']);
-    assert.match(reply, /ordinary BB thread with the accept-edits permission mode/);
+    assert.match(reply, /^\*\*Started\.\*\*/);
   } finally { await t.stop(); }
 });

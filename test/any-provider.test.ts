@@ -187,7 +187,7 @@ test('a start that BB does not confirm on a provider BB added names the seat, so
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
     assert.match(reply, /^\*\*Not confirmed\.\*\* /);
-    assert.match(reply, /If BB refused it, the chores-reviews seat may name a service tier or effort BB no longer takes for `google-neon`: change the seat on the Seats page\./);
+    assert.match(reply, /If BB refused it, the chores-reviews seat may name a tier or effort BB no longer takes for `google-neon`. Change it on the Seats page\./);
   } finally { await t.stop(); }
 });
 

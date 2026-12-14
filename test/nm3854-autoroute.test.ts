@@ -75,11 +75,11 @@ test('with no tag every other check still holds: the owner rule, #dry and ceilin
   try {
     sure(t);
     // A collaborator on main stays dry run.
-    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records', author: { id: AK } })), /^\*\*Dry run\.\*\* Only the owner's messages start runs/);
+    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records', author: { id: AK } })), /^\*\*Dry run\.\*\* You are not set up to start runs\. Ask the owner\./);
     // A ceiling key anywhere is refused.
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records mode:full' })), /^\*\*No route\.\*\*/);
     // `#dry` anywhere.
-    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records #dry' })), /^\*\*Dry run\.\*\* #dry was given/);
+    assert.match(await reply(t, t.send({ content: 'Tidy the fixture records #dry' })), /^\*\*Dry run\.\*\* You added `#dry`\./);
     // The channel's ceiling: a seat it does not allow is refused.
     await t.setChannel({ ceiling: { seats: ['ui-author'], permissionMode: 'accept-edits', pullRequest: 'ready' } });
     assert.match(await reply(t, t.send({ content: 'Tidy the fixture records' })), /cannot start chores-reviews work/);

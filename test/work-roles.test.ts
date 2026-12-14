@@ -170,13 +170,13 @@ test('a work-type role mention is a tag only in the run of tags at the end, and 
     // At the start, or in the middle, it is not read, and nothing starts, even with a typed tag at the end.
     const spawns = t.world.spawns.length;
     for (const content of [`<@&${chore}> Fix the dated marketing test #chore`, `Fix the <@&${chore}> dated marketing test #chore`, `Fix the dated (<@&${chore}>) marketing test #chore`]) {
-      assert.match(await reply(content, [chore]), /It has a tag before its end, so nothing was started[\s\S]*@chore/, content);
+      assert.match(await reply(content, [chore]), /Tags go at the end[\s\S]*Not read: [^\n]*@chore/, content);
     }
     assert.equal(t.world.spawns.length, spawns);
     // A typed #tag still works.
     assert.match(await reply('Fix the dated marketing test #chore', []), /^\*\*Started\.\*\*/);
     // Owner-only still holds for a role tag.
-    assert.match(await reply(`Fix the dated marketing test <@&${chore}>`, [chore], { author: { id: AK } }), /^\*\*Dry run\.\*\* Only the owner's messages start runs/);
+    assert.match(await reply(`Fix the dated marketing test <@&${chore}>`, [chore], { author: { id: AK } }), /^\*\*Dry run\.\*\* You are not set up to start runs\. Ask the owner\./);
   } finally { await t.stop(); }
 });
 
@@ -1069,7 +1069,7 @@ test('fresh history waits for the guild snapshot before admitting a misplaced ro
     const content = `Fix <@&${role}> the dated fixture #chore`;
     const live = t.send({ content, guild_id: GUILD, mention_roles: [role] });
     await until(() => t.repliesIn(live).length === 1);
-    assert.match(t.repliesIn(live)[0]!, /tag before its end/);
+    assert.match(t.repliesIn(live)[0]!, /Tags go at the end/);
     const id = t.idSentAt(0);
     const other = t.http.control.respond;
     const history = { id, channel_id: CH, author: { id: PETER }, type: 0,
@@ -1088,7 +1088,7 @@ test('fresh history waits for the guild snapshot before admitting a misplaced ro
     assert.equal(stateOf(t, id), undefined, 'no admission before GUILD_CREATE');
     g.snapshot();
     await until(() => t.repliesIn(id).length === 1);
-    assert.match(t.repliesIn(id)[0]!, /tag before its end/);
+    assert.match(t.repliesIn(id)[0]!, /Tags go at the end/);
     assert.deepEqual(stateOf(t, id), stateOf(t, live));
     assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }

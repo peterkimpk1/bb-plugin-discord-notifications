@@ -1042,12 +1042,12 @@ export function createBotIntake(d: BotIntakeDeps) {
       const choice = { options, ...about };
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
       if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };
-      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, machine, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };
+      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
       state: 'replied', why: `would route ${o.work} → ${o.seats.map(s => s.seat).join(' + ')}`,
-      reply: say.notReadInSummary(say.dryRoute(o, await machineNote(author, [o], signal), live.why, live.reach), c.parsed.misplaced, live.why), label: { work: o.work, task: null }, row,
+      reply: say.notReadInSummary(say.dryRoute(o, await machineNote(author, [o], signal), live.why, live.reach, c.parsed.misplaced), c.parsed.misplaced, live.why), label: { work: o.work, task: null }, row,
     };
   }
 
@@ -1081,7 +1081,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (r.state === 'confirmed' && r.runThreadId) {
       return {
         record: r, state: 'started', why: `started ${r.work} → ${r.seat} on ${r.hostId} as ${r.runThreadId}`,
-        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, hostId: r.hostId, task: r.task, title: r.title, threadId: r.runThreadId, permissionMode: r.permissionMode, pullRequest: r.pullRequest, replies: d.starts!.settings().replies, moved: r.moved }),
+        reply: say.started({ work: r.work, seat: r.seat, model: r.model, effort: r.effort, task: r.task, replies: d.starts!.settings().replies, moved: r.moved }),
       };
     }
     // Not `started`: nothing shows it did. Not `refused` either: it may have.
