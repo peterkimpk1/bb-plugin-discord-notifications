@@ -280,9 +280,9 @@ test('a request has a word of the owner\'s own: mentions, tags, task keys, code 
   } finally { await t.stop(); }
 });
 
-test('a start BB never confirmed keeps its place and its task however long ago it was, is found the next time a start is decided, and is freed only by the owner (read 1, finding 8; read 2, finding 6; read 3, finding 6)', async () => {
+test('a start BB never confirmed keeps its task however long ago it was, is found the next time a start is decided, and is freed only by the owner (read 1, finding 8; read 2, finding 6; read 3, finding 6)', async () => {
   // BB answers with an error, and shows the thread only later.
-  const t = await live({ startsAtOnce: 1, startsPerDay: 9 }, { runsAtOnce: 5, perUserDailyCap: 9, channelDailyCap: 9 });
+  const t = await live({ startsPerDay: 9 }, { perUserDailyCap: 9, channelDailyCap: 9 });
   try {
     task(t, 'NM-8', 'trk_nm');
     t.world.bb.spawn = 'error';
@@ -298,20 +298,17 @@ test('a start BB never confirmed keeps its place and its task however long ago i
     await t.online();
     await t.pastSlack();
     assert.equal(startOf(t, m)!.state, 'unknown', 'a month and a reload later it is still there');
-    await refused(t, 'Tidy the old fixtures #chore', /1 run is already going from Discord, the most at once/);
-    await t.harness.behavior.setSettings({ startsAtOnce: 5 });
     await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a start BB has not confirmed, request `\d+`; it holds the task until BB shows its thread or you clear it/);
-    await t.harness.behavior.setSettings({ startsAtOnce: 1 });
-    // BB shows the thread, at rest by now, with no event: the next start's read finds it, and its place is free.
+    // BB shows the thread, at rest by now, with no event: the next start's read finds it, and its task is free.
     t.world.bb.threads.push({ id: 'thr_late', projectId: 'proj_npi', title: 'late', createdAt: Date.now(), updatedAt: Date.now(), environmentId: 'env_late', originPluginId: 'discord-notifications', visibility: 'visible', metadata: { discordRequest: m, channel: 'factory' }, status: 'idle' });
     await started(t, 'Tidy the old fixtures task:NM-8 #chore');
     assert.deepEqual(t.rows("SELECT request_id FROM bot_starts WHERE state IN ('sent','unknown')"), [], 'BB showed it, so it is no longer a start BB has not shown');
     assert.equal(t.repliesIn(m).length, 1, 'the bot said what it knew once, and nothing after');
   } finally { await t.stop(); }
 
-  // No answer and no thread. The owner clears it: its place and its task are free. If BB shows its
-  // thread after all, the thread counts while BB shows it working, for its channel and its task. Nothing is stopped.
-  const u = await live({ startsAtOnce: 5, startsPerDay: 9 }, { runsAtOnce: 1, perUserDailyCap: 9, channelDailyCap: 9 }, { spawnMs: 50 });
+  // No answer and no thread. The owner clears it: its task is free. If BB shows its thread after all,
+  // the thread holds its task while BB shows it working. Nothing is stopped.
+  const u = await live({ startsPerDay: 9 }, { perUserDailyCap: 9, channelDailyCap: 9 }, { spawnMs: 50 });
   try {
     task(u, 'NM-8', 'trk_nm');
     const gate = release();
@@ -320,17 +317,15 @@ test('a start BB never confirmed keeps its place and its task however long ago i
     await until(() => u.repliesIn(m).length >= 1);
     assert.match(u.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\*/);
     u.world.bb.hold = null;
-    await refused(u, 'Tidy the old fixtures #chore', /#factory already has 1 run going, its most at once/);
+    await refused(u, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a start BB has not confirmed/);
     const cleared = await u.harness.behavior.runCli(['clear-start', m, '--json']);
     assert.deepEqual(JSON.parse(cleared.stdout), { requestId: m, state: 'cleared' });
     // The held spawn call goes through after all: BB shows a working thread for the cleared start.
     gate.open();
     await until(() => u.world.bb.threads.some(x => x.metadata.discordRequest === m));
-    await refused(u, 'Tidy the old fixtures #chore', /#factory already has 1 run going, its most at once/);
-    await u.setChannel({ runsAtOnce: 5 });
     await refused(u, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a run this bot started, BB thread `thr_run\d+`, which BB shows working/);
     assert.equal(startOf(u, m)!.state, 'cleared', 'clearing is the owner\'s word about the reservation, and stays');
-    // It rests: its place and its task are free.
+    // It rests: its task is free.
     u.world.bb.threads.find(x => x.metadata.discordRequest === m)!.status = 'idle';
     const n = await started(u, 'Tidy the old fixtures task:NM-8 #chore');
     const again = await u.harness.behavior.runCli(['clear-start', n, '--json']);
@@ -340,8 +335,8 @@ test('a start BB never confirmed keeps its place and its task however long ago i
   } finally { await u.stop(); }
 });
 
-test('a run has its place only while BB lists its thread working: one that rests, fails, is archived or is deleted frees it, with no event and no timer (read 2, findings 6 and 7; read 3, finding 10)', async () => {
-  const t = await live({ startsAtOnce: 1, startsPerDay: 9 }, { runsAtOnce: 5, perUserDailyCap: 9, channelDailyCap: 9 });
+test('a run holds its task only while BB lists its thread working: one that rests, fails, is archived or is deleted frees it, with no event and no timer (read 2, findings 6 and 7; read 3, finding 10)', async () => {
+  const t = await live({ startsPerDay: 9 }, { perUserDailyCap: 9, channelDailyCap: 9 });
   try {
     const thread = (m: string) => t.world.bb.threads.find(x => x.metadata.discordRequest === m)!;
     const ends: [string, (m: string) => void][] = [
@@ -350,22 +345,23 @@ test('a run has its place only while BB lists its thread working: one that rests
       ['is archived', m => { thread(m).archived = true; }],
       ['is deleted', m => { t.world.bb.threads.splice(t.world.bb.threads.indexOf(thread(m)), 1); }],
     ];
+    task(t, 'NM-9', 'trk_nm');
     for (const [name, end] of ends) {
-      const m = await started(t, 'Fix the dated marketing test #chore');
-      // Hours later it is still one run going, as long as BB shows it working in any state but at rest.
+      const m = await started(t, 'Fix the dated marketing test task:NM-9 #chore');
+      // Hours later it still holds its task, as long as BB shows it working in any state but at rest.
       step(6 * 3_600_000);
       for (const status of ['active', 'pending', 'starting', 'stopping', 'a state added later']) {
         thread(m).status = status;
-        await refused(t, 'Tidy the old fixtures #chore', /1 run is already going from Discord, the most at once/);
+        await refused(t, 'Tidy the old fixtures task:NM-9 #chore', /NM-9 is held by a run this bot started/);
       }
       end(m);
       assert.equal(startOf(t, m)!.state, 'confirmed', `${name}: the record itself says nothing about the run`);
     }
-    await started(t, 'Tidy the old fixtures #chore');
+    await started(t, 'Tidy the old fixtures task:NM-9 #chore');
     assert.equal(spawned(t).length, 5);
-    // BB cannot be read: the runs going cannot be counted, so nothing starts.
+    // BB cannot be read: the runs going cannot be checked, so nothing starts.
     t.world.dead.threads = true;
-    await refused(t, 'Rename the helper #chore', /BB's thread list could not be read, so the runs going could not be counted/);
+    await refused(t, 'Rename the helper #chore', /BB's thread list could not be read, so the runs going could not be checked/);
   } finally { t.world.dead.threads = false; await t.stop(); }
 });
 

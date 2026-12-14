@@ -1,7 +1,8 @@
 /**
- * A pasted "@<bot name>" from the owner (FV-41, NM-3741). Pasted, the name is plain text: Discord
- * sends no mention with it. Only at the start of the owner's own message does it count as the
- * mention it stands for; anyone else's, or the name later in the text, stays plain text, as before.
+ * A pasted "@<bot name>" (FV-41, NM-3741; anyone's since Peter, 2026-12-14). Pasted, the name is plain
+ * text: Discord sends no mention with it. At the start of anyone's message it counts as the mention it
+ * stands for, and so does `<name>,` or `<name>:`. The name later in the text stays plain text. A
+ * mention of the role Discord made for the bot, which `@Claudia` can pick, counts too.
  * On the fake host, the fake gateway and the fake Discord HTTP side.
  */
 import { test } from 'node:test';
@@ -61,17 +62,16 @@ test('the owner\'s pasted @name starts a run exactly like a real mention', async
   assert.deepEqual(plain, real);
 });
 
-test('another person\'s pasted @name, and the owner\'s name later in the text, do nothing, as before', async () => {
+test('the name later in the text, or a longer name, does nothing', async () => {
   const t = await setup();
   try {
-    const other = t.send(pasted(`@${NAME} Fix the dated marketing test #chore`, { author: { id: AK } }));
     const mid = t.send(pasted(`Please @${NAME} fix the dated marketing test #chore`));
     // A longer name that starts with the bot's is not the bot's.
     const longer = t.send(pasted(`@${NAME}s Fix the dated marketing test #chore`));
     const m = t.send({ content: 'Fix the dated marketing test #chore' });
     await until(() => t.repliesIn(m).length === 1);
     await t.drain();
-    for (const id of [other, mid, longer]) {
+    for (const id of [mid, longer]) {
       assert.deepEqual(t.http.calls.filter(c => c.path.includes(id)), [], 'no reaction, no thread, no reply');
       assert.equal(stateOf(t, id), undefined, 'not recorded');
       assert.equal(ledgerText(t, id), undefined, 'not in the ledger');
@@ -97,7 +97,7 @@ const view = (over: { selfName?: string | null; channel?: Channel; paused?: bool
 const message = (content: string, over: Record<string, unknown> = {}): DiscordMessage =>
   messageSchema.parse({ id: '900000000000000001', channel_id: CH, author: { id: OWNER }, type: 0, content, mentions: [], edited_timestamp: null, ...over });
 
-test('the gate reads a pasted @name only at the start of the owner\'s text, followed by a space or the end', () => {
+test('the gate reads a pasted name only at the start of the text: @name followed by a space, a comma, a colon or the end, or the bare name followed by a comma or a colon', () => {
   const admitted = (content: string, v = view()) => {
     const a = gate(message(content), v);
     return a.kind === 'admit' ? { text: a.envelope.text, mentioned: a.envelope.mentioned } : a.kind;
@@ -107,7 +107,10 @@ test('the gate reads a pasted @name only at the start of the owner\'s text, foll
   assert.deepEqual(admitted(`@${NAME}\nFix it #chore`), { text: '\nFix it #chore', mentioned: true });
   // The name and nothing else is a mention with no request, as `<@id>` alone is.
   assert.deepEqual(gate(message(`@${NAME}`), view()), gate(message(`<@${BOT}>`, { mentions: [{ id: BOT }] }), view()));
-  for (const content of [`@${NAME}s Fix it`, `@${NAME}, fix it`, `Fix it @${NAME}`, `${NAME} fix it`, `@ ${NAME} fix it`]) assert.equal(admitted(content), 'skip', content);
+  for (const [content, text] of [[`@${NAME}, fix it`, 'fix it'], [`${NAME}: fix it`, 'fix it'], [`${NAME.toLowerCase()}, fix it`, 'fix it'], [`@${NAME}:fix it`, 'fix it']]) {
+    assert.deepEqual(admitted(content!), { text, mentioned: true }, content);
+  }
+  for (const content of [`@${NAME}s Fix it`, `Fix it @${NAME}`, `${NAME} fix it`, `${NAME}'s reply is wrong`, `@ ${NAME} fix it`]) assert.equal(admitted(content), 'skip', content);
   // The name is read from what the bot knows of itself, never fixed: unknown, nothing counts.
   assert.equal(admitted(`@${NAME} Fix it`, view({ selfName: null })), 'skip');
   assert.deepEqual(admitted('@Claudia Fix it', view({ selfName: 'Claudia' })), { text: 'Fix it', mentioned: true });
@@ -116,13 +119,10 @@ test('the gate reads a pasted @name only at the start of the owner\'s text, foll
   assert.deepEqual(admitted('@a.b+c Fix it', view({ selfName: 'a.b+c' })), { text: 'Fix it', mentioned: true });
   assert.equal(admitted('@aXbbc Fix it', view({ selfName: 'a.b+c' })), 'skip');
 
-  // Someone else's is plain text: not a mention, so a mention-only channel does not read it.
-  assert.equal(gate(message(`@${NAME} Fix it`, { author: { id: AK } }), view()).kind, 'skip');
-  // In a channel that reads every message, someone else's is read as main reads it: as typed, not addressed.
-  const every = { ...channel, trigger: 'every' as const };
-  const a = gate(message(`@${NAME} Fix it`, { author: { id: AK } }), view({ channel: every }));
-  assert.equal(a.kind, 'admit');
-  assert.deepEqual(a.kind === 'admit' && [a.envelope.text, a.envelope.mentioned], [`@${NAME} Fix it`, undefined]);
+  // Someone else's counts the same way: who is read is the channel's list's to say.
+  const a = gate(message(`@${NAME} Fix it`, { author: { id: AK } }), view());
+  assert.deepEqual(a.kind === 'admit' && [a.envelope.text, a.envelope.mentioned], ['Fix it', true]);
+  assert.equal(gate(message(`@${NAME} Fix it`, { author: { id: '333333333333333333' } }), view()).kind, 'settle', 'someone not on the list is not read');
 
   // Through the same gates as a real mention: a pause and an edit settle it the same way.
   const same = (over: Record<string, unknown>, v: GateView) =>
@@ -130,4 +130,19 @@ test('the gate reads a pasted @name only at the start of the owner\'s text, foll
   same({}, view({ paused: true }));
   same({ edited_timestamp: '2026-12-09T00:00:00.000Z' }, view());
   same({ message_reference: { message_id: '900000000000000000' }, type: 19 }, view());
+});
+
+test('a mention of the role Discord made for the bot counts as a mention of the bot; any other role does not', () => {
+  const ROLE = '700000000000000001';
+  const OTHER = '700000000000000002';
+  const v = { ...view(), botRole: (guild: string, role: string) => guild === '600000000000000001' && role === ROLE };
+  const sent = (content: string, roles: string[]) => gate(message(content, { guild_id: '600000000000000001', mention_roles: roles }), v);
+  const a = sent(`<@&${ROLE}> Fix the save icon`, [ROLE]);
+  assert.deepEqual(a.kind === 'admit' && [a.envelope.text, a.envelope.mentioned], ['Fix the save icon', true]);
+  // Elsewhere in the text the role mention stays as typed, and still addresses the bot.
+  const b = sent(`Fix the save icon <@&${ROLE}>`, [ROLE]);
+  assert.deepEqual(b.kind === 'admit' && [b.envelope.text, b.envelope.mentioned], [`Fix the save icon <@&${ROLE}>`, true]);
+  assert.equal(sent(`<@&${OTHER}> Fix the save icon`, [OTHER]).kind, 'skip', 'another role is not the bot');
+  // Without the directory's answer no role addresses the bot.
+  assert.equal(gate(message(`<@&${ROLE}> Fix it`, { guild_id: '600000000000000001', mention_roles: [ROLE] }), view()).kind, 'skip');
 });

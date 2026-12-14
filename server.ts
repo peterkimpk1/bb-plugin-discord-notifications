@@ -97,28 +97,25 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       experimental_schema: z.string().refine(value => value === '' || isBotToken(value), 'Paste the bot token exactly as the Discord developer portal shows it') },
     intakePaused: { type: 'boolean', label: 'Pause Discord intake', default: false,
       description: 'The bot reads nothing and replies to nothing until this is off. A message sent before the pause ended is never answered later, and a reply not yet sent when you pause is dropped.' },
-    // Starting runs from Discord (FV-20). Off: the bot behaves exactly as it did, replying with routes only.
-    discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: false,
-      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), within the channel\'s ceiling and the caps. It is an ordinary BB thread with the permission mode its ceilings allow. Its pull-request limit is a line in its brief, and nothing enforces it. The bot replies once with the route and the BB thread, and, when "Post a finished run\'s reply" is on, once more with the run\'s final reply when it finishes. A message starts a run only when it was sent after this came on, a pause ended or the plugin loaded. Separate from pause.' },
+    // Starting runs from Discord (FV-20). On by default (Peter, 2026-12-14). Off: the bot replies with routes only.
+    discordStarts: { type: 'boolean', label: 'Start runs from Discord', default: true,
+      description: 'The owner\'s own typed message in a channel can start one BB thread: on the owner\'s machine, in a project the channel allows, for any work type in the routing registry (every channel starts every work type), with no cap on runs. It is an ordinary BB thread in the auto permission mode, or less if the machine allows less, and its brief lets it open a ready pull request. The bot replies once with the route and the BB thread, and, when "Post a finished run\'s reply" is on, once more with the run\'s final reply when it finishes. A message starts a run only when it was sent after this came on, a pause ended or the plugin loaded. Separate from pause.' },
     discordRunReplies: { type: 'boolean', label: 'Post a finished run\'s reply in its Discord thread', default: true,
       description: 'When a run started from Discord finishes, its final reply is posted once in the Discord thread the bot opened for it: redacted, cut to one Discord message with a note that it continues in BB, with the run\'s pull request link and no mention. A run that fails gets a short failure line instead. A run that finishes while this is off is never posted later.' },
-    // Steering a run from its Discord thread (FV-16). Off: a reply in a run's thread gets the dry reply, as before.
-    discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: false,
+    // Steering a run from its Discord thread (FV-16). On by default. Off: a reply in a run's thread gets the dry reply.
+    discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: true,
       description: 'Each run started from Discord gets a card in its Discord thread with its state, its task\'s GitHub issue, its pull request, the question it waits on as buttons, and Stop. Only the owner\'s typed reply in the thread reaches the run, as their next message or as the answer to its question; only the owner\'s presses count. A reply asking to merge, deploy or touch production, and any approval, is refused: do those in BB. The owner is mentioned once when a run needs them and once when it is ready.' },
-    // Spawning a child run from a run's Discord thread (FV-44). Off: a spawn command starts nothing and is told so.
-    discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: false,
-      description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request>" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling and the caps, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. The request routes as a channel message does: a work tag such as #ui if it has one, otherwise the classifier. One that nothing routes to a single kind of work, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing. Separate from steering and pause.' },
-    // Collaborators starting runs from Discord (FV-14, NM-3455). Off: everyone but the owner gets a dry run, as before.
-    discordCollaboratorStarts: { type: 'boolean', label: 'Let collaborators start runs from Discord', default: false,
-      description: 'A collaborator on a channel\'s list with a People record can start a BB thread from their own typed message, without asking you: only on the BB machine you assigned them in People, only in a project both the channel and their record allow, within both ceilings (the lower permission mode and the stricter pull-request limit) and the same caps as yours. The same grammar, routing and redaction rules apply, and the brief names them from their People record. They can steer, answer, stop and spawn from their own run\'s thread only, when those switches are on; you can act on every run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing.' },
+    // Spawning a child run from a run's Discord thread (FV-44). On by default. Off: a spawn command starts nothing and is told so.
+    discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: true,
+      description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request>" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. The request routes as a channel message does: a work tag such as #ui if it has one, otherwise the classifier. One that nothing routes to a single kind of work, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing. Separate from steering and pause.' },
+    // Collaborators starting runs from Discord (FV-14, NM-3455). On by default. Off: everyone but the owner gets a dry run.
+    discordCollaboratorStarts: { type: 'boolean', label: 'Let collaborators start runs from Discord', default: true,
+      description: 'A collaborator on a channel\'s list with a People record can start a BB thread from their own typed message, without asking you: only on the BB machine you assigned them in People, only in a project both the channel and their record allow, within both ceilings\' seats, in the same permission mode and with the same pull-request limit as yours. The same grammar, routing and redaction rules apply, and the brief names them from their People record. They can steer, answer, stop and spawn from their own run\'s thread only, when those switches are on; you can act on every run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing.' },
     trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
       description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
     githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
       description: 'owner/repo, the repository the tracker mirror opens issues in.',
       experimental_schema: z.string().regex(/^(?:[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})?$/, 'Enter owner/repo or leave blank') },
-    startsAtOnce: { type: 'number', label: 'Runs from Discord going at once, across channels', default: 1,
-      description: 'A run counts as going while BB shows its thread working. A start BB never confirmed counts until BB shows its thread or you clear it.',
-      experimental_schema: z.number().int().min(0).max(20) },
     projectEnvironments: { type: 'string', label: 'Environment command per project (JSON)', default: '',
       description: 'Where a run from Discord works. Empty: BB\'s own new worktree, for every project. Otherwise a map from BB project id to {"command", "needsTask", "timeoutMinutes"}: the command runs on the run\'s machine, in the project\'s checkout, with BB_THREAD_ID, BB_TASK_KEY and BB_TASK_NUMBER set, and its last line of output is {"path": "/absolute/path"}.',
       experimental_schema: z.string().refine(value => {
@@ -141,7 +138,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   let current = await settings.get();
   const botSettings = (s: typeof current): BotSettings => ({
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
-    starts: { on: s.discordStarts, atOnce: s.startsAtOnce, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
+    starts: { on: s.discordStarts, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering,
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
@@ -490,10 +487,10 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       intake: {
         phase: !current.discordBotToken ? 'B step 1: bot off (no token); reads no Discord message and starts no thread'
           : current.intakePaused ? 'B step 1: paused; reads nothing, replies to nothing and starts no thread'
-            : current.discordStarts && current.discordCollaboratorStarts ? 'B step 2: the owner\'s own message, and a collaborator\'s with a People record, in a configured channel can start one BB thread on the sender\'s assigned machine, for any work type, within both ceilings and the caps; anyone else gets the route only'
-            : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, for any work type, within the channel\'s ceiling and the caps; everyone else gets the route only'
+            : current.discordStarts && current.discordCollaboratorStarts ? 'B step 2: the owner\'s own message, and a collaborator\'s with a People record, in a configured channel can start one BB thread on the sender\'s assigned machine, for any work type, within both ceilings; anyone else gets the route only'
+            : current.discordStarts ? 'B step 2: the owner\'s own message in a configured channel can start one BB thread, for any work type, within the channel\'s ceiling; everyone else gets the route only'
               : 'B step 1: the bot replies in configured channels with the route it would take; it starts no thread',
-        starts: { on: current.discordStarts, collaborators: current.discordCollaboratorStarts, atOnce: current.startsAtOnce,
+        starts: { on: current.discordStarts, collaborators: current.discordCollaboratorStarts,
           environments: (() => { const e = parseProjectEnvironments(current.projectEnvironments); return e instanceof Error ? e.message : Object.keys(e); })() },
         askedByChannel: intake.channels.list().map(c => ({ channel: c.name, ...intake.askedRate(c.id) })),
         bot: bot.status(),

@@ -238,20 +238,20 @@ test('how old the reading of BB is, is measured as the last thing before the spa
 });
 
 test('a start BB did not confirm is found wherever BB lists its thread: archived, behind two thousand others, with no limit on the pages read (cut read 1, finding 6)', async () => {
-  const t = await live({ startsAtOnce: 1 }, { runsAtOnce: 5 });
+  const t = await live({}, {});
   try {
     // BB refuses the spawn as far as the plugin can tell, and shows no thread: the start is not confirmed.
     t.world.bb.spawn = 'error';
     const lost = await reply(t, 'Fix the dated marketing test #chore');
     assert.match(lost.text, /^\*\*Not confirmed\.\*\*/);
     t.world.bb.spawn = 'ok';
-    await refused(t, 'Tidy the old fixtures #chore', /1 run is already going from Discord, the most at once/);
+    assert.equal(startOf(t, lost.m)!.state, 'unknown');
     // BB had created the thread after all. It was archived since, and 2,000 other archived threads of this plugin are listed before it.
     const at = Date.now();
     const thread = (id: string, request: string) => ({ id, projectId: 'proj_npi', title: id, createdAt: at, updatedAt: at, environmentId: `env_${id}`, originPluginId: 'discord-notifications', visibility: 'visible' as const, metadata: { discordRequest: request, channel: 'factory' }, status: 'idle', archived: true });
     for (let i = 0; i < 2_000; i++) t.world.bb.threads.push(thread(`thr_old${i}`, `9${String(i).padStart(17, '0')}`));
     t.world.bb.threads.push(thread('thr_found', lost.m));
-    // The next start's read finds it: the start is confirmed as that thread, and its place is free.
+    // The next start's read finds it: the start is confirmed as that thread.
     await started(t, 'Tidy the old fixtures #chore');
     assert.deepEqual(startOf(t, lost.m), { state: 'confirmed', run_thread_id: 'thr_found', task: null });
     assert.deepEqual(t.rows("SELECT request_id FROM bot_starts WHERE state IN ('sent','unknown')"), []);

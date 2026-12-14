@@ -120,6 +120,8 @@ export interface BotIntakeDeps {
   workRole?(guildId: string, roleId: string): string | null;
   /** A text channel's name in a server now (`GateView.channelName`), or null. Without it no channel mention is read as a hashtag. */
   channelName?(guildId: string, channelId: string): string | null;
+  /** Whether a role is the one Discord made for the bot (`GateView.botRole`). Without it no role mention addresses the bot. */
+  botRole?(guildId: string, roleId: string): boolean;
   starts?: StartDeps;
   /**
    * Steering a run from its Discord thread (`steer.ts`). It decides the owner's reply in their run's
@@ -260,6 +262,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       // Collaborators' runs (NM-3455): whose reply in a run's thread is read (`mayReply`).
       ...(d.starts ? { runs: { collaborators: d.starts.settings().collaborators, started: id => d.starts!.store.get(id) !== null } } : {}),
       ...(d.channelName ? { channelName: d.channelName } : {}),
+      ...(d.botRole ? { botRole: d.botRole } : {}),
     };
   };
   /** Whether starting runs is on right now. Off without the start dependencies. */
@@ -581,9 +584,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     // is addressed to the bot, and has no tag anywhere but at its end: a tag typed before the end was
     // not read, so the message named something it would not get. No work tag is needed (NM-3854): the
     // run goes where routing sends it, a tag first, then a learned rule, then the classifier. A
-    // message is addressed to the bot when it mentions the bot or names its work in a tag, so where a
-    // channel reads every message, people talking to each other start nothing. The start gate reads
-    // all of it again.
+    // message is addressed to the bot when it mentions the bot, names its work in a tag, or is in a
+    // channel that reads every message (Peter, 2026-12-14): there a request needs no @, and what the
+    // classifier reads as chatter is ignored by routing. The start gate reads all of it again.
     //
     // All of it is read from the stored text, which the seal may have changed: a link only this
     // machine opens, a secret, an escape. What the seal took out could be a `#dry` or a tag, so a
@@ -600,7 +603,7 @@ export function createBotIntake(d: BotIntakeDeps) {
               : !unchanged ? 'redacted'
                 : !hasRequest(c.parsed.text) ? 'no-request'
                   : c.parsed.misplaced.length ? 'tag-place'
-                    : e.mentioned !== true && c.parsed.spec.work === undefined ? 'unaddressed' : null;
+                    : e.mentioned !== true && c.parsed.spec.work === undefined && channel.trigger !== 'every' ? 'unaddressed' : null;
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);

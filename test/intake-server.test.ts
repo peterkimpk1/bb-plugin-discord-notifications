@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -67,6 +68,19 @@ test('the default channel is the existing webhook, and channel webhooks are writ
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('every Discord switch is on by default, and no setting limits the runs at once (Peter, 2026-12-14)', async () => {
+  const { harness } = await host();
+  try {
+    const status = JSON.parse((await harness.behavior.runCli(['status', '--json'])).stdout) as { intake: { starts: Record<string, unknown> } };
+    assert.deepEqual([status.intake.starts.on, status.intake.starts.collaborators], [true, true]);
+    assert.equal(status.intake.starts.atOnce, undefined, 'there is no runs-at-once setting');
+    const plugin = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+    for (const key of ['discordStarts', 'discordCollaboratorStarts', 'discordSteering', 'discordThreadSpawns', 'discordRunReplies']) {
+      assert.match(plugin, new RegExp(`${key}: \\{ type: 'boolean', label: '[^']*(?:\\\\'[^']*)*', default: true,`), key);
+    }
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test('a dry run from the page and the classify command print the route and start nothing', async () => {
   const { harness, rpc } = await host();
   try {
@@ -84,7 +98,9 @@ test('a dry run from the page and the classify command print the route and start
     const stranger = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: '333333333333333333' });
     assert.equal(stranger.kind, 'refused');
     const friend = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Fix it #chore', user: FRIEND });
-    assert.match(friend.why.join(' '), /Only the owner's messages start runs/);
+    // Collaborators may start runs by default (Peter, 2026-12-14): a friend with no People record is told there is no machine.
+    assert.doesNotMatch(friend.why.join(' '), /Only the owner's messages start runs/);
+    assert.match(friend.why.join(' '), /has no People record, so there is no machine to run on/);
 
     // Nothing reads what a plain request means without the classifier, so it is offered the kinds of work instead of a guess or a dead end.
     const noJev = await rpc<TryResult>('channels.try', { id: 'factory', text: 'Can you tidy the factory dashboard?', user: '' });

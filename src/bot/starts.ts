@@ -68,7 +68,7 @@ import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
 import { buildBrief, startTier } from '../intake/brief.ts';
 import { requestTitle } from '../intake/title.ts';
-import { PERMISSION_MODES, PULL_REQUEST_LIMITS, RUN_PERMISSION_MODE, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
+import { PERMISSION_MODES, PULL_REQUEST_LIMITS, RUN_PERMISSION_MODE, RUN_PULL_REQUEST, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
 import { checkDispatch, defaultEffort, floorFor, isEffort, type Registry } from '../intake/registry.ts';
 import { movedWhy, pickRun, seatEffortProblem, type RunTarget } from '../intake/fallback.ts';
@@ -207,7 +207,6 @@ export interface StartRecord extends Omit<StartPlan, 'brief' | 'serviceTier' | '
 export interface StartSettings {
   /** Starting runs from Discord. Off by default, separate from the pause switch. */
   on: boolean;
-  atOnce: number;
   /** Each project's environment command, or an Error when the setting cannot be read. */
   environments: ProjectEnvironments | Error;
   /** A finished run's final reply is posted in its Discord thread (FV-40, `run-replies.ts`). On by default. */
@@ -351,7 +350,6 @@ const lowerMode = (a: string, b: string): PermissionMode => {
   const rank = (m: string) => { const i = (PERMISSION_MODES as readonly string[]).indexOf(m); return i < 0 ? 0 : i; };
   return PERMISSION_MODES[Math.min(rank(a), rank(b))]!;
 };
-const runs = (n: number) => `${n} run${n === 1 ? '' : 's'}`;
 /**
  * An id BB issued, as a reply may show it: in code, and only in the shape of an id. Anything else is
  * not repeated.
@@ -440,7 +438,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (!host) return no(`the machine in your People record, ${shownId(person.hostId)}, is not a BB machine`);
   if (host.status !== 'connected') return no(`your machine ${shownId(host.id)} is offline`);
   // A read of the runs going that had already taken too long is given up, and is said to be slow, not unreadable.
-  if (!facts.working) return no(facts.stale ? SLOW : 'BB\'s thread list could not be read, so the runs going could not be counted');
+  if (!facts.working) return no(facts.stale ? SLOW : 'BB\'s thread list could not be read, so the runs going could not be checked');
 
   // The project: the channel's, or one a tag picked among the channel's; and the task's, when the request tags one.
   const allowedProjects = [channel.projectId, ...channel.otherProjectIds].filter(Boolean);
@@ -489,10 +487,11 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (read.spec.dry) return no('#dry was given');
   if (!hasRequest(read.text)) return no('it has no word of your own');
   if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
-  // No work tag is needed (NM-3854): a message that mentions the bot goes where routing sent it. One that
-  // does not, in a channel that reads every message, is addressed only by naming its work in a tag.
-  // A spawn command is addressed by its first word (NM-3856).
-  if (read.spec.work === undefined && !ask.message.mentioned && !from) return no('it neither mentions the bot nor names its work in a tag');
+  // No work tag is needed (NM-3854): a message that mentions the bot goes where routing sent it, and so
+  // does any request in a channel that reads every message (Peter, 2026-12-14). Elsewhere one that does
+  // not mention the bot is addressed only by naming its work in a tag. A spawn command is addressed by
+  // its first word (NM-3856).
+  if (read.spec.work === undefined && !ask.message.mentioned && !from && channel.trigger !== 'every') return no('it neither mentions the bot nor names its work in a tag');
   const route = o.seats[0]!;
   const seat = own(reg.seats, route.seat);
   if (!seat || seat.provider !== route.provider || seat.model !== route.model) return no(`the registry changed ${route.seat}`);
@@ -556,13 +555,8 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (facts.changed) return no('the machine, its logins, the task or the runs going changed while BB was being read; nothing was started, so send it again');
   if (facts.stale) return no(SLOW);
 
-  // Runs at once. There is no daily cap (Peter, 2026-12-13). The runs going are BB's working threads
-  // from this plugin, and the starts BB has not shown yet.
-  const going = v.starts.going(channel.id, facts.working);
-  if (going.channel >= channel.runsAtOnce) return no(`${here} already has ${runs(going.channel)} going, its most at once`, 'runs at once for the channel');
-  if (going.all >= v.settings.atOnce) return no(`${going.all} run${going.all === 1 ? ' is' : 's are'} already going from Discord, the most at once`, 'runs at once');
-
-  // Every run is auto unless the machine allows less; the pull-request limit is the ceilings' stricter one.
+  // There is no daily cap (Peter, 2026-12-13) and no limit on runs at once (Peter, 2026-12-14).
+  // Every run is auto unless the machine allows less, and may open a ready pull request.
   const permissionMode = lowerMode(RUN_PERMISSION_MODE, host.maxPermissionMode);
   return {
     kind: 'start',
@@ -570,7 +564,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
       requestId: ask.message.id, channel: channel.id, authorId: ask.message.authorId,
       projectId, hostId: host.id, seat: route.seat, work: o.work, provider: run.provider, model: run.model, effort: run.effort,
       serviceTier: run.serviceTier, moved,
-      permissionMode, pullRequest: seen.ceiling.pullRequest,
+      permissionMode, pullRequest: RUN_PULL_REQUEST,
       workspace: environment ? 'project-command' : 'bb-worktree', task, taskId,
       title: requestTitle({ text: ask.classified.text, channel: channel.name, task }),
       brief: buildBrief({
@@ -726,19 +720,6 @@ export function createStartStore(db: Db, seal: Sealer) {
       if (unshown) return { requestId: unshown.requestId, threadId: null };
       const thread = working.find(w => w.taskId === taskId);
       return thread ? { requestId: thread.request ?? '', threadId: thread.threadId } : null;
-    },
-    /**
-     * The runs going now. Across channels: every thread of this plugin BB shows working, and every
-     * start BB has not shown. For one channel: the working threads started for it, and its starts BB
-     * has not shown. A start whose thread is already among the working ones is counted once.
-     */
-    going(channel: string, working: readonly Working[]) {
-      const shown = new Set(working.map(w => w.request));
-      const unshown = (db.prepare(`SELECT request_id, channel FROM bot_starts WHERE ${UNSHOWN}`).all() as { request_id: string; channel: string }[]).filter(r => !shown.has(r.request_id));
-      return {
-        all: working.length + unshown.length,
-        channel: working.filter(w => w.channel === channel).length + unshown.filter(r => r.channel === channel).length,
-      };
     },
     /**
      * What became of outbox events in Discord, over every row of every one of them: the worst state

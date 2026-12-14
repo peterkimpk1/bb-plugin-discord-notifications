@@ -191,9 +191,10 @@ free in each multipart request.
 ## Discord intake
 
 Intake reads a Discord request and replies with the seat the routing registry
-would give it. With the `discordStarts` setting off (the default) every reply
-is a dry run and says so: **the bot starts nothing**. With it on, the owner's
-own typed message can start one BB thread (see **Starting runs**). The bot
+would give it. With the `discordStarts` setting on (the default since
+2026-12-14) the owner's own typed message can start one BB thread (see
+**Starting runs**). With it off every reply is a dry run and says so: **the bot
+starts nothing**. The bot
 says once which thread it started, and once more when the run finishes, with
 the run's final reply (see **A finished run's reply**). It never sends into a
 BB thread, and nothing else a run writes is posted to Discord.
@@ -254,8 +255,12 @@ Each channel's **Replies** card sets what the bot answers and what a reply shows
 
 - **Answers**: *Only when mentioned* (the default) or *Every message*. In a
   mention channel the bot reads only a message that mentions the bot's own user,
-  in the channel and in its threads. Mentioning a role does not count, a
-  work-type role included (see **Work-type roles**). Any other message is not recorded at all: no reaction, no reply, no
+  in the channel and in its threads. A mention of the role Discord made for the
+  bot when it joined (named like the bot, so `@Claudia` can pick it) counts as
+  a mention of the bot. So does the bot's name pasted at the very start of the
+  text, from anyone: `@Claudia` followed by a space, a comma, a colon or the
+  end, or `Claudia,` / `Claudia:`. Any other role does not count, a work-type
+  role included (see **Work-type roles**). Any other message is not recorded at all: no reaction, no reply, no
   ledger row. So in a mention channel every reply that asks for a message (an
   answer, a new request, the same one again) says that message has to mention
   the bot.
@@ -351,8 +356,8 @@ text channel is named as such. A channel whose name Discord hides from the bot
 is listed as *Hidden channel* with its ID and cannot be turned on. The page
 lists every text and announcement channel by server and category, each with an
 intake switch: turning one on saves a route with the defaults (the default
-channel's project, the owner, every seat, when mentioned, one run at once,
-draft PR), and turning one off asks first. Clicking a channel opens its route
+channel's project, the owner, every seat, every message), and turning one off
+asks first. Clicking a channel opens its route
 in a drawer with one Save. A renamed channel offers Discord's name, a deleted
 one offers to remove its route, and a new one is marked New. Nobody types a
 channel ID, and the token never reaches the page.
@@ -410,8 +415,8 @@ when all of these hold, read again just before the spawn call:
   concerns (area, project, keywords), not work types, and there is no
   per-channel work-type list. A channel record saved with one before (the old
   `startWork` field) loads without it, and a save that still sends it is
-  refused. To stop a channel starting anything, set **Runs at once** to 0
-  in the channel's route on the Channels page.
+  refused. To stop a channel starting anything, turn its intake off on the
+  Channels page.
 - The owner's People record names a connected machine and the project. The run
   goes to that machine; seat, model and effort are the registry's, within the
   ceiling. Message text never picks the machine, the permission mode or where
@@ -446,9 +451,10 @@ when all of these hold, read again just before the spawn call:
   routing gives: a tag first, then a learned rule, then the classifier's
   reading (or the registry's fallback work type when the classifier is
   unsure). A classifier that cannot pick one route still asks which. In a
-  channel that reads every message, a message that neither mentions the bot
-  nor carries a tag starts nothing, so people talking to each other start no
-  run: the reply shows the route and says to mention the bot or add a tag.
+  channel that reads every message, a request needs no mention and no tag
+  (Peter, 2026-12-14): paste it and it starts. What the classifier reads as
+  chatter gets no reply. In a channel that answers only a mention, a message
+  that does not mention the bot is not read.
 - Tags are read only at the end of the message: write `Fix the login #chore`,
   not `Fix #chore the login`. The tags are the unbroken run of whole tokens
   after the last word (see Message grammar). A work tag or a specifier key
@@ -598,10 +604,9 @@ when all of these hold, read again just before the spawn call:
   second reading began is not seen. BB has no read that is one step with the
   spawn call, so no check before the spawn can close that; it is at most 5
   seconds.
-- Caps: runs at once for the channel, and across channels `startsAtOnce`. A
-  refusal names the cap. There is no daily cap (Peter, 2026-12-13): the
-  per-day setting and the channel's per-day numbers are gone, and a channel
-  saved with them keeps them unread.
+- Caps: none. There is no daily cap (Peter, 2026-12-13) and no limit on runs
+  at once (Peter, 2026-12-14): `startsAtOnce` is gone, and a channel saved with
+  per-day numbers or a runs-at-once number keeps them unread.
 
 Which runs are going is BB's to say, read each time a start is decided: a
 thread this plugin started counts while BB lists it, not archived, in any
@@ -667,7 +672,8 @@ follows the run in BB.
 A run started this way is an ordinary BB thread in the auto permission mode,
 for every provider, Codex and Claude Code alike; only a machine that allows
 less lowers it. A ceiling no longer sets the permission mode. Its brief asks
-it to stop at the channel's pull-request limit; **nothing enforces that**. The
+it to open a ready pull request at most, whatever a ceiling once stored;
+**nothing enforces that**. The
 brief also tells it to keep out of customer data, consultation records and
 Cultivera data, to use no production access, and to work on seeded preview data
 only. That too is an instruction to the run; nothing enforces it. Results go
@@ -736,17 +742,16 @@ The end-to-end check is `npm run e2e:live-start -- --task <KEY>`, from a
 checkout of this repository. It works only in `factory-test` and runs only after
 review and the owner's approval. It only reads: it changes no setting and no
 channel, and never posts to Discord. It says what is ready and what the owner
-still has to set by hand (**Runs going at once** at 1 or more on factory-test
-and 0 on every other channel that reads a Discord channel, since every channel
-starts every work type; the project's environment command; and last the
-switch), and prints the
+still has to set by hand (intake on for factory-test and off on every other
+channel that reads a Discord channel, since every channel starts every work
+type; the project's environment command; and last the switch), and prints the
 message to type. The owner types it after the switch, copies the
 message's link, and runs the check again with `--message <link>`. It then
 follows the start of that one message through the `starts.recent` RPC, and
 passes only when BB named the run's thread and Discord took the one reply that
 says so. A reply that said "Not confirmed" never passes. It does not follow the
-run. Afterwards the owner turns the switch off again by hand, and puts back
-**Runs going at once** on any channel set to 0 for the check.
+run. Afterwards the owner turns the switch off again by hand, and turns intake
+back on for any channel turned off for the check.
 
 The `threads.channels` RPC takes 1 to 200 BB thread ids and answers, for each
 one this plugin started, the id of the channel record it was started from
@@ -871,7 +876,7 @@ thread; with it off, it says what it always said.
 
 ### Steering a run
 
-`discordSteering` (off by default) lets the owner steer a run from its Discord
+`discordSteering` (on by default) lets the owner steer a run from its Discord
 thread (`src/bot/steer.ts`, `src/bot/card.ts`, FV-16). With it off nothing
 below happens: no card, no send, no answer to a press, and a reply in a run's
 thread gets the dry reply.
@@ -933,7 +938,7 @@ thread gets the dry reply.
 
 ### Spawning a child run
 
-`discordThreadSpawns` (off by default) lets the owner start a child run from
+`discordThreadSpawns` (on by default) lets the owner start a child run from
 the Discord thread of a run that is still going (`src/bot/spawn.ts`, FV-44).
 It needs `discordStarts` on too. With it off, a spawn command starts nothing,
 is not sent to the run, and the reply says spawning is off.
@@ -967,8 +972,7 @@ is not sent to the run, and the reply says spawning is off.
   the parent run's BB thread. It runs in the parent run's project unless
   `project:` names another the channel allows (a task tag in another project
   moves it as in a channel start). It is an ordinary start from Discord: the
-  same gate, the channel's ceiling, the caps (`startsAtOnce` and the channel's
-  runs at once both count it), the same claim and reconciliation, and
+  same gate, the channel's ceiling, no cap, the same claim and reconciliation, and
   the same start window. The start record is keyed by the command's message.
 - Its own thread: once BB confirmed the child, the bot opens a public Discord
   thread for it in the parent's channel (Start Thread without Message), named
@@ -1345,8 +1349,7 @@ bot off) and `intakePaused` (one switch that stops all intake: the bot reads
 and replies to nothing, a message sent before the pause ended is never
 answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (the largest image kept, 1 to 33 MiB, 20 by default). `discordStarts`
-(default off), `startsAtOnce` (1)
-and `projectEnvironments` (empty: BB's own worktree) are described under
+(default on) and `projectEnvironments` (empty: BB's own worktree) are described under
 **Starting runs**, `discordRunReplies` (default on) under **A finished
 run's reply**, `discordSteering` (default off), `trackerMirrorCache` and
 `githubIssueRepo` (both empty) under **Steering a run**, and

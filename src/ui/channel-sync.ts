@@ -97,8 +97,8 @@ export function defaultRoute(c: LiveChannel, routes: ChannelView[], overview: Ov
   return {
     id: routeId(c.name || c.id, new Set(routes.map(r => r.id))), name: c.name || c.id, area: '', projectId: fallback, otherProjectIds: [],
     discordChannelId: c.id, keywords: [], allowedUserIds: owner ? [owner] : [],
-    ceiling: { seats: overview.registry.seats.map(s => s.name), permissionMode: 'auto', pullRequest: 'draft' },
-    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', runsAtOnce: 1, trigger: 'mention', level: 'full',
+    ceiling: { seats: overview.registry.seats.map(s => s.name), permissionMode: 'auto', pullRequest: 'ready' },
+    perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', runsAtOnce: 20, trigger: 'every', level: 'full',
   };
 }
 
@@ -108,8 +108,7 @@ export function routeSummary(r: ChannelView, overview: Overview, people: PersonV
   const names = r.allowedUserIds.map(id => people.find(p => p.discordUserId === id)?.name ?? 'someone');
   const who = names.length === 0 ? 'answers nobody' : names.length <= 2 ? names.join(' and ') : `${names.length} people`;
   const when = r.trigger === 'mention' ? 'when mentioned' : 'every message';
-  const runs = r.runsAtOnce === 0 ? 'starts nothing' : `${r.runsAtOnce} at once`;
-  return [project, who, when, runs, r.ceiling.pullRequest === 'none' ? 'no PR' : `${r.ceiling.pullRequest} PR`].join(' · ');
+  return [project, who, when].join(' · ');
 }
 
 /** What is wrong with a route, worst first, each with how to fix it. */

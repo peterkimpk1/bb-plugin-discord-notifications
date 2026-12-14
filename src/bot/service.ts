@@ -238,6 +238,10 @@ export function createBot(
       const s = settings.current();
       return s.token && isBotToken(s.token) ? directory.channelName(tokenHash(s.token), guildId, channelId) : null;
     },
+    botRole: (guildId, roleId) => {
+      const s = settings.current();
+      return !!self && !!s.token && isBotToken(s.token) && directory.isBotRole(tokenHash(s.token), guildId, roleId, self.id);
+    },
     current: () => {
       const s = settings.current();
       return { owner: s.owner || null, paused: s.paused, bot: self, imageMaxBytes: s.imageMaxMiB * 1024 * 1024, running: botRunning() };

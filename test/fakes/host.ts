@@ -199,6 +199,7 @@ type CreateFakeHost = (options: { pluginId: string; sdk: never; settings: Record
 type Extra = { classifyMs?: number; imagesMs?: number; live?: boolean; sweepMs?: number; repliesMs?: number; spawnMs?: number; rolesTickMs?: number; spacingMs?: number; steer?: boolean; cardsMs?: number; cardDebounceMs?: number; steerMs?: number;
   /** A run's task attachments and the clip re-encoder, for run evidence (`src/evidence/`). Unset: BB Tasks and the host's ffmpeg. */
   evidence?: { attachments: AttachmentSource; shrink?: ClipShrinker | null } };
+const SWITCHES_OFF = { discordStarts: false, discordSteering: false, discordThreadSpawns: false, discordCollaboratorStarts: false };
 export const hostSetup = (createFakePluginHost: CreateFakeHost) => (settings: Record<string, string | number | boolean> = {}, channel: Partial<ChannelInput> = {}, extra: Extra = {}) =>
   setupWith(createFakePluginHost, settings, channel, extra);
 export type Host = Awaited<ReturnType<typeof setupWith>>;
@@ -355,7 +356,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
   };
   const fake = createFakePluginHost({
     pluginId: 'discord-notifications', sdk: sdk as never,
-    settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...settings },
+    // The Discord switches are on by default (Peter, 2026-12-14). Each test turns on the ones it is about.
+    settings: { webhookUrl: notifyHook, registryPath, ownerDiscordUserId: PETER, discordBotToken: BOT_TOKEN, ...SWITCHES_OFF, ...settings },
     experimental_callHostRpc: async (call: { method: string; input: { command: string; cwd: string; env: Record<string, string> }; hostId: string }) => {
       bbWorld.hostCalls.push(call);
       return bbWorld.runCommand(call.input);

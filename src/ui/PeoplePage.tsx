@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { blankPerson, GITHUB_LOGIN, GITHUB_LOGIN_RULE, type PersonInput } from '../intake/people.ts';
 import type { Overview, PersonView } from '../rpc.ts';
 import { useApi } from './api.ts';
-import { PR_LIMIT, SeatPicker } from './ChannelsPage.tsx';
+import { SeatPicker } from './ChannelsPage.tsx';
 import { Badge, Button, Card, ConfirmDialog, Field, Icon, Listbox, Problems, TextInput, cx, useToast } from './kit.tsx';
 
 const toInput = (p: PersonView): PersonInput => ({
@@ -133,8 +133,8 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
       </div>
       <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
         {!starts(overview, person) ? `${person.name}'s messages get a dry run that names this machine. They start nothing.`
-          : person.isOwner ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling and caps.`
-            : `${person.name}'s own messages can start a run on this machine, in the projects below, within both this ceiling and each channel's, and the caps.`}
+          : person.isOwner ? `${person.name}'s own messages can start a run on this machine, in any work type, within each channel's ceiling.`
+            : `${person.name}'s own messages can start a run on this machine, in the projects below, within both this ceiling and each channel's.`}
       </p>
       <Card title="Their machine" description={starts(overview, person) ? 'A run this person starts from Discord goes to this machine and no other.' : 'A dry run names this machine. Nothing starts on it from Discord.'}
         dirty={dirty} saving={saving} onSave={() => void save()} onDiscard={() => { setDraft(saved); setProblems([]); }}>
@@ -170,9 +170,6 @@ function PersonDetail({ overview, person, onSaved, onRemoved }: { overview: Over
           <Field label="Seats they can be routed to" wide hint="Their ceiling narrows each channel's: both must allow a seat">
             <SeatPicker seats={overview.registry.seats} selected={c.seats}
               onToggle={seat => set('ceiling', { ...c, seats: c.seats.includes(seat) ? c.seats.filter(s => s !== seat) : [...c.seats, seat] })} />
-          </Field>
-          <Field label="Pull request limit">
-            <Listbox label="Pull request limit" value={c.pullRequest} options={PR_LIMIT} onChange={v => set('ceiling', { ...c, pullRequest: v })} />
           </Field>
         </div>
       </Card>
