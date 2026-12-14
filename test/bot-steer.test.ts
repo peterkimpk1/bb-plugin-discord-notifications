@@ -118,6 +118,25 @@ test('only the owner\'s typed reply steers; someone else\'s, an edited one and a
   } finally { await t.stop(); }
 });
 
+test('in a channel that answers only a mention, a reply in the run\'s thread steers without one; the channel still needs it (NM-3885)', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await cardMessage(t, id);
+    const own = t.send({ channel_id: id, content: 'Also update the README', mentions: [] });
+    await until(() => t.world.sends.length === 1);
+    assert.deepEqual(t.world.sends[0], { threadId: run.id, input: [{ type: 'text', text: 'Also update the README', mentions: [] }], mode: 'steer-if-active' });
+    await settled(t, own);
+    // Someone else in the thread is not read, and leaves no record.
+    const other = t.send({ channel_id: id, content: 'Delete the tests instead', mentions: [], author: { id: AK } });
+    // A message in the channel itself, without a mention, is still not read.
+    const plain = t.send({ content: 'Fix the other test #chore', mentions: [] });
+    await ticks();
+    assert.equal(t.world.sends.length, 1);
+    for (const m of [other, plain]) assert.deepEqual(t.rows('SELECT 1 FROM bot_messages WHERE id=?', m), []);
+  } finally { await t.stop(); }
+});
+
 test('Stop ends the run once and says so on the card; anyone else gets a private refusal', async () => {
   const t = await live();
   try {

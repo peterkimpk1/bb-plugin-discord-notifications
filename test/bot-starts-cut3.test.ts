@@ -242,7 +242,7 @@ test('a task: tag decides the project before anything is checked against one: a 
     assert.deepEqual(spawned(t).map(s => s.projectId), ['proj_other']);
     // The same check, against the task's project, refuses a task in the project the owner may not work in.
     const own = await reply(t, 'Tidy the fixture records task:NM-7 #chore');
-    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi(\n +Here I read only messages that mention @factory-bot\.)?$/);
+    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi(\n +In the channel I read only messages that mention @factory-bot\.)?$/);
     // With no task the request is in the channel's own project, as before.
     const untagged = await reply(t, 'Tidy the fixture records #chore');
     assert.match(untagged.text, /may not start work in project proj_npi/);
@@ -258,7 +258,7 @@ test('a task: tag decides the project before anything is checked against one: a 
   try {
     task(u, 'OT-9', 'trk_ot');
     const r = await reply(u, 'Tidy the fixture records task:OT-9 #chore');
-    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Here I read only messages that mention @factory-bot\.)?$/);
+    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +In the channel I read only messages that mention @factory-bot\.)?$/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });

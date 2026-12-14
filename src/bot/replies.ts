@@ -120,7 +120,7 @@ const FIXED = {
   'setup-on': `**No route.** I could not read the routing setup. ${NOTHING_WAS_STARTED} The owner can check the registry path in plugin settings.`,
   'typed-off': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_STARTED}`,
   'typed-on': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_WAS_STARTED}`,
-  reach: 'Here I read only messages that mention me.',
+  reach: 'In the channel I read only messages that mention me.',
   'not-read': `Not read: a tag before the end. ${TAG_PLACE}`,
   // Steering a run from its Discord thread (FV-16, `steer.ts`).
   'steer-sent': 'Sent to the run.',
@@ -245,7 +245,7 @@ function machineLine(m: MachineNote): string {
 export type Reach = { mention: string } | null;
 export const reachOf = (mentionOnly: boolean, bot: string | null): Reach => (mentionOnly ? { mention: bot ? `@${bot}` : 'the bot' } : null);
 const reach = (r: Reach): Reply => r
-  ? { full: [`Here I read only messages that mention ${r.mention}.`], summary: [{ say: 'reach' }] }
+  ? { full: [`In the channel I read only messages that mention ${r.mention}.`], summary: [{ say: 'reach' }] }
   : { full: [], summary: [] };
 
 /** Joins reply pieces in order. */

@@ -46,18 +46,22 @@ test('in a channel that answers only when mentioned, a message without a mention
     assert.match(t.repliesIn(m)[0]!, /Route: chore → chores-reviews/);
     assert.match(t.rows<{ text: string }>('SELECT text FROM intake_messages WHERE id=?', `discord:${m}`)[0]!.text, /^Fix the dated marketing test/);
 
-    // In the bot's own thread too: Discord sends an unmentioned answer without its text, so it is not read, and the question says so.
+    // In the bot's own thread the owner needs no mention (NM-3885): a plain number answers the question.
     const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
     await until(() => t.repliesIn(q).length === 1);
-    assert.match(t.repliesIn(q)[0]!, /Here I read only messages that mention @factory-bot\./);
-    const unread = t.send({ content: '2', channel_id: q, mentions: [] });
-    const read = t.send({ content: '2', channel_id: q });
+    assert.match(t.repliesIn(q)[0]!, /In the channel I read only messages that mention @factory-bot\./);
+    const answer = t.send({ content: '2', channel_id: q, mentions: [] });
     await until(() => t.repliesIn(q).length === 2);
-    await t.drain();
-    assert.equal(t.repliesIn(q).length, 2, 'only the answer that mentions the bot is read');
     assert.match(t.repliesIn(q)[1]!, /Route: chore → chores-reviews/);
-    assert.equal(stateOf(t, unread), undefined);
-    assert.equal(stateOf(t, read), 'replied');
+    assert.equal(stateOf(t, answer), 'replied');
+    // Someone else's message there is still not recorded.
+    const other2 = t.send({ content: '1', channel_id: q, mentions: [], author: { id: AK } });
+    // Talk in the thread that is neither an answer nor a mention gets no reply.
+    const chatter = t.send({ content: 'thanks, looking now', channel_id: q, mentions: [] });
+    await until(() => stateOf(t, chatter) !== undefined && stateOf(t, chatter) !== 'received' && stateOf(t, chatter) !== 'handling');
+    await t.drain();
+    assert.equal(t.repliesIn(q).length, 2, 'chatter is not answered');
+    assert.equal(stateOf(t, other2), undefined);
   } finally { await t.stop(); }
 });
 

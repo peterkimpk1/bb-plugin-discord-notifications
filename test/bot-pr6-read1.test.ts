@@ -89,7 +89,7 @@ test('every reply\'s summary is made of fixed sentences and typed values only: n
   // and it is offered only when every kind listed runs on one seat.
   const resend = say.render(say.unsure([option], () => 'UI work', reach, 'resend'), 'full');
   assert.match(resend, /for example `@factory-bot #ui-small`/);
-  assert.match(resend, /Here I read only messages that mention @factory-bot/);
+  assert.match(resend, /In the channel I read only messages that mention @factory-bot/);
   const paired = say.render(say.unsure([option], () => 'UI work', reach, 'paired'), 'full');
   assert.doesNotMatch(paired, /To start it/);
   assert.match(paired, /Paired work starts in BB, so your answer only shows the route\./);
@@ -154,7 +154,7 @@ test('the routes shown to a sender who is not the owner say a request sent again
     const said = t.repliesIn(m)[0]!;
     const example = /for example `(@factory-bot #[a-z-]+)`/.exec(said);
     assert.ok(example, said);
-    assert.match(said, /Here I read only messages that mention @factory-bot/);
+    assert.match(said, /In the channel I read only messages that mention @factory-bot/);
     // As written: the mention and the hashtag.
     const again = t.send({ content: example[1]!.replace('@factory-bot ', 'Fix the dated marketing test '), author: { id: AK } });
     await until(() => t.repliesIn(again).length === 1);

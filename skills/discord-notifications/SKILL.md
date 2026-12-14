@@ -261,16 +261,17 @@ model.
 Each channel's **Replies** card sets what the bot answers and what a reply shows.
 
 - **Answers**: *Only when mentioned* (the default) or *Every message*. In a
-  mention channel the bot reads only a message that mentions the bot's own user,
-  in the channel and in its threads. A mention of the role Discord made for the
+  mention channel the bot reads only a message that mentions the bot's own user.
+  A thread the bot opened is the exception (NM-3885): there the people it reads
+  (the owner, and a collaborator in their own run's thread) need no mention, so
+  a reply steers the run and a number answers a question. A mention of the role Discord made for the
   bot when it joined (named like the bot, so `@Claudia` can pick it) counts as
   a mention of the bot. So does the bot's name pasted at the very start of the
   text, from anyone: `@Claudia` followed by a space, a comma, a colon or the
   end, or `Claudia,` / `Claudia:`. Any other role does not count, a work-type
   role included (see **Work-type roles**). Any other message is not recorded at all: no reaction, no reply, no
-  ledger row. So in a mention channel every reply that asks for a message (an
-  answer, a new request, the same one again) says that message has to mention
-  the bot.
+  ledger row. So in a mention channel every reply that asks for a new message
+  in the channel says that message has to mention the bot.
 - The rule is the channel's as it is now, not as it was when the message
   arrived. Each message is stored with whether it mentioned the bot, and the
   rule is asked again when the message is handled, when a start is decided and
@@ -461,7 +462,8 @@ when all of these hold, read again just before the spawn call:
   channel that reads every message, a request needs no mention and no tag
   (Peter, 2026-12-14): paste it and it starts. What the classifier reads as
   chatter gets no reply. In a channel that answers only a mention, a message
-  that does not mention the bot is not read.
+  that does not mention the bot is not read, except a reply in a thread the
+  bot opened from someone it reads there.
 - Tags are read only at the end of the message: write `Fix the login #chore`,
   not `Fix #chore the login`. The tags are the unbroken run of whole tokens
   after the last word (see Message grammar). A work tag or a specifier key

@@ -232,7 +232,7 @@ test('a task is named by the task: tag alone, and the tag gets every check for a
     {
       const m = t.send({ content: 'Fix the button task:OT-5 #chore' });
       await until(() => t.repliesIn(m).length >= 1);
-      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Here I read only messages that mention @factory-bot\.)?$/);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +In the channel I read only messages that mention @factory-bot\.)?$/);
     }
     await refused(t, 'Fix the button task:X-404 #chore', /The task: tag names no task in BB Tasks\./);
     // Anything that is not a key as BB Tasks writes one is no tag value, so nothing starts under a guess.

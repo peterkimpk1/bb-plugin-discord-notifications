@@ -510,7 +510,7 @@ test('someone whose answer would not be read is shown both routes and is not ask
     await until(() => t.repliesIn(m).length === 1);
     const reply = t.repliesIn(m)[0]!;
     // The channel answers only when mentioned, so the request sent again has to mention the bot too.
-    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again with the one you mean, for example `@factory-bot #ui-small`\.\nHere I read only messages that mention @factory-bot/);
+    assert.match(reply, /^\*\*Two possible routes\.\*\* Send it again with the one you mean, for example `@factory-bot #ui-small`\.\nIn the channel I read only messages that mention @factory-bot/);
     assert.match(reply, /1\. ui-small → ui-author[\s\S]*2\. chore → chores-reviews[\s\S]*Machine: `host_ak`[\s\S]*starts nothing/);
     assert.doesNotMatch(reply, /Reply in this thread/);
     assert.deepEqual(t.rows('SELECT choice FROM bot_threads WHERE discord_thread_id=?', m), [{ choice: null }], 'no question is left open');
