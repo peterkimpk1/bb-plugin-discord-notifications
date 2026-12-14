@@ -130,9 +130,10 @@ export type StartState = 'sent' | 'confirmed' | 'unknown' | 'cleared';
 /**
  * How long after a start window opened a request must have been sent, both by Discord's time: the
  * request's from its id, the window's from Discord's answer to a call made after it opened. It covers
- * what Discord's own machines may differ by. This machine's clock is not in it.
+ * the whole second Discord's `Date` header rounds its time down to, and what Discord's own machines may
+ * differ by. This machine's clock is not in it. There is no wait beyond it (Peter, 2026-12-14).
  */
-export const CLOCK_SLACK_MS = 60_000;
+export const CLOCK_SLACK_MS = 2_000;
 /**
  * What was queued for Discord, worst first: one failed row fails it, and it is sent only when every
  * row is sent or skipped. A skipped row is the form its channel did not show (`sendable`).
@@ -387,10 +388,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // A message Discord delivered late may have been sent before the window opened, and arrive in it.
   // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
   // made after it opened. Unless the message is clearly the later, it is not started.
-  if (window.discordAt === null) return no('Discord\'s time has not been read since starting runs from Discord came on, so it cannot be told whether this was sent after; send it again in a minute');
+  if (window.discordAt === null) return no('Discord\'s time has not been read since starting runs from Discord came on, so it cannot be told whether this was sent after; send it again');
   const sent = sentAt(ask.message.id);
   if (sent < window.discordAt + CLOCK_SLACK_MS) {
-    return no('it was sent before starting runs from Discord had been on for a minute (after the switch, a pause ending or the plugin loading); send it again');
+    return no('it was sent before starting runs from Discord came on (after the switch, a pause ending or the plugin loading); send it again');
   }
   // The owner's message, or a collaborator's while collaborators may start runs. Turning that on or
   // off ends the window (`openWindow`), so a collaborator's message sent while it was off is in no

@@ -57,7 +57,7 @@ test('with discordThreadSpawns off (the default) a spawn command starts nothing 
     assert.deepEqual(t.world.sends, [], 'nor was it sent to the parent as a reply');
     assert.deepEqual(t.http.created(), []);
 
-    // Turned on, a spawn sent at least a minute later starts a child.
+    // Turned on, a spawn sent after it starts a child.
     await t.harness.behavior.setSettings({ discordThreadSpawns: true });
     assert.deepEqual((await t.status()).intake.bot.threadSpawns, { on: true, active: true });
     await t.pastSlack();

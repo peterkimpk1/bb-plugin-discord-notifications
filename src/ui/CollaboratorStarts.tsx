@@ -6,8 +6,8 @@ import { Badge, Button, useToast } from './kit.tsx';
 /**
  * The switch for collaborator starts (`discordCollaboratorStarts`, NM-3455): what is on now, and one
  * button that changes it. Turning it on asks first, in place; turning it off does not. It writes the
- * plugin setting, so the settings page and status show the same value, and the change restarts the
- * one-minute wait before any run can start from Discord.
+ * plugin setting, so the settings page and status show the same value. A message sent before the
+ * change starts nothing.
  */
 export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; onChange: () => void }) {
   const api = useApi();
@@ -20,7 +20,7 @@ export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; on
     setBusy(true);
     try {
       const r = await api.call('starts.collaborators', { on: next });
-      toast(r.on ? 'Collaborators can start runs from Discord after a one-minute wait' : 'Collaborators get a dry run again');
+      toast(r.on ? 'Collaborators can start runs from Discord' : 'Collaborators get a dry run again');
       onChange();
     } finally { setBusy(false); }
   };
@@ -30,7 +30,7 @@ export function CollaboratorStarts({ bot, onChange }: { bot: Overview['bot']; on
         <span className="max-w-xl">
           A collaborator on a channel's list starts a BB thread from their own message without asking you, on the machine you assigned them in People,
           only in projects their record allows, within the channel's and their own ceiling and the same caps as yours. They can steer, answer, stop
-          and spawn from their own run's thread only. Messages they sent before this, or in the minute after, start nothing.
+          and spawn from their own run's thread only. Messages they sent before this start nothing.
         </span>
         <Button size="sm" variant="primary" disabled={busy} onClick={() => void set(true)}>Turn on</Button>
         <Button size="sm" disabled={busy} onClick={() => setAsking(false)}>Cancel</Button>

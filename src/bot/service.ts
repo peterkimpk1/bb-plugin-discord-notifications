@@ -342,7 +342,7 @@ export function createBot(
   store.windows.load(startsOpen(settings.current()));
   /**
    * A start window has just opened, or may have: Discord is asked the time for it now, so a message
-   * sent a minute later can start. Nothing waits on it; a call that gets no answer is made again when
+   * sent after it can start. Nothing waits on it; a call that gets no answer is made again when
    * a start is next decided.
    */
   const anchorWindow = () => { void handler.anchor(AbortSignal.timeout(15_000)).catch(() => undefined); };

@@ -121,7 +121,7 @@ test('the route a collaborator gets is refused at routing unless collaborator st
 
 // ---- The start window ----------------------------------------------------------------------------
 
-test('turning collaborator starts on restarts the start window: nothing a collaborator sent before, or in the minute after, starts', async () => {
+test('turning collaborator starts on restarts the start window: nothing a collaborator sent before it, or in the same moment, starts', async () => {
   const t = await setup({ discordStarts: true }, {}, { live: true });
   try {
     const before = say(t, 'Fix the marketing test #chore', AK);
@@ -131,7 +131,7 @@ test('turning collaborator starts on restarts the start window: nothing a collab
     await t.harness.behavior.setSettings({ discordCollaboratorStarts: true });
     assert.deepEqual((await t.status()).intake.bot.collaboratorStarts, { on: true, active: true });
     assert.ok(t.rows('SELECT seq FROM bot_start_windows').length > windows, 'a new start window opened');
-    // Within the minute after: not started, for the collaborator and for the owner alike.
+    // In the same moment, too close for two clocks to order: not started, for the collaborator and for the owner alike.
     const soon = say(t, 'Fix the marketing test #chore', AK);
     assert.match(await firstReply(t, soon), /Not started/);
     await startsNothing(t, soon);
@@ -147,7 +147,7 @@ test('turning collaborator starts on restarts the start window: nothing a collab
     await startsNothing(t, late);
     assert.equal(spawned(t).length, 0);
 
-    // Sent after the minute: it starts, on the machine the owner assigned.
+    // Sent a few seconds after: it starts, on the machine the owner assigned.
     const { run } = await startAs(t, AK);
     assert.equal(hostOf(spawned(t)[0]!), 'host_ak');
     assert.ok(run.id);
