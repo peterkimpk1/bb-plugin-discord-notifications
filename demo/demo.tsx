@@ -199,7 +199,7 @@ const params = new URLSearchParams(location.search);
 if (params.get('key') === 'off') overview.jevConfigured = false;
 const NEEDED = ['View Channel', 'Read Message History', 'Create Public Threads', 'Send Messages in Threads', 'Add Reactions'];
 const INVITE = 'https://discord.com/oauth2/authorize?client_id=100000000000000009&scope=bot&permissions=309237711936';
-const ch = (id: string, name: string, missing: string[]) => ({ id, name, label: name ? `#${name}` : `Hidden channel ${id}`, missing });
+const ch = (id: string, name: string, missing: string[], category: string | null = 'Text channels', kind: 'text' | 'announcement' = 'text') => ({ id, name, label: name ? `#${name}` : `Hidden channel ${id}`, missing, kind, category });
 const shown = params.get('directory');
 const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 0, needed: NEEDED }
   : shown === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], waiting: 0, needed: NEEDED }
@@ -209,9 +209,9 @@ const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'fac
           state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, waiting: 0, guilds: [
             { id: '900000000000000001', name: 'Acme Studio', channels: [
               ch('400000000000000004', 'general', []),
-              ch('500000000000000005', 'storefront', []),
-              ch('600000000000000006', 'backend-private', NEEDED),
-              ch('700000000000000007', 'announcements', ['Create Public Threads', 'Send Messages in Threads', 'Add Reactions']),
+              ch('500000000000000005', 'storefront', [], 'Factory'),
+              ch('600000000000000006', 'backend-private', NEEDED, 'Factory'),
+              ch('700000000000000007', 'announcements', ['Create Public Threads', 'Send Messages in Threads', 'Add Reactions'], null, 'announcement'),
               ch('610000000000000061', '', NEEDED),
               ch('620000000000000062', '', NEEDED),
             ] },

@@ -142,7 +142,7 @@ export interface DirectoryView {
    * no text channel. `label` is what the page shows: `#name`, or for a channel whose name Discord
    * hides from the bot, `Hidden channel` and its ID, so two of them never look the same.
    */
-  guilds: { id: string; name: string; channels: { id: string; name: string; label: string; missing: string[] }[] }[];
+  guilds: { id: string; name: string; channels: DirectoryChannel[] }[];
   /**
    * Servers the bot is in that Discord has not sent in this session. READY names each server and
    * sends it later in its own GUILD_CREATE, or not during an outage; until then the bot is in it but
@@ -150,6 +150,12 @@ export interface DirectoryView {
    */
   waiting: number;
 }
+
+/**
+ * One text channel as the page shows it: `kind` is Discord's type (a text or an announcement channel),
+ * and `category` the name of the category it sits under, null when it is under none.
+ */
+export interface DirectoryChannel { id: string; name: string; label: string; missing: string[]; kind: 'text' | 'announcement'; category: string | null }
 
 /** What the page shows for a channel. */
 export const channelLabel = (c: { id: string; name: string }) => (c.name ? `#${c.name}` : `Hidden channel ${c.id}`);
@@ -319,7 +325,11 @@ export function createDirectory(db: Db, seal: Sealer, workKeys: () => Iterable<s
             id: g.id, name: g.name,
             channels: all.filter(c => TEXT_TYPES.has(c.type))
               .sort((a, b) => category(a) - category(b) || a.position - b.position || a.name.localeCompare(b.name))
-              .map(c => ({ id: c.id, name: c.name, label: channelLabel(c), missing: self ? missingIn(g, c, self) : NEEDED.map(n => n.name) })),
+              .map((c): DirectoryChannel => ({
+                id: c.id, name: c.name, label: channelLabel(c), missing: self ? missingIn(g, c, self) : NEEDED.map(n => n.name),
+                kind: c.type === 5 ? 'announcement' : 'text',
+                category: (c.parentId ? all.find(x => x.id === c.parentId && x.type === CATEGORY)?.name : null) || null,
+              })),
           };
         }),
       };

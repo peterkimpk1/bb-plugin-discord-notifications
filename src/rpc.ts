@@ -69,7 +69,7 @@ export const directorySchema = z.object({
   state: z.enum(['off', 'connecting', 'identifying', 'resuming', 'stale', 'ready', 'waiting', 'stopped']),
   user: z.string().nullable(),
   inviteUrl: z.string().nullable(),
-  guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), label: z.string(), missing: z.array(z.string()) })) })),
+  guilds: z.array(z.object({ id: z.string(), name: z.string(), channels: z.array(z.object({ id: z.string(), name: z.string(), label: z.string(), missing: z.array(z.string()), kind: z.enum(['text', 'announcement']), category: z.string().nullable() })) })),
   /** Servers the bot is in that Discord has not sent yet: their channels are not known. */
   waiting: z.number(),
   /** The permissions the bot needs in a channel, by their names in Discord. */

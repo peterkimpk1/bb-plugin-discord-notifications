@@ -348,9 +348,14 @@ roles. A bot in no server gets the invite steps; the invite link asks for the
 `bot` scope and the permissions below. A server Discord listed in READY and has
 not sent yet is shown as not sent yet, not as no server, and a server with no
 text channel is named as such. A channel whose name Discord hides from the bot
-is listed as *Hidden channel* with its ID. Typing a channel ID still works.
-Picking a channel saves nothing until the card's Save, and the token never
-reaches the page.
+is listed as *Hidden channel* with its ID and cannot be turned on. The page
+lists every text and announcement channel by server and category, each with an
+intake switch: turning one on saves a route with the defaults (the default
+channel's project, the owner, every seat, when mentioned, one run at once,
+draft PR), and turning one off asks first. Clicking a channel opens its route
+in a drawer with one Save. A renamed channel offers Discord's name, a deleted
+one offers to remove its route, and a new one is marked New. Nobody types a
+channel ID, and the token never reaches the page.
 
 ### Without a TypeSafe key
 
@@ -405,8 +410,8 @@ when all of these hold, read again just before the spawn call:
   concerns (area, project, keywords), not work types, and there is no
   per-channel work-type list. A channel record saved with one before (the old
   `startWork` field) loads without it, and a save that still sends it is
-  refused. To stop a channel starting anything, set **Runs going at once** to 0
-  under **Starting runs** on the Channels page.
+  refused. To stop a channel starting anything, set **Runs at once** to 0
+  in the channel's route on the Channels page.
 - The owner's People record names a connected machine and the project. The run
   goes to that machine; seat, model and effort are the registry's, within the
   ceiling. Message text never picks the machine, the permission mode or where
