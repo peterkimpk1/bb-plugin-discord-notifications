@@ -1,5 +1,6 @@
 import { ARCHIVE_MIGRATIONS } from './bot/archive.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { SENDER_MIGRATIONS } from './bot/senders.ts';
 import { BOT_MIGRATIONS, MENTION_MIGRATIONS, SEAL_MIGRATIONS } from './bot/store.ts';
 import { CHANNEL_MIGRATIONS } from './intake/channels.ts';
 import { IMAGE_MIGRATIONS } from './intake/images.ts';
@@ -69,6 +70,7 @@ export const MIGRATIONS: string[] = [
   ...TEAM_FEED_MIGRATIONS,
   ...EVIDENCE_MIGRATIONS,
   ...TEAM_FEED_EVIDENCE_MIGRATIONS,
+  ...SENDER_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

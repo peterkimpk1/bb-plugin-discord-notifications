@@ -88,27 +88,24 @@ export function routeId(name: string, taken: ReadonlySet<string>): string {
 
 /**
  * The route intake turns on with: the default channel's project (else the first BB project), every
- * seat, answered when mentioned, one run at once, a draft pull request at most, and the owner as the
- * one person it answers. Every work type is always allowed.
+ * seat, and every message read. Every work type is always allowed, and who is answered is set per
+ * person on the People page.
  */
-export function defaultRoute(c: LiveChannel, routes: ChannelView[], overview: Overview, people: PersonView[]): ChannelInput {
+export function defaultRoute(c: LiveChannel, routes: ChannelView[], overview: Overview): ChannelInput {
   const fallback = routes.find(r => r.isDefault)?.projectId || overview.projects[0]?.id || '';
-  const owner = people.find(p => p.isOwner)?.discordUserId;
   return {
     id: routeId(c.name || c.id, new Set(routes.map(r => r.id))), name: c.name || c.id, area: '', projectId: fallback, otherProjectIds: [],
-    discordChannelId: c.id, keywords: [], allowedUserIds: owner ? [owner] : [],
+    discordChannelId: c.id, keywords: [], allowedUserIds: [],
     ceiling: { seats: overview.registry.seats.map(s => s.name), permissionMode: 'auto', pullRequest: 'ready' },
     perUserDailyCap: 3, channelDailyCap: 10, unknownSenders: 'silent', runsAtOnce: 20, trigger: 'every', level: 'full',
   };
 }
 
 /** A route's one-line summary, as its row shows it. */
-export function routeSummary(r: ChannelView, overview: Overview, people: PersonView[]): string {
+export function routeSummary(r: ChannelView, overview: Overview): string {
   const project = overview.projects.find(p => p.id === r.projectId)?.name ?? 'No project';
-  const names = r.allowedUserIds.map(id => people.find(p => p.discordUserId === id)?.name ?? 'someone');
-  const who = names.length === 0 ? 'answers nobody' : names.length <= 2 ? names.join(' and ') : `${names.length} people`;
   const when = r.trigger === 'mention' ? 'when mentioned' : 'every message';
-  return [project, who, when].join(' · ');
+  return [project, when].join(' · ');
 }
 
 /** What is wrong with a route, worst first, each with how to fix it. */
@@ -120,12 +117,11 @@ export function routeProblems(r: ChannelInput, live: LiveChannel | null, overvie
   else if (live && live.missing.length) out.push({ tone: 'bad', text: `${who} is missing ${live.missing.join(', ')} here. In Discord: Edit Channel, Permissions, add ${who} and allow them.` });
   if (!r.projectId || !overview.projects.some(p => p.id === r.projectId)) out.push({ tone: 'bad', text: 'Pick a BB project.', blocks: true });
   if (r.ceiling.seats.length === 0) out.push({ tone: 'bad', text: 'Pick at least one seat under More options.', blocks: true });
-  if (r.allowedUserIds.length === 0) out.push({ tone: 'warn', text: 'Nobody is picked, so the bot answers nobody here.' });
-  for (const id of r.allowedUserIds) {
-    const p = people.find(x => x.discordUserId === id);
-    if (!p) out.push({ tone: 'warn', text: `Discord user ${id} has no People record, so they get ${r.unknownSenders === 'dry-run' ? 'dry runs' : 'no answer'}.` });
-    else if (!p.hostId) out.push({ tone: 'warn', text: `${p.name} has no machine in People, so their messages start nothing.` });
-    else if (!overview.hosts.some(h => h.id === p.hostId && h.status === 'connected')) out.push({ tone: 'warn', text: `${p.name}'s machine is offline, so their messages start nothing until it is back.` });
-  }
+  // Who is answered is set per person on the People page, the same in every channel. Only the
+  // owner's own record can stop a route from starting anything, so only it is checked here.
+  const owner = people.find(p => p.isOwner);
+  if (!owner) out.push({ tone: 'warn', text: 'You have no People record, so your messages start nothing. Add yourself on the People tab.' });
+  else if (!owner.hostId) out.push({ tone: 'warn', text: 'Your People record names no machine, so your messages start nothing.' });
+  else if (!overview.hosts.some(h => h.id === owner.hostId && h.status === 'connected')) out.push({ tone: 'warn', text: 'Your machine is offline, so your messages start nothing until it is back.' });
   return out;
 }

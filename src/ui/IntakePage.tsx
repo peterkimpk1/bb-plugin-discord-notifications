@@ -86,6 +86,7 @@ export function IntakePage({ subPath, navigate }: { subPath: string; navigate: (
           people={folks}
           selected={route.id}
           onSelect={id => navigate(id ? `channels/${id}` : '')}
+          onPersonAdded={p => { replacePerson(p); navigate(`people/${p.discordUserId}`); }}
           onSaved={replace}
           onRemoved={id => channels.set(list.filter(c => c.id !== id))}
         />

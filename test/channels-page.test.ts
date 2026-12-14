@@ -27,8 +27,8 @@ const directory = (channels = [
   ch('100000000000000003', 'chores', 'Factory'),
   ch('100000000000000004', 'general', 'Team'),
   ch('100000000000000005', 'private', 'Team', NEEDED),
-], waiting = 0): DirectoryView => ({
-  state: 'ready', user: 'factory-bot', inviteUrl: null, needed: NEEDED, waiting,
+], waiting = 0, senders: DirectoryView['senders'] = []): DirectoryView => ({
+  state: 'ready', user: 'factory-bot', inviteUrl: null, needed: NEEDED, waiting, senders,
   guilds: [{ id: '900000000000000001', name: 'NPI Factory', channels }],
 });
 
@@ -75,11 +75,11 @@ test('the list is the server\'s channels by category; a renamed channel keeps it
   assert.deepEqual([offline.live, offline.groups, offline.deleted, offline.unlinked.length], [false, [], [], routes.length]);
 });
 
-test('intake turns on with the default project, every seat, the owner only, every message and a ready PR', () => {
+test('intake turns on with the default project, every seat, every message and a ready PR, and lists nobody: who is answered is set per person', () => {
   const live = { ...ch('100000000000000003', 'chores', 'Factory'), guild: 'NPI Factory', guildId: '900000000000000001' };
-  const made = defaultRoute(live, [{ ...notifications, projectId: 'proj_other' }, route('chores', 'chores', '1')], overview, people);
+  const made = defaultRoute(live, [{ ...notifications, projectId: 'proj_other' }, route('chores', 'chores', '1')], overview);
   assert.deepEqual(made, {
-    id: 'chores-2', name: 'chores', area: '', projectId: 'proj_other', otherProjectIds: [], discordChannelId: '100000000000000003', keywords: [], allowedUserIds: [PETER],
+    id: 'chores-2', name: 'chores', area: '', projectId: 'proj_other', otherProjectIds: [], discordChannelId: '100000000000000003', keywords: [], allowedUserIds: [],
     ceiling: { seats: ['general', 'light'], permissionMode: 'auto', pullRequest: 'ready' }, perUserDailyCap: 3, channelDailyCap: 10,
     unknownSenders: 'silent', runsAtOnce: 20, trigger: 'every', level: 'full',
   });
@@ -87,14 +87,15 @@ test('intake turns on with the default project, every seat, the owner only, ever
   assert.equal(routeId('', new Set()), 'channel');
 });
 
-test('a route\'s problems say how to fix them, and only a missing project or seat holds Save', () => {
-  const r = { ...route('x', 'x', '100000000000000005', { allowedUserIds: [PETER, AK, '333333333333333333'], projectId: '' }) };
+test('a route\'s problems say how to fix them, and only a missing project or seat holds Save; nobody is checked per channel but the owner', () => {
+  const r = { ...route('x', 'x', '100000000000000005', { allowedUserIds: [AK, '333333333333333333'], projectId: '' }) };
   const live = { ...ch('100000000000000005', 'private', 'Team', NEEDED), guild: 'NPI Factory', guildId: '900000000000000001' };
   const found = routeProblems(r, live, overview, people, 'factory-bot');
-  assert.deepEqual(found.map(p => [p.tone, p.blocks ?? false]), [['bad', false], ['bad', true], ['warn', false], ['warn', false]]);
+  assert.deepEqual(found.map(p => [p.tone, p.blocks ?? false]), [['bad', false], ['bad', true]], 'a stored list of people is not read');
   assert.match(found[0]!.text, /@factory-bot cannot see this channel\. In Discord: Edit Channel, Permissions/);
-  assert.match(found[2]!.text, /AK has no machine in People/);
-  assert.match(found[3]!.text, /333333333333333333 has no People record, so they get no answer/);
+  const offline = { ...overview, hosts: [{ id: 'host_peter', name: 'mini', status: 'disconnected' as const }] };
+  assert.deepEqual(routeProblems(route('y', 'y', '100000000000000001'), null, offline, people, null).map(p => p.text), ['Your machine is offline, so your messages start nothing until it is back.']);
+  assert.deepEqual(routeProblems(route('y', 'y', '100000000000000001'), null, overview, people.filter(p => !p.isOwner), null).map(p => p.text), ['You have no People record, so your messages start nothing. Add yourself on the People tab.']);
 });
 
 async function mount(routes: ChannelView[], dir: DirectoryView = directory()) {
@@ -105,6 +106,7 @@ async function mount(routes: ChannelView[], dir: DirectoryView = directory()) {
       if (method === 'discord.channels') return dir;
       if (method === 'channels.save') return { ok: true, channel: view(input.channel, { updatedAt: 9 }) };
       if (method === 'channels.remove') return { ok: true, problems: [] };
+      if (method === 'people.save') return { ok: true, person: { ...input.person, githubLogin: null, updatedAt: 3, isOwner: false } };
       if (method === 'channels.try') return { kind: 'route', headline: 'general → general', jev: [], why: ['Jev reads general'], commands: ["bb thread spawn --title 'Fix the login page' --prompt-file -"] };
       throw new Error(`unexpected ${method}`);
     },
@@ -112,6 +114,7 @@ async function mount(routes: ChannelView[], dir: DirectoryView = directory()) {
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container as never);
   let list = routes;
+  const added: PersonView[] = [];
   function Page() {
     const [items, setItems] = useState(routes);
     const [selected, setSelected] = useState<string | null>(null);
@@ -120,6 +123,7 @@ async function mount(routes: ChannelView[], dir: DirectoryView = directory()) {
       overview, channels: items, people, selected, onSelect: setSelected,
       onSaved: (c: ChannelView) => setItems(xs => (xs.some(x => x.id === c.id) ? xs.map(x => (x.id === c.id ? c : x)) : [...xs, c])),
       onRemoved: (id: string) => setItems(xs => xs.filter(x => x.id !== id)),
+      onPersonAdded: (p: PersonView) => { added.push(p); },
     });
   }
   await act(async () => root.render(createElement(ApiContext.Provider, { value: api as never }, createElement(Page))));
@@ -129,7 +133,7 @@ async function mount(routes: ChannelView[], dir: DirectoryView = directory()) {
   const button = (text: string) => { const el = find(e => e.localName === 'button' && e.textContent.trim() === text); assert.ok(el, `no button ${text}`); return el!; };
   const click = (el: FakeElement) => act(async () => { el.click(); await new Promise(r => setTimeout(r, 0)); });
   return {
-    calls, list: () => list, byLabel, button, click, text: () => container.textContent, find,
+    calls, added, list: () => list, byLabel, button, click, text: () => container.textContent, find,
     unmount: () => act(async () => { root.unmount(); document.body.removeChild(container); }),
   };
 }
@@ -138,7 +142,7 @@ test('the page lists the server\'s channels with a switch each, and no field for
   const page = await mount([route('factory-test', 'factory-test', '100000000000000001'), notifications]);
   try {
     const text = page.text();
-    for (const words of ['Factory', 'Team', '#factory-test', '#ui', '#general', 'NPI Factory', 'Intake off', 'npi-manager · Peter · when mentioned']) assert.ok(text.includes(words), words);
+    for (const words of ['Factory', 'Team', '#factory-test', '#ui', '#general', 'NPI Factory', 'Intake off', 'npi-manager · when mentioned']) assert.ok(text.includes(words), words);
     assert.doesNotMatch(text, /channel ID|Copy Channel ID/i);
     assert.equal(page.byLabel('Intake in #factory-test').getAttribute('aria-checked'), 'true');
     assert.equal(page.byLabel('Intake in #ui').getAttribute('aria-checked'), 'false');
@@ -153,7 +157,7 @@ test('one click turns intake on with the defaults, and turning it off asks first
     await page.click(page.byLabel('Intake in #ui'));
     const saved = page.calls.find(c => c[0] === 'channels.save')!;
     assert.deepEqual([saved[1].expectedUpdatedAt, saved[1].channel.id, saved[1].channel.discordChannelId, saved[1].channel.allowedUserIds, saved[1].channel.trigger],
-      [null, 'ui', '100000000000000002', [PETER], 'every']);
+      [null, 'ui', '100000000000000002', [], 'every']);
     assert.equal(page.byLabel('Intake in #ui').getAttribute('aria-checked'), 'true');
 
     await page.click(page.byLabel('Intake in #ui'));
@@ -179,7 +183,7 @@ test('a route is edited in one drawer with pickers and one Save, and Test shows 
     const saved = page.calls.filter(c => c[0] === 'channels.save').at(-1)![1];
     assert.equal(saved.expectedUpdatedAt, 5);
     assert.deepEqual([saved.channel.trigger, saved.channel.level], ['every', 'summary']);
-    assert.match(page.text(), /npi-manager · Peter · every message/);
+    assert.match(page.text(), /npi-manager · every message/);
 
     await page.click(page.find(e => e.getAttribute('role') === 'tab' && e.textContent === 'Test')!);
     assert.match(page.text(), /A dry run of a message through this route/);
@@ -198,5 +202,29 @@ test('renamed and deleted channels are shown with a fix', async () => {
     assert.deepEqual([saved.channel.id, saved.channel.name], ['ui-old', 'ui']);
     await page.click(page.button('Remove route'));
     assert.deepEqual(page.calls.filter(c => c[0] === 'channels.remove').map(c => c[1]), [{ id: 'gone' }]);
+  } finally { await page.unmount(); }
+});
+
+test('a route shows who posts in its channel, from the gateway, with what the bot does for each; someone not in People is added in one click', async () => {
+  const JORDAN = '333333333333333333';
+  const senders = [
+    { channelId: '100000000000000001', id: AK, name: 'ak', bot: false, lastAt: 3 },
+    { channelId: '100000000000000001', id: JORDAN, name: 'Jordan', bot: false, lastAt: 2 },
+    { channelId: '100000000000000001', id: '444444444444444444', name: 'Jordan\'s Claudia', bot: true, lastAt: 2 },
+    { channelId: '100000000000000002', id: '555555555555555555', name: 'Elsewhere', bot: false, lastAt: 1 },
+  ];
+  const page = await mount([route('factory-test', 'factory-test', '100000000000000001'), notifications], directory(undefined, 0, senders));
+  try {
+    await page.click(page.find(e => e.localName === 'button' && e.textContent.includes('#factory-test') && e.getAttribute('role') !== 'switch')!);
+    const who = page.byLabel('Who posts here').textContent;
+    assert.match(who, /PeterYouStarts runs on mini/);
+    assert.match(who, /AKNo machine in People, so their requests start nothing/, 'a collaborator in People is shown by their People name');
+    assert.match(who, /JordanNot in People, so the bot stays silent for them\. Their own BB can answer them\./);
+    assert.match(who, /Jordan's ClaudiaBotAnother bot/);
+    assert.doesNotMatch(who, /Elsewhere/, 'only this channel\'s senders');
+    assert.doesNotMatch(page.text(), /Who the bot answers here|Discord user ID/, 'nobody is picked per channel');
+    await page.click(page.button('Add to People'));
+    assert.deepEqual(page.calls.filter(c => c[0] === 'people.save').map(c => [c[1].person.discordUserId, c[1].person.name, c[1].person.hostId]), [[JORDAN, 'Jordan', null]]);
+    assert.deepEqual(page.added.map(p => p.discordUserId), [JORDAN], 'their new record is opened to pick a machine');
   } finally { await page.unmount(); }
 });

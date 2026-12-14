@@ -215,7 +215,7 @@ export interface StartSettings {
   spawns: boolean;
   /**
    * Collaborators start runs from their own messages (FV-14, NM-3455). Off by default; it needs `on`
-   * too. A collaborator is anyone on a channel's list who is not the owner.
+   * too. A collaborator is anyone with a People record who is not the owner.
    */
   collaborators: boolean;
 }

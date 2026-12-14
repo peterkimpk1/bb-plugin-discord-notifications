@@ -74,6 +74,8 @@ export const directorySchema = z.object({
   waiting: z.number(),
   /** The permissions the bot needs in a channel, by their names in Discord. */
   needed: z.array(z.string()),
+  /** Who posted in each channel the bot reads, in the last 30 days, newest first (`senders.ts`). */
+  senders: z.array(z.object({ channelId: z.string(), id: z.string(), name: z.string(), bot: z.boolean(), lastAt: z.number() })),
 });
 export type DirectoryView = z.infer<typeof directorySchema>;
 

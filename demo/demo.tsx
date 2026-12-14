@@ -201,12 +201,19 @@ const NEEDED = ['View Channel', 'Read Message History', 'Create Public Threads',
 const INVITE = 'https://discord.com/oauth2/authorize?client_id=100000000000000009&scope=bot&permissions=309237711936';
 const ch = (id: string, name: string, missing: string[], category: string | null = 'Text channels', kind: 'text' | 'announcement' = 'text') => ({ id, name, label: name ? `#${name}` : `Hidden channel ${id}`, missing, kind, category });
 const shown = params.get('directory');
-const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 0, needed: NEEDED }
-  : shown === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], waiting: 0, needed: NEEDED }
-    : shown === 'loading' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 1, needed: NEEDED }
-      : shown === 'empty' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [{ id: '900000000000000003', name: 'Voice only', channels: [] }], waiting: 0, needed: NEEDED }
+const directory: DirectoryView = shown === 'none' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 0, needed: NEEDED, senders: [] }
+  : shown === 'off' ? { state: 'off', user: null, inviteUrl: null, guilds: [], waiting: 0, needed: NEEDED, senders: [] }
+    : shown === 'loading' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [], waiting: 1, needed: NEEDED, senders: [] }
+      : shown === 'empty' ? { state: 'ready', user: 'factory-bot', inviteUrl: INVITE, guilds: [{ id: '900000000000000003', name: 'Voice only', channels: [] }], waiting: 0, needed: NEEDED, senders: [] }
         : {
-          state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, waiting: 0, guilds: [
+          state: 'ready', user: 'factory-bot', inviteUrl: INVITE, needed: NEEDED, waiting: 0,
+          // Who posts in #storefront: a collaborator in People, one who is not, and a collaborator's own bot.
+          senders: [
+            { channelId: '500000000000000005', id: '300000000000000003', name: 'Ana', bot: false, lastAt: Date.now() - 3_600_000 },
+            { channelId: '500000000000000005', id: '300000000000000007', name: 'Jordan', bot: false, lastAt: Date.now() - 7_200_000 },
+            { channelId: '500000000000000005', id: '300000000000000008', name: 'Jordan\'s Claudia', bot: true, lastAt: Date.now() - 7_100_000 },
+          ],
+          guilds: [
             { id: '900000000000000001', name: 'Acme Studio', channels: [
               ch('400000000000000004', 'general', []),
               ch('500000000000000005', 'storefront', [], 'Factory'),

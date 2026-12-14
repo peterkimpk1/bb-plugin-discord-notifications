@@ -48,6 +48,7 @@
  * question, or a refusal. The owner's reply in such a thread continues there: the answer to the
  * question, or a `#work` correction.
  */
+import type { Senders } from './senders.ts';
 import type { RegisterEnrollment } from './history.ts';
 import { requestTitle } from '../intake/title.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -101,6 +102,8 @@ export interface StartDeps {
 export interface BotIntakeDeps {
   intake: Pick<Intake, 'channels' | 'ledger' | 'people' | 'context' | 'routeContext' | 'projectsNow' | 'hosts' | 'seal' | 'registry' | 'registryNow' | 'images'>;
   store: BotStore;
+  /** Who posts in each channel the bot reads (`senders.ts`). Without it nobody is recorded. */
+  senders?: Senders;
   /** `status` tells whether a reply went out, so its reaction changes only after it did. */
   delivery: Pick<DiscordDelivery, 'postPayloads'> & Partial<Pick<DiscordDelivery, 'status' | 'attempts' | 'parts'>>;
   /** Downloads one image link (`attachments.ts`). Rejects only when `signal` aborts. */
@@ -328,7 +331,11 @@ export function createBotIntake(d: BotIntakeDeps) {
    * can only move its cursor past a message that is already stored or settled.
    */
   function admit(m: DiscordMessage): { kind: 'duplicate' | 'admitted' } | { kind: 'skip'; why: string } | { kind: 'settled'; state: Settled; why: string } {
-    const a = gate(m, view());
+    const v = view();
+    // Everyone who posts in a channel the bot reads is recorded by name, whether or not the bot
+    // reads their message, so the Channels page shows who is there. The bot's own posts are not.
+    if (d.senders && m.author.id !== v.self && v.channelByDiscordId(m.channel_id)) d.senders.seen(m, now());
+    const a = gate(m, v);
     if (a.kind === 'skip') return { kind: 'skip', why: a.why };
     if (a.kind === 'admit') {
       const e = a.envelope;
@@ -559,7 +566,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const owner = d.current().owner || null;
     // A request that may start a run and tags a task is in its task's project unless it names one
-    // itself. BB Tasks is asked before routing, so the channel's list and the owner's access are
+    // itself. BB Tasks is asked before routing, so the channel's projects and the owner's access are
     // checked against that project and not against the channel's own. A task BB Tasks cannot give
     // leaves the channel's project standing, and the gate says what is wrong with the task. With
     // starting off nothing is asked.

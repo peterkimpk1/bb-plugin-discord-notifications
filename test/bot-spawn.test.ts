@@ -135,10 +135,6 @@ test('only the owner\'s spawn command in a going run\'s thread starts anything',
     // A Discord reply, a forward and a quote carry someone else's words.
     await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', type: 19, message_reference: { message_id: id, channel_id: id } }));
     await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', message_snapshots: [{}] }));
-    // The channel no longer lists the owner.
-    await t.setChannel({ allowedUserIds: [AK, NO_RECORD] });
-    await nothingStarted(reply(t, id, 'spawn Add the card tests #ui'));
-    await t.setChannel({ allowedUserIds: [PETER, AK, NO_RECORD] });
     // Intake is paused.
     await t.harness.behavior.setSettings({ intakePaused: true });
     await nothingStarted(reply(t, id, 'spawn Add the card tests #ui'));

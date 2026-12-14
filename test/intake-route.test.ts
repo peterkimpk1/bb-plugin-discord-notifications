@@ -141,9 +141,9 @@ function hasPython() {
   try { execFileSync('python3', ['--version']); return true; } catch { return false; }
 }
 
-test('an unlisted Discord user and an over-ceiling request are refused', () => {
+test('someone other than the owner, and an over-ceiling request, are refused; no channel list is read', () => {
   const stranger = route(input('Fix the flaky date test', { author: STRANGER, jev: jev({ chore: 0.92, review: 0.05 }) }));
-  assert.deepEqual(stranger, { kind: 'refused', why: [`Discord user ${STRANGER} is not allowed to start work in #factory`] });
+  assert.deepEqual(stranger, { kind: 'refused', why: ['Only the owner\'s messages start runs; everyone else stays dry run'] });
 
   const narrow = channel({ ceiling: { seats: ['chores-reviews'], permissionMode: 'accept-edits', pullRequest: 'draft' } });
   const asked = route(input('Redo the forecast page #ui', { channel: narrow }));

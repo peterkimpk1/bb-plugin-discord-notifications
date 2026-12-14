@@ -171,15 +171,15 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
   const place = placeOf(at.channelId, view);
   if (!place.channel) return { state: 'ignored', why: place.why };
   const { channel, bound } = place;
-  if (!channel.allowedUserIds.includes(at.authorId)) return { state: 'ignored', why: 'the author is not on this channel\'s list' };
   // A thread follows its channel's trigger, read now.
   if (channel.trigger === 'mention' && !at.mentioned) return { state: 'ignored', why: NOT_MENTIONED };
   if (bound) {
     if (!mayReply(at.authorId, bound, view)) return { state: 'ignored', why: 'only the owner\'s replies in the owner\'s threads, and a collaborator\'s in their own run\'s thread, are read' };
     return null;
   }
-  // In a shared channel, a sender without a People record here has their own BB, whose bot answers them.
-  if (!view.person(at.authorId) && channel.unknownSenders === 'silent') return { state: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
+  // Who is read is set per person, not per channel (Peter, 2026-12-14): the owner, and anyone with a
+  // People record. In a shared channel, a sender without one has their own BB, whose bot answers them.
+  if (at.authorId !== view.owner && !view.person(at.authorId) && channel.unknownSenders === 'silent') return { state: 'ignored', why: 'the sender has no People record and the channel stays silent for them' };
   return null;
 }
 
