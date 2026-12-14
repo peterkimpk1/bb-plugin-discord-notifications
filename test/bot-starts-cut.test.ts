@@ -66,18 +66,19 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
     await refused(t, 'Fix the dated marketing test task:NM-7 #chore', /^\*\*Not started\.\*\* NM-7 is held by BB thread `thr_other`, which BB shows working\.\nRoute: /);
     // Started. Then BB, or the run, gives the thread another title.
     const first = await started(t, 'Fix the dated marketing test task:NM-8 #chore');
-    assert.match(first.text, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\) on your machine `host_peter`\.\nTask: NM-8\nBB thread: Fix the dated marketing test \(NM-8\) \(`thr_run1`\)\n/);
+    assert.match(first.text, /^\*\*Started\.\*\* chore → chores-reviews \(gpt-6\.2-sol, high\)\.\nTask: NM-8\n/);
     runOf(t, first.m).title = `Renamed ${planted}`;
     // A task held by one of the bot's own runs: named by the thread's id.
     await refused(t, 'Tidy the old fixtures task:NM-8 #chore', /NM-8 is held by a run this bot started, BB thread `thr_run1`, which BB shows working\./);
     // A login the seat needs: the provider and its command in the plugin's own words, the machine by its id.
     t.world.bb.logins.host_peter = { codex: 'unauthenticated', 'claude-code': 'unauthenticated' };
     await refused(t, 'Tidy the old fixtures #chore', /^\*\*Not started\.\*\* This needs a Codex login on your BB machine: chore work runs on the chores-reviews seat, which uses Codex\. Sign in there with `codex login`\. No fallback and no other provider BB lists could run it\. Your machine is `host_peter`\.\n/);
-    // The dry run and the question name the machine by its id too.
+    // The dry run names the machine by its id too.
     assert.match((await reply(t, 'Tidy the old fixtures #chore #dry')).text, /\nMachine: `host_peter`\nLogin: This needs a Codex login on your BB machine: /);
     t.world.bb.logins.host_peter = {};
-    assert.match((await reply(t, 'Fix the css cleanup on the dashboard')).text, /^\*\*Which kind of work is this\?\*\*[\s\S]*\n\s*Machine: `host_peter`\n/);
-    assert.match((await reply(t, 'Tidy the old fixtures #chore', undefined, AK)).text, /^\*\*Dry run\.\*\*[\s\S]*\n\s*Machine: `host_ak`\n/);
+    // A question and a reply that only says why nothing started leave the machine out: it is detail for a dry run someone asked for.
+    assert.doesNotMatch((await reply(t, 'Fix the css cleanup on the dashboard')).text, /Machine:|Peter's mini/);
+    assert.doesNotMatch((await reply(t, 'Tidy the old fixtures #chore', undefined, AK)).text, /Machine:|host_ak/);
     // A machine BB shows offline, a project that needs a task, a project the tag and the task disagree on, one the sender may not use.
     t.world.bb.offline.add('host_peter');
     await refused(t, 'Tidy the old fixtures #chore', /^\*\*Not started\.\*\* Your machine `host_peter` is offline\./);
@@ -92,7 +93,7 @@ test('no reply carries a name or a title BB or anyone else wrote: a thread, a ma
     // A start BB does not confirm: the machine by its id, the thread by the name the plugin gave it.
     t.world.bb.spawn = 'error';
     const unsure = await reply(t, 'Drop the unused helper #chore');
-    assert.match(unsure.text, /^\*\*Not confirmed\.\*\* [^\n]*It may still have started on your machine `host_peter`\.[^\n]*Look in BB for the thread "Drop the unused helper"\./);
+    assert.match(unsure.text, /^\*\*Not confirmed\.\*\* [^\n]*It may still be running on `host_peter`\.[^\n]*Look in BB for "Drop the unused helper"\./);
     t.world.bb.spawn = 'ok';
     // That start holds its task's place by its request id, when it has a task.
     task(t, 'NM-12', 'trk_nm');
@@ -117,7 +118,7 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     // the window opened two minutes before the message was sent.
     t.wallStep(-120_000);
     await t.harness.behavior.setSettings({ discordStarts: true });
-    await refused(t, 'Fix the dated marketing test #chore', /Discord's time has not been read since starting runs from Discord came on/, late);
+    await refused(t, 'Fix the dated marketing test #chore', /I could not confirm when this was sent/, late);
     assert.deepEqual(t.world.spawns, [], 'a message sent while starts were off started nothing');
     // The time for the window was asked of Discord, in a call that carries no token.
     const asked = t.http.calls.filter(c => c.path === '/gateway');
@@ -131,11 +132,11 @@ test('whether a message was sent after starting came on is decided by Discord\'s
     t.wallStep(600_000);
     await t.harness.behavior.setSettings({ discordStarts: true });
     t.step(61_000);
-    await refused(t, 'Fix the dated marketing test #chore', /Discord's time has not been read since starting runs from Discord came on/);
+    await refused(t, 'Fix the dated marketing test #chore', /I could not confirm when this was sent/);
     // Once the clocks agree again, the window counts from Discord's next answer.
     t.wallStep(-480_000);
     t.http.control.respond = null;
-    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs from Discord came on/);
+    await refused(t, 'Fix the dated marketing test #chore', /sent before starting runs came on/);
     assert.deepEqual(t.world.spawns, []);
     // A request sent after it starts, whatever this machine's clock was set to in between.
     t.step(61_000);
@@ -162,7 +163,7 @@ test('a task is the one BB Tasks resolves the tag to: another spelling of its ke
     // Free again, a run started by the other spelling is for NM-7 by its own key, in every place it is named.
     runOf(t, first.m).status = 'idle';
     const second = await started(t, 'Tidy the old fixtures task:NM-007 #chore');
-    assert.match(second.text, /\nTask: NM-7\nBB thread: Tidy the old fixtures \(NM-7\) /);
+    assert.match(second.text, /\nTask: NM-7\n/);
     assert.equal(startOf(t, second.m)!.task, 'NM-7');
     assert.equal(spawned(t)[1]!.title === 'Tidy the old fixtures (NM-7)', true);
     assert.match(spawned(t)[1]!.input[0]!.text!, /^Goal: act on the Discord request quoted at the end for NM-7\./);
@@ -221,7 +222,7 @@ test('how old the reading of BB is, is measured as the last thing before the spa
     // The stall begins once the start's second reading of BB has been asked for: its second machine-list read.
     const arm = (ms: number) => { const call = t.world.bb.hostsCalls; t.world.bb.hostsGate = at => { if (at === call + 2) stall = ms; }; };
     arm(5_250);
-    const slow = await refused(t, 'Fix the dated marketing test #chore', /^\*\*Not started\.\*\* BB answered too slowly to be sure of the machine, its logins, the task and the runs going; nothing was started, so send it again\./);
+    const slow = await refused(t, 'Fix the dated marketing test #chore', /^\*\*Not started\.\*\* BB answered too slowly; send it again\./);
     assert.equal(stalled, 1, 'the stall happened after BB was read');
     assert.deepEqual(t.world.spawns, [], 'no spawn call was made');
     assert.equal(startOf(t, slow.m), undefined, 'and no start is left that would count as a run going or against the day');
@@ -282,7 +283,7 @@ test('a number with the words that name it asks for nothing, however many words 
   try {
     for (const content of ['pull request #47 #chore', 'GitHub pull request #47 #chore', 'pull request #47 and issue 12 #chore']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\./, content);
+      assert.match(r.text, /^\*\*Dry run\.\*\* I need a few words of your own\./, content);
     }
     assert.deepEqual(t.world.spawns, [], 'a reference started nothing');
     await started(t, 'Review pull request #47 today #chore');
@@ -337,9 +338,9 @@ test('a CDN Age of 24,300 seconds leaves the window closed to starts until a fre
       : undefined;
     await t.harness.behavior.setSettings({ discordStarts: true });
     t.step(61_000);
-    await refused(t, 'Check the build #chore', /Discord's time has not been read/);
+    await refused(t, 'Check the build #chore', /I could not confirm when this was sent/);
     t.http.control.respond = null;
-    await refused(t, 'Check the build #chore', /sent before starting runs from Discord came on/);
+    await refused(t, 'Check the build #chore', /sent before starting runs came on/);
     await t.pastSlack();
     await started(t, 'Check the build #chore');
     assert.equal(spawned(t).length, 1);
@@ -357,7 +358,7 @@ test('a cached Date matching a slow host cannot admit an owner message sent befo
     await t.harness.behavior.setSettings({ discordStarts: true });
     const result = await reply(t, 'Check the build #chore', oldMessage);
     assert.equal(spawned(t).length, 0);
-    assert.match(result.text, /Discord's time has not been read/);
+    assert.match(result.text, /I could not confirm when this was sent/);
     assert.deepEqual(t.rows('SELECT discord_at FROM bot_start_windows WHERE closed_at IS NULL'), [{ discord_at: null }]);
   } finally { await t.stop(); }
 });

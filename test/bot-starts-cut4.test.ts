@@ -39,7 +39,7 @@ const jevSure = () => Response.json({ model: 'jev-1.14.0', answers: {
 }, usage: { input_tokens: 40, output_tokens: 0 } });
 const sure = (t: Host) => { t.http.control.respond = call => (call.path === '/v1/systemone' ? jevSure() : undefined); };
 const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', work: 'ui-small' }] };
-const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
+const NO_WORD = /^\*\*Dry run\.\*\* I need a few words of your own\./;
 
 test('a label written against its reference is part of the reference, whatever joins them: Pull request:#47 with a tag starts nothing (cut read 4, P1, still open from read 3)', async () => {
   const nothing = [

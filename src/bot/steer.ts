@@ -130,15 +130,17 @@ const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.ob
 
 /** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
 const PRIVATE = {
-  notCard: 'This button is not on a run\'s card that the bot keeps, so nothing was done.',
+  notCard: 'This button is not on a live run card, so nothing was done.',
   owner: 'Only the person who started this run, or the owner, can use these buttons.',
-  off: 'Steering from Discord is off, so nothing was done. Use BB.',
-  blocked: 'This run cannot be steered from Discord right now, so nothing was done. Use BB.',
-  stale: 'This card is out of date, so nothing was done. Use the newest card in this thread, or BB.',
-  noRun: 'This thread has no run to steer, so nothing was done.',
+  off: 'Steering from Discord is off. Use BB.',
+  blocked: 'This run cannot be steered from Discord right now. Use BB.',
+  stale: 'This card is out of date. Use the newest card in this thread, or BB.',
+  noRun: 'This thread has no run to steer.',
   stopped: 'This run was already stopped.',
   answered: 'This question was already answered.',
 } as const;
+/** The same lines, for the length test (`test/reply-length.test.ts`). */
+export const PRIVATE_NOTES: Readonly<Record<string, string>> = PRIVATE;
 
 /** One pending interaction as the card and a reply read it. */
 type Waiting =

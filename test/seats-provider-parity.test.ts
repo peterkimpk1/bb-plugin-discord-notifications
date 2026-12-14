@@ -303,7 +303,7 @@ test('a Claude Code or Codex start BB does not confirm is answered in main\'s wo
       const m = t.send({ content });
       await until(() => t.repliesIn(m).length === 1);
       assert.equal(t.world.spawns.length, 1, seat);
-      assert.match(t.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\* BB did not confirm the start, and reading BB did not show its thread\. It may still have started on your machine `host_peter`\. It will not be started again\. It counts as a run going until BB shows its thread or you clear it; waiting does not free it\. Look in BB for the thread "(?:Fix the dated marketing test|Rebuild the orders table header)"\. If there is none, clear it with `bb discord-notifications clear-start \d+`\.$/, seat);
+      assert.match(t.repliesIn(m)[0]!, /^\*\*Not confirmed\.\*\* BB did not confirm the start, and I will not retry it\. It may still be running on `host_peter`\. Look in BB for \"(?:Fix the dated marketing test|Rebuild the orders table header)\"\. If it is not there, clear it with `bb discord-notifications clear-start \d+`\.$/, seat);
     } finally { await t.stop(); }
   }
 });

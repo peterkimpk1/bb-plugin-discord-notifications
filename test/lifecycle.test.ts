@@ -162,7 +162,7 @@ test('the bot service stops at once while a start waits on BB\'s machine list, a
     await t.online();
     // It is handled again, in a new start window: it is told to send again, and nothing starts.
     await until(() => t.repliesIn(id).length === 1);
-    assert.match(t.repliesIn(id)[0]!, /^\*\*Not started\.\*\* Starting runs from Discord has not been on without a break since this arrived/);
+    assert.match(t.repliesIn(id)[0]!, /^\*\*Not started\.\*\* Starting runs was off, paused or restarted since this arrived/);
     assert.deepEqual(t.world.spawns, []);
   } finally { await t.stop(); }
 });

@@ -79,7 +79,7 @@ test('with discordSteering off (the default) nothing changes: no card, no send, 
     assert.equal(cardPosts(t, id).length, 0, 'no status card');
     const m = reply(t, id, 'Also update the README #chore');
     await until(() => t.repliesIn(id).length === 2);
-    assert.match(t.repliesIn(id)[1]!, /Nothing here reaches this thread's run/);
+    assert.match(t.repliesIn(id)[1]!, /This does not reach the run/);
     assert.deepEqual(t.world.sends, []);
     await settled(t, m);
     assert.equal(t.http.edits().length, 0);
@@ -186,7 +186,7 @@ test('a picked option reaches the run once, locks the buttons and names who answ
     reply(t, id, 'Inventory list');
     await until(() => t.world.bb.resolves.length === 2);
     assert.deepEqual(t.world.bb.resolves[1]!.resolution, { kind: 'user_answer', answers: { q_int_q2: { selected: [], freeText: 'Inventory list' } } });
-    await until(() => t.repliesIn(id).some(r => /Sent to the run as your answer/.test(r)));
+    await until(() => t.repliesIn(id).some(r => /Sent as your answer/.test(r)));
     assert.deepEqual(t.world.sends, []);
   } finally { await t.stop(); }
 });
@@ -248,7 +248,7 @@ test('a pause, steering turned off or another owner blocks the next reply and th
     await t.harness.behavior.setSettings({ intakePaused: false, discordSteering: false });
     const off = reply(t, id, 'Keep going #chore');
     await settled(t, off);
-    await until(() => t.repliesIn(id).some(r => /Nothing here reaches this thread's run/.test(r)));
+    await until(() => t.repliesIn(id).some(r => /This does not reach the run/.test(r)));
     const pressOff = await press(t, id, 'Stop');
     await until(() => !!callbackOf(t, pressOff));
     assert.match((callbackOf(t, pressOff)!.body as { data: { content: string } }).data.content, /Steering from Discord is off/);
@@ -297,7 +297,7 @@ test('a request to merge, deploy or touch production is refused with a line sayi
       const m = reply(t, id, text);
       await settled(t, m);
     }
-    await until(() => t.repliesIn(id).filter(r => /Do it in BB/.test(r)).length === 3);
+    await until(() => t.repliesIn(id).filter(r => /happen in BB, so nothing was sent/.test(r)).length === 3);
     assert.deepEqual(t.world.sends, []);
 
     // An approval BB is waiting on is never answered from Discord, by a button or by a reply.
@@ -306,7 +306,7 @@ test('a request to merge, deploy or touch production is refused with a line sayi
     assert.deepEqual(live_(card(t, id)).map(b => b.label), ['Stop']);
     const yes = reply(t, id, 'yes');
     await settled(t, yes);
-    await until(() => t.repliesIn(id).filter(r => /Do it in BB/.test(r)).length === 4);
+    await until(() => t.repliesIn(id).filter(r => /happen in BB, so nothing was sent|so nothing was sent\. Give it in BB/.test(r)).length === 4);
 
     // A question about deploying gets no buttons either.
     t.world.bb.interactions[run.id] = [];

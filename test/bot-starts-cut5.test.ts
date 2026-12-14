@@ -38,9 +38,9 @@ const jevSure = () => Response.json({ model: 'jev-1.14.0', answers: {
 const sure = (t: Host) => { t.http.control.respond = call => (call.path === '/v1/systemone' ? jevSure() : undefined); };
 const GRAMMAR = { workKeys: ['chore', 'ui-small'], keywords: [{ word: 'css', work: 'ui-small' }] };
 const STARTED = /^\*\*Started\.\*\* chore → /;
-const ASKED_DRY = /^\*\*Dry run\.\*\* #dry was given, so nothing was started\./;
-const TAG_PLACE = /^\*\*Dry run\.\*\* It has a tag before its end, so nothing was started\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\./;
-const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
+const ASKED_DRY = /^\*\*Dry run\.\*\* You added `#dry`\./;
+const TAG_PLACE = /^\*\*Dry run\.\*\* Tags go at the end: `Fix the login #chore`\. Send it again\./;
+const NO_WORD = /^\*\*Dry run\.\*\* I need a few words of your own\./;
 const REFUSED = /^\*\*No route\.\*\* Nothing was started\./;
 
 test('#dry counts wherever it is typed: between two links whose titles hold brackets, inside a link, a title, brackets or code, against punctuation or another token, the message is a dry run (cut read 5, P0)', async () => {
@@ -146,7 +146,7 @@ test('tags are read only at the end of the message: a tag inside a link, a title
     for (const [content] of before) {
       const r = await reply(t, content);
       assert.match(r.text, TAG_PLACE, content);
-      assert.match(r.text, /not read, because tags count only at the end of the message: /, content);
+      assert.match(r.text, /\nNot read: /, content);
       assert.equal(r.replies, 1, content);
     }
     // A run broken by a word has no work tag in it, and says where the tag went.

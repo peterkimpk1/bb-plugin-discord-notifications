@@ -44,14 +44,14 @@ const DRY_ALIASES = ['#dry', '#dry-run', '#dry_run', '#dryrun'];
 const CEILING_KEYS = ['permission', 'permissions', 'mode', 'ceiling', 'pr', 'merge', 'deploy', 'release', 'production', 'prod', 'cap'];
 const SPEC_KEYS = ['seat', 'model', 'effort', 'project', 'task', 'work'];
 const STARTED = /^\*\*Started\.\*\* chore → /;
-const REDACTED = /^\*\*Dry run\.\*\* This message has a link or text the bot redacts, so it cannot start a run\. Send it again without that part\./;
-const TAG_PLACE = /^\*\*Dry run\.\*\* It has a tag before its end, so nothing was started\./;
-const NO_WORD = /^\*\*Dry run\.\*\* It has no word of your own\./;
+const REDACTED = /^\*\*Dry run\.\*\* I removed a secret or private link from this message, so it cannot start a run\. Send it again without it\./;
+const TAG_PLACE = /^\*\*Dry run\.\*\* Tags go at the end: `Fix the login #chore`\. Send it again\./;
+const NO_WORD = /^\*\*Dry run\.\*\* I need a few words of your own\./;
 const REFUSED = /^\*\*No route\.\*\* Nothing was started\./;
 const REFUSED_OFF = /^\*\*No route\.\*\* This bot starts nothing\./;
 const DRY_OFF = /^\*\*Dry run\.\*\* This bot starts nothing\./;
 /** The line every reply to a message with a tag before its end carries. */
-const notRead = (...names: string[]) => new RegExp(`Not read: [^\\n]*${names.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\n]*')}[^\\n]*\\. Tags are read only at the end of the message, each one whole with a space before it: \`Fix the login #chore\`, not \`Fix #chore the login\`\\.`);
+const notRead = (...names: string[]) => new RegExp(`Not read: [^\\n]*${names.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\n]*')}[^\\n]*\\. Tags go at the end, each after a space: \`Fix the login #chore\`\\.`);
 /** Links only this machine or BB can open: main's sealer writes a label where each stood, and everything written inside goes with it. */
 const LOCAL = ['https://localhost/log', 'http://127.0.0.1:3000/log', 'http://192.168.1.20/log', 'file:///tmp/build/log', 'https://demo.getbb.app/threads/example'];
 
@@ -117,7 +117,7 @@ test('the start gate reads the grammar again: a tag that became one while the re
     await t.harness.behavior.setSettings({ registryPath: grown });
     held.release();
     await until(() => t.repliesIn(m).length >= 1);
-    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* It has a tag before its end, and tags are read only at the end of the message\./);
+    assert.match(t.repliesIn(m)[0]!, /^\*\*Not started\.\*\* It has a tag before its end; tags go at the end\./);
     assert.equal(t.world.spawns.length, 0);
   } finally { await t.stop(); }
 });
@@ -159,7 +159,7 @@ test('a key with a space after its colon is still the key: `project: other` befo
     for (const key of SPEC_KEYS) {
       const r = await reply(t, `Fix login ${key}: other #chore`);
       assert.match(r.text, TAG_PLACE, key);
-      assert.match(r.text, new RegExp(`not read, because tags count only at the end of the message: ${key}:`), key);
+      assert.match(r.text, new RegExp(`\\nNot read: [^\\n]*${key}:`), key);
       assert.match((await reply(t, `Fix login #chore ${key}: other`)).text, TAG_PLACE, key);
     }
     for (const key of CEILING_KEYS) {
@@ -210,7 +210,7 @@ test('every reply to a message with a tag before its end says so: the question, 
     unsure(o);
     // Read 6's input: the owner's question, with starting off.
     const question = await reply(o, 'Please #css fix spacing');
-    assert.match(question.text, /^\*\*Which is it\?\*\* Reply in this thread with the number\./);
+    assert.match(question.text, /^\*\*Which is it\?\*\* Reply here with the number\./);
     assert.match(question.text, CSS);
     // The same message from someone whose answer is not read.
     const two = await reply(o, 'Please #css fix spacing', AK);
@@ -237,7 +237,7 @@ test('every reply to a message with a tag before its end says so: the question, 
   try {
     unsure(t);
     const question = await reply(t, 'Please #css fix spacing');
-    assert.match(question.text, /^\*\*Which kind of work is this\?\*\* I am not sure enough to pick, so nothing was started\./);
+    assert.match(question.text, /^\*\*Which kind of work is this\?\*\* I could not tell, so nothing was started\./);
     assert.match(question.text, CSS);
     const two = await reply(t, 'Please #css fix spacing', AK);
     assert.match(two.text, /^\*\*Two possible routes\.\*\*/);

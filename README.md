@@ -280,8 +280,13 @@ the owner's machine, within the channel's ceiling, with no cap on runs per day
 or at once (`src/bot/starts.ts`). With it off **the bot starts nothing**. Every channel may start every work type in
 the routing registry, including ones added later: channels separate concerns
 (area, project, keywords), not work types. To stop a channel starting anything,
-turn its intake off. The bot replies once with the route and the
-BB thread, in fixed words over ids, registry keys and the request's name.
+turn its intake off. The bot replies once that it started, with
+the route and the task, in fixed words over registry keys: at most three lines.
+The machine, the BB thread's id and the permission mode stay in BB. Every fixed
+sentence the bot says is one line of at most 140 characters
+(`MAX_FIXED_REPLY`, held by `test/reply-length.test.ts`); a reply that only
+says why nothing started leaves out the machine and the routing reasons, which
+a `#dry` run still shows.
 A request's name says what it asks, in its own words
 (`src/intake/title.ts`): its first sentence without greetings, mentions,
 links, paths, code or tags, at most eight words in sentence case, with the
@@ -346,8 +351,7 @@ never starts a run, whatever it changed: a link only this machine or BB opens,
 a credential, a home path, a configured secret. Whether it changed anything is
 recorded with the message when it is stored (`bot_messages.seal_changed`), and
 a message with no record of it, as one stored before the upgrade, starts
-nothing either. The reply is fixed words: "This message has a link or text the
-bot redacts, so it cannot start a run. Send it again without that part." So
+nothing either. The reply is fixed words: "I removed a secret or private link from this message, so it cannot start a run. Send it again without it." So
 the brief of the owner's run holds the message as typed, because the stored
 text is the typed one, and the plugin keeps no second copy of it.
 A refusal names the key and never the value: `project: names no BB project`,

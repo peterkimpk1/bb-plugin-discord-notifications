@@ -381,15 +381,15 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const from = ask.spawn;
   if (from && !v.settings.spawns) return no('spawning runs from Discord was turned off while this waited');
   if (v.window.of(ask.message.id) !== window.seq) {
-    return no('starting runs from Discord has not been on without a break since this arrived: it was off, intake was paused, the bot\'s token changed or the plugin restarted; send it again');
+    return no('starting runs was off, paused or restarted since this arrived; send it again');
   }
   // A message Discord delivered late may have been sent before the window opened, and arrive in it.
   // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
   // made after it opened. Unless the message is clearly the later, it is not started.
-  if (window.discordAt === null) return no('Discord\'s time has not been read since starting runs from Discord came on, so it cannot be told whether this was sent after; send it again');
+  if (window.discordAt === null) return no('I could not confirm when this was sent; send it again');
   const sent = sentAt(ask.message.id);
   if (sent < window.discordAt + CLOCK_SLACK_MS) {
-    return no('it was sent before starting runs from Discord came on (after the switch, a pause ending or the plugin loading); send it again');
+    return no('it was sent before starting runs came on; send it again');
   }
   // The owner's message, or a collaborator's while collaborators may start runs. Turning that on or
   // off ends the window (`openWindow`), so a collaborator's message sent while it was off is in no
@@ -405,12 +405,12 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const channel = place.channel;
   // The record itself, as last saved: the classifier read it, and routing took the project, the keywords
   // and the ceilings from it. A record saved since is another record, whatever was changed in it.
-  if (!channel || channel.id !== ask.channel || channel.updatedAt !== ask.channelUpdatedAt) return no('the channel settings for this Discord channel changed while this waited; send it again');
+  if (!channel || channel.id !== ask.channel || channel.updatedAt !== ask.channelUpdatedAt) return no('this channel\'s settings changed while this waited; send it again');
   // Everything else routing read: the route this request gets now is the one it was given. A
   // `project:` name is resolved against BB's projects as just read, and a tagged task's project is
   // the one BB Tasks just gave, so a name or a task that moved while this waited routes elsewhere.
   if (!facts.projects) return no('BB\'s project list could not be read');
-  if (!sameLaunch(v.routeNow, ask.route)) return no('the registry, a People record, a project\'s name, the task\'s project or the routing settings changed while this waited, and the request no longer routes the same way; send it again');
+  if (!sameLaunch(v.routeNow, ask.route)) return no('the routing setup changed while this waited; send it again');
   // A new message in a channel, by Discord's word for the id: never a message in a thread. A spawn is
   // the one message in a thread that starts a run: in the thread of a run of the sender's that is still
   // going, bound to the same request, whose start is the same confirmed run.
@@ -419,10 +419,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     const parent = v.starts.get(from.origin);
     if (parent?.state !== 'confirmed' || parent.runThreadId !== from.runId) return no('this thread\'s run is not a run BB confirmed');
     if (facts.parent === undefined || facts.parent === null) return no('BB could not be read, so it cannot be told whether this thread\'s run is still going');
-    if (facts.parent === 'finished') return no('this run has finished, so nothing was started; post a new message in the channel to start another run');
+    if (facts.parent === 'finished') return no('this run has finished; post a new message in the channel to start another');
   } else if (place.bound) return no('a reply in a thread starts nothing');
-  if (v.kind === 'rate-limited') return no('the channel type could not be verified within 30 seconds after Discord rate limited the lookup; send the request again');
-  if (v.kind === null) return no('Discord has not said what kind of channel this is, so nothing was started; send it again');
+  if (v.kind === 'rate-limited') return no('Discord rate limited the channel check; send it again');
+  if (v.kind === null) return no('Discord has not said what kind of channel this is; send it again');
   if (v.kind !== 'channel') return no('this Discord channel is a thread or holds no threads; a run starts only from a message in a text channel');
   const here = shownChannel(channel.name);
   const o = ask.route;
@@ -486,7 +486,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   const read = parseMessage(ask.classified.text, { workKeys: Object.keys(reg.work), keywords: channel.keywords, roles: tagRoles(ask.roles, v.gate) });
   if (read.spec.dry) return no('#dry was given');
   if (!hasRequest(read.text)) return no('it has no word of your own');
-  if (read.misplaced.length) return no('it has a tag before its end, and tags are read only at the end of the message');
+  if (read.misplaced.length) return no('it has a tag before its end; tags go at the end');
   // No work tag is needed (NM-3854): a message that mentions the bot goes where routing sent it, and so
   // does any request in a channel that reads every message (Peter, 2026-12-14). Elsewhere one that does
   // not mention the bot is addressed only by naming its work in a tag. A spawn command is addressed by
@@ -511,7 +511,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   if (facts.logins?.hostId !== host.id) return no('your People record named another machine while this waited');
   const at = { provider: route.provider, seat: route.seat, work: o.work };
   if (!facts.logins.logins) return no(`${loginProblem(null, at)} Your machine is ${shownId(host.id)}`);
-  if (!facts.catalog) return no('BB\'s providers and their models could not be read, so it cannot be told what can run this; nothing was started');
+  if (!facts.catalog) return no('BB\'s models could not be read; send it again');
   // Where it runs (FV-42): the seat while its provider is on, lists its model, is signed in on that
   // machine and is not at a usage limit; else each of its fallbacks; else the first model BB lists in
   // a fixed provider order. A typed model: is the owner's choice, so nothing else is tried for it.
@@ -552,7 +552,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // Every fact above was read twice, and the gate decided on the second reading. If the two differ,
   // or the second took too long, what it showed may already be untrue. The caller measures the
   // second reading's age once more, as the last thing before the spawn call.
-  if (facts.changed) return no('the machine, its logins, the task or the runs going changed while BB was being read; nothing was started, so send it again');
+  if (facts.changed) return no('BB changed while I was reading it; send it again');
   if (facts.stale) return no(SLOW);
 
   // There is no daily cap (Peter, 2026-12-13) and no limit on runs at once (Peter, 2026-12-14).
@@ -582,11 +582,11 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
  * Said for a message the seal changed when it was stored, by the gate and by the reply that shows
  * its route. Fixed words: what the seal took out is not said, and neither is where it stood.
  */
-export const REDACTED = 'This message has a link or text the bot redacts, so it cannot start a run. Send it again without that part.';
+export const REDACTED = 'I removed a secret or private link from this message, so it cannot start a run. Send it again without it.';
 const UNCHECKED_TASK = 'the task named by the task: tag could not be checked in BB Tasks and BB';
 
 /** Said when a reading of BB took too long to decide a start on. */
-export const SLOW = 'BB answered too slowly to be sure of the machine, its logins, the task and the runs going; nothing was started, so send it again';
+export const SLOW = 'BB answered too slowly; send it again';
 
 /**
  * The spawn call's arguments, built at the moment of the call. The brief is the one text input. It

@@ -97,7 +97,7 @@ test('a channel that shows summaries gets the fixed line only, with no evidence'
     const id = await finish(t, 'Words a summary channel never shows.');
     await until(() => after(t, id).length >= 1);
     await ticks();
-    assert.deepEqual(after(t, id).map(r => [r.content, r.files]), [['**Finished.** This channel shows summaries only, so the run\'s final reply is in BB.', []]]);
+    assert.deepEqual(after(t, id).map(r => [r.content, r.files]), [['**Finished.** The reply is in BB.', []]]);
     assert.ok(task.lists.length <= 1);
   } finally { await t.stop(); }
 });

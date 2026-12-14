@@ -52,7 +52,7 @@ test('with discordThreadSpawns off (the default) a spawn command starts nothing 
     assert.deepEqual((await t.status()).intake.bot.threadSpawns, { on: false, active: false });
     const m = reply(t, id, 'spawn Add the card tests #ui');
     await settled(t, m);
-    await said(t, id, /Spawning runs from Discord is off/);
+    await said(t, id, /Spawning from Discord is off/);
     assert.equal(spawned(t).length, 1, 'only the parent was started');
     assert.deepEqual(t.world.sends, [], 'nor was it sent to the parent as a reply');
     assert.deepEqual(t.http.created(), []);
@@ -143,18 +143,18 @@ test('only the owner\'s spawn command in a going run\'s thread starts anything',
     // Merging, deploying and production stay in BB.
     const approval = reply(t, id, 'spawn Merge the PR when checks pass #chore');
     await nothingStarted(approval);
-    await said(t, id, /Do it in BB/);
+    await said(t, id, /Merging, deploying and approving happen in BB/);
     // The switch is turned off.
     await t.harness.behavior.setSettings({ discordThreadSpawns: false });
     const off = reply(t, id, 'spawn Add the card tests #ui');
     await nothingStarted(off);
-    await said(t, id, /Spawning runs from Discord is off/);
+    await said(t, id, /Spawning from Discord is off/);
     await t.harness.behavior.setSettings({ discordThreadSpawns: true });
     await t.pastSlack();
     // The parent run has finished.
     run.status = 'idle';
     await nothingStarted(reply(t, id, 'spawn Add the card tests #ui'));
-    await said(t, id, /has finished, so nothing was started/);
+    await said(t, id, /has finished; post a new message in the channel to start another/);
   } finally { await t.stop(); }
 });
 
@@ -271,7 +271,7 @@ test('a summary-only channel still links the child\'s thread, and a thread Disco
       : undefined;
     const m = reply(u, id, 'spawn Add the card tests #ui');
     await settled(u, m);
-    await said(u, id, /Its Discord thread could not be opened, so follow it in BB/);
+    await said(u, id, /Its thread could not be opened, so follow it in BB/);
     assert.equal(spawned(u).length, 2, 'the child runs');
     assert.equal(u.http.calls.filter(c => c.method === 'POST' && c.path === `/channels/${CH}/threads`).length, 1);
     assert.deepEqual(u.http.created(), []);

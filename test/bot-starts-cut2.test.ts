@@ -243,7 +243,7 @@ test('an untagged request starts in the channel\'s project as the record says wh
     const m = await heldAcross(t, 'Tidy the fixture records #chore', x => x.setChannel({ projectId: 'proj_other', otherProjectIds: ['proj_npi'] }));
     assert.deepEqual(t.world.spawns, [], 'nothing started in the old project');
     assert.equal(stateOf(t, m)!.state, 'refused');
-    assert.match(t.repliesIn(m)[0] ?? '', /^\*\*Not started\.\*\* The channel settings for this Discord channel changed while this waited; send it again/);
+    assert.match(t.repliesIn(m)[0] ?? '', /^\*\*Not started\.\*\* This channel's settings changed while this waited; send it again/);
     // Sent again, it is routed under the record as it is now.
     await started(t, 'Tidy the fixture records #chore');
     assert.deepEqual((t.world.spawns as { projectId: string }[]).map(s => s.projectId), ['proj_other']);
@@ -314,7 +314,7 @@ test('a reference in any form, with the labels that name it, is no word of the o
   try {
     for (const content of ['pull request `#47` #chore', 'GitHub PR example/widget#47 #chore', 'pull requests #47\u2013#49 #chore', 'the commit `abc1234` #chore', 'build 4471 #chore', 'PRs #47, #48 and #49 #chore']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\./, content);
+      assert.match(r.text, /^\*\*Dry run\.\*\* I need a few words of your own\./, content);
     }
     assert.deepEqual(t.world.spawns, [], 'a reference started nothing');
     await started(t, 'Review pull request `#47` #chore');

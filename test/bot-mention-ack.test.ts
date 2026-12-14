@@ -49,7 +49,7 @@ test('in a channel that answers only when mentioned, a message without a mention
     // In the bot's own thread too: Discord sends an unmentioned answer without its text, so it is not read, and the question says so.
     const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
     await until(() => t.repliesIn(q).length === 1);
-    assert.match(t.repliesIn(q)[0]!, /Mention @factory-bot in your answer/);
+    assert.match(t.repliesIn(q)[0]!, /Here I read only messages that mention @factory-bot\./);
     const unread = t.send({ content: '2', channel_id: q, mentions: [] });
     const read = t.send({ content: '2', channel_id: q });
     await until(() => t.repliesIn(q).length === 2);
@@ -165,12 +165,12 @@ test('a summary channel\'s replies carry the state, the route and the task key, 
     const m = t.send({ content: 'Fix the save button in src/ui/SaveButton.tsx task:NM-9 #ui-small' });
     await until(() => t.repliesIn(m).length === 1);
     const started = t.repliesIn(m)[0]!;
-    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\nWhen the run finishes, its final reply is posted here; until then, follow the run in BB\.$/);
+    assert.match(started, /^\*\*Started\.\*\*\nRoute: ui-small → ui-author\nTask: NM-9\nI will post the result here\.$/);
 
     const r = t.send({ content: 'Rework the pricing math in src/pricing.ts #complex-backend' });
     await until(() => t.repliesIn(r).length === 1);
     assert.match(t.repliesIn(r)[0]!, /^\*\*No route\.\*\*/);
-    assert.match(t.repliesIn(r)[0]!, /the reason is in the plugin's log in BB/);
+    assert.match(t.repliesIn(r)[0]!, /The reason is in the plugin log in BB/);
 
     // Every payload sent into this channel's threads, bodies and attachments alike.
     const sent = t.http.replies().filter(x => [m, r].includes(x.thread));
@@ -423,8 +423,8 @@ test('reading the channel list changes nothing: picking a channel is saved only 
 });
 
 test('a tag before the end of a message is reported in both forms of every reply: by name in full, in fixed words in a summary', async () => {
-  const NAMED = /\n\nNot read: #chore\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\.$/;
-  const FIXED = /Not read: a tag before the end of the message\. Tags are read only at the end of the message, each one whole with a space before it: `Fix the login #chore`, not `Fix #chore the login`\./;
+  const NAMED = /\n\nNot read: #chore\. Tags go at the end, each after a space: `Fix the login #chore`\.$/;
+  const FIXED = /Not read: a tag before the end\. Tags go at the end, each after a space: `Fix the login #chore`\./;
   const t = await setup({}, { level: 'full' });
   try {
     // A question (nothing read what the request means) and a route (a tag at the end named the work).

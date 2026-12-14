@@ -105,7 +105,7 @@ test('a start needs the owner\'s own message, an explicit work tag and one word 
     // A reference alone, a mention alone or a tag alone: the dry reply, in words that say nothing about an instruction.
     for (const content of ['pull request #47 #chore', 'pull request `#47` #chore', 'GitHub PR example/widget#47 #chore', 'pull requests #47–#49 #chore', `<@${PETER}> #chore`, '#chore', 'https://example.test/logs/47 #chore', 'nm 9 #chore', 'commit abc1234 #chore']) {
       const r = await reply(t, content);
-      assert.match(r.text, /^\*\*Dry run\.\*\* It has no word of your own\. [^\n]* Nothing was started\. Send it again with at least one word of your own; a short title is enough\.\n/, content);
+      assert.match(r.text, /^\*\*Dry run\.\*\* I need a few words of your own\. Send it again with a short description\.\n/, content);
       assert.doesNotMatch(r.text, /instruction|verb/i, content);
     }
     // No tag: the classifier is sure it is a chore, and that is the route it starts on (NM-3854). The same words with the tag start too.
@@ -207,7 +207,7 @@ test('a project: name means the project that has the name when the start is made
       t.world.bb.projects = [{ id: 'proj_npi', name: 'fixture-old' }, { id: 'proj_other', name: 'fixture' }];
     });
     assert.deepEqual(t.world.spawns, [], 'nothing started in the project that had the name before');
-    assert.match(waited.text, /^\*\*Not started\.\*\* [^\n]*the request no longer routes the same way; send it again/);
+    assert.match(waited.text, /^\*\*Not started\.\*\* The routing setup changed while this waited; send it again/);
     // Once to classify it, and once in each of the two readings a start makes just before its gate.
     assert.equal(t.world.bb.projectCalls, readsBefore + 3, 'BB\'s projects were read again for the start, in both readings');
     // Sent again at once, with no wait for any kept list to age: it starts in the project that has the name now.
@@ -242,7 +242,7 @@ test('a task: tag decides the project before anything is checked against one: a 
     assert.deepEqual(spawned(t).map(s => s.projectId), ['proj_other']);
     // The same check, against the task's project, refuses a task in the project the owner may not work in.
     const own = await reply(t, 'Tidy the fixture records task:NM-7 #chore');
-    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
+    assert.match(own.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- [^\n]* may not start work in project proj_npi(\n +Here I read only messages that mention @factory-bot\.)?$/);
     // With no task the request is in the channel's own project, as before.
     const untagged = await reply(t, 'Tidy the fixture records #chore');
     assert.match(untagged.text, /may not start work in project proj_npi/);
@@ -258,7 +258,7 @@ test('a task: tag decides the project before anything is checked against one: a 
   try {
     task(u, 'OT-9', 'trk_ot');
     const r = await reply(u, 'Tidy the fixture records task:OT-9 #chore');
-    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Mention @factory-bot in your answer or any new message; here I read only messages that mention me\.)?$/);
+    assert.match(r.text, /^\*\*No route\.\*\* Nothing was started\.\n\n- task: names a task in project proj_other, which #factory does not use(\n +Here I read only messages that mention @factory-bot\.)?$/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });
@@ -275,7 +275,7 @@ test('the skill and the README say what the code does: the owner\'s text reaches
   }
   // Since NM-3610 (A) there is one text, the stored one, and a brief holds it only when the sealer changed nothing.
   for (const text of [skill, readme]) {
-    assert.match(text, /This message has a link or text the bot redacts, so it cannot start a run\. Send it again without that part\./);
+    assert.match(text, /I removed a secret or private link from this message, so it cannot start a run\. Send it again without it\./);
     assert.match(text, /A refusal names the key and never the value/);
     assert.doesNotMatch(text, /the brief is not sealed|Nothing is redacted on the way to the run|The one text that is not sealed|held in memory from arrival|read from the message as it was typed/);
   }

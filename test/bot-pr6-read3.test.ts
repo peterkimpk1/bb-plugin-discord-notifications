@@ -30,8 +30,8 @@ const BOT = BOT_USER.id;
 const IDENTIFY = 2;
 /** GUILDS, GUILD_MESSAGES and MESSAGE_CONTENT: what the bot asks Discord for, in every setup. */
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
-const MENTION = /Mention @factory-bot in your answer or any new message; here I read only messages that mention me\./;
-const SUMMARY_MENTION = /Mention the bot in your answer or any new message; here it reads only messages that mention it\./;
+const MENTION = /Here I read only messages that mention @factory-bot\./;
+const SUMMARY_MENTION = /Here I read only messages that mention me\./;
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 // The connection: one Identify, always with message text, whatever any channel is set to.
@@ -264,8 +264,8 @@ test('a route shown because a tag stood before the end says to mention the bot w
     const m = t.send({ content: 'Fix the #chore dated fixture seat:chores-reviews' });
     await until(() => t.repliesIn(m).length === 1);
     const full = t.repliesIn(m)[0]!;
-    assert.match(full, /^\*\*Dry run\.\*\* It has a tag before its end, so nothing was started\./);
-    assert.match(full, /send the message again with every tag after the last word/);
+    assert.match(full, /^\*\*Dry run\.\*\* Tags go at the end: `Fix the login #chore`\. Send it again\./);
+    assert.match(full, /\nNot read: #chore\.\n/);
     assert.match(full, MENTION);
     assert.deepEqual(t.world.spawns, []);
 
@@ -285,7 +285,7 @@ test('a route shown because a tag stood before the end says to mention the bot w
     await t.setChannel({ level: 'summary' });
     const s = t.send({ content: 'Fix the #chore other dated fixture seat:chores-reviews' });
     await until(() => t.repliesIn(s).length === 1);
-    assert.match(t.repliesIn(s)[0]!, /It has a tag before its end/);
+    assert.match(t.repliesIn(s)[0]!, /Tags go at the end/);
     assert.match(t.repliesIn(s)[0]!, SUMMARY_MENTION);
   } finally { await t.stop(); }
 });

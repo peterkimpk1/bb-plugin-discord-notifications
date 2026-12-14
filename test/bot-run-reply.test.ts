@@ -229,7 +229,7 @@ test('with the setting off nothing is posted, and turning it on later does not p
   const t = await live({ discordRunReplies: false });
   try {
     const { id, run } = await start(t);
-    assert.match(t.repliesIn(id)[0]!, /Nothing more is posted here: follow the run in BB\./, 'the started reply says what main says');
+    assert.match(t.repliesIn(id)[0]!, /Follow it in BB\./, 'the started reply says what main says');
     run.status = 'idle';
     run.output = 'Finished while replies were off.';
     await until(() => t.rows('SELECT 1 FROM bot_run_replies WHERE run_id=?', run.id).length === 1);

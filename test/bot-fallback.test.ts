@@ -52,7 +52,7 @@ test('a Neon seat starts on Neon while BB lists it; with Antigravity off it star
   const t = await four();
   try {
     const first = await said(t, 'Make this runway page performance faster #complex-backend');
-    assert.match(first.reply, /^\*\*Started\.\*\* complex-backend → hard-backend \(gemini-4-neon-high, model default\) on your machine `host_peter`\./);
+    assert.match(first.reply, /^\*\*Started\.\*\* complex-backend → hard-backend \(gemini-4-neon-high, model default\)\.\n/);
     const s = spawned(t)[0]!;
     assert.deepEqual([s.providerId, s.model, 'reasoningLevel' in s], [ANTIGRAVITY, NEON, false]);
 
@@ -60,7 +60,7 @@ test('a Neon seat starts on Neon while BB lists it; with Antigravity off it star
     delete (t.world.bb.providers.infos as Record<string, unknown>)[ANTIGRAVITY];
     const moved = await said(t, 'Split the batch cost ledger by lot #complex-backend');
     const line = moved.reply.split('\n')[0]!;
-    assert.match(line, /^\*\*Started\.\*\* complex-backend → hard-backend, moved to claude-opus-5-5 \(high\) as its fallback 1 because acp-antigravity is not on in BB, on your machine `host_peter`\.$/);
+    assert.match(line, /^\*\*Started\.\*\* complex-backend → hard-backend, moved to claude-opus-5-5 \(high\) as its fallback 1 because acp-antigravity is not on in BB\.$/);
     const f = spawned(t)[1]!;
     assert.deepEqual([f.providerId, f.model, f.reasoningLevel], ['claude-code', 'claude-opus-5-5', 'high']);
     assert.match(f.input[0]!.text!, /Seat: hard-backend, claude-code\/claude-opus-5-5 at high\./, 'the brief names what actually runs');
@@ -71,7 +71,7 @@ test('a Neon seat starts on Neon while BB lists it; with Antigravity off it star
     t.world.bb.providers.infos[ANTIGRAVITY] = antigravityInfo();
     t.world.bb.providers.catalog[ANTIGRAVITY] = [{ ...antigravityModels()[0]!, id: 'gemini-3', model: 'gemini-3' }];
     const lead = await said(t, 'Deliver Epic FV end to end #long-horizon');
-    assert.match(lead.reply, /^\*\*Started\.\*\* long-horizon → lead, moved to claude-fable-5-2 \(high\) as its fallback 1 because BB does not list gemini-4-neon-high for acp-antigravity, on your machine `host_peter`\./);
+    assert.match(lead.reply, /^\*\*Started\.\*\* long-horizon → lead, moved to claude-fable-5-2 \(high\) as its fallback 1 because BB does not list gemini-4-neon-high for acp-antigravity\.\n/);
   } finally { await t.stop(); }
 });
 
@@ -79,7 +79,7 @@ test('Neon falls back when it is signed out or at its usage limit; a usage read 
   const t = await four();
   try {
     t.world.bb.logins.host_peter = { [ANTIGRAVITY]: 'unauthenticated' };
-    assert.match((await said(t, 'Make the sync safe under concurrent writes #complex-backend')).reply, /^\*\*Started\.\*\* complex-backend → hard-backend, moved to claude-opus-5-5 \(high\) as its fallback 1 because acp-antigravity is not signed in on your machine, /);
+    assert.match((await said(t, 'Make the sync safe under concurrent writes #complex-backend')).reply, /^\*\*Started\.\*\* complex-backend → hard-backend, moved to claude-opus-5-5 \(high\) as its fallback 1 because acp-antigravity is not signed in on your machine\.\n/);
     t.world.bb.logins.host_peter = { [ANTIGRAVITY]: 'expired' };
     assert.match((await said(t, 'Fix the METRC package sync #complex-backend')).reply, /moved to claude-opus-5-5 \(high\) as its fallback 1 because acp-antigravity is not signed in on your machine/);
     t.world.bb.logins.host_peter = {};
@@ -100,7 +100,7 @@ test('a person with only Codex signed in gets a run on every bucket through the 
     t.world.bb.logins.host_peter = { 'claude-code': 'unauthenticated', [ANTIGRAVITY]: 'unauthenticated', codex: 'ready' };
     for (const [work, seat] of [['ui', 'ui-author'], ['complex-backend', 'hard-backend'], ['long-horizon', 'lead'], ['general', 'general']] as const) {
       const { m, reply } = await said(t, `Do the ${work} piece of the plan #${work}`);
-      assert.match(reply.split('\n')[0]!, new RegExp(`^\\*\\*Started\\.\\*\\* ${work} → ${seat}, moved to gpt-6\\.2-astra \\(high\\) as the first model available on your machine because (claude-code|acp-antigravity) is not signed in on your machine, on your machine \`host_peter\`\\.$`), reply);
+      assert.match(reply.split('\n')[0]!, new RegExp(`^\\*\\*Started\\.\\*\\* ${work} → ${seat}, moved to gpt-6\\.2-astra \\(high\\) as the first model available on your machine because (claude-code|acp-antigravity) is not signed in on your machine\\.$`), reply);
       const s = spawned(t).at(-1)!;
       assert.deepEqual([s.providerId, s.model, s.reasoningLevel, s.serviceTier], ['codex', 'gpt-6.2-astra', 'high', 'default']);
       assert.equal(startOf(t, m)!.seat, seat);
@@ -123,7 +123,7 @@ test('when nothing is available the start is refused plainly, naming the seat\'s
     // BB's provider list cannot be read: nothing is guessed.
     t.world.bb.logins.host_peter = {};
     t.world.bb.providers.beforeList = () => { throw new Error('BB is not answering'); };
-    assert.match((await said(t, 'Rework the receiving list #ui')).reply, /^\*\*Not started\.\*\* BB's providers and their models could not be read/);
+    assert.match((await said(t, 'Rework the receiving list #ui')).reply, /^\*\*Not started\.\*\* BB's models could not be read/);
     assert.equal(spawned(t).length, 0);
   } finally { await t.stop(); }
 });
@@ -192,13 +192,13 @@ test('a typed effort: is kept when the seat cannot run: only a fallback or last-
   try {
     // effort:low with a high fallback: the fallback takes low, so it runs at low, not at its own high.
     const low = await said(t, 'Tidy the old fixtures #general effort:low');
-    assert.match(low.reply.split('\n')[0]!, /^\*\*Started\.\*\* general → general, moved to gpt-6\.2-sol \(low\) as its fallback 1 because BB does not list claude-opus-4 for claude-code, /);
+    assert.match(low.reply.split('\n')[0]!, /^\*\*Started\.\*\* general → general, moved to gpt-6\.2-sol \(low\) as its fallback 1 because BB does not list claude-opus-4 for claude-code\.$/);
     assert.deepEqual([spawned(t)[0]!.providerId, spawned(t)[0]!.model, spawned(t)[0]!.reasoningLevel], ['codex', 'gpt-6.2-sol', 'low']);
     // With no typed effort the fallback runs at its own effort.
     assert.match((await said(t, 'Tidy the older fixtures #general')).reply.split('\n')[0]!, /moved to gpt-6\.2-sol \(high\) as its fallback 1/);
     // effort:max: Codex takes no max, so the first fallback is passed over for the second, at max.
     const max = await said(t, 'Tidy the newest fixtures #general effort:max');
-    assert.match(max.reply.split('\n')[0]!, /moved to claude-opus-5-5 \(max\) as its fallback 2 because BB does not list claude-opus-4 for claude-code, /);
+    assert.match(max.reply.split('\n')[0]!, /moved to claude-opus-5-5 \(max\) as its fallback 2 because BB does not list claude-opus-4 for claude-code\.$/);
     assert.deepEqual([spawned(t)[2]!.providerId, spawned(t)[2]!.reasoningLevel], ['claude-code', 'max']);
     // With Claude Code signed out nothing left takes max: the last resort does not pick a model at
     // another effort, and the refusal names the typed effort.
@@ -243,7 +243,7 @@ test('a Neon start waiting for the one before it is given back when the plugin r
     // Handled once more by the next load, which refuses it as it refuses any request from before a
     // restart; it is neither lost nor started twice.
     await until(() => t.repliesIn(waiting).length === 1, 8000);
-    assert.match(t.repliesIn(waiting)[0]!, /^\*\*Not started\.\*\* Starting runs from Discord has not been on without a break since this arrived/);
+    assert.match(t.repliesIn(waiting)[0]!, /^\*\*Not started\.\*\* Starting runs was off, paused or restarted since this arrived/);
     await new Promise(r => setTimeout(r, 300));
     assert.equal(t.repliesIn(waiting).length, 1);
     assert.deepEqual(spawned(t).map(s => s.providerId), [ANTIGRAVITY]);

@@ -476,8 +476,7 @@ when all of these hold, read again just before the spawn call:
   where a link only this machine or BB opens stood (`[local link]`, `[BB
   link]`, `[local file]`) and `[redacted]` where a credential, a home path or
   a configured secret stood. If it changed anything at all, the reply is the
-  dry one with fixed words: "This message has a link or text the bot redacts,
-  so it cannot start a run. Send it again without that part." It does not say
+  dry one with fixed words: "I removed a secret or private link from this message, so it cannot start a run. Send it again without it." It does not say
   which part. So `Fix login https://localhost/log#dry #chore`, `Fix login
   https://localhost/log?pr:none #chore` and `Fix login in
   /Users/me/notes.md #chore` start nothing, and the same message without that
