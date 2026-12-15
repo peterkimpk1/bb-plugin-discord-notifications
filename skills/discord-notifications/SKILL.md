@@ -955,6 +955,14 @@ thread gets the dry reply.
   again and the card says who stopped the run once it rests, and a pick keeps
   the buttons locked on it, with a line that BB has not confirmed it yet while
   BB still lists the question.
+- Questions on the card (NM-3899): every question a run asks with options is
+  answered on its card. A run that asks several questions at once shows them
+  one at a time ("Question 1 of 2"), and a question that takes several options
+  shows them as toggles with Send. Nothing reaches BB until the last question
+  is answered; then every answer goes in one call, once, under the same claim.
+  How far the answer has come is kept in memory, so a reload asks from the
+  first question again. A question about merging, deploying or production,
+  one with no options, or more than nine at once is answered in BB.
 - Retry (NM-3888): the card of a run that failed or was stopped has a Retry
   button while starting runs is on. The run's starter or the owner presses it,
   the same rule as Stop. It starts the run's own request again as a new run,

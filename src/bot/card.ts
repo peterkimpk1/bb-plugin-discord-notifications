@@ -82,10 +82,17 @@ export function mirrorIssues(config: () => { path: string; repo: string }) {
 }
 
 /** What a card's button names: Stop, Retry (NM-3888), or one option of one pending BB question. */
-export type Button = { kind: 'stop' } | { kind: 'retry' } | { kind: 'pick'; interactionId: string; option: number };
+export type Button =
+  | { kind: 'stop' } | { kind: 'retry' }
+  /** `question`: which of the interaction's questions the option is of (NM-3899); the first when left out. */
+  | { kind: 'pick'; interactionId: string; option: number; question?: number }
+  /** Sends what is selected for a question that takes several options (NM-3899). */
+  | { kind: 'send'; interactionId: string; question: number };
 export const BUTTON_PREFIX = 'bbsteer:';
 /** Discord shows at most five rows of five buttons; Stop has a row of its own. */
 export const MAX_OPTIONS = 20;
+/** The most questions one interaction may ask and still be answered from the card, one at a time. */
+export const MAX_QUESTIONS = 9;
 const INTERACTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const STOP_ID = `${BUTTON_PREFIX}stop`;
 const RETRY_ID = `${BUTTON_PREFIX}retry`;
@@ -93,7 +100,8 @@ const RETRY_ID = `${BUTTON_PREFIX}retry`;
 export const retryClaim = (runId: string) => `steer:retry:${runId}`;
 /** The claim that marks a press as a retry: the thread opened for its run is a retry's, not a spawn's. */
 export const retriedMark = (pressId: string) => `steer:retried:${pressId}`;
-const PICK_ID = new RegExp(`^${BUTTON_PREFIX}pick:([A-Za-z0-9_-]{1,64}):(\\d{1,2})$`);
+const PICK_ID = new RegExp(`^${BUTTON_PREFIX}pick:([A-Za-z0-9_-]{1,64}):(\\d{1,2})(?::([1-8]))?$`);
+const SEND_ID = new RegExp(`^${BUTTON_PREFIX}send:([A-Za-z0-9_-]{1,64}):([0-8])$`);
 
 /** A button's `custom_id`, at most Discord's 100 characters, or null when the interaction id cannot be one. */
 export function encodeButton(button: { kind: 'stop' | 'retry' }): string;
@@ -101,8 +109,12 @@ export function encodeButton(button: Button): string | null;
 export function encodeButton(button: Button): string | null {
   if (button.kind === 'stop') return STOP_ID;
   if (button.kind === 'retry') return RETRY_ID;
-  if (!INTERACTION_ID.test(button.interactionId) || !Number.isInteger(button.option) || button.option < 0 || button.option >= MAX_OPTIONS) return null;
-  const id = `${BUTTON_PREFIX}pick:${button.interactionId}:${button.option}`;
+  const question = button.question ?? 0;
+  if (!INTERACTION_ID.test(button.interactionId) || !Number.isInteger(question) || question < 0 || question >= MAX_QUESTIONS) return null;
+  if (button.kind === 'send') return `${BUTTON_PREFIX}send:${button.interactionId}:${question}`;
+  if (!Number.isInteger(button.option) || button.option < 0 || button.option >= MAX_OPTIONS) return null;
+  // The first question's buttons keep the id they always had, so a card posted earlier still works.
+  const id = `${BUTTON_PREFIX}pick:${button.interactionId}:${button.option}${question ? `:${question}` : ''}`;
   return id.length <= 100 ? id : null;
 }
 
@@ -110,10 +122,12 @@ export function encodeButton(button: Button): string | null {
 export function decodeButton(customId: string): Button | null {
   if (customId === STOP_ID) return { kind: 'stop' };
   if (customId === RETRY_ID) return { kind: 'retry' };
+  const sent = SEND_ID.exec(customId);
+  if (sent) return { kind: 'send', interactionId: sent[1]!, question: Number(sent[2]) };
   const m = PICK_ID.exec(customId);
   if (!m) return null;
   const option = Number(m[2]);
-  return option < MAX_OPTIONS && String(option) === m[2] ? { kind: 'pick', interactionId: m[1]!, option } : null;
+  return option < MAX_OPTIONS && String(option) === m[2] ? { kind: 'pick', interactionId: m[1]!, option, ...(m[3] ? { question: Number(m[3]) } : {}) } : null;
 }
 
 /**
@@ -146,6 +160,8 @@ export interface CardView {
   options: CardOption[];
   /** Whether the options can still be pressed. */
   open: boolean;
+  /** The Send button's id, for an open question that takes several options: its options toggle, and Send answers (NM-3899). */
+  send?: string | null;
   /** Whether Stop is shown. */
   stop: boolean;
   /** Whether Retry is shown: the run failed or was stopped, and its request may be started again from here (NM-3888). */
@@ -196,7 +212,12 @@ export function cardBody(view: CardView, seal: Sealer): CardBody {
   })) : [];
   const rows: ActionRowBody[] = [];
   for (let i = 0; i < options.length; i += 5) rows.push({ type: 1, components: options.slice(i, i + 5) });
-  if (view.stop) rows.push({ type: 1, components: [{ type: 2, style: 4, label: 'Stop', custom_id: STOP_ID }] });
+  // Send sits with Stop, so twenty options, Send and Stop still fit Discord's five rows.
+  const acts: ButtonComponent[] = [
+    ...(full && view.open && view.send && options.length ? [{ type: 2 as const, style: 3 as const, label: 'Send', custom_id: view.send }] : []),
+    ...(view.stop ? [{ type: 2 as const, style: 4 as const, label: 'Stop', custom_id: STOP_ID }] : []),
+  ];
+  if (acts.length) rows.push({ type: 1, components: acts });
   if (view.retry) rows.push({ type: 1, components: [{ type: 2, style: 1, label: 'Retry', custom_id: RETRY_ID }] });
   // Where to go next, as links: they act on nothing, so anyone may press them (NM-3887).
   const bb = bbLink(view.bb);
