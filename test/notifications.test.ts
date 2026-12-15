@@ -4,7 +4,7 @@ import { freshLimiter } from './fakes/limiter.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
-import { makePayload as sealedPayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
+import { approvalDetail, makePayload as sealedPayload, questionDetail, sendWebhook, validateWebhook, type Interaction, type Notice } from '../src/notification.ts';
 import { createOutbox, outcomeOf } from '../src/outbox.ts';
 import { MIGRATIONS } from '../src/db.ts';
 import plugin from '../server.ts';
@@ -44,18 +44,25 @@ test('webhook destination validation rejects redirects, credential URLs, and arb
 });
 
 test('payload keeps question content bounded, only permits the configured mention, and links the exact thread', () => {
-  const payload = makePayload({ ...notice, detail: '@everyone ' + webhook + ' x'.repeat(2000) },
+  const payload = makePayload({ ...notice, kind: 'approval', detail: '@everyone ' + webhook + ' x'.repeat(2000) },
     { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
   assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
-  for (const kind of ['completed', 'stopped'] as const) {
+  assert.match(payload.content, /^<@123456789012345678> Approval needed$/);
+  // Only an approval decision mentions the user (Peter, 2026-12-14): a question, a failure and an ended thread do not.
+  for (const kind of ['question', 'failed', 'completed', 'stopped'] as const) {
     const quiet = makePayload({ ...notice, kind, detail: '<@123456789012345678> finished' },
       { mentionUserId: '123456789012345678', appUrl: 'https://peter.getbb.app' });
     assert.ok(!quiet.content.includes('<@'));
     assert.deepEqual(quiet.allowed_mentions, { parse: [], users: [] });
   }
-  const failure = makePayload({ ...notice, kind: 'failed' },
-    { mentionUserId: '123456789012345678', appUrl: '' });
-  assert.match(failure.content, /^<@123456789012345678>/);
+  // A question about merging, deploying or production is a decision Discord never takes: it mentions too.
+  const deploy = makePayload({ ...notice, detail: 'Deploy it to production now?' }, { mentionUserId: '123456789012345678', appUrl: '' });
+  assert.equal(deploy.content, '<@123456789012345678> Question needs your answer');
+  const pendingApproval = { ...question('provider'), payload: { kind: 'approval', availableDecisions: ['allow_once', 'deny'], reason: 'Run the script', subject: { kind: 'command', command: 'npm run secret-thing' } } } as never;
+  assert.equal(approvalDetail(pendingApproval), 'Run the script');
+  assert.equal(approvalDetail({ ...(pendingApproval as object), payload: { kind: 'approval', reason: null } } as never), 'This thread waits on your approval. Open it in BB to decide.');
+  assert.equal(approvalDetail(question('provider')), null);
+  assert.equal(approvalDetail({ ...(pendingApproval as object), status: 'resolved' } as never), null);
   assert.equal(payload.embeds[0]!.url, 'https://peter.getbb.app/projects/proj_test/threads/thr_test');
   assert.equal(makePayload({ ...notice, projectId: 'proj_personal' }, { mentionUserId: '', appUrl: 'https://peter.getbb.app' }).embeds[0]!.url,
     'https://peter.getbb.app/threads/thr_test');
@@ -169,6 +176,7 @@ test('harness events dedupe questions, suppress hidden workers and idle awaiting
     assert.equal(delivered.length, 2);
     assert.match(delivered[0]!, /Question needs your answer/);
     assert.match(delivered[1]!, /Thread stopped/);
+    assert.ok(delivered.every(d => !d.includes('<@')), 'neither mentions anyone');
     assert.ok(delivered.every(d => d.includes('peter.getbb.app/projects/proj_test/threads/thr_test')));
   } finally { await harness.lifecycle.dispose(); }
 });
@@ -252,8 +260,8 @@ test('a question that is one long fenced diagnostic, clipped at 1800 characters,
     assert.match(embed!.description, /Error: step 0 failed in build_cache\nError: step 1 failed/);
     if (question.startsWith('Which')) assert.match(embed!.description, /^Which fix should I apply\?/);
     assert.ok(embed!.description.length <= 1800 && !embed!.description.includes('```'));
-    assert.equal(payload.content, '<@123456789012345678> Question needs your answer');
-    assert.deepEqual(payload.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+    assert.equal(payload.content, 'Question needs your answer');
+    assert.deepEqual(payload.allowed_mentions, { parse: [], users: [] });
     assert.deepEqual(embed!.fields[0], { name: 'Open thread', value: '[Open in BB web](https://peter.getbb.app/projects/proj_test/threads/thr_test)', inline: false });
   }
   // A detail that fits keeps its formatting.
@@ -268,5 +276,36 @@ test('queued alerts are stored with credentials and home paths redacted', async 
     const stored = outbox.next(1000)!.notice;
     assert.equal(stored.title, 'Key [redacted]');
     assert.equal(stored.detail, 'Read ~/.env, token=[redacted]');
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('an approval request raises one alert that mentions the user and links the thread, and says nothing of the command', async t => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'discord-notifications',
+    settings: { webhookUrl: webhook, appUrl: 'https://peter.getbb.app', mentionUserId: '123456789012345678' }, sdk: { threads: {
+      interactions: { list: async () => [] }, events: { list: async () => [] },
+    } } });
+  const delivered: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+    delivered.push(String(init?.body)); return new Response('{}', { status: 200 });
+  });
+  try {
+    await plugin(bb);
+    const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', visibility: 'visible' });
+    const approval = { ...question('provider', 'a1'), payload: { kind: 'approval', availableDecisions: ['allow_once', 'deny'], reason: 'Push the branch', subject: { kind: 'command', command: 'git push origin hidden-branch-name' } } } as never;
+    await harness.behavior.emitThreadEvent('interaction.pending', { thread, interaction: approval });
+    await harness.behavior.emitThreadEvent('interaction.pending', { thread, interaction: approval });
+    const svc = harness.behavior.runService('deliver');
+    t.after(() => svc.controller.abort());
+    const deadline = Date.now() + 3500;
+    while (delivered.length < 1 && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => setTimeout(r, 150));
+    svc.controller.abort(); await svc.done;
+    assert.equal(delivered.length, 1, 'once for one request');
+    const body = JSON.parse(delivered[0]!) as { content: string; allowed_mentions: unknown; embeds: { description: string; url: string }[] };
+    assert.equal(body.content, '<@123456789012345678> Approval needed');
+    assert.deepEqual(body.allowed_mentions, { parse: [], users: ['123456789012345678'] });
+    assert.equal(body.embeds[0]!.description, 'Push the branch');
+    assert.equal(body.embeds[0]!.url, 'https://peter.getbb.app/projects/proj_test/threads/thr_test');
+    assert.ok(!delivered[0]!.includes('hidden-branch-name'));
   } finally { await harness.lifecycle.dispose(); }
 });

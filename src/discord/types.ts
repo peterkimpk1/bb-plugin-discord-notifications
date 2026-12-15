@@ -66,7 +66,7 @@ export interface TrustedPing {
   userId: string;
 }
 
-export type AlertKind = 'question' | 'completed' | 'stopped' | 'failed' | 'test';
+export type AlertKind = 'question' | 'approval' | 'completed' | 'stopped' | 'failed' | 'test';
 
 export type FormatEvent =
   /** Creates the run's status card, or edits it in place once it exists. */

@@ -11,7 +11,7 @@ const WEEK = 7 * 24 * 60 * 60 * 1000;
 
 const rowSchema = z.object({ id: z.string(), notice: z.string(), attempts: z.number() });
 const noticeSchema = z.object({
-  kind: z.enum(['question', 'completed', 'stopped', 'failed', 'test']),
+  kind: z.enum(['question', 'approval', 'completed', 'stopped', 'failed', 'test']),
   threadId: z.string(), projectId: z.string(), title: z.string(), detail: z.string(), occurredAt: z.number(),
 });
 
