@@ -43,6 +43,18 @@ will not be sent again; `test` exits non-zero for `failed` and `unknown`.
 Status and logs never print the webhook URL or its token.
 
 ```sh
+bb discord-notifications start "<request>" --person <name or Discord id> --channel <channel> [--json]
+```
+
+`start` (NM-3933) is what an agent or MCP client calls in place of `bb thread
+spawn` when it starts work for a person. The bot posts the request in the
+channel as its own message, which mentions no one, and from there it is that
+person's own Discord message: the same ledger row, route, start gate, thread
+and card. A root BB thread started any other way is logged once as **started
+outside intake** (its machine, provider and model, no text), and counted in
+`status` and on the Intake page. Nothing stops such a start.
+
+```sh
 bb discord-notifications preview --file reply.md [--event ui] [--image shot.png#"alt text"]
 bb discord-notifications sample [--again]
 ```

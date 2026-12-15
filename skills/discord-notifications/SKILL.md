@@ -1240,6 +1240,36 @@ allow-list as that Discord user. `--channel history` uses every registry seat
 with no ceiling. `learn` runs the learning pass now. `seed` indexes BB history
 incrementally and classifies new seed messages.
 
+### Starting a run outside Discord (NM-3933)
+
+An agent or MCP client that starts work for a person calls this in place of
+`bb thread spawn`:
+
+```sh
+bb discord-notifications start "Tidy the dated fixture records #chore" --person Peter --channel factory --json
+```
+
+`--person` is a name or Discord user id from the People page; `--channel` a
+channel name from the Channels page. The bot posts the request in that channel
+as its own message, with a line naming the person and no mention, and the
+message is then that person's own Discord message that mentions the bot: the
+same ledger row, route, start gate, thread and card. It refuses, posting
+nothing, a person with no People record, a collaborator while collaborators may
+not start runs, a channel with no Discord channel, a request the sealer would
+change, the bot not running, intake paused or starting off. Everything else is
+the start gate's, which answers in the request's thread as it does for a typed
+message. It prints the state the request settled in (`started`, `refused`,
+`asked` and so on), why, the request's id, its Discord thread and the BB thread
+it started. It exits 0 only for `started`.
+
+A root BB thread started any other way (over BB's MCP endpoint, in BB, by
+another plugin) has no gate record. The plugin logs each once as **started
+outside intake**, with its machine, provider and model and no text
+(`intake_outside`, `src/intake/outside.ts`), and counts them in `status`
+(`intake.outsideIntake`) and on the Intake page. Nothing stops such a start: the
+count measures how often the door is bypassed. Factory names the person for a
+start made through the command, and shows **Outside intake** for the rest.
+
 ### Order of decisions
 
 Refusals first (grammar, allow-list, project, production), then an

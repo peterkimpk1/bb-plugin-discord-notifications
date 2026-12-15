@@ -255,6 +255,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
     },
+    // An environment's machine, read for a thread started outside intake (NM-3933). Every fake environment is on Peter's mini.
+    environments: { get: async ({ environmentId }: { environmentId: string }) => ({ id: environmentId, hostId: 'host_peter' }) },
     // The models BB reports per provider, for the Seats page (NM-3670).
     providers: bbWorld.providers.area,
     system: {
@@ -330,6 +332,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         return { ...thread, status: t.status ?? 'active', archivedAt: archived ? t.updatedAt : null, deletedAt: null };
       },
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
+      // The model a thread runs on, read for a thread started outside intake (NM-3933).
+      defaultExecutionOptions: async ({ threadId }: { threadId: string }) => (bbWorld.threads.some(t => t.id === threadId) ? { model: 'gpt-5.5', permissionMode: 'auto', reasoningLevel: 'high' } : null),
       // The thread's last assistant text, as GET /threads/:id/output assembles it.
       output: async ({ threadId }: { threadId: string }) => {
         const t = bbWorld.threads.find(x => x.id === threadId);

@@ -152,6 +152,9 @@ function StatusLine({ o, onChange }: { o: Overview; onChange: () => void }) {
         </>
       )}
       {!o.ownerSet && <Badge tone="warn">Owner's Discord ID not set</Badge>}
+      <span className="tabular-nums" title="Root BB threads that did not come through Discord or the start command">
+        Started outside intake: {o.outsideIntake.total} ({o.outsideIntake.today} today)
+      </span>
       {o.bot.state !== 'off' && <CollaboratorStarts bot={o.bot} onChange={onChange} />}
     </div>
   );
