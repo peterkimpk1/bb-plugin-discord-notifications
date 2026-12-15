@@ -12,10 +12,14 @@ export const ARCHIVE_MIGRATIONS = [
   `ALTER TABLE bot_run_archives ADD COLUMN last_checked_at INTEGER`,
 ];
 
+// A thread that holds an open question has no start yet, and its answer can make one (NM-3886):
+// that Discord confirmed the thread is recorded now, with no run, and the start's confirmation
+// writes the run on the row (`StartStore.confirm`). Every reader skips a row with no run.
 export function recordCreatedRunThread(db: Db, discordId: string) {
   db.prepare(`INSERT OR IGNORE INTO bot_run_archives(discord_id, run_id)
     SELECT t.discord_thread_id, s.run_thread_id FROM bot_threads t
-    JOIN bot_starts s ON s.request_id=t.origin_message_id WHERE t.discord_thread_id=?`).run(discordId);
+    LEFT JOIN bot_starts s ON s.request_id=t.origin_message_id
+    WHERE t.discord_thread_id=? AND (s.request_id IS NOT NULL OR t.choice IS NOT NULL)`).run(discordId);
 }
 
 export function createArchiveSweep(db: Db, threads: Parameters<typeof workingAmong>[0], channels: Pick<Intake['channels'], 'get'>) {

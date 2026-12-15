@@ -25,6 +25,10 @@
  *   thread of a run of the sender's own that BB shows still going, with `discordThreadSpawns` on too
  *   (and `collaborators`, for a collaborator's run), in that run's project, as a child of that run,
  *   on the model its `model:` names when it names one.
+ *   A pick (`StartAsk.pick`, NM-3886) is the other: the sender's number under the bot's question
+ *   about their own channel message. The request stays that channel message, and it and the number
+ *   are both checked: read now, in the window open now, unchanged by the seal, from the one sender,
+ *   the number in the thread under the request.
  * - The start record (`createStartStore`): one row per request, written under the message's claim
  *   in the same turn as the spawn call. It is the day's count and the guard that makes a start
  *   happen at most once: a duplicate, a replay, a restart or a crash finds the row and reads BB
@@ -255,6 +259,13 @@ export interface StartAsk {
    * request, after its first word, and `route` was made without its `model:`.
    */
   spawn?: SpawnFrom;
+  /**
+   * A pick (NM-3886): the sender's number under the bot's question about `message`, typed in the
+   * thread under it. `message` is still the request: the start record, the thread, the card and the
+   * archive are keyed by it, as for any start. `holder` is the number's own message: it asks for the
+   * start now and holds the claim. `classified.text` is the request with the picked work as its tag.
+   */
+  pick?: { holder: Asked };
 }
 
 export interface SpawnFrom { thread: string; origin: string; runId: string; projectId: string }
@@ -368,6 +379,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The same settings check every reply gets: pause, channel, list, a moved channel.
   const revoked = allowed(ask.message, v.gate);
   if (revoked) return { kind: 'revoked', ...revoked };
+  // A pick is two messages, and both are checked: the request, and the number that asks for its start.
+  const pick = ask.pick;
+  const unheld = pick ? allowed(pick.holder, v.gate) : null;
+  if (unheld) return { kind: 'revoked', ...unheld };
   // The bot is running. A request that waited while its token was removed or Discord turned it away
   // starts nothing: the bot could not even say what it started.
   if (!v.running) return no('the bot was turned off or lost its token while this waited');
@@ -380,8 +395,10 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // command sent while it was off is in no open window.
   const from = ask.spawn;
   if (from && !v.settings.spawns) return no('spawning runs from Discord was turned off while this waited');
-  if (v.window.of(ask.message.id) !== window.seq) {
-    return no('starting runs was off, paused or restarted since this arrived; send it again');
+  // A pick's request and its number both arrived in the window open now: a question asked before
+  // starting last came on is not answered into a run.
+  if (v.window.of(ask.message.id) !== window.seq || (pick && v.window.of(pick.holder.id) !== window.seq)) {
+    return no(pick ? 'starting runs was off, paused or restarted since you asked; send it again in the channel' : 'starting runs was off, paused or restarted since this arrived; send it again');
   }
   // A message Discord delivered late may have been sent before the window opened, and arrive in it.
   // Both times are Discord's: the message's from its id, the window's from Discord's answer to a call
@@ -400,6 +417,15 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
   // The seal changed the message, so what is stored and read is not what the owner typed, and what
   // it took out could be what would have stopped this start. Nothing of such a message starts a run.
   if (!v.unchanged) return no(REDACTED);
+  // A pick is the request's own sender's, typed in the thread under that request: the thread the
+  // bot opened on it, still bound to it and to its sender. Nobody else's number, and no number
+  // anywhere else, stands for the request.
+  if (pick) {
+    const thread = placeOf(pick.holder.channelId, v.gate).bound;
+    if (pick.holder.authorId !== ask.message.authorId || !thread || thread.discordThreadId !== ask.message.id || thread.originMessageId !== ask.message.id || thread.authorId !== ask.message.authorId) {
+      return no('this thread no longer follows the request the number answers; send it again in the channel');
+    }
+  }
   // The channel found the way the settings check above found it, and still the record it was classified under.
   const place = placeOf(ask.message.channelId, v.gate);
   const channel = place.channel;
@@ -649,11 +675,13 @@ export function createStartStore(db: Db, seal: Sealer) {
     /**
      * Records that a start is about to be made, in one transaction, but only while `claim` still
      * holds the message being handled: a pass that lost the message (a reload took it over) starts
-     * nothing. `exists` means a start was already tried for this request.
+     * nothing. `exists` means a start was already tried for this request. `holder` is the message
+     * being handled: the request itself, or for a pick (`StartAsk.pick`) the number that answers the
+     * question about it. The record is keyed by the request either way, so two numbers make one start.
      */
-    reserve(plan: StartPlan, claim: string): 'reserved' | 'exists' | 'lost' {
+    reserve(plan: StartPlan, claim: string, holder: string = plan.requestId): 'reserved' | 'exists' | 'lost' {
       return db.transaction((): 'reserved' | 'exists' | 'lost' => {
-        const held = db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='handling' AND claim=?").get(plan.requestId, claim);
+        const held = db.prepare("SELECT 1 FROM bot_messages WHERE id=? AND state='handling' AND claim=?").get(holder, claim);
         if (!held) return 'lost';
         const added = db.prepare(`INSERT INTO bot_starts(request_id,channel,author_id,state,project_id,host_id,seat,work,provider,model,effort,
             permission_mode,pull_request,workspace,task,task_id,title,sent_at) VALUES(?,?,?,'sent',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -700,11 +728,12 @@ export function createStartStore(db: Db, seal: Sealer) {
     /**
      * The owner says a start BB never showed no longer counts. It leaves the runs going and the task
      * it held; it still counts toward the day. True when it was cleared: only a start BB has not
-     * shown, whose message is no longer being handled, can be.
+     * shown, whose message is no longer being handled, can be. Nor is any message in the thread under
+     * the request: a number that picked its work (`StartAsk.pick`) is handled there, and made the start.
      */
     clear(requestId: string): boolean {
       return db.prepare(`UPDATE bot_starts SET state='cleared', detail='cleared by the owner' WHERE request_id=? AND ${UNSHOWN}
-        AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.id=bot_starts.request_id AND m.state IN ('queued','handling'))`).run(requestId).changes === 1;
+        AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE (m.id=bot_starts.request_id OR m.discord_channel_id=bot_starts.request_id) AND m.state IN ('queued','handling'))`).run(requestId).changes === 1;
     },
     /** Starts BB has not shown, oldest first: each is looked for in BB before the next start is decided. */
     unshown(): StartRecord[] {

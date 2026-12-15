@@ -96,6 +96,7 @@ const FIXED = {
   'which-dry': 'Dry run: your answer shows the route and starts nothing.',
   kind: '**Which kind of work is this?** Reply here with its number.',
   'kind-unsure': '**Which kind of work is this?** I could not tell, so nothing was started.',
+  'answer-start': 'Reply with its number to start it.',
   'answer-resend': 'To start it, send it again in the channel with that hashtag. A number here only shows the route.',
   'answer-dry-off': `Your answer shows the route. ${NOTHING_STARTED}`,
   'answer-dry-on': 'Your answer shows the route and starts nothing.',
@@ -303,12 +304,14 @@ export function dryRoute(o: Extract<Outcome, { kind: 'route' }>, machine: Machin
 }
 
 /**
- * What a question says its answer does. No answer starts a run: `resend` says the request sent again
- * with its tag starts it, which holds only when every kind the question lists runs on one seat.
+ * What a question says its answer does. `start`: the owner's number, typed in the thread under their
+ * own channel request, starts it (NM-3886), which holds only when every kind the question lists runs
+ * on one seat. `resend`: no answer starts it here, and the request sent again with its tag does.
  * `paired`: one of them needs seats working together, which starts only in BB.
  */
-export type AnswerDoes = 'resend' | 'dry' | 'paired';
+export type AnswerDoes = 'start' | 'resend' | 'dry' | 'paired';
 function answerLine(does: AnswerDoes, live: boolean, options: Candidate[], r: Reach): Reply {
+  if (does === 'start') return fixed('answer-start');
   if (does === 'resend') {
     const example = `${r ? `${r.mention} ` : ''}#${options[0]?.work ?? 'work'}`;
     return { full: [`To start it, send it again in the channel with its tag, for example \`${example}\`. A number here only shows the route.`], summary: [{ say: 'answer-resend' }, ...hashtagOf(options)] };

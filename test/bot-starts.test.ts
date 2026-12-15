@@ -245,25 +245,25 @@ test('no cap stops a start: runs at once and stored daily numbers are read by no
   } finally { await t.stop(); }
 });
 
-test('an unsure reading asks the owner in plain words and starts nothing; no answer starts a run, and the request sent again with its tag does (finding 17)', async () => {
+test('an unsure reading asks the owner in plain words and starts nothing until the owner\'s number picks the work (finding 17; NM-3886)', async () => {
   const t = await live();
   try {
     const q = await said(t, 'Fix the css cleanup on the dashboard');
     assert.match(q.reply, /^\*\*Which kind of work is this\?\*\* I could not tell, so nothing was started\./);
     assert.match(q.reply, /1\. A small UI change: [^\n]* \(`?#ui-small`?\)/);
-    assert.match(q.reply, /To start it, send it again in the channel with its tag/);
+    assert.match(q.reply, /Reply with its number to start it\./);
+    assert.deepEqual(t.world.spawns, [], 'the question itself starts nothing');
     t.send({ content: '2', channel_id: q.m });
     await until(() => t.repliesIn(q.m).length === 2);
-    assert.match(t.repliesIn(q.m)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
-    assert.deepEqual(t.world.spawns, [], 'no answer starts a run');
-    const again = await said(t, 'Fix the css cleanup on the dashboard #chore');
-    assert.match(again.reply, /^\*\*Started\.\*\* chore → chores-reviews/);
+    assert.match(t.repliesIn(q.m)[1]!, /^\*\*Started\.\*\* chore → chores-reviews/);
+    assert.equal(t.world.spawns.length, 1, 'the owner\'s number starts the request once');
     const rates = (await t.status() as unknown as { intake: { askedByChannel: { channel: string; asked: number; messages: number }[] } }).intake.askedByChannel;
     const factory = rates.find(r => r.channel === 'factory')!;
     assert.equal(factory.asked, 1, 'how often the question fires is reported per channel');
     assert.ok(factory.messages >= 2);
   } finally { await t.stop(); }
-  // A question asked before starts were on is the same: its answer shows a route.
+  // A question asked before starts were on said its answer starts nothing, and it does not: the
+  // number is told to send the request again.
   const u = await setup({}, {}, { live: true });
   try {
     const q = await said(u, 'Fix the css cleanup on the dashboard');
@@ -271,7 +271,7 @@ test('an unsure reading asks the owner in plain words and starts nothing; no ans
     await u.harness.behavior.setSettings({ discordStarts: true });
     u.send({ content: '2', channel_id: q.m });
     await until(() => u.repliesIn(q.m).length === 2);
-    assert.match(u.repliesIn(q.m)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
+    assert.match(u.repliesIn(q.m)[1]!, /^\*\*Not started\.\*\*[\s\S]*send it again in the channel/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });

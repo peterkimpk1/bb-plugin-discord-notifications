@@ -162,22 +162,20 @@ test('the routes shown to a sender who is not the owner say a request sent again
   } finally { await t.stop(); }
 });
 
-test('a question promises a start only by sending the request again with its tag, and the answer itself starts nothing (read 1, finding 7; NM-3645)', async () => {
+test('a question promises only what its answer does: the owner\'s number starts the request, once (read 1, finding 7; NM-3645, then NM-3886)', async () => {
   const t = await live({}, { keywords: [] });
   try {
     const m = t.send({ content: 'Fix the dated marketing test' });
     await until(() => t.repliesIn(m).length === 1);
     const asked = t.repliesIn(m)[0]!;
     assert.match(asked, /^\*\*Which kind of work is this\?\*\*/);
-    assert.doesNotMatch(asked, /starts the run|starts no work/);
-    // Every channel starts every work type, so the way on is the request sent again with its tag.
-    assert.match(asked, /To start it, send it again in the channel with its tag/);
+    assert.doesNotMatch(asked, /starts the run|starts no work|only shows the route/);
+    // Peter, 2026-12-14 (NM-3886): the number starts it, and the question says exactly that.
+    assert.match(asked, /Reply with its number to start it\./);
     const answer = t.send({ content: '1', channel_id: m });
     await until(() => t.repliesIn(m).length === 2);
-    assert.equal(t.world.spawns.length, 0);
-    const reply = t.repliesIn(m)[1]!;
-    assert.match(reply, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
-    assert.doesNotMatch(reply, /to start a run|starts the run/);
+    assert.equal(t.world.spawns.length, 1);
+    assert.match(t.repliesIn(m)[1]!, /^\*\*Started\.\*\*/);
     assert.ok(answer);
   } finally { await t.stop(); }
 });
