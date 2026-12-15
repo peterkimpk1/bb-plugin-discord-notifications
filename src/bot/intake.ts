@@ -75,7 +75,7 @@ import { CONTEXT_CHARS, type BriefContext } from '../intake/brief.ts';
 import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
-import { BOT, childEventId, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
+import { BOT, childEventId, seatEventId, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
 import { asksApproval, retriedMark, retryClaim } from './card.ts';
 import { optionsKey, workButtons } from './choice.ts';
 import type { ActionRowBody } from '../discord/types.ts';
@@ -88,6 +88,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { findRun, isGone, REDACTED, SLOW, spawnRequest, startGate, workingAmong, workingThreads, type StartAsk, type StartFacts, type StartRecord, type StartSettings, type StartStore } from './starts.ts';
 import type { BotStore, BoundThread, OpenChoice, Settled } from './store.ts';
 import type { Steering } from './steer.ts';
+import { harnessBrief, harnessSpawn, HarnessBusy, HARNESS_PROVIDER, type Harness, type HarnessKind, type HarnessRow } from './harness.ts';
 
 /** What starting a run needs. Absent, the bot starts nothing whatever the settings say. */
 export interface StartDeps {
@@ -151,6 +152,13 @@ export interface BotIntakeDeps {
   openChild?(commandId: string, channelId: string, name: string, signal: AbortSignal): Promise<{ threadId: string; guildId: string } | null>;
   /** Called in the commit that binds a spawned run's thread: the run's archive row, and a look at its card. */
   childBound?(threadId: string): void;
+  /**
+   * The harness seat (`harness.ts`, NM-3936): a question, or a request below the classifier's
+   * threshold, goes to a BB thread on `bb-harness` while it is available. Without it, routing is as before.
+   */
+  harness?: Pick<Harness, 'available' | 'get' | 'bind' | 'wait' | 'spawn' | 'send'>;
+  /** Called after a commit that bound a harness thread or sent it a message, so its answer is looked for. */
+  harnessChanged?: () => void;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
   /** The answers to `status`, `mine`, `help` and `workload` typed at the bot (`words.ts`). Without it the words are requests like any other. */
@@ -268,6 +276,11 @@ interface Plan {
   later?: () => Promise<Plan>;
   /** False: a reply to a channel message opens its thread without binding it to a request (`wordFor`). */
   bind?: false;
+  /**
+   * The harness seat (`harness.ts`): `bind` a harness thread just spawned for this request, or `wait`
+   * for its answer to this message, sent to the harness thread of the Discord thread it is in.
+   */
+  harness?: { bind: { harnessThreadId: string; kind: HarnessKind } } | { wait: number };
 }
 
 const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
@@ -711,6 +724,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
     const body = bound && !open && d.starts && acts ? spawnBody(e.text) : null;
     if (bound && body !== null) return spawnFor(e, claim, channel, bound, body, signal);
+    // A reply in a thread the harness seat took, until a run starts there: it goes to the harness
+    // thread, or `start` starts the request it scoped (NM-3936). A `start` handled again after its
+    // spawn call, before the commit that settled it (its start record still `sent`), is that start's.
+    const seat = bound && !open && acts && d.harness && d.starts ? d.harness.get(bound.discordThreadId) : null;
+    const begun = bound && seat ? d.starts!.store.get(bound.originMessageId) : null;
+    if (bound && seat && (!begun || (begun.state === 'sent' && isStart(e.text)))) {
+      const replied = await harnessReply(e, claim, channel, bound, seat, signal);
+      if (replied) return replied;
+    }
     // A reply in a run's thread, while steering is on: it goes to the run, or is told why not
     // (`steer.ts`). Nothing classifies it, and the gate's check is read again before each call.
     if (bound && !open && d.steer && acts) {
@@ -801,6 +823,15 @@ export function createBotIntake(d: BotIntakeDeps) {
                 : !hasRequest(c.parsed.text) ? 'no-request'
                   : c.parsed.misplaced.length ? 'tag-place'
                     : e.mentioned !== true && c.parsed.spec.work === undefined && channel.trigger !== 'every' ? 'unaddressed' : null;
+    // A question, or a request the classifier could not place, that would start a run as it is: the
+    // harness seat takes it while it is available (NM-3936). Otherwise, or when its spawn fails, as before.
+    // Only the owner's own words reach it, with no tag but a work tag: the harness thread runs with
+    // full permissions, held back by its brief alone (`harness.ts`).
+    const seatKind = why === null && !bound && e.authorId === owner && onlyWork(c.parsed.spec) && d.harness && !d.starts?.store.get(e.id) ? harnessKind(c, context) : null;
+    if (seatKind) {
+      const taken = await harnessFor(e, c, seatKind, channel, Object.keys(context.registry.work), signal);
+      if (taken) return taken;
+    }
     // A new question is about the request just classified: this message, or the one a pick was applied to.
     const about = asked ? { request: asked.request, messageId: asked.messageId } : { request: e.text, messageId: e.id };
     const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);
@@ -862,6 +893,120 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (!spec.task || spec.project) return null;
     try { return (await bounded(d.starts!.tasks.facts(spec.task, signal), signal, TASKS_MS))?.bbProjectId ?? null; }
     catch (error) { if (signal.aborted) throw error; return null; }
+  }
+
+  /** The owner's `start`: the word alone, as a mention of the bot may come with it. */
+  const isStart = (text: string) => /^\/?start[.!]?$/i.test(text.replace(/<@!?\d{1,20}>/g, '').trim());
+  /** A request that names its work at most: no project, task, seat, model or effort. (`#dry` is `asked-dry`, or `spec.dry` of a text parsed as it is.) */
+  const onlyWork = (spec: Parsed['spec']) => spec.project === undefined && spec.task === undefined && spec.seat === undefined && spec.model === undefined && spec.effort === undefined;
+
+  /**
+   * What the harness seat would do with a classified request, or null when it is none of its: a
+   * question (a route to the registry's question work), or a request the classifier read and scored
+   * below its threshold (a question about the work, or a route only the fallback work gave).
+   */
+  function harnessKind(c: Classification, context: IntakeContext): HarnessKind | null {
+    const o = c.outcome;
+    const questionWork = context.registry.questionWork ?? context.criteria.questionWork;
+    if (o.kind === 'route' && o.work === questionWork) return 'answer';
+    if (!c.jev?.work) return null;
+    if (o.kind === 'choose' && !o.kinds) return 'scope';
+    return o.kind === 'route' && o.source === 'jev' && o.confidence < context.threshold ? 'scope' : null;
+  }
+
+  /**
+   * Spawns the harness thread for a request (`harness.ts`), filed under the project it was routed in.
+   * Null when the seat is not available now, or BB did not take the spawn: the request then routes as before.
+   */
+  async function harnessFor(e: Envelope, c: Classification, kind: HarnessKind, channel: Channel, works: string[], signal: AbortSignal): Promise<Plan | null> {
+    const o = c.outcome;
+    if (o.kind !== 'route' && o.kind !== 'choose') return null;
+    const model = await d.harness!.available(signal);
+    if (!model) return null;
+    const args = harnessSpawn({
+      projectId: o.projectId, title: requestTitle({ text: c.text, channel: channel.name, task: null }),
+      brief: harnessBrief(kind, c.text, works), model, requestId: e.id, channel: channel.id,
+    });
+    let id: string;
+    try { id = await d.harness!.spawn(args, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+    if (signal.aborted) throw new Stopped('stopped');
+    return {
+      state: 'replied', why: `harness seat: ${kind === 'answer' ? 'answering' : 'scoping'} on ${HARNESS_PROVIDER} as ${id}`, reply: say.seatTaken(kind),
+      label: { work: o.kind === 'route' && kind === 'answer' ? o.work : null, task: null }, row: c.row, harness: { bind: { harnessThreadId: id, kind } },
+    };
+  }
+
+  /**
+   * A reply in a thread the harness seat took (NM-3936). `start` starts the request the harness
+   * thread scoped, when it has scoped one (`scopedFor`); anything else goes to the harness thread as
+   * its next message, and its answer is posted when it has one. Nothing is taken while an answer is
+   * still due. Null when the harness is not available now: the reply routes as before.
+   */
+  async function harnessReply(e: Envelope, claim: string, channel: Channel, bound: BoundThread, seat: HarnessRow, signal: AbortSignal): Promise<Plan | null> {
+    const none = { work: null, task: null };
+    const busy: Plan = { state: 'refused', why: 'harness seat: an answer is still due', reply: say.seatBusy(), label: none, row: null };
+    if (isStart(e.text)) {
+      const made = d.starts!.store.get(bound.originMessageId);
+      if (made) return { state: 'replied', why: 'started', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } };
+      if (seat.waiting) return busy;
+      if (!seat.proposal) return { state: 'replied', why: 'harness seat: there is no scoped request to start', reply: say.seatNothing(), label: none, row: null };
+      return scopedFor(e, claim, channel, bound, seat.proposal, signal);
+    }
+    if (seat.waiting) return busy;
+    if (!await d.harness!.available(signal)) return null;
+    let since: number;
+    try { since = await d.harness!.send(seat, e.text, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      if (error instanceof HarnessBusy) return busy;
+      return { state: 'refused', why: `harness seat: BB did not take the message: ${safeReason(error)}`, reply: say.steered('steer-refused'), label: none, row: null };
+    }
+    return { state: 'replied', why: `harness seat: sent to ${seat.harnessThreadId}`, reply: null, label: none, row: null, harness: { wait: since } };
+  }
+
+  /**
+   * The requester's `start` under a request the harness seat scoped. The run is the request's own,
+   * started as a pick is (`StartAsk.pick`): the start record, the thread and the card are keyed by
+   * the request, `start` holds the claim, and the start gate decides it as it decides any start. Its
+   * request is the scoped text, routed by the work tag it ends with, and that text is its brief. It
+   * starts only once the answer that showed it went out in full, and only as a work tag and words:
+   * no project, task, model or seat the harness thread wrote is taken.
+   */
+  async function scopedFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread, scoped: { text: string; from: string }, signal: AbortSignal): Promise<Plan> {
+    const none = { work: null, task: null };
+    const reach = reachFor(channel, true);
+    const origin = d.store.origin(bound.originMessageId);
+    const proposal = scoped.text;
+    if (formOf(seatEventId(scoped.from)) !== 'full') return { state: 'refused', why: 'harness seat: the scoped request was not shown in full', reply: say.seatUnseen(), label: none, row: null };
+    const refused = (why: string[], route?: Parameters<typeof say.refused>[3]): Plan => ({ state: 'refused', why: why.join('; '), reply: say.refused(why, true, reach, route), label: none, row: null });
+    if (!origin || bound.discordThreadId !== origin.id) return refused(['this thread no longer follows its request; send it again in the channel']);
+    let context: IntakeContext;
+    try { context = await d.intake.context(signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return { state: 'refused', why: SETUP_UNAVAILABLE, reply: say.setupUnavailable(true, reach), label: none, row: null };
+    }
+    if (context.seal.text(proposal) !== proposal) return refused([REDACTED]);
+    const read = parseMessage(proposal, { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: {} });
+    if (read.spec.work === undefined || read.spec.dry || !onlyWork(read.spec) || read.misplaced.length || !hasRequest(read.text)) return refused(['the scoped request must be words that end in one work tag, and nothing else']);
+    const taskProject = await taskProjectOf(read.spec, signal);
+    const images = keptCount(d.intake.images.of(origin.id));
+    const classified = { text: proposal, jev: null, jevError: null, images, taskProject, addressed: true };
+    const o = routeNow(context, classified, { channel, author: e.authorId, images, taskProject, roles: {} });
+    if (o.kind !== 'route') return refused(o.kind === 'refused' ? o.why : ['nothing routes the scoped request to one kind of work'], o.kind === 'refused' ? o.route : undefined);
+    // The request is in the channel its thread was opened in: Discord's word for that id, as for a new request.
+    const kind = await d.kinds.of(bound.parentChannelId, signal, true);
+    if (signal.aborted) throw new Stopped('stopped');
+    const ask: StartAsk = {
+      message: origin, channel: channel.id, channelUpdatedAt: channel.updatedAt, route: o, projectTagged: read.spec.project !== undefined,
+      classified, pick: { holder: askedOf(e) },
+    };
+    const plan: Plan = { state: 'refused', why: 'not started', reply: null, label: { work: o.work, task: null }, row: null };
+    return startFor(claim, ask, plan, signal, kind === 'rate-limited');
   }
 
   /**
@@ -1391,6 +1536,10 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (revoked) { ends(null); return done; }
       if (plan.row) d.intake.ledger.record(plan.row);
       if (plan.learn) learn(plan.learn);
+      // The harness seat (NM-3936): the request's thread follows the harness thread, or this message's answer is the one due.
+      const seat = plan.harness;
+      if (seat && 'bind' in seat && !place?.bound) d.harness?.bind({ discordThreadId: e.id, harnessThreadId: seat.bind.harnessThreadId, kind: seat.bind.kind, authorId: e.authorId });
+      if (seat && 'wait' in seat && place?.bound) d.harness?.wait(place.bound.discordThreadId, e.id, seat.wait);
       // Nothing to say (read as chatter): the 👀 comes off.
       if (reply === null) { ends(null); return done; }
       if (!place) throw new Error('A reply was planned for a message with no place to reply in');
@@ -1418,6 +1567,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       return done;
     });
     afterCommit?.();
+    if (plan.harness) d.harnessChanged?.();
     // The old run's card: Retry stays off it after a start, and comes back after a refusal.
     if (e.retry) void d.steer?.redraw(e.channelId).catch(() => undefined);
     return result;
@@ -1478,7 +1628,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const withdraws = r.kind === 'reaction' && write?.kind === 'reaction' && !write.add;
     // A pause that has ended stops nothing of a run's final reply: the request was answered long ago,
     // and what counts for the run's reply is whether intake is paused now.
-    const refused = withdraws ? null : allowed(origin, r.kind === 'run' ? { ...v, pausedSince: () => false } : v);
+    const refused = withdraws ? null : allowed(origin, r.kind === 'run' || r.kind === 'seat' ? { ...v, pausedSince: () => false } : v);
     if (refused) return no(`Not sent: ${refused.why}`);
     if (write && !aimsAtOrigin(write, origin, r.kind)) return no(ELSEWHERE);
     // A request outside the bot's own threads is a new request in a channel: Discord's word for that id.

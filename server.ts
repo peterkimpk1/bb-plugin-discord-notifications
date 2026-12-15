@@ -16,6 +16,7 @@ import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/
 import { providerLoginSource, providerUsageSource } from './src/bot/logins.ts';
 import { catalogFrom } from './src/intake/seats.ts';
 import { dayOf, PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
+import { DEFAULT_HARNESS_MODEL } from './src/bot/harness.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
 import { bbTaskSource } from './src/intake/tasks.ts';
 import { BOT } from './src/bot/seam.ts';
@@ -115,6 +116,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Collaborators starting runs from Discord (FV-14, NM-3455). On by default. Off: everyone but the owner gets a dry run.
     discordCollaboratorStarts: { type: 'boolean', label: 'Let collaborators start runs from Discord', default: true,
       description: 'A collaborator with a People record can start, in any channel the bot reads, a BB thread from their own typed message, without asking you: only on the BB machine you assigned them in People, only in a project both the channel and their record allow, within both ceilings\' seats, in the same permission mode and with the same pull-request limit as yours. The same grammar, routing and redaction rules apply, and the brief names them from their People record. They can steer, answer, stop and spawn from their own run\'s thread only, when those switches are on; you can act on every run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing.' },
+    // The harness seat (FV-68, NM-3936). Off by default.
+    discordHarness: { type: 'boolean', label: 'Answer and scope on the bb harness', default: false,
+      description: 'Your own question, and your own request the classifier is unsure of, goes to a BB thread on the bb harness provider, which runs in the bb server with no worktree or machine. It answers a question in the request\'s Discord thread, and asks an unclear request\'s scoping questions there; your replies in the thread go on with it. Once the request is clear it writes it out, and your "start" in the thread starts it through the same checks as any start. Its brief lets it read BB and the Factory and change nothing, but bb\'s harness runs with full permissions on the bb server: only your own messages are sent to it (collaborators\' route as before), yet what it reads in BB and the Factory, which others write, can steer it too. Needs "Start runs from Discord" on. Off, or with the harness signed out, messages route as before.' },
+    discordHarnessModel: { type: 'string', label: 'Harness model', default: DEFAULT_HARNESS_MODEL,
+      description: 'The model the harness seat runs on, as BB lists it for the bb-harness provider.' },
     trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
       description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
     githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
@@ -145,6 +151,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     starts: { on: s.discordStarts, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering, cardBbLink: s.discordCardBbLink,
+    harness: { on: s.discordHarness, model: s.discordHarnessModel.trim() || DEFAULT_HARNESS_MODEL },
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
   });
   /**
@@ -249,6 +256,14 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       send: args => bb.sdk.threads.send(args as never),
       stop: args => bb.sdk.threads.stop(args),
       pullRequest,
+    },
+    // The harness seat (NM-3936): a thread on bb-harness, its state and last reply, and a follow-up as its next message.
+    harness: {
+      spawn: args => bb.sdk.threads.spawn(args as never),
+      get: args => bb.sdk.threads.get(args),
+      output: args => bb.sdk.threads.output(args),
+      send: args => bb.sdk.threads.send(args as never),
+      lastTurn: async ({ threadId }) => (await bb.sdk.threads.events.list({ threadId, order: 'desc', limit: '1', types: ['turn/started'] }))[0]?.seq ?? 0,
     },
   };
   /** Root threads started outside intake (NM-3933): counted, never stopped. */
