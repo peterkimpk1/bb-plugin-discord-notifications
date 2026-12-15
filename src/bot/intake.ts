@@ -7,7 +7,9 @@
  * starts nothing, exactly as before. With it on, one kind of message can start one BB thread: the
  * owner's own typed message in a channel, and a collaborator's while `discordCollaboratorStarts` is
  * on too. Every other message, a reply in a thread included, gets the dry reply, which says why
- * nothing started. The bot says once what it started and follows the
+ * nothing started. One reply in a thread starts a run: the owner's number under the bot's question
+ * about their own channel message (a pick, NM-3886), which starts that message's request with the
+ * picked work. The bot says once what it started and follows the
  * run no further.
  *
  * - `admit` runs when the gateway delivers a message, before the gateway's cursor moves past it. It
@@ -552,6 +554,14 @@ export function createBotIntake(d: BotIntakeDeps) {
     // the work the owner picked; routing checks it like any message.
     const asked = pick ? open : null;
     const text = asked ? `${asked.request} #${pick}` : e.text;
+    // A pick that may start its request (NM-3886): the question was asked about the request this
+    // thread was opened under, and the number is that request's own sender's. `origin` is that
+    // request as it was recorded when it arrived. A question about a later message in the thread is
+    // answered as before: its number shows the route. So is a question that did not say its answer
+    // starts the request (`OpenChoice.starts`): what stopped that request then (a tag or a role
+    // mention before its end, a seal that changed it) is not all read again from its stored text.
+    const origin = asked && asked.starts === true && bound && asked.messageId === bound.originMessageId && bound.discordThreadId === bound.originMessageId && e.authorId === bound.authorId
+      ? d.store.origin(bound.originMessageId) : null;
     // Meant for the bot: it mentions the bot, or it answers the bot's own question.
     const meant = e.mentioned === true || !!pick;
     // The images of the request being routed: this message's, or the stored copies of the one a pick answers.
@@ -572,7 +582,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // leaves the channel's project standing, and the gate says what is wrong with the task. With
     // starting off nothing is asked.
     let taskProject: string | null = null;
-    if (d.starts && starter && !bound) {
+    if (d.starts && starter && (!bound || origin)) {
       const { spec } = parseMessage(context.seal.text(text), { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: pick ? {} : roles });
       taskProject = await taskProjectOf(spec, signal);
     }
@@ -602,12 +612,14 @@ export function createBotIntake(d: BotIntakeDeps) {
     // anything the remaining text would be told, since the rest could be wrong about what was typed.
     // The classification seals the stored text once more; under a setting changed since, that can
     // change it now, and then it is no longer the text that was typed either.
-    const unchanged = d.store.unchanged(e.id) && c.text === text;
+    const unchanged = d.store.unchanged(e.id) && c.text === text && (!origin || d.store.unchanged(origin.id));
+    // A pick starts its request only as the route to the work it picked: the tag it added was read as that work.
+    const picks = !!origin && c.outcome.kind === 'route' && c.outcome.work === pick;
     const why: say.DryWhy | null = !on ? null
       : !starter ? 'not-owner'
         : c.askedDry ? 'asked-dry'
-          : run ? 'thread-run'
-            : bound ? 'thread'
+          : run && !picks ? 'thread-run'
+            : bound && !picks ? 'thread'
               : !unchanged ? 'redacted'
                 : !hasRequest(c.parsed.text) ? 'no-request'
                   : c.parsed.misplaced.length ? 'tag-place'
@@ -617,7 +629,8 @@ export function createBotIntake(d: BotIntakeDeps) {
     const plain = (work: string) => firstSentence(criteriaFor(context.criteria, work)?.what ?? work);
     // Only a message this would start, had it named one route, may be told that sending it again with its tag
     // starts it. One not addressed to the bot is exactly that message: the tag addresses it.
-    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'unaddressed'), why, plain, reach: reachFor(channel, !!bound) }, signal);
+    // A question asked now about a request in the channel is answered in the thread under it, where the number starts it.
+    const plan = await replyFor(c, e.authorId, about, { on, mayStart: on && (why === null || why === 'unaddressed'), numberStarts: !bound, why, plain, reach: reachFor(channel, !!bound) }, signal);
     // Only the owner's word in the owner's own thread teaches routing: a collaborator's reply in their
     // run's thread, and the owner's in a collaborator's, label nothing.
     if (bound && bound.authorId === owner && e.authorId === owner) {
@@ -633,20 +646,30 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     if (!d.starts) return plan;
     // A start already made for this message: an earlier pass was cut off after its spawn call. Read BB; never start again.
-    const made = d.starts.store.get(e.id);
+    // A pick's start is its request's (`StartAsk.pick`): made by this number in a pass that was cut
+    // off, or by another number handled at the same time. Either way the request has its one run.
+    const made = d.starts.store.get(picks ? origin!.id : e.id);
     if (made) {
       // Whatever this pass classified, the message is about the run that exists: it opens no question.
       const { choice: _choice, ...rest } = plan;
-      return { ...rest, label: { work: made.work, task: made.task }, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } };
+      return { ...rest, ...(picks ? { choice: null } : {}), label: { work: made.work, task: made.task }, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } };
     }
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
     const ask: StartAsk = {
-      message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt,
+      message: picks ? origin! : askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt,
       route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
-      classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: e.mentioned === true },
-      ...(e.roles ? { roles: e.roles } : {}),
+      // A pick answers the bot's own question, so its request is addressed to the bot, as it was classified.
+      classified: { text: c.text, jev: c.jev, jevError: c.jevError, images, taskProject: c.taskProject, addressed: picks || e.mentioned === true },
+      // The roles a pick's request mentioned are not kept, and its work is the one picked.
+      ...(e.roles && !picks ? { roles: e.roles } : {}),
+      ...(picks ? { pick: { holder: askedOf(e) } } : {}),
     };
-    return startFor(claim, ask, plan, signal, rateLimited);
+    if (!picks) return startFor(claim, ask, plan, signal, rateLimited);
+    // The request is in the channel its thread was opened in: Discord's word for that id, as for a new request.
+    const kind = await d.kinds.of(bound!.parentChannelId, signal, true);
+    if (signal.aborted) throw new Stopped('stopped');
+    // The question is answered, whatever the gate says of the start.
+    return startFor(claim, ask, { ...plan, choice: null }, signal, kind === 'rate-limited');
   }
 
   /**
@@ -781,13 +804,13 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function launch(claim: string, ask: StartAsk, plan: Plan, decided: { verdict: ReturnType<typeof startGate>; began: number }, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
-    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel), !!placeOf(ask.message.channelId, view()).bound)) });
+    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel), !!ask.pick || !!placeOf(ask.message.channelId, view()).bound)) });
     const { verdict, began } = decided;
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
     const requestId = verdict.plan.requestId;
     const args = spawnRequest(verdict.plan);
-    const reserved = s.store.reserve(verdict.plan, claim);
+    const reserved = s.store.reserve(verdict.plan, claim, ask.pick?.holder.id);
     if (reserved === 'lost') throw new Error('The message is no longer this pass\'s to settle');
     if (reserved === 'exists') return { ...plan, start: { requestId, outcome: await reconcile(s.store.get(requestId)!, null, signal) } };
     // The last thing before the call: how old the reading the gate decided on is now. The gate read
@@ -828,7 +851,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A spawn's thread is opened in the channel its parent's thread is in: that is the channel Discord's word is needed for.
     const where = ask.spawn ? placeOf(ask.message.channelId, view()).bound?.parentChannelId ?? ask.message.channelId : ask.message.channelId;
     const verdict = startGate(ask, facts, {
-      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id),
+      routeNow: routeAgain, unchanged: d.store.unchanged(ask.message.id) && (!ask.pick || d.store.unchanged(ask.pick.holder.id)),
       settings: s.settings(), owner: d.current().owner || null, gate: view(),
       person: id => d.intake.people.get(id), registry: () => d.intake.registryNow(), starts: s.store, window: d.store.windows,
       running: d.current().running, kind: d.kinds.known(where) ?? (rateLimited ? 'rate-limited' : null),
@@ -1011,11 +1034,12 @@ export function createBotIntake(d: BotIntakeDeps) {
 
   /**
    * What the bot would say about this classification. Nothing here starts anything: a route that may
-   * start gets this dry reply first, and `startFor` replaces it. No question's answer starts a run.
+   * start gets this dry reply first, and `startFor` replaces it. A question's answer starts a run only
+   * as a pick (`planFor`), which is routed and gated like any request.
    */
   async function replyFor(
     c: Classification, author: string, about: { request: string; messageId: string },
-    live: { on: boolean; mayStart: boolean; why: say.DryWhy | null; plain: (work: string) => string; reach: say.Reach }, signal: AbortSignal,
+    live: { on: boolean; mayStart: boolean; numberStarts: boolean; why: say.DryWhy | null; plain: (work: string) => string; reach: say.Reach }, signal: AbortSignal,
   ): Promise<Plan> {
     const o = c.outcome;
     const row = c.row;
@@ -1035,12 +1059,14 @@ export function createBotIntake(d: BotIntakeDeps) {
       // for one. A collaborator who may start runs is told that sending it again with its tag starts it.
       const machine = await machineNote(author, o.options, signal);
       if (author !== (d.current().owner || null)) return { ...base, state: 'replied', reply: placed(say.twoRoutes(o.options, machine, live.on, live.reach, live.mayStart && o.options.every(x => x.seats.length === 1))) };
-      // No answer starts a run. The question says the request sent again with its tag starts it only
-      // when every option runs on one seat: the start gate refuses paired work. Every channel starts
-      // every work type, so the channel is not asked.
+      // The owner's number under a question about their channel request starts it (NM-3886), and the
+      // question says so only when every option runs on one seat: the start gate refuses paired work.
+      // A question about a later message in the thread says the request sent again with its tag starts
+      // it. Every channel starts every work type, so the channel is not asked.
       const startable = o.options.every(x => x.seats.length === 1);
-      const does: say.AnswerDoes = !live.mayStart ? 'dry' : startable ? 'resend' : 'paired';
-      const choice = { options, ...about };
+      const does: say.AnswerDoes = !live.mayStart ? 'dry' : !startable ? 'paired' : live.numberStarts ? 'start' : 'resend';
+      // Only a question that says its answer starts the request can be answered into a run (`OpenChoice.starts`).
+      const choice = { options, ...about, ...(does === 'start' ? { starts: true } : {}) };
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
       if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };
       return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };

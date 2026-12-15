@@ -208,9 +208,13 @@ and summary channels**). For each new message from an allowed user it reacts
 with 👀, opens a thread under the message and replies there: the route it would
 take, the two-option question when Jev is unsure, or a refusal. In a thread the bot opened for the owner's message,
 the owner's typed replies continue there: a number answers the question, and
-`#work` corrects the route. Each shows the route and starts nothing: a reply in
-a thread never starts a run. To start a request the bot asked about, the owner
-sends it again in the channel with its `#work` tag.
+`#work` corrects the route. With starting runs off, each shows the route and
+starts nothing. With it on, the owner's number under the question about their
+own channel request starts that request with the picked work, once (NM-3886):
+the request is still the channel message, and the start gate checks it and the
+number together. A request or number that arrived before starting last came
+on, or before a reload, is told to send the request again in the channel. A
+`#work` correction and any other reply in a thread start nothing.
 
 Only the owner is asked a question, because only the owner's replies are read
 in a thread. Anyone else whose request has two possible routes is shown both
@@ -404,8 +408,9 @@ when all of these hold, read again just before the spawn call:
 
 - The owner (`ownerDiscordUserId`) typed it as a new message in a configured
   channel. A Discord reply, forward, quote, edit, webhook, bot or `#dry` starts
-  nothing. So does every reply in a thread, an answer to the bot's question
-  included, and nothing typed in a run's Discord thread reaches the run.
+  nothing. So does every reply in a thread, with one exception: the owner's
+  number under the bot's question about their own channel request starts that
+  request (NM-3886). Nothing typed in a run's Discord thread reaches the run.
 - The configured channel is a text or announcement channel, by Discord's own
   word for its id (`GET /channels/{id}`, asked once per id and load). A thread
   has an id like a channel's, so the Channels page refuses to save a record

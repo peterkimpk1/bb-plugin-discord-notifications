@@ -82,10 +82,13 @@ export interface BoundThread {
 /**
  * A question the bot asked: the work types on offer, and the request they were offered for. A
  * thread can hold a follow-up as well as its first message, so the question names its own request;
- * a pick is applied to that one and labels that one.
+ * a pick is applied to that one and labels that one. `starts` is set only on a question that said
+ * its answer starts the request (NM-3886): the request, read whole when it was asked, with its role
+ * mentions and under the seal of that moment, was one a start could be made for. A question that
+ * said anything else is never answered into a run, whatever its request reads as later.
  */
-export interface OpenChoice { options: string[]; request: string; messageId: string }
-const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/) });
+export interface OpenChoice { options: string[]; request: string; messageId: string; starts?: boolean }
+const choiceSchema = z.object({ options: z.array(z.string()).min(1), request: z.string(), messageId: z.string().regex(/^\d{1,20}$/), starts: z.boolean().optional() });
 export const toChoice = (stored: string | null): OpenChoice | null => {
   if (!stored) return null;
   try { const parsed = choiceSchema.safeParse(JSON.parse(stored)); return parsed.success ? parsed.data : null; } catch { return null; }
