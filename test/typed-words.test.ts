@@ -73,6 +73,8 @@ test('a name not shaped like a name and a link not made of snowflakes are not sh
   assert.equal(named('Ana (QA)'), '- Ana (QA): 1 run, no open PRs');
   assert.equal(named('<>@/'), '- (unnamed): 1 run, no open PRs');
   assert.match(named('A'.repeat(60)), /^- A{31}…: /);
+  assert.equal(named('Ana __x__'), '- Ana x: 1 run, no open PRs');
+  assert.equal(named('Jose\u0301'), '- Jos\u00e9: 1 run, no open PRs');
   assert.equal(renderRunLine({ title: 'Fix it', stand: 'working', link: { guildId: 'evil.example', threadId: '1'.repeat(18) } }), '- Working: Fix it');
   assert.equal(renderSummary([{ countLine: { n: 0, what: 'more-runs' } }]), '');
 });
@@ -320,6 +322,8 @@ test('a word must mention the bot, and a word with a file is a request with a fi
     }
     // The bare word was said to someone: no reply, and no one-word request started.
     assert.equal(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', bare)[0]!.state, 'ignored');
+    // The word with a file went to routing as a request with a file: it was not dropped.
+    assert.notEqual(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', withFile)[0]!.state, 'ignored');
     assert.deepEqual(t.repliesIn(bare), []);
     assert.equal(t.world.spawns.length, 0);
   } finally {
@@ -338,10 +342,15 @@ test('status gives BB one deadline for all its reads, and never says none while 
 });
 
 test('past the newest starts read, mine and status say older ones were not read rather than none', async () => {
-  const records = Array.from({ length: 5_000 }, (_, i) => record(10 + i, { authorId: OWNER, state: 'cleared', runThreadId: null }));
+  const records = Array.from({ length: 5_001 }, (_, i) => record(10 + i, { authorId: OWNER, state: 'cleared', runThreadId: null }));
   const { text } = answersWith(records);
   assert.deepEqual(await text('mine', CAL), ['**Your last runs from Discord.** None among the newest starts I read.']);
   const status = await text('status', CAL);
   assert.ok(status.includes('Only the newest starts from Discord were read; older ones are not counted.'), status.join('\n'));
   assert.ok(!status.some(l => /None right now/.test(l)));
+});
+
+test('exactly as many starts as the window holds is a full window, not a cut one', async () => {
+  const { text } = answersWith(Array.from({ length: 5_000 }, (_, i) => record(10 + i, { authorId: OWNER, state: 'cleared', runThreadId: null })));
+  assert.deepEqual(await text('mine', CAL), ['**Your last runs from Discord.** You have started none from Discord in the last 30 days.']);
 });

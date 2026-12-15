@@ -83,9 +83,11 @@ export function createAnswers(d: AnswerDeps) {
   /** The sender's start records, or everyone's for the owner's `status`, newest first. */
   function recordsFor(a: Asker, everyone: boolean): { records: StartRecord[]; capped: boolean } {
     if (!d.starts) return { records: [], capped: false };
-    const all = d.starts.recent(RECORDS_READ);
+    // One more than the cap is asked for, to tell a full window from one that has more.
+    const all = d.starts.recent(RECORDS_READ + 1);
+    const capped = all.length > RECORDS_READ;
     // Past the cap, older starts were not read: the reply says so rather than reading as none.
-    return { records: all.filter(r => everyone || r.authorId === a.authorId), capped: all.length >= RECORDS_READ };
+    return { records: all.slice(0, RECORDS_READ).filter(r => everyone || r.authorId === a.authorId), capped };
   }
 
   /** Where each record's run stands, reading BB for at most `READS_AT_ONCE` at a time. */
@@ -128,7 +130,8 @@ export function createAnswers(d: AnswerDeps) {
     const records = all.filter(r => r.state !== 'cleared');
     const confirmed = records.filter(r => r.state === 'confirmed' && r.runThreadId);
     const checked = new Set(confirmed.slice(0, BB_READS));
-    const found = await standsOf(records.filter(r => !confirmed.includes(r) || checked.has(r)), signal);
+    const unread = new Set(confirmed.slice(BB_READS));
+    const found = await standsOf(records.filter(r => !unread.has(r)), signal);
     const going = found.filter(f => GOING.has(f.stand) || f.stand === 'unconfirmed');
     const counts: CountLine[] = [
       { n: found.filter(f => f.stand === 'unknown').length, what: 'unread' },

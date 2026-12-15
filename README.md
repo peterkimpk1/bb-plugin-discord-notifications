@@ -352,7 +352,8 @@ Only the word by itself, mentioning the bot and with no file, counts:
 `status page shows the wrong date #chore` is a request like any other and may
 start a run. Without the mention, a bare word in a channel that reads every
 message is ignored (it was said to someone else; it is not a one-word request),
-and in a run's thread it goes to the run like any reply. `status` reads BB for
+and in a run's thread it goes to the run like any reply. A word with a file is
+a request with a file, read as one. `status` reads BB for
 at most 15 seconds in all; runs it did not reach are counted as not read. A run is named by its request's title only in the channel it was started
 from; runs from other channels are counted. A start BB has not confirmed is
 listed as not confirmed. Every line is at most 140 characters. Which sources

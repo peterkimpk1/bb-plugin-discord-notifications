@@ -69,7 +69,7 @@ export interface WorkloadLine {
 /** A People name as a line shows it: what it has of a name's characters, at most 32, or a placeholder when nothing is left. */
 export function personName(name: string): string {
   // Characters a name may show; anything else (a mention's <@&>, markup, a link's slashes) is dropped.
-  const kept = name.replace(/[^\p{L}\p{N} .'_(),&-]/gu, '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
+  const kept = name.normalize('NFC').replace(/[^\p{L}\p{M}\p{N} .'(),&-]/gu, '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
   if (!kept) return '(unnamed)';
   return kept.length > 32 ? `${kept.slice(0, 31).trimEnd()}…` : kept;
 }

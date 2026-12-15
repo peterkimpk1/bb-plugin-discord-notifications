@@ -670,7 +670,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (word && d.intake.images.of(e.id).length === 0) return wordFor(word, e, channel, signal);
     // A bare word in a channel that reads every message is said to someone, not asked of the bot:
     // it is neither answered nor read as a one-word request. In a run's thread it goes to the run.
-    if (d.words && !bound && e.mentioned !== true && wordOf(e.text)) return { state: 'ignored', why: 'a word without a mention', reply: null, label: none, row: null };
+    if (d.words && !bound && e.mentioned !== true && wordOf(e.text) && d.intake.images.of(e.id).length === 0) return { state: 'ignored', why: 'a word without a mention', reply: null, label: none, row: null };
     const acts = !!bound && mayReply(e.authorId, bound, view());
     // A spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
     const body = bound && !open && d.starts && acts ? spawnBody(e.text) : null;
