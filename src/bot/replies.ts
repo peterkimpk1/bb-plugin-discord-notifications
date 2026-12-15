@@ -15,7 +15,10 @@
  * anything else someone wrote, whatever a reply's full form holds. The name of the Discord thread a
  * reply goes into is a summary line too (`threadName`), in every channel: the request's name
  * (`requestTitle`), made of the request's own words. They are already in the channel, on the message
- * the thread is opened on, and the outbox seals the name like every other text it sends.
+ * the thread is opened on, and the outbox seals the name like every other text it sends. The words
+ * typed at the bot (`words.ts`) show two more typed values: a run's request title, the name of its
+ * Discord thread, only in the channel the run started from; and the name the owner entered on a
+ * People record, only when it is shaped like a name.
  *
  * A summary still says how to act on it. Where a reply asks for the request again with its work
  * named, the summary says the work is named with a hashtag and shows one (`hashtag`).
@@ -154,7 +157,7 @@ const FIXED = {
   'status-none-all': '**Open runs from Discord.** None right now.',
   'status-none-own': '**Your open runs from Discord.** None right now.',
   'mine-head': '**Your last runs from Discord.**',
-  'mine-none': '**Your last runs from Discord.** You have started none here in the last 30 days.',
+  'mine-none': '**Your last runs from Discord.** You have started none from Discord in the last 30 days.',
   'workload-all': '**Workload.** Open runs and pull requests per person.',
   'workload-own': '**Your workload.** Open runs and pull requests.',
   'workload-off': '**Workload.** Factory did not answer, so nothing was counted. Check that the Factory plugin is running.',

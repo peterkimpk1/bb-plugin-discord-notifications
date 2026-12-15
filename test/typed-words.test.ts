@@ -8,7 +8,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { renderSummary, wordReply, MAX_FIXED_REPLY } from '../src/bot/replies.ts';
+import { render, renderSummary, wordReply, MAX_FIXED_REPLY } from '../src/bot/replies.ts';
+import { createAnswers, type AnswerDeps } from '../src/bot/answers.ts';
+import type { StartRecord } from '../src/bot/starts.ts';
+import type { Person } from '../src/intake/people.ts';
 import { MAX_LINE, renderCountLine, renderRunLine, renderWorkloadLine, wordOf, type Stand } from '../src/bot/words.ts';
 import { BOT_USER } from './fakes/discord.ts';
 import { AK, CH, NO_RECORD, PETER, hostSetup, until, type Host } from './fakes/host.ts';
@@ -209,6 +212,108 @@ test('workload with no Factory says Factory did not answer, and a summary channe
     const summary = await answer(t, 'workload', AK);
     assert.match(summary, /Some sources could not be read/);
     assert.doesNotMatch(summary, /a reason with words/);
+  } finally {
+    await t.stop();
+  }
+});
+
+// ── The answers on their own, against small fakes ─────────────────────────────────────────────────
+
+const OWNER = '100000000000000001';
+const BEA = '100000000000000002';
+const CAL = '100000000000000003';
+const record = (n: number, over: Partial<StartRecord> = {}): StartRecord => ({
+  requestId: String(1_400_000_000_000_000_000n + BigInt(n)), channel: 'factory', authorId: BEA, state: 'confirmed', runThreadId: `thr_run${n}`,
+  title: `Request ${n}`, sentAt: 1_000_000 - n, ...over,
+} as StartRecord);
+function answersWith(records: StartRecord[], extra: Partial<AnswerDeps> = {}) {
+  const reads: string[] = [];
+  const answers = createAnswers({
+    starts: { recent: limit => records.slice(0, limit) },
+    store: { thread: () => null, childThread: () => null },
+    stand: async runId => { reads.push(runId); return 'working'; },
+    guildOf: () => null,
+    people: {
+      get: id => (id === BEA ? { discordUserId: BEA, name: 'Bea', githubLogin: 'bea' } as Person : null),
+      list: () => [{ discordUserId: BEA, name: 'Bea', githubLogin: 'bea' }, { discordUserId: CAL, name: 'Cal', githubLogin: null }] as Person[],
+    },
+    ...extra,
+  });
+  const text = async (word: 'status' | 'mine' | 'workload', authorId: string, level: 'full' | 'summary' = 'full') =>
+    render(await answers.answer(word, { authorId, owner: OWNER, channel: 'factory' }, new AbortController().signal), level).split('\n').filter(Boolean);
+  return { text, reads };
+}
+
+test('status names runs from this channel, counts the others, lists a start BB has not confirmed, and says how many it did not check', async () => {
+  const records = [
+    record(1, { channel: 'elsewhere', title: 'Private thing' }),
+    record(2, { state: 'unknown', runThreadId: null, title: 'Unconfirmed one' }),
+    record(3, { state: 'cleared', runThreadId: null, title: 'Cleared one' }),
+    ...Array.from({ length: 105 }, (_, i) => record(10 + i)),
+    record(200, { authorId: CAL, title: 'Cal run' }),
+  ];
+  const { text, reads } = answersWith(records);
+  const bea = await text('status', BEA);
+  assert.ok(bea.includes('- Not confirmed: Unconfirmed one'), bea.join('\n'));
+  assert.ok(!bea.some(l => /Private thing|Cleared one|Cal run/.test(l)));
+  assert.ok(bea.includes('1 more run in other channels.'), bea.join('\n'));
+  assert.ok(bea.includes('6 older runs not checked.'), bea.join('\n'));
+  assert.equal(reads.length, 100, 'at most 100 reads of BB');
+  assert.equal(bea.filter(l => l.startsWith('- ')).length, 10);
+  const owner = await text('status', OWNER);
+  assert.ok(owner[0]!.startsWith('**Open runs from Discord.**'));
+  assert.ok(!owner.some(l => /Private thing/.test(l)), 'a title from another channel is never shown');
+});
+
+test('mine is the sender\'s last five, from every channel, and says so when there are none', async () => {
+  const { text } = answersWith([record(1, { channel: 'elsewhere' }), ...Array.from({ length: 7 }, (_, i) => record(10 + i))]);
+  const lines = await text('mine', BEA);
+  assert.equal(lines.filter(l => l.startsWith('- ')).length + (lines.includes('1 more run in other channels.') ? 1 : 0), 5);
+  assert.deepEqual(await text('mine', CAL), ['**Your last runs from Discord.** You have started none from Discord in the last 30 days.']);
+});
+
+test('workload shows a line for each person asked and no one else, unknown for someone Factory left out, and source names to the owner only', async () => {
+  const asked: unknown[] = [];
+  const workload: AnswerDeps['workload'] = async input => {
+    asked.push(input);
+    return { now: NOW, unavailable: ['GitHub pull requests past the first 100 in acme/secret-repo'], people: [
+      person({ id: OWNER, name: 'x', githubLogin: null, owner: true }),
+      person({ id: '100000000000000999', name: 'Stranger', githubLogin: null, owner: false }),
+      { id: BEA, name: 'Bea', runs: 'broken' },
+    ] };
+  };
+  const { text } = answersWith([], { workload });
+  const owner = await text('workload', OWNER);
+  assert.ok(owner.includes('- Bea: runs unknown, PRs unknown'), owner.join('\n'));
+  assert.ok(owner.includes('- Cal: runs unknown, PRs unknown'), owner.join('\n'));
+  assert.ok(!owner.some(l => /Stranger/.test(l)));
+  assert.ok(owner.some(l => /secret-repo/.test(l)), 'the owner sees which source');
+  const bea = await text('workload', BEA);
+  assert.deepEqual((asked[1] as Asked).people.map(p => p.id), [BEA]);
+  assert.ok(bea.includes('Some sources could not be read, so their counts show as unknown.'));
+  assert.ok(!bea.some(l => /secret-repo/.test(l)), 'a collaborator is not told which source');
+  const summary = await text('workload', OWNER, 'summary');
+  assert.ok(!summary.some(l => /secret-repo/.test(l)));
+});
+
+test('a count too large for a line is shown as 9999+ and no line passes the cap', () => {
+  const line = renderWorkloadLine({ you: false, name: 'n'.repeat(32), runs: { seen: 'here', open: Number.MAX_SAFE_INTEGER, waiting: Number.MAX_SAFE_INTEGER }, prs: { draft: Number.MAX_SAFE_INTEGER, ready: Number.MAX_SAFE_INTEGER, why: null }, movedAt: 0, now: Number.MAX_SAFE_INTEGER });
+  assert.ok(line.length <= MAX_LINE, line);
+  assert.match(line, /9999\+ runs here \(9999\+ waiting\), 9999\+ PRs \+ 9999\+ drafts/);
+});
+
+test('a word must mention the bot, and a word with a file is a request with a file', async () => {
+  const t = await live();
+  try {
+    await t.setChannel({ trigger: 'every' });
+    const bare = t.send({ content: 'help', author: { id: AK }, channel_id: CH, mentions: [] });
+    const withFile = t.send({ content: 'help', author: { id: AK }, channel_id: CH, attachments: [{ id: '1400000000000000001', filename: 'shot.png', size: 10, content_type: 'image/png', width: 4, height: 3, url: `https://cdn.discordapp.com/attachments/${CH}/1400000000000000001/file?ex=1&is=1&hm=1&`, proxy_url: `https://media.discordapp.net/attachments/${CH}/1400000000000000001/file?ex=1&is=1&hm=1&` }] });
+    const asked = say(t, 'help', AK);
+    await until(() => t.repliesIn(asked).length > 0);
+    for (const id of [bare, withFile]) {
+      await until(() => !['queued', 'handling'].includes(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', id)[0]?.state ?? 'queued'));
+      assert.ok(!t.repliesIn(id).some(r => r.includes('**Ask:**')), `${id} was answered as the word`);
+    }
   } finally {
     await t.stop();
   }

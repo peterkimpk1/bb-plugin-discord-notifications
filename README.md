@@ -348,12 +348,17 @@ Four words typed at Claudia by themselves are answered and start nothing
   zero, and a person whose runs are in their own BB shows as not visible
   here, never as idle.
 
-Only the word by itself counts: `status page shows the wrong date #chore` is a
-request like any other and may start a run. A run is named by its request's
-title only in the channel it was started from; runs from other channels are
-counted. Every line is at most 140 characters. In a run's thread a bare word
-goes to the run like any reply; mention the bot to ask it instead. A word's
-reply thread is not bound to a request, so Factory does not list it.
+Only the word by itself, mentioning the bot and with no file, counts:
+`status page shows the wrong date #chore` is a request like any other and may
+start a run. In a channel that reads every message, and in a run's thread, a
+bare word without the mention is read as before (a request, or a reply to the
+run). A run is named by its request's title only in the channel it was started
+from; runs from other channels are counted. A start BB has not confirmed is
+listed as not confirmed. Every line is at most 140 characters. Which sources
+Factory could not read is named to the owner only. A word's reply thread is
+not bound to a request, so Factory does not list it. The owner's `workload` and
+`status` are posted in the thread under their message, so everyone who can
+read that channel sees them.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,

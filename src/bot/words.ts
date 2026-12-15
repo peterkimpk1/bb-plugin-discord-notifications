@@ -51,7 +51,7 @@ export function lineTitle(title: string): string {
 
 export function renderRunLine(r: RunLine): string {
   const link = r.link && SNOWFLAKE.test(r.link.guildId) && SNOWFLAKE.test(r.link.threadId) ? ` · https://discord.com/channels/${r.link.guildId}/${r.link.threadId}` : '';
-  return `- ${STAND_LABEL[r.stand] ?? 'Unknown'}: ${lineTitle(r.title)}${link}`;
+  return capped(`- ${STAND_LABEL[r.stand] ?? 'Unknown'}: ${lineTitle(r.title)}${link}`);
 }
 
 /** One person's workload, as Factory's `workload_get` counted it. */
@@ -73,7 +73,11 @@ export function personName(name: string): string {
 }
 
 const count = (n: number | null): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** A count as a line shows it: past 9,999 it is "9999+". */
+const shown = (n: number) => (n > 9_999 ? '9999+' : String(n));
+const plural = (n: number, one: string, many = `${one}s`) => `${shown(n)} ${n === 1 ? one : many}`;
+/** Whatever a line is made of, it ends at the cap. */
+const capped = (line: string) => (line.length > MAX_LINE ? `${line.slice(0, MAX_LINE - 1)}…` : line);
 
 /** How long ago, roughly: "5m", "3h", "2d". */
 export function ago(ms: number): string {
@@ -89,24 +93,25 @@ export function renderWorkloadLine(w: WorkloadLine): string {
   if (w.runs.seen === 'not-visible') runs = 'runs not visible here';
   else if (w.runs.seen === 'unknown' || !count(w.runs.open)) runs = 'runs unknown';
   else if (w.runs.open === 0) runs = `no open runs${here}`;
-  else runs = `${plural(w.runs.open, 'run')}${here}${count(w.runs.waiting) && w.runs.waiting > 0 ? ` (${w.runs.waiting} waiting)` : ''}`;
+  else runs = `${plural(w.runs.open, 'run')}${here}${count(w.runs.waiting) && w.runs.waiting > 0 ? ` (${shown(w.runs.waiting)} waiting)` : ''}`;
   let prs: string;
   if (w.prs.why === 'no-login') prs = 'no GitHub login';
   else if (w.prs.why === 'unavailable' || !count(w.prs.ready) || !count(w.prs.draft)) prs = 'PRs unknown';
   else if (w.prs.ready + w.prs.draft === 0) prs = 'no open PRs';
   else prs = [w.prs.ready > 0 ? plural(w.prs.ready, 'PR') : null, w.prs.draft > 0 ? plural(w.prs.draft, 'draft') : null].filter(Boolean).join(' + ');
   const moved = typeof w.movedAt === 'number' && Number.isFinite(w.movedAt) && Number.isFinite(w.now) ? ` · moved ${ago(w.now - w.movedAt)} ago` : '';
-  return `- ${w.you ? 'You' : personName(w.name)}: ${runs}, ${prs}${moved}`;
+  return capped(`- ${w.you ? 'You' : personName(w.name)}: ${runs}, ${prs}${moved}`);
 }
 
 /** A count a reply adds after its lines. */
-export type CountLine = { n: number; what: 'more-runs' | 'elsewhere' | 'unread' | 'more-people' };
+export type CountLine = { n: number; what: 'more-runs' | 'elsewhere' | 'unread' | 'unchecked' | 'more-people' };
 export function renderCountLine(c: CountLine): string | null {
   if (!count(c.n) || c.n === 0) return null;
   switch (c.what) {
     case 'more-runs': return `And ${plural(c.n, 'more run')}.`;
     case 'elsewhere': return `${plural(c.n, 'more run')} in other channels.`;
     case 'unread': return `${plural(c.n, 'run')} BB could not read just now.`;
+    case 'unchecked': return `${plural(c.n, 'older run')} not checked.`;
     case 'more-people': return `And ${plural(c.n, 'more person', 'more people')}.`;
   }
 }

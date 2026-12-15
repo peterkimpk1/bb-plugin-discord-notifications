@@ -663,10 +663,11 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A Retry press (`admitRetry`): never steered, spawned or classified, whatever it comes to.
     if (e.retry) return bound ? retryFor(e, claim, channel, bound, signal) : { state: 'ignored', why: 'the run this press retries has no thread now', reply: null, label: none, row: null };
     // A word typed at the bot by itself (`words.ts`): answered, never classified, steered or started.
-    // In a run's thread a bare word is a reply to the run like any other; one that mentions the bot is
-    // the word.
-    const word = d.words ? wordOf(e.text) : null;
-    if (word && (!bound || e.mentioned === true)) return wordFor(word, e, channel, signal);
+    // It must mention the bot: in a channel that reads every message a bare "help" may be said to
+    // someone else, and in a run's thread a bare word is a reply to the run like any other. A word
+    // with a file is a request with a file, read as one.
+    const word = d.words && e.mentioned === true ? wordOf(e.text) : null;
+    if (word && d.intake.images.of(e.id).length === 0) return wordFor(word, e, channel, signal);
     const acts = !!bound && mayReply(e.authorId, bound, view());
     // A spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
     const body = bound && !open && d.starts && acts ? spawnBody(e.text) : null;

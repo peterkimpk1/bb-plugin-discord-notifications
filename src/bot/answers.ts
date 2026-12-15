@@ -15,10 +15,14 @@ import type { StartRecord } from './starts.ts';
 import * as say from './replies.ts';
 import { GOING, type CountLine, type RunLine, type Stand, type Word, type WorkloadLine } from './words.ts';
 
-/** How many of the newest start records `status` reads: a start record is kept 30 days. */
-const STATUS_READS = 50;
-/** How many start records, of everyone's, a word reads to find the sender's. */
+/**
+ * How many start records, of everyone's, a word reads to find the sender's: a start record is kept
+ * 30 days, so this is every start of that window unless more than this many were made in it.
+ */
 const RECORDS_READ = 500;
+/** How many of BB's threads `status` reads, and how many at once. */
+const BB_READS = 100;
+const READS_AT_ONCE = 8;
 /** How many runs `status` names, and how many `mine` lists. */
 const STATUS_LINES = 10;
 const MINE_LINES = 5;
@@ -73,9 +77,20 @@ export function createAnswers(d: AnswerDeps) {
   }
 
   /** The sender's start records, or everyone's for the owner's `status`, newest first. */
-  function recordsFor(a: Asker, everyone: boolean, limit: number): StartRecord[] {
+  function recordsFor(a: Asker, everyone: boolean): StartRecord[] {
     if (!d.starts) return [];
-    return d.starts.recent(RECORDS_READ).filter(r => everyone || r.authorId === a.authorId).slice(0, limit);
+    return d.starts.recent(RECORDS_READ).filter(r => everyone || r.authorId === a.authorId);
+  }
+
+  /** Where each record's run stands, reading BB for at most `READS_AT_ONCE` at a time. */
+  async function standsOf(records: StartRecord[], signal: AbortSignal): Promise<{ record: StartRecord; stand: Stand }[]> {
+    const found: { record: StartRecord; stand: Stand }[] = new Array(records.length);
+    let next = 0;
+    const one = async () => {
+      for (let i = next++; i < records.length; i = next++) found[i] = { record: records[i]!, stand: await standOf(records[i]!, signal) };
+    };
+    await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, records.length) }, one));
+    return found;
   }
 
   /** Lines for runs: named when started in this channel, counted otherwise. */
@@ -91,19 +106,26 @@ export function createAnswers(d: AnswerDeps) {
 
   async function status(a: Asker, signal: AbortSignal): Promise<say.Reply> {
     const everyone = isOwner(a);
-    const records = recordsFor(a, everyone, STATUS_READS).filter(r => r.state !== 'cleared');
-    const found = await Promise.all(records.map(async record => ({ record, stand: await standOf(record, signal) })));
-    const going = found.filter(f => GOING.has(f.stand));
-    const unread = found.filter(f => f.stand === 'unknown').length;
-    const tail: say.SummaryLine[] = unread > 0 ? [{ countLine: { n: unread, what: 'unread' } }] : [];
+    // A start BB has not confirmed may be running: it is listed as such, with no read of BB. Every
+    // confirmed one is read, the newest first, up to `BB_READS`; the rest are counted as not checked.
+    const records = recordsFor(a, everyone).filter(r => r.state !== 'cleared');
+    const confirmed = records.filter(r => r.state === 'confirmed' && r.runThreadId);
+    const checked = new Set(confirmed.slice(0, BB_READS));
+    const found = await standsOf(records.filter(r => !confirmed.includes(r) || checked.has(r)), signal);
+    const going = found.filter(f => GOING.has(f.stand) || f.stand === 'unconfirmed');
+    const counts: CountLine[] = [
+      { n: found.filter(f => f.stand === 'unknown').length, what: 'unread' },
+      { n: confirmed.length - checked.size, what: 'unchecked' },
+    ];
+    const tail: say.SummaryLine[] = counts.filter(c => c.n > 0).map(c => ({ countLine: c }));
     if (!going.length) return say.wordReply([{ say: everyone ? 'status-none-all' : 'status-none-own' }, ...tail]);
     return say.wordReply([{ say: everyone ? 'status-all' : 'status-own' }, ...runLines(going, a, STATUS_LINES), ...tail]);
   }
 
   async function mine(a: Asker, signal: AbortSignal): Promise<say.Reply> {
-    const records = recordsFor(a, false, MINE_LINES);
+    const records = recordsFor(a, false).slice(0, MINE_LINES);
     if (!records.length) return say.wordReply([{ say: 'mine-none' }]);
-    const found = await Promise.all(records.map(async record => ({ record, stand: await standOf(record, signal) })));
+    const found = await standsOf(records, signal);
     return say.wordReply([{ say: 'mine-head' }, ...runLines(found, a, MINE_LINES)]);
   }
 
@@ -124,16 +146,20 @@ export function createAnswers(d: AnswerDeps) {
       if (signal.aborted) throw error;
       return say.wordReply([{ say: 'workload-off' }]);
     }
-    const people = read.people.flatMap(p => { const x = personSchema.safeParse(p); return x.success ? [x.data] : []; });
-    // A collaborator's answer is their own line and nothing else, whatever Factory sent back.
-    const shown = everyone ? people : people.filter(p => p.id === a.authorId);
+    const answered = new Map<string, z.infer<typeof personSchema>>();
+    for (const p of read.people) { const x = personSchema.safeParse(p); if (x.success && !answered.has(x.data.id)) answered.set(x.data.id, x.data); }
+    // One line per person asked, and no one else, whatever Factory sent back: a collaborator's answer
+    // is their own line. Someone Factory left out, or answered in another shape, reads as unknown.
+    const missing = { runs: { seen: 'unknown', open: null, waiting: null }, prs: { draft: null, ready: null, why: 'unavailable' }, lastMovedAt: null } as const;
+    const shown = asked.map(p => ({ ...missing, ...answered.get(p.id), id: p.id, name: p.name }));
     const lines: say.SummaryLine[] = shown.slice(0, WORKLOAD_LINES).map(p => ({ workloadLine: {
       you: p.id === a.authorId, name: p.name, runs: p.runs, prs: p.prs, movedAt: p.lastMovedAt, now: read.now,
     } satisfies WorkloadLine }));
     if (shown.length > WORKLOAD_LINES) lines.push({ countLine: { n: shown.length - WORKLOAD_LINES, what: 'more-people' } });
     if (shown.some(p => p.runs.seen === 'not-visible')) lines.push({ say: 'workload-hidden' });
-    if (read.unavailable.length) lines.push({ say: 'workload-partial' });
-    return say.wordReply([{ say: everyone ? 'workload-all' : 'workload-own' }, ...lines], read.unavailable);
+    if (read.unavailable.length > 0 || shown.some(p => !answered.has(p.id))) lines.push({ say: 'workload-partial' });
+    // Which sources were not read is named to the owner only: a name can carry a repository's.
+    return say.wordReply([{ say: everyone ? 'workload-all' : 'workload-own' }, ...lines], everyone ? read.unavailable : []);
   }
 
   return {

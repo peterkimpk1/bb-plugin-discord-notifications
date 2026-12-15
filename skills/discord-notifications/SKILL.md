@@ -1001,10 +1001,12 @@ thread gets the dry reply.
 
 ### Words typed at the bot: status, mine, help, workload
 
-A message that is one of four words by itself is answered and starts nothing
-(`src/bot/words.ts`, `src/bot/answers.ts`, FV-60 and FV-67). Case does not
-matter and one closing `.`, `!` or `?` is allowed; any other word in the
-message makes it a request like any other.
+A message that is one of four words by itself, mentions the bot and carries
+no file is answered and starts nothing (`src/bot/words.ts`,
+`src/bot/answers.ts`, FV-60 and FV-67). Case does not matter and one closing
+`.`, `!` or `?` is allowed; any other word in the message makes it a request
+like any other. Without the mention (a channel that reads every message, a
+run's thread) the word is read as before.
 
 | Word | Owner gets | Anyone else gets |
 | --- | --- | --- |
@@ -1017,11 +1019,14 @@ message makes it a request like any other.
   Where it stands is the card's reading of BB now. The title is the request's
   own (the Discord thread's name), shown only in the channel the run started
   from; runs from other channels are counted. The link needs the server, which
-  the gateway names once it is connected.
+  the gateway names once it is connected. A start BB has not confirmed is
+  listed as Not confirmed; `status` reads BB for at most 100 runs, eight at a
+  time, and counts the rest as not checked.
 - `workload` calls the Factory plugin's `workload_get` with the People records
   (Discord id, name, GitHub login, owner or not). A count Factory could not
   read says unknown, and the sources it named are listed in a full channel
-  (a summary channel says only that some were not read). A collaborator with
+  to the owner (a collaborator, and a summary channel, are told only that some
+  were not read). Someone Factory left out reads as unknown. A collaborator with
   no run here reads "runs not visible here": their own BB's runs are not
   visible to this one. Factory not installed or not answering says so.
 - Every line is at most 140 characters (`test/typed-words.test.ts`).
