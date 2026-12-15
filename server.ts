@@ -250,7 +250,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     },
   };
   /** Root threads started outside intake (NM-3933): counted, never stopped. */
-  const outside = createOutsideLog(intake.db);
+  const outside = createOutsideLog(intake.db, seal);
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
   // A project with an environment command gets its worktree from that command, on the run's machine (`workspace.ts`).
   registerWorkspaceProvider(bb, { db: intake.db, seal, environments: () => parseProjectEnvironments(current.projectEnvironments) });
@@ -357,8 +357,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
    * created. Its machine and model are read after: the machine from its environment, which may not be
    * provisioned yet, so a thread still missing either is read again when it turns active.
    */
+  /** Threads read once with their environment known: never read again, whatever a value came to. */
+  const outsideRead = new Set<string>();
   const fillOutside = async (thread: Thread) => {
     const signal = lifecycle.signal;
+    if (thread.environmentId) outsideRead.add(thread.id);
     // Each read on its own: one that fails leaves only its own value unknown.
     const read = async <T>(call: () => Promise<T>): Promise<T | null> => { try { return await bounded(call(), signal, HOST_MS); } catch { return null; } };
     const environmentId = thread.environmentId;
@@ -370,7 +373,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     if (outside.record(thread)) return fillOutside(thread).catch(() => undefined);
   });
   bb.events.on('thread.active', ({ thread }) => {
-    if (outside.missing(thread.id)) return fillOutside(thread).catch(() => undefined);
+    if (!outsideRead.has(thread.id) && outside.missing(thread.id)) return fillOutside(thread).catch(() => undefined);
   });
   bb.events.on('thread.idle', ({ thread }) => { rested(thread); return terminal(thread, false); });
   bb.events.on('thread.failed', ({ thread }) => { rested(thread); return terminal(thread, true); });
@@ -616,11 +619,17 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
           json,
         },
         async run(input, ctx) {
-          const r = await bot.startFromCommand({ person: input.options.person, channel: input.options.channel, text: input.positionals.request }, ctx.signal ?? lifecycle.signal);
+          const r = await bot.startFromCommand({ person: input.options.person, channel: input.options.channel, text: input.positionals.request, fromThread: ctx.threadId ?? null }, ctx.signal ?? lifecycle.signal);
+          // Still open: the request may yet start, or has started and BB has not confirmed it, or waits on
+          // a question in its Discord thread. Sending it again would be a second request, so it is not a failure.
+          const open = r.state === 'queued' || r.state === 'handling' || r.state === 'unconfirmed' || r.state === 'asked';
+          const again = r.requestId ? ` Do not send it again; it is request ${r.requestId}.` : '';
           const said = r.state === 'started' ? `Started ${r.work} as BB thread ${r.runThreadId}. Its Discord thread is ${r.discordThreadId}.`
-            : r.state === 'queued' || r.state === 'handling' ? `Still being handled; request ${r.requestId}.`
-              : `${r.state}${r.why ? `: ${r.why}` : ''}${r.requestId ? ` (request ${r.requestId})` : ''}`;
-          return { exitCode: r.state === 'started' ? 0 : 1, stdout: input.options.json ? `${JSON.stringify(r, null, 2)}\n` : `${said}\n` };
+            : r.state === 'asked' ? `Asked which kind of work it is, in its Discord thread ${r.discordThreadId}; the answer there starts it.${again}`
+              : r.state === 'unconfirmed' ? `Sent to BB, which has not confirmed the thread yet.${again}`
+                : open ? `Still being handled.${again}`
+                  : `${r.state}${r.why ? `: ${r.why}` : ''}${r.requestId ? ` (request ${r.requestId})` : ''}`;
+          return { exitCode: r.state === 'started' || open ? 0 : 1, stdout: input.options.json ? `${JSON.stringify({ ...r, final: !open }, null, 2)}\n` : `${said}\n` };
         },
       }),
       classify: cliCommand({

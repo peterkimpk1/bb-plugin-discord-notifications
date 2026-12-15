@@ -6,9 +6,12 @@
  * A root thread this plugin hears created whose origin is not this plugin is logged once, by its id,
  * with when, its origin plugin, its machine, provider and model. A start made in Discord or through
  * the `start` command is this plugin's own (`spawnRequest`), so it is never logged. A child thread is
- * part of its root's run, and is not logged either. No title, request or other text is kept.
+ * part of its root's run, and a hidden thread is a helper no person started: neither is logged. It
+ * counts forks and other plugins' roots (automations, desks), which Factory names otherwise. No
+ * title, request or other text is kept; an id or model name the sealer would change is not kept either.
  */
 import type { Db } from '../db.ts';
+import type { Sealer } from '../egress.ts';
 import { PLUGIN_ID } from '../bot/starts.ts';
 
 /** Appended after every other list in `db.ts`. */
@@ -24,16 +27,17 @@ export interface CreatedThread {
   parentThreadId: string | null;
   originPluginId: string | null;
   providerId: string;
+  visibility: string;
 }
 
 /** A root thread whose start did not pass this plugin's start gate. */
-export const startedOutside = (t: Pick<CreatedThread, 'parentThreadId' | 'originPluginId'>): boolean =>
-  t.parentThreadId === null && t.originPluginId !== PLUGIN_ID;
+export const startedOutside = (t: Pick<CreatedThread, 'parentThreadId' | 'originPluginId' | 'visibility'>): boolean =>
+  t.parentThreadId === null && t.originPluginId !== PLUGIN_ID && t.visibility !== 'hidden';
 
-/** Ids and names as BB issues them; anything else is not kept. */
-const shape = (value: string | null | undefined): string | null => (typeof value === 'string' && /^[A-Za-z0-9._:/@-]{1,120}$/.test(value) ? value : null);
-
-export function createOutsideLog(db: Db) {
+export function createOutsideLog(db: Db, seal: Sealer) {
+  /** One line of at most 120 characters that the sealer leaves as it is; anything else is not kept. */
+  const shape = (value: string | null | undefined): string | null =>
+    typeof value === 'string' && /^\S{1,120}$/.test(value) && seal.text(value) === value ? value : null;
   return {
     /** Logs a root thread started outside intake. True the first time only; any other thread is not logged. */
     record(t: CreatedThread): boolean {

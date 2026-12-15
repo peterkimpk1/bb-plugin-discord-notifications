@@ -1256,14 +1256,22 @@ message is then that person's own Discord message that mentions the bot: the
 same ledger row, route, start gate, thread and card. It refuses, posting
 nothing, a person with no People record, a collaborator while collaborators may
 not start runs, a channel with no Discord channel, a request the sealer would
-change, the bot not running, intake paused or starting off. Everything else is
-the start gate's, which answers in the request's thread as it does for a typed
-message. It prints the state the request settled in (`started`, `refused`,
-`asked` and so on), why, the request's id, its Discord thread and the BB thread
-it started. It exits 0 only for `started`.
+change, a request that quotes a line (`> `, outside code), the bot not running,
+intake paused or starting off. Called from inside a run this plugin started, it
+starts work only for that run's starter. Everything else is the start gate's,
+which answers in the request's thread as it does for a typed message.
+
+It prints the state the request settled in, why, the request's id, its Discord
+thread and the BB thread it started (`--json` adds `final`). It exits 0 for
+`started` and for a request still open: `asked` (the answer in its Discord
+thread starts it), `unconfirmed` (BB has not confirmed the thread yet), or
+`queued`/`handling` after two minutes. Do not send an open request again: each
+call posts a new message, which is a second request. It exits 1 for a request
+that ended without starting.
 
 A root BB thread started any other way (over BB's MCP endpoint, in BB, by
-another plugin) has no gate record. The plugin logs each once as **started
+another plugin, or a fork) has no gate record. A hidden helper thread is not
+counted. The plugin logs each once as **started
 outside intake**, with its machine, provider and model and no text
 (`intake_outside`, `src/intake/outside.ts`), and counts them in `status`
 (`intake.outsideIntake`) and on the Intake page. Nothing stops such a start: the

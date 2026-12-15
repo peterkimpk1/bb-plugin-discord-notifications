@@ -60,6 +60,8 @@ export interface FakeThread {
   status?: string;
   /** The thread's last assistant text, as `threads.output` gives it; unset is none. */
   output?: string | null;
+  /** The model BB says the thread runs on (`defaultExecutionOptions`); unset is gpt-5.5. */
+  model?: string;
   /** The pull request on the thread's environment, as the GitHub PR Status plugin's `pullRequests` gives it; unset is none. */
   pullRequest?: string;
 }
@@ -183,7 +185,7 @@ interface FakeHost {
     behavior: {
       callRpc(method: string, input: unknown): Promise<unknown>;
       runService(name: string): { controller: AbortController; done: Promise<unknown> };
-      runCli(argv: string[]): Promise<{ stdout: string; stderr?: string; exitCode?: number }>;
+      runCli(argv: string[], ctx?: { threadId?: string }): Promise<{ stdout: string; stderr?: string; exitCode?: number }>;
       setSettings(patch: Record<string, unknown>): Promise<unknown>;
       emitThreadEvent(type: string, payload: unknown): Promise<unknown>;
     };
@@ -333,7 +335,7 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       },
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
       // The model a thread runs on, read for a thread started outside intake (NM-3933).
-      defaultExecutionOptions: async ({ threadId }: { threadId: string }) => (bbWorld.threads.some(t => t.id === threadId) ? { model: 'gpt-5.5', permissionMode: 'auto', reasoningLevel: 'high' } : null),
+      defaultExecutionOptions: async ({ threadId }: { threadId: string }) => (() => { const t = bbWorld.threads.find(x => x.id === threadId); return t ? { model: t.model ?? 'gpt-5.5', permissionMode: 'auto', reasoningLevel: 'high' } : null; })(),
       // The thread's last assistant text, as GET /threads/:id/output assembles it.
       output: async ({ threadId }: { threadId: string }) => {
         const t = bbWorld.threads.find(x => x.id === threadId);

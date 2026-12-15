@@ -38,7 +38,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { createStartStore, dayOf, REDACTED, type StartSettings } from './starts.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
-import { placeOf } from './gate.ts';
+import { placeOf, quotesText } from './gate.ts';
 import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPlace } from './history.ts';
 import { createBotStore, tokenHash, type MessageState } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
@@ -319,7 +319,7 @@ export function createBot(
    * not start runs, and a request the seal would change. Everything else is the start gate's.
    * It waits for the message to settle, at most `waitMs`; a start still being made is `handling`.
    */
-  async function startFromCommand(input: { person: string; channel: string; text: string; waitMs?: number }, signal: AbortSignal): Promise<CommandStart> {
+  async function startFromCommand(input: { person: string; channel: string; text: string; waitMs?: number; fromThread?: string | null }, signal: AbortSignal): Promise<CommandStart> {
     const no = (why: string): CommandStart => ({ state: 'refused', why, requestId: null, discordThreadId: null, runThreadId: null, work: null, title: null });
     const s = settings.current();
     if (!s.token || !isBotToken(s.token) || !botRunning()) return no('the Discord bot is not running');
@@ -331,6 +331,10 @@ export function createBot(
     const person = people.find(p => p.discordUserId === input.person.trim()) ?? (named.length === 1 ? named[0]! : null);
     if (!person) return no(named.length > 1 ? 'more than one People record has that name; give the Discord user id' : 'no People record names that person');
     if (person.discordUserId !== s.owner && !s.starts.collaborators) return no('only the owner\'s requests start runs');
+    // Called from inside a run this plugin started: the run's agent asks for its own starter only, never
+    // for anyone else, so a collaborator's run cannot start work on the owner's machine.
+    const caller = input.fromThread ? intake.db.prepare('SELECT author_id FROM bot_starts WHERE run_thread_id=?').get(input.fromThread) as { author_id: string } | undefined : undefined;
+    if (caller && caller.author_id !== person.discordUserId) return no('a run may start work only for the person who started it');
     const where = input.channel.trim().toLowerCase();
     const channel = intake.channels.list().find(c => c.id === where || c.name.trim().toLowerCase() === where.replace(/^#/, ''));
     if (!channel?.discordChannelId) return no(channel ? 'that channel record names no Discord channel' : 'no channel record has that name');
@@ -338,6 +342,8 @@ export function createBot(
     if (!text) return no('the request is empty');
     if (text.length > COMMAND_REQUEST_MAX) return no(`the request is longer than ${COMMAND_REQUEST_MAX} characters`);
     if (intake.seal.text(text) !== text) return no(REDACTED);
+    // Words someone else may have written are not read from Discord (`gate.ts`), nor from here.
+    if (quotesText(text)) return no('it quotes text');
     const content = intake.seal.data(`${text}\n-# Asked through BB for ${person.name}`);
     const posted = await botPostMessage({ token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, channel.discordChannelId, content, signal);
     if (posted.kind !== 'posted') {

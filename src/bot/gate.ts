@@ -141,6 +141,8 @@ export type Admission =
 /** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
 const QUOTE_LINE = /^\s*>{1,3}\s/m;
 const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/`[^`\n]*`/g, '');
+/** Whether text quotes someone (a `>` line outside code): words its sender may not have written. Such a message is refused, typed or sent with the `start` command. */
+export const quotesText = (text: string) => QUOTE_LINE.test(stripCode(text));
 const DEFAULT_TYPE = 0;
 const FORWARD = 1;
 
@@ -318,7 +320,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // People reply to each other in a channel all day; the bot stays out of that. In its own thread it says why.
   // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
   if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
-  if (QUOTE_LINE.test(stripCode(content))) return settle('refused', 'it quotes text', here);
+  if (quotesText(content)) return settle('refused', 'it quotes text', here);
   // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
   if (!content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 

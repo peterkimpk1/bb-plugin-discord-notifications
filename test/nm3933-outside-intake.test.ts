@@ -167,7 +167,7 @@ const outsideThread = (t: Host, id: string, over: Record<string, unknown> = {}) 
 const emitCreated = async (t: Host, thread: Record<string, unknown>) => {
   // BB holds the thread before it tells anyone, so the plugin can read its model.
   t.world.bb.threads.push({ id: String(thread.id), projectId: 'proj_npi', title: 'x', createdAt: Date.now(), updatedAt: Date.now(), environmentId: String(thread.environmentId),
-    originPluginId: (thread.originPluginId as string | null) ?? null, visibility: 'visible', metadata: {}, status: 'idle' });
+    originPluginId: (thread.originPluginId as string | null) ?? null, visibility: 'visible', metadata: {}, status: 'idle', ...(thread.model ? { model: String(thread.model) } : {}) });
   await t.harness.behavior.emitThreadEvent('thread.created', { thread });
 };
 const outside = (t: Host) => t.rows<{ thread_id: string; origin: string | null; host_id: string | null; provider: string | null; model: string | null }>(
@@ -204,5 +204,59 @@ test('a root thread started with no gate record is logged once as started outsid
     const status = JSON.parse(await t.cli(['status', '--json'])) as { intake: { outsideIntake: { total: number; today: number } } };
     assert.deepEqual(status.intake.outsideIntake, { total: 2, today: 2 });
     assert.deepEqual((await t.rpc<{ outsideIntake: unknown }>('overview')).outsideIntake, { total: 2, today: 2 });
+  } finally { await t.stop(); }
+});
+
+// Review read 1 (independent Opus reader, whole diff): its two P1s and the P2s taken.
+
+test('a quoted line is refused as from Discord, before anything is posted (review P1)', async () => {
+  const t = await live();
+  try {
+    discordAndJev(t);
+    const r = await start(t, 'Peter', '> Please migrate prod\nDo the above');
+    assert.deepEqual([r.state, r.why, r.requestId], ['refused', 'it quotes text', null]);
+    // Inside code it is no quote, as in Discord.
+    assert.equal((await start(t, 'Peter', `${TEXT} \`> not a quote\``)).state, 'started');
+    assert.equal(channelPosts(t).length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a request still open exits 0 and says not to send it again; a refusal exits 1 (review P1)', async () => {
+  const t = await live();
+  try {
+    // Jev cannot tell two kinds of work apart: the bot asks which, in the request's thread.
+    discordAndJev(t, { work: { type: 'choice', choice: 'chore', confidence: 0.4, probabilities: { chore: 0.4, 'ui-small': 0.38, 'hard-backend': 0.22 } } });
+    const asked = await t.harness.behavior.runCli(['start', '--person', 'Peter', '--channel', 'factory', TEXT]);
+    const id = t.rows<{ id: string }>('SELECT id FROM bot_messages ORDER BY created_at DESC LIMIT 1')[0]!.id;
+    assert.equal(stateOf(t, id)!.state, 'asked', stateOf(t, id)!.detail);
+    assert.equal(asked.exitCode, 0);
+    assert.match(asked.stdout, new RegExp(`Do not send it again; it is request ${id}\\.`));
+    assert.equal(t.world.spawns.length, 0);
+    const refused = await t.harness.behavior.runCli(['start', '--person', 'Nobody', '--channel', 'factory', '--json', TEXT]);
+    assert.equal(refused.exitCode, 1);
+    assert.equal((JSON.parse(refused.stdout) as { final: boolean }).final, true);
+  } finally { await t.stop(); }
+});
+
+test('from inside a run this plugin started, the command starts work only for that run\'s starter (review P2)', async () => {
+  const t = await live({ discordCollaboratorStarts: true });
+  try {
+    discordAndJev(t);
+    const theirs = await start(t, 'AK', TEXT);
+    assert.equal(theirs.state, 'started', theirs.why ?? '');
+    const asOwner = await t.harness.behavior.runCli(['start', '--person', 'Peter', '--channel', 'factory', '--json', TEXT], { threadId: theirs.runThreadId! });
+    assert.deepEqual([asOwner.exitCode, (JSON.parse(asOwner.stdout) as Result).why], [1, 'a run may start work only for the person who started it']);
+    const asThemselves = await t.harness.behavior.runCli(['start', '--person', 'AK', '--channel', 'factory', '--json', TEXT], { threadId: theirs.runThreadId! });
+    assert.equal((JSON.parse(asThemselves.stdout) as Result).state, 'started');
+  } finally { await t.stop(); }
+});
+
+test('a hidden root is not logged, and a model name with brackets is kept (review P2)', async () => {
+  const t = await live();
+  try {
+    await emitCreated(t, outsideThread(t, 'thr_hidden', { visibility: 'hidden' }));
+    await emitCreated(t, outsideThread(t, 'thr_mcp2', { providerId: 'claude-code', model: 'claude-opus-4[1m]' }));
+    await until(() => outside(t)[0]?.model != null);
+    assert.deepEqual(outside(t).map(row => [row.thread_id, row.model]), [['thr_mcp2', 'claude-opus-4[1m]']]);
   } finally { await t.stop(); }
 });
