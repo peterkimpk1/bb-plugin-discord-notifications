@@ -238,6 +238,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       pullRequest,
     },
     evidence,
+    // `workload` typed at the bot (FV-67): Factory counts it from what it already read.
+    workload: (input, signal) => bounded(bb.sdk.plugins.callRpc({ pluginId: FACTORY_PLUGIN_ID, method: 'workload_get', input: input as never, outputSchema: z.unknown(), signal }), signal, HOST_MS),
     // Steering (FV-16): the owner's reply as the run's next message, an answer to its question, Stop.
     // Called only while `discordSteering` is on, each right after the gate's check (`steer.ts`).
     steer: {

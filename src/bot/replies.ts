@@ -31,6 +31,7 @@ import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 import { REDACTED, shownId } from './starts.ts';
 import { effortShown } from '../intake/seat-rules.ts';
 import { LIMITS } from '../discord/limits.ts';
+import { renderCountLine, renderRunLine, renderWorkloadLine, type CountLine, type RunLine, type WorkloadLine } from './words.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -144,6 +145,21 @@ const FIXED = {
   spawned: '**Spawned.** It has its own thread.',
   'spawned-unthreaded': '**Spawned.** Its thread could not be opened, so follow it in BB.',
   ...Object.fromEntries((Object.keys(SPAWN_WHY) as SpawnWhy[]).map(w => [`spawn-${w}`, `**Not spawned.** ${SPAWN_WHY[w]}`])) as Record<`spawn-${SpawnWhy}`, string>,
+  // The words typed at the bot (FV-60, FV-67, `words.ts`).
+  'help-ask': '**Ask:** post what you need and mention me, such as `Fix the login copy #chore`. I start a run or ask which kind of work it is.',
+  'help-steer': '**Steer:** reply in a run\'s thread to send it a message. Answer its questions with the buttons on its card.',
+  'help-stop': '**Stop:** press Stop on the run\'s card. Type `status`, `mine` or `workload` to see what is going.',
+  'status-all': '**Open runs from Discord.**',
+  'status-own': '**Your open runs from Discord.**',
+  'status-none-all': '**Open runs from Discord.** None right now.',
+  'status-none-own': '**Your open runs from Discord.** None right now.',
+  'mine-head': '**Your last runs from Discord.**',
+  'mine-none': '**Your last runs from Discord.** You have started none here in the last 30 days.',
+  'workload-all': '**Workload.** Open runs and pull requests per person.',
+  'workload-own': '**Your workload.** Open runs and pull requests.',
+  'workload-off': '**Workload.** Factory did not answer, so nothing was counted. Check that the Factory plugin is running.',
+  'workload-partial': 'Some sources could not be read, so their counts show as unknown.',
+  'workload-hidden': 'Runs started in someone\'s own BB are not visible here, which is not the same as idle.',
 } as const;
 type Fixed = keyof typeof FIXED;
 /**
@@ -172,6 +188,14 @@ export type SummaryLine =
   | { thread: ThreadLabel }
   /** The seat of an unconfirmed start on a provider other than Claude Code and Codex, to check on the Seats page. */
   | { seatCheck: { seat: string; provider: string } }
+  /** A run's line for `status` or `mine` (`words.ts`). */
+  | { runLine: RunLine }
+  /** A person's line for `workload` (`words.ts`). */
+  | { workloadLine: WorkloadLine }
+  /** A count after a word's lines: more runs, runs in other channels, runs BB could not read, more people. */
+  | { countLine: CountLine }
+  /** A blank line: ends a list, so the line after it is not read as part of its last item. */
+  | { gap: true }
   /**
    * A Discord thread the bot opened, as a link: Discord's ids for its server and the thread, both
    * snowflakes. `to` says which: a spawned run's own thread, or the thread it was spawned from.
@@ -211,6 +235,10 @@ export function renderSummary(lines: SummaryLine[]): string {
       return link ? [l.link.to === 'child' ? `Thread: ${link}` : l.link.to === 'retried' ? `Retry of: ${link}` : `Spawned from: ${link}`] : [];
     }
     if ('thread' in l) return [l.thread.title.replace(/\s+/g, ' ').trim().slice(0, LIMITS.threadName) || 'Request'];
+    if ('runLine' in l) return [renderRunLine(l.runLine)];
+    if ('workloadLine' in l) return [renderWorkloadLine(l.workloadLine)];
+    if ('countLine' in l) { const c = renderCountLine(l.countLine); return c ? [c] : []; }
+    if ('gap' in l) return [''];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
 }
@@ -220,6 +248,19 @@ export function renderSummary(lines: SummaryLine[]): string {
  * summary line, on one line and within Discord's 100 characters.
  */
 export const threadName = (label: ThreadLabel): string => renderSummary([{ thread: label }]);
+
+/**
+ * A word's reply (`words.ts`): typed lines only, so the full form is the summary form. `notRead`: the
+ * sources Factory named as not read, said by name only in the full form.
+ */
+export function wordReply(given: SummaryLine[], notRead: string[] = []): Reply {
+  // A line after a list would be read as part of its last item: a gap ends the list first.
+  const listed = (l: SummaryLine) => 'runLine' in l || 'workloadLine' in l;
+  const lines = given.flatMap((l, i): SummaryLine[] => (i > 0 && listed(given[i - 1]!) && !listed(l) ? [{ gap: true }, l] : [l]));
+  const full = renderSummary(lines).split('\n');
+  if (notRead.length) full.push(`Not read: ${notRead.join('; ')}`.replace(/\s+/g, ' ').slice(0, MAX_FIXED_REPLY));
+  return { full, summary: lines };
+}
 
 export function render(reply: Reply, level: 'full' | 'summary'): string {
   return level === 'full' ? reply.full.join('\n') : renderSummary(reply.summary);

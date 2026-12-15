@@ -310,6 +310,26 @@ export function createSteering(d: SteerDeps) {
     }
   }
 
+  /**
+   * Where a run stands, by the words its card uses (`decide`), read from BB now: what `status` and
+   * `mine` typed at the bot say of it (`words.ts`). Null when BB could not be read. Rejects only when
+   * `signal` aborts.
+   */
+  async function runStand(runId: string, signal: AbortSignal): Promise<'working' | 'waiting' | 'done' | 'failed' | 'stopped' | null> {
+    let run: RunRead;
+    try { run = await readRun(runId, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+    const stop = stopOf(runId);
+    const finished = finishedRun(run, stop);
+    if (run.gone || stop?.state === 'stopped' || (stop && finished)) return 'stopped';
+    if (run.status === 'error') return 'failed';
+    if (run.waiting.length > 0) return 'waiting';
+    return finished ? 'done' : 'working';
+  }
+
   // ---- The card --------------------------------------------------------------------------------
 
   /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
@@ -834,6 +854,7 @@ export function createSteering(d: SteerDeps) {
     press,
     reply,
     runState,
+    runStand,
     sendable,
   };
 }

@@ -999,6 +999,36 @@ thread gets the dry reply.
   request that reads like a merge, a deploy or an approval, or while starting
   or steering is off.
 
+### Words typed at the bot: status, mine, help, workload
+
+A message that is one of four words by itself is answered and starts nothing
+(`src/bot/words.ts`, `src/bot/answers.ts`, FV-60 and FV-67). Case does not
+matter and one closing `.`, `!` or `?` is allowed; any other word in the
+message makes it a request like any other.
+
+| Word | Owner gets | Anyone else gets |
+| --- | --- | --- |
+| `status` | every run from Discord still going | their own runs still going |
+| `mine` | their own last five runs and how each ended | the same, their own |
+| `help` | three lines: ask, steer, stop | the same |
+| `workload` | a line per People record and themselves | their own line |
+
+- A run line is `- <Working|Waiting|Done|Failed|Stopped|Not confirmed|Cleared|Unknown>: <request title> · <card link>`.
+  Where it stands is the card's reading of BB now. The title is the request's
+  own (the Discord thread's name), shown only in the channel the run started
+  from; runs from other channels are counted. The link needs the server, which
+  the gateway names once it is connected.
+- `workload` calls the Factory plugin's `workload_get` with the People records
+  (Discord id, name, GitHub login, owner or not). A count Factory could not
+  read says unknown, and the sources it named are listed in a full channel
+  (a summary channel says only that some were not read). A collaborator with
+  no run here reads "runs not visible here": their own BB's runs are not
+  visible to this one. Factory not installed or not answering says so.
+- Every line is at most 140 characters (`test/typed-words.test.ts`).
+- In a run's thread a bare word goes to the run as a reply; mention the bot to
+  ask it. A word's reply thread under a channel message is not bound to a
+  request, so `contributors.threads` does not list it.
+
 ### Spawning a child run
 
 `discordThreadSpawns` (on by default) lets the owner start a child run from

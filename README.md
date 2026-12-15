@@ -333,6 +333,27 @@ the parent's thread gets a confirmation linking to it, with no BB link.
 The card of a run that failed or was stopped has a Retry button: the starter
 or the owner presses it, and the same request starts again as a new run in
 its own linked thread, once per run, through the same start gate.
+
+Four words typed at Claudia by themselves are answered and start nothing
+(FV-60, FV-67, `src/bot/words.ts`, `src/bot/answers.ts`):
+
+- `status`: the sender's runs from Discord that are still going, one line
+  each, with the link to each card. The owner gets everyone's.
+- `mine`: the sender's last five runs from Discord and how each ended.
+- `help`: three lines on how to ask, steer and stop.
+- `workload`: per person, open runs, runs waiting and open pull requests,
+  with when each last moved, from the Factory plugin's `workload_get`. The
+  owner gets a line for every People record and themselves; anyone else gets
+  their own line. A count Factory could not read shows as unknown, never as
+  zero, and a person whose runs are in their own BB shows as not visible
+  here, never as idle.
+
+Only the word by itself counts: `status page shows the wrong date #chore` is a
+request like any other and may start a run. A run is named by its request's
+title only in the channel it was started from; runs from other channels are
+counted. Every line is at most 140 characters. In a run's thread a bare word
+goes to the run like any reply; mention the bot to ask it instead. A word's
+reply thread is not bound to a request, so Factory does not list it.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,
