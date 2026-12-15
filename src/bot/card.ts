@@ -81,20 +81,26 @@ export function mirrorIssues(config: () => { path: string; repo: string }) {
   };
 }
 
-/** What a card's button names: Stop, or one option of one pending BB question. */
-export type Button = { kind: 'stop' } | { kind: 'pick'; interactionId: string; option: number };
+/** What a card's button names: Stop, Retry (NM-3888), or one option of one pending BB question. */
+export type Button = { kind: 'stop' } | { kind: 'retry' } | { kind: 'pick'; interactionId: string; option: number };
 export const BUTTON_PREFIX = 'bbsteer:';
 /** Discord shows at most five rows of five buttons; Stop has a row of its own. */
 export const MAX_OPTIONS = 20;
 const INTERACTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const STOP_ID = `${BUTTON_PREFIX}stop`;
+const RETRY_ID = `${BUTTON_PREFIX}retry`;
+/** The claim that a run was retried from Discord, or is being: one retry per run (`discord_claims`). Its value names the press. */
+export const retryClaim = (runId: string) => `steer:retry:${runId}`;
+/** The claim that marks a press as a retry: the thread opened for its run is a retry's, not a spawn's. */
+export const retriedMark = (pressId: string) => `steer:retried:${pressId}`;
 const PICK_ID = new RegExp(`^${BUTTON_PREFIX}pick:([A-Za-z0-9_-]{1,64}):(\\d{1,2})$`);
 
 /** A button's `custom_id`, at most Discord's 100 characters, or null when the interaction id cannot be one. */
-export function encodeButton(button: { kind: 'stop' }): string;
+export function encodeButton(button: { kind: 'stop' | 'retry' }): string;
 export function encodeButton(button: Button): string | null;
 export function encodeButton(button: Button): string | null {
   if (button.kind === 'stop') return STOP_ID;
+  if (button.kind === 'retry') return RETRY_ID;
   if (!INTERACTION_ID.test(button.interactionId) || !Number.isInteger(button.option) || button.option < 0 || button.option >= MAX_OPTIONS) return null;
   const id = `${BUTTON_PREFIX}pick:${button.interactionId}:${button.option}`;
   return id.length <= 100 ? id : null;
@@ -103,6 +109,7 @@ export function encodeButton(button: Button): string | null {
 /** What a pressed button's `custom_id` names, or null for anything this plugin did not make. */
 export function decodeButton(customId: string): Button | null {
   if (customId === STOP_ID) return { kind: 'stop' };
+  if (customId === RETRY_ID) return { kind: 'retry' };
   const m = PICK_ID.exec(customId);
   if (!m) return null;
   const option = Number(m[2]);
@@ -141,6 +148,8 @@ export interface CardView {
   open: boolean;
   /** Whether Stop is shown. */
   stop: boolean;
+  /** Whether Retry is shown: the run failed or was stopped, and its request may be started again from here (NM-3888). */
+  retry?: boolean;
   level: 'full' | 'summary';
   /** When the run was asked for: the card's timestamp, so the same state renders the same card. */
   at: number;
@@ -188,6 +197,7 @@ export function cardBody(view: CardView, seal: Sealer): CardBody {
   const rows: ActionRowBody[] = [];
   for (let i = 0; i < options.length; i += 5) rows.push({ type: 1, components: options.slice(i, i + 5) });
   if (view.stop) rows.push({ type: 1, components: [{ type: 2, style: 4, label: 'Stop', custom_id: STOP_ID }] });
+  if (view.retry) rows.push({ type: 1, components: [{ type: 2, style: 1, label: 'Retry', custom_id: RETRY_ID }] });
   // Where to go next, as links: they act on nothing, so anyone may press them (NM-3887).
   const bb = bbLink(view.bb);
   const links: ButtonComponent[] = [

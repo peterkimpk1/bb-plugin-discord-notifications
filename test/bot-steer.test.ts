@@ -160,7 +160,8 @@ test('Stop ends the run once and says so on the card; anyone else gets a private
     assert.equal(t.world.bb.stops[0], run.id);
     assert.equal((callbackOf(t, own)!.body as { type: number }).type, 6, 'acknowledged as a deferred update');
     await until(() => /Stopped by Peter/.test(cardText(card(t, id))));
-    assert.equal(live_(card(t, id)).length, 0, 'no button is left to press');
+    // Nothing is left to press but Retry, which a stopped run's card offers (NM-3888).
+    assert.deepEqual(live_(card(t, id)).map(b => b.label), ['Retry']);
 
     // Pressed again on the same card: nothing more reaches BB.
     const again = t.gw.interaction({ channel: id, message: await cardMessage(t, id), custom: buttons(cardPosts(t, id)[0]!.body as unknown as CardBody).find(b => b.label === 'Stop')!.custom_id });

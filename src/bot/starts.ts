@@ -266,7 +266,16 @@ export interface StartAsk {
    * start now and holds the claim. `classified.text` is the request with the picked work as its tag.
    */
   pick?: { holder: Asked };
+  /**
+   * A Retry press (NM-3888, `Envelope.retry`): the Discord thread of the run it retries, the request
+   * that thread is bound to, and that run. `message` is the press, in that thread, under the run's
+   * starter. `classified.text` is the run's request, with the work it ran as for its tag when it had
+   * none. The new run is no child of the old one.
+   */
+  retry?: RetryOf;
 }
+
+export interface RetryOf { thread: string; origin: string; runId: string }
 
 export interface SpawnFrom { thread: string; origin: string; runId: string; projectId: string }
 
@@ -302,7 +311,7 @@ export interface StartFacts {
   /**
    * For a spawn, the run it spawns from as BB has it now (`Steering.runState`): still going, finished
    * (stopped, failed, gone, or at rest with nothing waiting), or null when BB could not be read.
-   * Undefined for a start from the channel.
+   * For a retry, the run it retries, read the same way. Undefined for a start from the channel.
    */
   parent?: 'going' | 'finished' | null;
   /** These facts are not the ones read just before them: something changed while BB was being read. */
@@ -446,6 +455,15 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     if (parent?.state !== 'confirmed' || parent.runThreadId !== from.runId) return no('this thread\'s run is not a run BB confirmed');
     if (facts.parent === undefined || facts.parent === null) return no('BB could not be read, so it cannot be told whether this thread\'s run is still going');
     if (facts.parent === 'finished') return no('this run has finished; post a new message in the channel to start another');
+  } else if (ask.retry) {
+    // A retry is the other start made in a thread: in the thread of a run of the same sender's that
+    // has ended, bound to the same request, whose start is the same confirmed run.
+    const again = ask.retry;
+    if (place.bound?.discordThreadId !== again.thread || place.bound.originMessageId !== again.origin || place.bound.authorId !== ask.message.authorId) return no('this thread no longer follows the run to retry');
+    const before = v.starts.get(again.origin);
+    if (before?.state !== 'confirmed' || before.runThreadId !== again.runId) return no('this thread\'s run is not a run BB confirmed');
+    if (facts.parent === undefined || facts.parent === null) return no('BB could not be read, so it cannot be told whether this run has ended');
+    if (facts.parent === 'going') return no('this run is going again, so there is nothing to retry');
   } else if (place.bound) return no('a reply in a thread starts nothing');
   if (v.kind === 'rate-limited') return no('Discord rate limited the channel check; send it again');
   if (v.kind === null) return no('Discord has not said what kind of channel this is; send it again');

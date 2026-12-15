@@ -23,6 +23,9 @@
  *   the buttons lock and name who answered. Anyone else pressing gets a line only they see.
  * - A reply asking to merge, deploy, approve or touch production, and any approval the run waits
  *   on, stay in BB: nothing is sent and the reply says to do it in BB.
+ * - Retry, on the card of a run that failed or was stopped (NM-3888), starts the run's request again
+ *   as a new run, once per run. Steering only takes the press; intake starts it through the start
+ *   gate (`BotIntake.retry`), keyed by the press's own id.
  *
  * A press is answered within Discord's three seconds, before any call to BB: a deferred update, or
  * the private refusal. A press whose answer Discord did not take does nothing, and a press while
@@ -41,7 +44,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { bbThreadUrl } from '../notification.ts';
-import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, runText, type CardOption, type CardView } from './card.ts';
+import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -80,6 +83,13 @@ export interface SteerDeps {
   appUrl?(): string;
   /** Answers one press (`botInteractionAnswer`); true only when Discord took the answer. */
   answer(interaction: { id: string; token: string }, answer: InteractionAnswer, signal: AbortSignal): Promise<boolean>;
+  /**
+   * Retry (NM-3888), there while intake can start runs. `possible`: whether the run this thread
+   * follows may be retried from Discord by the settings and records of now. `admit` stores one press
+   * as a request to start it again, under the claim that makes it the run's one retry; true only when
+   * it was stored.
+   */
+  retry?: { possible(bound: BoundThread): boolean; admit(press: { id: string; threadId: string; runId: string; by: string }): boolean };
   /** Called after rows were queued, so the delivery service sends them now. */
   queued(): void;
   warn(line: string): void;
@@ -141,6 +151,8 @@ const PRIVATE = {
   noRun: 'This thread has no run to steer.',
   stopped: 'This run was already stopped.',
   answered: 'This question was already answered.',
+  retried: 'This run was already retried.',
+  noRetry: 'This run cannot be retried from Discord right now. Use BB.',
 } as const;
 /** The same lines, for the length test (`test/reply-length.test.ts`). */
 export const PRIVATE_NOTES: Readonly<Record<string, string>> = PRIVATE;
@@ -284,6 +296,15 @@ export function createSteering(d: SteerDeps) {
   /** `name`: the Discord thread's new name, when BB now has the run under another title than the one it started with. */
   interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean; name: string | null }
 
+  /** A run that failed or was stopped, by the words its card uses for it: the only runs Retry is for. */
+  const endedBadly = (run: RunRead, stop: ReturnType<typeof stopOf>) =>
+    run.gone || run.status === 'error' || stop?.state === 'stopped' || (!!stop && finishedRun(run, stop));
+  /** Whether Retry is offered for a run now: not retried yet, and intake would take the press (`SteerDeps.retry`). */
+  const retryable = (discordId: string, runId: string): boolean => {
+    const bound = d.store.thread(discordId);
+    return !!d.retry && !!bound && !queue.claimed(retryClaim(runId)) && d.retry.possible(bound);
+  };
+
   /** What the card shows now, from BB and from what was done here. */
   async function decide(row: Row, level: 'full' | 'summary', signal: AbortSignal): Promise<Decided | null> {
     const record = d.starts.get(row.origin);
@@ -338,6 +359,7 @@ export function createSteering(d: SteerDeps) {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
       bb: run.gone ? null : bbThreadUrl(d.appUrl?.() ?? '', record.projectId, row.run_id),
       options: full ? options : [], open, stop: !finished && stop === null, level, at: record.sentAt,
+      retry: finished && (status === 'failed' || status === 'stopped') && retryable(row.discord_id, row.run_id),
     };
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
     return { view, finished, needs: status === 'needs_input', ready: status === 'pr_ready' || status === 'done', name };
@@ -436,6 +458,32 @@ export function createSteering(d: SteerDeps) {
     if (added) d.queued();
   }
 
+  /**
+   * Draws one run's card again now, finished or not: a finished run's card is otherwise never looked
+   * at again, and Retry comes off it once pressed and back on it when the retry started nothing.
+   */
+  async function redraw(discordId: string): Promise<void> {
+    const a = active;
+    if (!live(a) || !d.on() || d.view().paused) return;
+    const row = d.db.prepare(`SELECT a.discord_id, t.origin_message_id AS origin, a.run_id, t.channel, t.parent_channel_id, t.author_id
+      FROM bot_run_archives a JOIN bot_threads t ON t.discord_thread_id=a.discord_id
+      WHERE a.discord_id=? AND a.run_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_run_replies_before b WHERE b.discord_id=a.discord_id)`).get(discordId) as Row | undefined;
+    if (!row) return;
+    const level = () => {
+      const channel = d.channels.get(row.channel);
+      return channel?.discordChannelId === row.parent_channel_id ? channel.level : null;
+    };
+    const may = () => live(a) && d.on() && !d.view().paused && level() !== null && authorized(row.discord_id, row.author_id).why === null;
+    if (!may()) return;
+    const decided = await decide(row, level()!, a.signal).catch(error => {
+      if (!a.signal.aborted) d.warn(`discord steering: run ${row.run_id} not read: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    });
+    if (!decided || !may() || level() !== decided.view.level) return;
+    if (commit(row, decided)) d.queued();
+  }
+
   let running = false;
   let again = false;
   /** One pass, single-flight: a call while one runs makes it look once more when it ends. */
@@ -496,6 +544,7 @@ export function createSteering(d: SteerDeps) {
     if (!root || root === 'unconfirmed' || root.messageId !== p.message.id) { await refuse('stale'); return; }
     const runId = d.starts.get(at.bound.originMessageId)?.runThreadId;
     if (!runId) { await refuse('noRun'); return; }
+    if (button.kind === 'retry') { await retry(p, at.bound, runId, who, signal); return; }
     const key = button.kind === 'stop' ? stopKey(runId) : answerKey(runId, button.interactionId);
     if (queue.claimed(key) || busy.has(key)) { await refuse(button.kind === 'stop' ? 'stopped' : 'answered'); return; }
     busy.add(key);
@@ -504,6 +553,28 @@ export function createSteering(d: SteerDeps) {
       if (!await d.answer(interaction, { type: 6 }, signal)) return;
       if (button.kind === 'stop') await stop(p.channel_id, runId, who, signal);
       else await pick(p.channel_id, runId, button, who, signal);
+    } finally { busy.delete(key); }
+  }
+
+  /**
+   * A press of Retry (NM-3888). Only for a run that failed or was stopped, once per run: a second
+   * press while the first is out, or after it was taken, gets a private line. The press is
+   * acknowledged before BB is read; then, if the run did end that way and the presser may still act,
+   * it is handed to intake, which starts the request again through the start gate, or says why not.
+   */
+  async function retry(p: z.infer<typeof pressSchema>, bound: BoundThread, runId: string, who: string, signal: AbortSignal) {
+    const interaction = { id: p.id, token: p.token };
+    const refuse = (why: keyof typeof PRIVATE) => d.answer(interaction, { type: 4, data: { content: PRIVATE[why], flags: 64, allowed_mentions: { parse: [] } } }, signal);
+    const key = retryClaim(runId);
+    if (queue.claimed(key) || busy.has(key)) { await refuse('retried'); return; }
+    if (!d.retry?.possible(bound)) { await refuse('noRetry'); return; }
+    busy.add(key);
+    try {
+      if (!await d.answer(interaction, { type: 6 }, signal)) return;
+      const run = await readRun(runId, signal).catch(() => null);
+      // Read again at the moment it is taken.
+      if (run && endedBadly(run, stopOf(runId)) && !authorized(p.channel_id, who).why) d.retry.admit({ id: p.id, threadId: p.channel_id, runId, by: who });
+      await redraw(p.channel_id);
     } finally { busy.delete(key); }
   }
 
@@ -661,6 +732,7 @@ export function createSteering(d: SteerDeps) {
     /** The settings changed: every card is looked at now, and one Discord refused before is sent again. */
     refresh() { last.clear(); look(); },
     changed,
+    redraw,
     press,
     reply,
     runState,

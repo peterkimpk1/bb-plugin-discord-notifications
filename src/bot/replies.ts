@@ -137,6 +137,10 @@ const FIXED = {
   'steer-refused': 'BB did not take it, so nothing was sent. Try again.',
   'steer-unknown': 'BB did not answer in time. Check the run in BB before you send it again.',
   // Spawning a run from a run's Discord thread (FV-44, `spawn.ts`).
+  // Retry on a failed or stopped run's card (NM-3888).
+  retried: '**Retried.** The new run has its own thread.',
+  'retried-unthreaded': '**Retried.** Its thread could not be opened, so follow it in BB.',
+  'not-retried': `**Not retried.** ${REASON_IN_BB}`,
   spawned: '**Spawned.** It has its own thread.',
   'spawned-unthreaded': '**Spawned.** Its thread could not be opened, so follow it in BB.',
   ...Object.fromEntries((Object.keys(SPAWN_WHY) as SpawnWhy[]).map(w => [`spawn-${w}`, `**Not spawned.** ${SPAWN_WHY[w]}`])) as Record<`spawn-${SpawnWhy}`, string>,
@@ -181,7 +185,7 @@ export interface ThreadLabel { title: string }
  * A Discord thread the bot opened: Discord's ids for its server and the thread. `to` says which: a
  * spawned run's own thread, or the thread it was spawned from.
  */
-export interface ThreadLink { guildId: string; threadId: string; to: 'child' | 'parent' }
+export interface ThreadLink { guildId: string; threadId: string; to: 'child' | 'parent' | 'retried' }
 const SNOWFLAKE = /^\d{17,20}$/;
 /** The link Discord opens a thread with, made of two snowflakes and nothing else; null for any other value. */
 export const jumpLink = (t: { guildId: string; threadId: string }): string | null =>
@@ -204,7 +208,7 @@ export function renderSummary(lines: SummaryLine[]): string {
     if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
     if ('link' in l) {
       const link = jumpLink(l.link);
-      return link ? [l.link.to === 'child' ? `Thread: ${link}` : `Spawned from: ${link}`] : [];
+      return link ? [l.link.to === 'child' ? `Thread: ${link}` : l.link.to === 'retried' ? `Retry of: ${link}` : `Spawned from: ${link}`] : [];
     }
     if ('thread' in l) return [l.thread.title.replace(/\s+/g, ' ').trim().slice(0, LIMITS.threadName) || 'Request'];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
@@ -445,11 +449,30 @@ export function spawned(s: { work: string; seat: string; model: string; effort: 
   );
 }
 
-/** The first message in a spawned run's own thread: where it was spawned from, then what started. */
+/** The first message in a spawned or retried run's own thread: where it came from, then what started. */
 export function childStarted(started_: Reply, from: ThreadLink): Reply {
   const link = jumpLink(from);
-  return join(link ? { full: [`Spawned from ${link}`], summary: [{ link: from }] } : join(), started_);
+  return join(link ? { full: [from.to === 'retried' ? `Retry of ${link}` : `Spawned from ${link}`], summary: [{ link: from }] } : join(), started_);
 }
+
+/**
+ * What a Retry press started, said in the thread of the run it retries (NM-3888): the route and what
+ * runs it, and the link to the new run's own Discord thread, or that it has none. As `spawned`.
+ */
+export function retried(s: { work: string; seat: string; model: string; effort: string; task: string | null; moved?: string | null; link: ThreadLink | null }): Reply {
+  const route = s.moved ? `${s.work} → ${s.seat}, moved to ${s.model} (${s.effort}) ${s.moved}` : `${s.work} → ${s.seat} (${s.model}, ${s.effort})`;
+  const link = s.link && jumpLink(s.link);
+  return join(
+    link
+      ? { full: [`**Retried.** ${route}: ${link}`], summary: [{ say: 'retried' }, { route: { work: s.work, seats: [s.seat] } }, { link: s.link! }] }
+      : { full: [`**Retried.** ${route}. Its thread could not be opened, so follow it in BB.`], summary: [{ say: 'retried-unthreaded' }, { route: { work: s.work, seats: [s.seat] } }] },
+    taskLine(s.task),
+  );
+}
+
+/** A Retry press that started nothing: why, in one line. A summary channel gets the fixed line. */
+export const notRetried = (why: string): Reply =>
+  join(fullOnly(`**Not retried.** ${sentence(why.replace(/; send it again(?: in the channel)?$/, '; press Retry again'))}`), summaryOnly({ say: 'not-retried' }));
 
 /**
  * A finished run's final reply (FV-40). The full form is the run's own text, already redacted,

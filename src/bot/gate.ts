@@ -36,6 +36,13 @@ export interface Envelope {
    * was asked about, and `work` the option's work when it was pressed. The bot reacts to no such id, and it answers only that question.
    */
   press?: { choice: string; work: string };
+  /**
+   * Not a Discord message: a press of Retry on the card of a run that failed or was stopped
+   * (`steer.ts`, NM-3888). `id` is the press's own Discord id, `channelId` the run's Discord thread,
+   * `authorId` the run's starter, whoever pressed, and `text` the request that run was started for.
+   * `runId` is the run it retries. It asks for one new start, keyed by its own id.
+   */
+  retry?: { runId: string };
 }
 
 /**
