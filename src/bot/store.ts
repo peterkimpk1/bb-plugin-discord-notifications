@@ -96,7 +96,7 @@ export const toChoice = (stored: string | null): OpenChoice | null => {
 
 /** Ids only: Discord's snowflakes. A role's work is read again each time (`tagRoles`), never stored. */
 const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional() });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional(), press: z.object({ choice: z.string().regex(/^\d{1,20}$/) }).optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),

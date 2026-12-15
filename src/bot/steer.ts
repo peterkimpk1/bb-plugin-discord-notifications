@@ -110,7 +110,7 @@ const DEBOUNCE_MS = 2_000;
 const DEBOUNCE_MAX = 4;
 
 const SNOWFLAKE = z.string().regex(/^\d{1,20}$/);
-const pressSchema = z.object({
+export const pressSchema = z.object({
   id: SNOWFLAKE, type: z.literal(3), token: z.string().min(1).max(512), channel_id: SNOWFLAKE,
   member: z.object({ user: z.object({ id: SNOWFLAKE }).passthrough() }).passthrough().optional(),
   user: z.object({ id: SNOWFLAKE }).passthrough().optional(),
