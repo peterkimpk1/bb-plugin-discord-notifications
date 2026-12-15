@@ -38,7 +38,8 @@ const cardEdits = (t: Host, id: string) => t.http.edits().filter(e => e.thread =
 const card = (t: Host, id: string) => (cardEdits(t, id).at(-1)?.body ?? cardPosts(t, id).at(-1)?.body) as unknown as CardBody;
 const cardText = (body: CardBody) => JSON.stringify(body.embeds);
 const buttons = (body: CardBody) => (body.components ?? []).flatMap(row => row.components);
-const live_ = (body: CardBody) => buttons(body).filter(b => !b.disabled);
+/** The buttons that still act: link buttons (no `custom_id`) open a page and act on nothing. */
+const live_ = (body: CardBody) => buttons(body).filter(b => !b.disabled && (b as { custom_id?: string }).custom_id !== undefined);
 async function cardMessage(t: Host, id: string) {
   await until(() => cardPosts(t, id).length === 1);
   return cardPosts(t, id)[0]!.message;
@@ -232,6 +233,13 @@ test('Peter is mentioned exactly once when the run needs him and once when it is
     await until(() => pings(t, id).length === 2);
     assert.match(pings(t, id)[1]!.content, /^<@111111111111111111> This run is ready/);
     await until(() => /Pull request ready/.test(cardText(card(t, id))));
+    // The finished card says where to go next, as links, exactly as sent after the sealer (NM-3887).
+    await until(() => buttons(card(t, id)).some(b => b.label === 'Open in BB'));
+    const links = buttons(card(t, id)) as unknown as { label: string; url?: string; custom_id?: string }[];
+    assert.deepEqual(links.map(b => [b.label, b.url, b.custom_id]), [
+      ['Open PR', 'https://github.com/peterkimpk1/example/pull/42', undefined],
+      ['Open in BB', `https://peter.getbb.app/projects/${run.projectId}/threads/${run.id}`, undefined],
+    ]);
     await t.emit('thread.idle', run.id);
     await ticks();
     await t.restart();

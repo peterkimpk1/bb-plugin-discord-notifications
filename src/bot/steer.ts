@@ -40,7 +40,8 @@ import type { InteractionAnswer } from '../discord/webhook.ts';
 import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
-import { asksApproval, cardBody, decodeButton, encodeButton, MAX_OPTIONS, runText, type CardOption, type CardView } from './card.ts';
+import { bbThreadUrl } from '../notification.ts';
+import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, runText, type CardOption, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -75,6 +76,8 @@ export interface SteerDeps {
   on(): boolean;
   /** The GitHub issue the tracker mirror made for a task key, or null (`mirrorIssues`). */
   issueFor(taskKey: string | null): string | null;
+  /** The public BB URL from settings, or empty: the card's Open in BB link is made under it. */
+  appUrl?(): string;
   /** Answers one press (`botInteractionAnswer`); true only when Discord took the answer. */
   answer(interaction: { id: string; token: string }, answer: InteractionAnswer, signal: AbortSignal): Promise<boolean>;
   /** Called after rows were queued, so the delivery service sends them now. */
@@ -333,6 +336,7 @@ export function createSteering(d: SteerDeps) {
     }
     const view: CardView = {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
+      bb: run.gone ? null : bbThreadUrl(d.appUrl?.() ?? '', record.projectId, row.run_id),
       options: full ? options : [], open, stop: !finished && stop === null, level, at: record.sentAt,
     };
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
@@ -350,6 +354,7 @@ export function createSteering(d: SteerDeps) {
   const cardPayload = (discordId: string, view: CardView): DiscordPayload => ({
     part: 0, write: { kind: 'run-root', runId: cardRunId(discordId), threadName: 'Run', threadId: discordId },
     body: cardBody(view, d.seal), files: [], rootReaction: null, shows: view.level,
+    ...(cardKeep(view).length ? { keep: cardKeep(view) } : {}),
   });
   /** A ping of the owner, the one kind of message that names anyone. */
   const pingPayload = (discordId: string, owner: string, words: string): DiscordPayload => ({

@@ -195,15 +195,20 @@ export const botScope = (token: string) => `bot:${createHash('sha256').update(to
 const SNOWFLAKE = /^\d{1,20}$/;
 
 /**
- * The bot's buttons: rows of at most five, each naming something of this plugin's (`bbsteer:`), and
- * no link button. A message carrying anything else is not sent.
+ * The bot's buttons: rows of at most five. A button that acts names something of this plugin's
+ * (`bbsteer:`). A link button carries an https link and nothing else: the card makes one only for a
+ * GitHub pull request or the BB thread from settings (`card.ts`). A message carrying anything else
+ * is not sent.
  */
 const componentsSchema = z.array(z.object({
   type: z.literal(1),
-  components: z.array(z.object({
-    type: z.literal(2), style: z.union([z.literal(1), z.literal(3), z.literal(4)]), label: z.string().min(1).max(80),
-    custom_id: z.string().max(100).regex(/^bbsteer:/), disabled: z.boolean().optional(),
-  }).strict()).min(1).max(5),
+  components: z.array(z.union([
+    z.object({
+      type: z.literal(2), style: z.union([z.literal(1), z.literal(3), z.literal(4)]), label: z.string().min(1).max(80),
+      custom_id: z.string().max(100).regex(/^bbsteer:/), disabled: z.boolean().optional(),
+    }).strict(),
+    z.object({ type: z.literal(2), style: z.literal(5), label: z.string().min(1).max(80), url: z.string().max(512).regex(/^https:\/\/[^\s@]+$/) }).strict(),
+  ])).min(1).max(5),
 }).strict()).max(5);
 const OWN_COMPONENTS = 'Not sent: the message carries a button the bot does not make';
 

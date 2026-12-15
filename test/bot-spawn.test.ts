@@ -67,7 +67,8 @@ test('with discordThreadSpawns off (the default) a spawn command starts nothing 
 });
 
 test('the owner\'s spawn command starts a child run with the model and effort asked for, in its own linked Discord thread, with no BB link', async () => {
-  const t = await live();
+  // With the card's Open in BB button off (`discordCardBbLink`), nothing the bot posts names BB's address.
+  const t = await live({ discordCardBbLink: false });
   try {
     const { id: parent, run } = await start(t);
     const m = reply(t, parent, 'spawn Add the card tests #ui model:claude-sonnet-5-5 effort:high');

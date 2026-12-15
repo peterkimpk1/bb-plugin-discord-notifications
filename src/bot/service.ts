@@ -55,6 +55,8 @@ export interface BotSettings {
   /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
   imageMaxMiB: number;
   starts: StartSettings;
+  /** Whether a run's card links to its BB thread (`discordCardBbLink`, NM-3887). */
+  cardBbLink?: boolean;
   /** Steering a run from its Discord thread (`discordSteering`, `steer.ts`). Off by default. */
   steering: boolean;
   /** Where the tracker mirror keeps its cache, and the repository its issues are in: a run's card links its task's issue. */
@@ -202,7 +204,7 @@ export function createBot(
   const steering = live?.steer && postOnce && queue && status ? createSteering({
     db: intake.db, seal: intake.seal, store, starts, channels: intake.channels, people: intake.people,
     delivery: { postPayloads: outbox.delivery.postPayloads, postOnce, queue, status },
-    bb: live.steer, view: () => handler.view(), on: () => settings.current().steering, issueFor: key => issues.issueFor(key),
+    bb: live.steer, view: () => handler.view(), on: () => settings.current().steering, issueFor: key => issues.issueFor(key), appUrl: () => (settings.current().cardBbLink === false ? '' : settings.current().appUrl),
     answer: (interaction, answer, signal) => {
       const { token } = settings.current();
       if (!token || !isBotToken(token)) return Promise.resolve(false);

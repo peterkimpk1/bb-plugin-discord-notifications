@@ -6,7 +6,8 @@
  * The card is one message in the run's Discord thread, edited in place: the run's state, its task,
  * the task's GitHub issue and the run's pull request, the question it waits on with an option per
  * button, and Stop. Every string a run or BB wrote goes through the run-text redaction and the
- * formatter's last pass, so it can name no secret, link no BB page and mention no one. A channel
+ * formatter's last pass, so it can name no secret and mention no one. Its only links are buttons the plugin
+ * makes itself: the pull request on GitHub and the run's own BB thread (NM-3887). A channel
  * that shows summaries only gets fixed words and typed values: no title, no question, no names.
  */
 import { readFileSync, statSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import type { Sealer } from '../egress.ts';
 import { fitEmbeds, plainField, statusCard } from '../discord/format.ts';
-import { gitHubPullUrl, redactRunText } from '../discord/safety.ts';
+import { gitHubPullUrl, redactRunText, settingsUrl } from '../discord/safety.ts';
 import type { ActionRowBody, Embed, RunStatus, WebhookBody } from '../discord/types.ts';
 import { own } from '../own.ts';
 
@@ -128,6 +129,8 @@ export interface CardView {
   issue: string | null;
   /** The run's pull request; kept only when `gitHubPullUrl` keeps it. */
   pullRequest: string | null;
+  /** The run's thread in BB, under the public URL from settings; kept only as an https link (`bbLink`). */
+  bb: string | null;
   /** The question's text, as the run wrote it. Shown only where the channel shows everything. */
   prompt: string | null;
   /** Lines the plugin wrote: fixed sentences, People names, and option labels already passed through `runText`. */
@@ -150,6 +153,17 @@ export type CardBody = WebhookBody & { embeds: Embed[]; components: ActionRowBod
 const PULL_NUMBER = /\/pull\/(\d+)$/;
 /** Discord's Button structure: a label is at most 80 characters. */
 const BUTTON_LABEL = 80;
+
+/**
+ * The BB link a card may carry: the run's own thread under the URL from settings, https only, with
+ * nothing that can carry a token. It is the one BB link the sealer is told to keep (`cardKeep`).
+ */
+export function bbLink(target: string | null): string | null {
+  const url = target ? settingsUrl(target) : null;
+  return url && url.startsWith('https://') ? url : null;
+}
+/** The strings on a card the sealer keeps as they are: its BB link, when it has one. */
+export const cardKeep = (view: CardView): string[] => { const bb = bbLink(view.bb); return bb ? [bb] : []; };
 
 /** The card's message: one embed, its buttons, and no mention of anyone. */
 export function cardBody(view: CardView, seal: Sealer): CardBody {
@@ -174,5 +188,12 @@ export function cardBody(view: CardView, seal: Sealer): CardBody {
   const rows: ActionRowBody[] = [];
   for (let i = 0; i < options.length; i += 5) rows.push({ type: 1, components: options.slice(i, i + 5) });
   if (view.stop) rows.push({ type: 1, components: [{ type: 2, style: 4, label: 'Stop', custom_id: STOP_ID }] });
+  // Where to go next, as links: they act on nothing, so anyone may press them (NM-3887).
+  const bb = bbLink(view.bb);
+  const links: ButtonComponent[] = [
+    ...(pr ? [{ type: 2 as const, style: 5 as const, label: 'Open PR', url: pr }] : []),
+    ...(bb ? [{ type: 2 as const, style: 5 as const, label: 'Open in BB', url: bb }] : []),
+  ];
+  if (links.length && rows.length < 5) rows.push({ type: 1, components: links });
   return { embeds: fitEmbeds([embed]), components: rows, allowed_mentions: { parse: [], users: [] } };
 }
