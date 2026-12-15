@@ -32,10 +32,10 @@ export interface Envelope {
   roles?: RoleMentions;
   /**
    * Not a Discord message: a press of a button on the bot's question (`choice.ts`, NM-3886). `id` is
-   * the press's own Discord id, `text` the option's number, and `choice` the request the question
-   * was asked about. The bot reacts to no such id, and it answers only that question.
+   * the press's own Discord id, `text` the option's number, `choice` the request the question
+   * was asked about, and `work` the option's work when it was pressed. The bot reacts to no such id, and it answers only that question.
    */
-  press?: { choice: string };
+  press?: { choice: string; work: string };
 }
 
 /**

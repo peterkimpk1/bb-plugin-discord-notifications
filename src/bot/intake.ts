@@ -76,7 +76,7 @@ import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
 import { BOT, childEventId, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
 import { asksApproval } from './card.ts';
-import { workButtons } from './choice.ts';
+import { optionsKey, workButtons } from './choice.ts';
 import type { ActionRowBody } from '../discord/types.ts';
 import { spawnBody, spawnRoute } from './spawn.ts';
 import type { Catalog } from '../intake/seats.ts';
@@ -396,21 +396,23 @@ export function createBotIntake(d: BotIntakeDeps) {
    * typed number is. True only the first time a press is stored; nothing is put on it, since it is no
    * message.
    */
-  type Press = { id: string; channelId: string; who: string; choice: string; option: number };
+  type Press = { id: string; channelId: string; who: string; choice: string; option: number; set: string };
   function checkPress(p: Press): 'none' | 'paused' | 'stale' | 'not-yours' | 'blocked' | 'ok' {
     const v = view();
     const bound = d.store.thread(p.channelId);
     if (!bound) return 'none';
     if (v.paused) return 'paused';
     const open = bound.choice;
-    if (!open || open.messageId !== p.choice || !Number.isInteger(p.option) || p.option < 1 || p.option > open.options.length) return 'stale';
-    if (p.who !== bound.authorId || !mayReply(p.who, bound, v)) return 'not-yours';
+    if (!open || open.messageId !== p.choice || optionsKey(open.options) !== p.set || !Number.isInteger(p.option) || p.option < 1 || p.option > open.options.length) return 'stale';
+    // The question was asked of the sender of the message it is about: the thread's own request, or a later message in it.
+    const asker = d.store.origin(open.messageId)?.authorId ?? bound.authorId;
+    if (p.who !== asker || !mayReply(p.who, bound, v)) return 'not-yours';
     const asked: Asked = { id: p.id, channelId: p.channelId, authorId: p.who, mentioned: true };
     return allowed(asked, v) ? 'blocked' : 'ok';
   }
   function admitPress(p: Press): boolean {
     if (checkPress(p) !== 'ok') return false;
-    return d.store.admit({ id: p.id, channelId: p.channelId, authorId: p.who, where: 'thread', text: String(p.option), mentioned: true, press: { choice: p.choice } }, now());
+    return d.store.admit({ id: p.id, channelId: p.channelId, authorId: p.who, where: 'thread', text: String(p.option), mentioned: true, press: { choice: p.choice, work: d.store.thread(p.channelId)!.choice!.options[p.option - 1]! } }, now());
   }
 
   /**
@@ -566,7 +568,7 @@ export function createBotIntake(d: BotIntakeDeps) {
     const open = bound?.choice ?? null;
     // A press answers the question it was made on, and nothing else: once that question is answered
     // (another press or a typed number got there first), it is not a message for the run or anyone.
-    if (e.press && open?.messageId !== e.press.choice) return { state: 'ignored', why: 'the question this press answers is no longer open', reply: null, label: none, row: null };
+    if (e.press && (open?.messageId !== e.press.choice || open.options[Number(e.text) - 1] !== e.press.work)) return { state: 'ignored', why: 'the question this press answers is no longer open', reply: null, label: none, row: null };
     // Who acts on the run this thread follows: the owner, or the collaborator who started it while
     // collaborators may start runs (`mayReply`, NM-3455). The gate let no one else's reply in.
     const acts = !!bound && mayReply(e.authorId, bound, view());

@@ -564,7 +564,7 @@ export function createBot(
       ? { type: 4, data: { content: CHOICE_NOTES[what === 'blocked' ? 'blocked' : 'notYours'], flags: 64, allowed_mentions: { parse: [] } } }
       : { type: 7, data: { components: [] } };
     void answerPress(interaction, answer, active.signal)
-      .then(taken => { if (taken && what === 'ok' && !active.signal.aborted && handler.press.admit(press)) kick(); })
+      .then(taken => { if (taken && what === 'ok' && handler.press.admit(press)) kick(); })
       .catch(error => { if (!active.signal.aborted) bb.log.warn(line(`discord question: a press failed: ${safeReason(error)}`)); });
   }
 

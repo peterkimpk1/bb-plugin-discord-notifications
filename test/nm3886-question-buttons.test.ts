@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { optionsKey } from '../src/bot/choice.ts';
 import { AK, hostSetup, JEV_KEY, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
@@ -49,7 +50,8 @@ test('the question has one button per option, and the sender\'s press starts the
     const q = await ask(t);
     const { buttons } = question(t, q);
     assert.deepEqual(buttons.map(b => [b.type, b.style, b.label]), [[2, 1, '1. chore'], [2, 1, '2. ui-small']]);
-    assert.deepEqual(buttons.map(b => b.custom_id), [`bbsteer:work:${q}:1`, `bbsteer:work:${q}:2`]);
+    const set = optionsKey(['chore', 'ui-small']);
+    assert.deepEqual(buttons.map(b => b.custom_id), [`bbsteer:work:${q}:1:${set}`, `bbsteer:work:${q}:2:${set}`]);
     assert.equal(t.world.spawns.length, 0);
 
     const p = press(t, q, buttons[1]!);
@@ -142,7 +144,8 @@ test('a button of another question, a button that names no option, and a press w
   try {
     const q = await ask(t);
     const { buttons, message } = question(t, q);
-    for (const custom of [`bbsteer:work:${q}:3`, `bbsteer:work:${q}:0`, 'bbsteer:work:123456789012345678:1', `bbsteer:work:${q}:1:2`, `bbsteer:work:${q}`]) {
+    const set = optionsKey(['chore', 'ui-small']);
+    for (const custom of [`bbsteer:work:${q}:3:${set}`, `bbsteer:work:${q}:0:${set}`, `bbsteer:work:123456789012345678:1:${set}`, `bbsteer:work:${q}:1:2`, `bbsteer:work:${q}:1`, `bbsteer:work:${q}:1:${optionsKey(['chore'])}`, `bbsteer:work:${q}`]) {
       t.gw.interaction({ id: t.idSentAt(0), channel: q, message, custom });
     }
     await ticks(300);
@@ -188,5 +191,26 @@ test('with starting off, and in a channel that shows summaries, the buttons are 
     await settled(t, p);
     await until(() => t.repliesIn(q).length === 2);
     assert.match(t.repliesIn(q)[1]!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
+  } finally { await t.stop(); }
+});
+
+test('a button of an earlier question about the same request never starts other work than its label', async () => {
+  const t = await live();
+  try {
+    const q = await ask(t);
+    const { buttons } = question(t, q);
+    // The same request is asked about again with other options: the question the old buttons were made for is gone.
+    t.rows('UPDATE bot_threads SET choice=json_set(choice, \'$.options\', json(?)) WHERE discord_thread_id=? RETURNING discord_thread_id', JSON.stringify(['ui-small', 'chore']), q);
+    const p = press(t, q, buttons[1]!);
+    await until(() => !!callback(t, p));
+    assert.deepEqual(callback(t, p)!.body, { type: 7, data: { components: [] } });
+    await ticks(300);
+    assert.equal(stateOf(t, p), undefined, 'the stale press is not admitted');
+    assert.equal(t.world.spawns.length, 0);
+    assert.deepEqual(starts(t), []);
+    // The number still answers the question that is open.
+    const n = t.send({ content: '1', channel_id: q });
+    await settled(t, n);
+    assert.deepEqual(starts(t).map(s => s.work), ['ui-small']);
   } finally { await t.stop(); }
 });
