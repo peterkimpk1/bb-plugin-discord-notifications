@@ -955,6 +955,18 @@ thread gets the dry reply.
   again and the card says who stopped the run once it rests, and a pick keeps
   the buttons locked on it, with a line that BB has not confirmed it yet while
   BB still lists the question.
+- Retry (NM-3888): the card of a run that failed or was stopped has a Retry
+  button while starting runs is on. The run's starter or the owner presses it,
+  the same rule as Stop. It starts the run's own request again as a new run,
+  through the start gate, routed to the work the old run ran as. The new run
+  gets its own linked Discord thread, as a spawned run does, and is no child of
+  the old one in BB. One retry per run: the press is stored under a claim
+  (`steer:retry:<run>`) and keyed by its own Discord id, so two presses, a
+  repeated delivery and a crash after the spawn call start one run. A retry the
+  gate refuses says `**Not retried.**` and why in one line, and Retry comes
+  back. There is no Retry on a run spawned from another run's thread, on a
+  request that reads like a merge, a deploy or an approval, or while starting
+  or steering is off.
 
 ### Spawning a child run
 

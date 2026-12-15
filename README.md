@@ -316,6 +316,9 @@ one nothing routes to a single kind of work is told to add a tag.
 an effort it does not take is refused. The child gets its own linked Discord
 thread in the same channel, where steering, Stop and its final reply work, and
 the parent's thread gets a confirmation linking to it, with no BB link.
+The card of a run that failed or was stopped has a Retry button: the starter
+or the owner presses it, and the same request starts again as a new run in
+its own linked thread, once per run, through the same start gate.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,

@@ -213,6 +213,8 @@ export function createBot(
     delivery: { postPayloads: outbox.delivery.postPayloads, postOnce, queue, status },
     bb: live.steer, view: () => handler.view(), on: () => settings.current().steering, issueFor: key => issues.issueFor(key), appUrl: () => (settings.current().cardBbLink === false ? '' : settings.current().appUrl),
     answer: answerPress,
+    // Retry (NM-3888): intake decides and stores it; the worker is woken for a stored press.
+    retry: { possible: bound => handler.retry.possible(bound), admit: press => { const stored = handler.retry.admit(press); if (stored) kick(); return stored; } },
     queued: () => outbox.wake?.(), warn: text => bb.log.warn(line(text)),
     ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.cardDebounceMs ? { debounceMs: deps.cardDebounceMs } : {}),
     ...(deps.steerMs ? { hostMs: deps.steerMs } : {}),
@@ -223,6 +225,7 @@ export function createBot(
     prepareEnrollment,
     senders,
     ...(steering ? { steer: steering } : {}),
+    ...(queue ? { claims: queue } : {}),
     ...(queue ? { openChild: (commandId: string, channelId: string, name: string, signal: AbortSignal) => openChild(queue, commandId, channelId, name, signal) } : {}),
     childBound: runThreadOpened,
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
