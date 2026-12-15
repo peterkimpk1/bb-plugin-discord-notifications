@@ -67,7 +67,7 @@ import type { TaskSource } from '../intake/tasks.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import type { Fetched } from './attachments.ts';
 import type { BotUser, DiscordMessage } from './discord.ts';
-import { allowed, askedOf, gate, mayReply, placeOf, tagRoles, workRolesOf, type Envelope, type GateView, type Refusal } from './gate.ts';
+import { allowed, askedOf, gate, mayReply, placeOf, tagRoles, workRolesOf, type Asked, type Envelope, type GateView, type Refusal } from './gate.ts';
 import { loginProblem, type LoginSource } from './logins.ts';
 import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
@@ -76,6 +76,8 @@ import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
 import { BOT, childEventId, REACTION, reactionEventId, reactionPayloads, repliedTo, replyEventId, replyLane, replyPayloads, type ReactionState, type ReplyTarget } from './seam.ts';
 import { asksApproval } from './card.ts';
+import { optionsKey, workButtons } from './choice.ts';
+import type { ActionRowBody } from '../discord/types.ts';
 import { spawnBody, spawnRoute } from './spawn.ts';
 import type { Catalog } from '../intake/seats.ts';
 import type { UsageSource } from './logins.ts';
@@ -232,6 +234,8 @@ interface Plan {
   row: MessageRecord | null;
   /** The question now open in the thread; null closes it; undefined leaves it. */
   choice?: OpenChoice | null;
+  /** The buttons under a question the plan asks: one per option (`choice.ts`). They go with the plan's own reply only. */
+  buttons?: ActionRowBody[];
   /** The owner said which work the request in message `messageId` was. */
   learn?: { messageId: string; by: string; kind: 'choice' | 'reroute'; toWork: string };
   /**
@@ -306,8 +310,8 @@ export function createBotIntake(d: BotIntakeDeps) {
    * Queues a reply for the thread in both of its forms. Which goes is fixed when its first part is
    * about to be posted, from the channel as it is then (`levelOf`), never here.
    */
-  function enqueue(messageId: string, reply: say.Reply, target: ReplyTarget) {
-    d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(reply, now(), target, d.intake.seal), new Map());
+  function enqueue(messageId: string, reply: say.Reply, target: ReplyTarget, buttons: ActionRowBody[] = []) {
+    d.delivery.postPayloads(replyEventId(messageId), replyLane(target.threadId), BOT, replyPayloads(reply, now(), target, d.intake.seal, buttons), new Map());
   }
 
   /**
@@ -376,6 +380,39 @@ export function createBotIntake(d: BotIntakeDeps) {
     });
     if (first && a.notice) d.queued?.();
     return first ? { kind: 'settled', state: a.state, why: a.why } : { kind: 'duplicate' };
+  }
+
+  /**
+   * A press of a button on the bot's question (`choice.ts`, NM-3886), in two steps, so the caller can
+   * answer Discord between them: a press Discord did not take is never admitted.
+   *
+   * `check` says what the press is now, from current settings and state: `none` (not in a thread of
+   * the bot's), `paused` (a paused bot answers nothing), `stale` (the question it names is not the one
+   * open, or the option is none of its options), `not-yours` (someone other than the request's sender),
+   * `blocked` (the sender's reply would not be read here now), or `ok`.
+   *
+   * `admit` checks again and stores the press as its sender's number: an envelope whose id is the
+   * press's own Discord id and whose text is the option's number. From there it is handled as the
+   * typed number is. True only the first time a press is stored; nothing is put on it, since it is no
+   * message.
+   */
+  type Press = { id: string; channelId: string; who: string; choice: string; option: number; set: string };
+  function checkPress(p: Press): 'none' | 'paused' | 'stale' | 'not-yours' | 'blocked' | 'ok' {
+    const v = view();
+    const bound = d.store.thread(p.channelId);
+    if (!bound) return 'none';
+    if (v.paused) return 'paused';
+    const open = bound.choice;
+    if (!open || open.messageId !== p.choice || optionsKey(open.options) !== p.set || !Number.isInteger(p.option) || p.option < 1 || p.option > open.options.length) return 'stale';
+    // The question was asked of the sender of the message it is about: the thread's own request, or a later message in it.
+    const asker = d.store.origin(open.messageId)?.authorId ?? bound.authorId;
+    if (p.who !== asker || !mayReply(p.who, bound, v)) return 'not-yours';
+    const asked: Asked = { id: p.id, channelId: p.channelId, authorId: p.who, mentioned: true };
+    return allowed(asked, v) ? 'blocked' : 'ok';
+  }
+  function admitPress(p: Press): boolean {
+    if (checkPress(p) !== 'ok') return false;
+    return d.store.admit({ id: p.id, channelId: p.channelId, authorId: p.who, where: 'thread', text: String(p.option), mentioned: true, press: { choice: p.choice, work: d.store.thread(p.channelId)!.choice!.options[p.option - 1]! } }, now());
   }
 
   /**
@@ -529,6 +566,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     const roles = tagRoles(e.roles, view());
     // The question open in the thread, and whether this message answers it: with one of its numbers.
     const open = bound?.choice ?? null;
+    // A press answers the question it was made on, and nothing else: once that question is answered
+    // (another press or a typed number got there first), it is not a message for the run or anyone.
+    if (e.press && (open?.messageId !== e.press.choice || open.options[Number(e.text) - 1] !== e.press.work)) return { state: 'ignored', why: 'the question this press answers is no longer open', reply: null, label: none, row: null };
     // Who acts on the run this thread follows: the owner, or the collaborator who started it while
     // collaborators may start runs (`mayReply`, NM-3455). The gate let no one else's reply in.
     const acts = !!bound && mayReply(e.authorId, bound, view());
@@ -1067,9 +1107,11 @@ export function createBotIntake(d: BotIntakeDeps) {
       const does: say.AnswerDoes = !live.mayStart ? 'dry' : !startable ? 'paired' : live.numberStarts ? 'start' : 'resend';
       // Only a question that says its answer starts the request can be answered into a run (`OpenChoice.starts`).
       const choice = { options, ...about, ...(does === 'start' ? { starts: true } : {}) };
+      // One button per option: a press is the owner's number (`choice.ts`).
+      const buttons = workButtons(options, about.messageId);
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
-      if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };
-      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };
+      if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice, buttons };
+      return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice, buttons };
     }
     if (o.kind !== 'route') return { state: 'ignored', why: o.why.join('; '), reply: null, label: { work: null, task: null }, row };
     return {
@@ -1150,13 +1192,15 @@ export function createBotIntake(d: BotIntakeDeps) {
       const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : started ? { action: started.state, why: started.why } : { action: plan.state, why: plan.why };
       if (!d.store.settle(e.id, claim, done.action, done.why, now())) throw new Error('The message is no longer this pass\'s to settle');
       const lane = e.where === 'channel' ? e.id : e.channelId;
+      // A press is no Discord message: it got no 👀 and gets no ending.
+      const ends = (mark: ReactionState | null) => { if (!e.press) end(e, lane, mark); };
       // No longer to be answered (a pause, a removed sender, a trigger set to mentions): nothing is
       // said, and the 👀 comes off, so the message does not look like it is still being read.
-      if (revoked) { end(e, lane, null); return done; }
+      if (revoked) { ends(null); return done; }
       if (plan.row) d.intake.ledger.record(plan.row);
       if (plan.learn) learn(plan.learn);
       // Nothing to say (read as chatter): the 👀 comes off.
-      if (reply === null) { end(e, lane, null); return done; }
+      if (reply === null) { ends(null); return done; }
       if (!place) throw new Error('A reply was planned for a message with no place to reply in');
       // The thread is named for what the request asks: the name its run has in BB, when it has one.
       const target: ReplyTarget = place.bound
@@ -1175,9 +1219,10 @@ export function createBotIntake(d: BotIntakeDeps) {
         const first = say.childStarted(started.reply, { guildId: child.guildId, threadId: spawned.parent.discordThreadId, to: 'parent' });
         d.delivery.postPayloads(childEventId(e.id), replyLane(child.threadId), BOT, replyPayloads(first, now(), { threadId: child.threadId, under: null }, d.intake.seal), new Map());
       }
-      enqueue(e.id, reply, target);
+      // A question's buttons go with the question itself, never with what a start says in its place.
+      enqueue(e.id, reply, target, reply === plan.reply ? plan.buttons : []);
       // After the reply, in its lane: the reaction changes only once the reply went out.
-      end(e, lane, ENDS[done.action]);
+      ends(ENDS[done.action]);
       return done;
     });
     afterCommit?.();
@@ -1327,6 +1372,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     return write.threadId === origin.id && (write.under === null || write.under.channelId === origin.channelId);
   }
 
-  return { admit, fetch, handle, interrupt, sendable, anchor, endUnended, view };
+  return { admit, fetch, handle, interrupt, sendable, anchor, endUnended, view, press: { check: checkPress, admit: admitPress } };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

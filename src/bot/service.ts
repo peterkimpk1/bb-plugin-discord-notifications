@@ -22,7 +22,8 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botInteractionAnswer, botOpenThread, botTransport } from '../discord/webhook.ts';
+import { botInteractionAnswer, botOpenThread, botTransport, type InteractionAnswer } from '../discord/webhook.ts';
+import { CHOICE_NOTES, decodeWorkButton } from './choice.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
 import type { Answer, OutgoingRow } from '../discord/queue.ts';
@@ -48,7 +49,7 @@ import { knownWork } from './role-names.ts';
 import { RegistryError } from '../intake/registry.ts';
 import { own } from '../own.ts';
 import { mirrorIssues } from './card.ts';
-import { createSteering, type SteerSource } from './steer.ts';
+import { createSteering, pressSchema, type SteerSource } from './steer.ts';
 
 export interface BotSettings {
   token: string | undefined; paused: boolean; owner: string; appUrl: string;
@@ -200,16 +201,18 @@ export function createBot(
   /** The GitHub issue the tracker mirror made for a task, from its cache file (`mirrorIssues`). */
   const issues = mirrorIssues(() => settings.current().mirror);
   const { postOnce, queue, status } = outbox.delivery;
+  /** Answers one button press (`botInteractionAnswer`); true only when Discord took the answer. */
+  const answerPress = (interaction: { id: string; token: string }, answer: InteractionAnswer, signal: AbortSignal): Promise<boolean> => {
+    const { token } = settings.current();
+    if (!token || !isBotToken(token)) return Promise.resolve(false);
+    return botInteractionAnswer({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, interaction, intake.seal.data(answer), signal);
+  };
   /** Steering a run from its Discord thread (`steer.ts`): there only with BB's steering calls and the whole outbox. */
   const steering = live?.steer && postOnce && queue && status ? createSteering({
     db: intake.db, seal: intake.seal, store, starts, channels: intake.channels, people: intake.people,
     delivery: { postPayloads: outbox.delivery.postPayloads, postOnce, queue, status },
     bb: live.steer, view: () => handler.view(), on: () => settings.current().steering, issueFor: key => issues.issueFor(key), appUrl: () => (settings.current().cardBbLink === false ? '' : settings.current().appUrl),
-    answer: (interaction, answer, signal) => {
-      const { token } = settings.current();
-      if (!token || !isBotToken(token)) return Promise.resolve(false);
-      return botInteractionAnswer({ token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, interaction, intake.seal.data(answer), signal);
-    },
+    answer: answerPress,
     queued: () => outbox.wake?.(), warn: text => bb.log.warn(line(text)),
     ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.cardDebounceMs ? { debounceMs: deps.cardDebounceMs } : {}),
     ...(deps.steerMs ? { hostMs: deps.steerMs } : {}),
@@ -536,6 +539,35 @@ export function createBot(
     }
   }
 
+  /** Presses of a question's button already taken, by Discord's id for the press: one the gateway delivers again is not answered twice. */
+  const choicePresses = new Set<string>();
+  /**
+   * A press of a button on the bot's own question (`choice.ts`, NM-3886), whether or not steering is
+   * on: the question is intake's. The press is answered first, by taking the buttons off the question
+   * (or with a private note for anyone but the request's sender), and admitted as its sender's number
+   * only when Discord took that answer. A press that is not a question's button is left alone.
+   */
+  function pressChoice(raw: unknown) {
+    const p = pressSchema.safeParse(raw);
+    const button = p.success ? decodeWorkButton(p.data.data.custom_id) : null;
+    const active = currentConnection();
+    if (!p.success || !button || !active) return;
+    const who = p.data.member?.user.id ?? p.data.user?.id;
+    if (!who || choicePresses.has(p.data.id)) return;
+    choicePresses.add(p.data.id);
+    if (choicePresses.size > 1000) choicePresses.delete(choicePresses.values().next().value!);
+    const press = { id: p.data.id, channelId: p.data.channel_id, who, ...button };
+    const interaction = { id: p.data.id, token: p.data.token };
+    const what = handler.press.check(press);
+    if (what === 'none' || what === 'paused') return;
+    const answer: InteractionAnswer = what === 'not-yours' || what === 'blocked'
+      ? { type: 4, data: { content: CHOICE_NOTES[what === 'blocked' ? 'blocked' : 'notYours'], flags: 64, allowed_mentions: { parse: [] } } }
+      : { type: 7, data: { components: [] } };
+    void answerPress(interaction, answer, active.signal)
+      .then(taken => { if (taken && what === 'ok' && handler.press.admit(press)) kick(); })
+      .catch(error => { if (!active.signal.aborted) bb.log.warn(line(`discord question: a press failed: ${safeReason(error)}`)); });
+  }
+
   /**
    * Called for each gateway event before the gateway saves its sequence number. The gate's answer is
    * stored here, synchronously, so a message the cursor has passed is either queued or settled for
@@ -560,7 +592,7 @@ export function createBot(
     if (type === 'GUILD_CREATE' || type === 'GUILD_MEMBER_UPDATE' || type === 'GUILD_ROLE_UPDATE' || type === 'GUILD_ROLE_DELETE') lookAtRoles();
     // A press of a run card's button (`steer.ts`). One replayed after a reconnect is old: Discord
     // took no answer to it in time, so it is left alone.
-    if (type === 'INTERACTION_CREATE') { if (!replaying) steering?.press(data); return; }
+    if (type === 'INTERACTION_CREATE') { if (!replaying) { steering?.press(data); pressChoice(data); } return; }
     // Only new messages. MESSAGE_UPDATE is an edit and MESSAGE_DELETE a deletion: a message is read as it
     // arrived, and neither changes what was routed, replied or started.
     if (type !== 'MESSAGE_CREATE') return;

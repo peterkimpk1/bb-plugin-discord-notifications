@@ -30,6 +30,12 @@ export interface Envelope {
   mentioned?: boolean;
   /** The work-type roles it mentioned that counted when it arrived (`workRolesOf`). A role mention is not a mention of the bot. */
   roles?: RoleMentions;
+  /**
+   * Not a Discord message: a press of a button on the bot's question (`choice.ts`, NM-3886). `id` is
+   * the press's own Discord id, `text` the option's number, `choice` the request the question
+   * was asked about, and `work` the option's work when it was pressed. The bot reacts to no such id, and it answers only that question.
+   */
+  press?: { choice: string; work: string };
 }
 
 /**

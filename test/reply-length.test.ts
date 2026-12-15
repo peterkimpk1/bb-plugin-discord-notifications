@@ -7,9 +7,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FIXED_REPLIES, MAX_FIXED_REPLY, dryRoute, reachOf, render, started, type DryWhy } from '../src/bot/replies.ts';
 import { PRIVATE_NOTES } from '../src/bot/steer.ts';
+import { CHOICE_NOTES } from '../src/bot/choice.ts';
 
 test(`every fixed bot reply is one line of at most ${MAX_FIXED_REPLY} characters`, () => {
-  const all = { ...FIXED_REPLIES, ...Object.fromEntries(Object.entries(PRIVATE_NOTES).map(([k, v]) => [`button-${k}`, v])) };
+  const all = { ...FIXED_REPLIES, ...Object.fromEntries(Object.entries(PRIVATE_NOTES).map(([k, v]) => [`button-${k}`, v])), ...Object.fromEntries(Object.entries(CHOICE_NOTES).map(([k, v]) => [`choice-${k}`, v])) };
   assert.ok(Object.keys(all).length > 50, 'the table was read');
   const long = Object.entries(all).filter(([, text]) => text.length > MAX_FIXED_REPLY || text.includes('\n'));
   assert.deepEqual(long.map(([key, text]) => `${key} (${text.length}): ${text}`), []);

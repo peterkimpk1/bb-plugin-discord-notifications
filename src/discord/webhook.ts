@@ -560,6 +560,8 @@ export function validateWebhook(value: string): boolean {
  */
 export type InteractionAnswer =
   | { type: 6 }
+  /** Edits the message the pressed button is on: with no components, every button comes off it. */
+  | { type: 7; data: { components: [] } }
   | { type: 4; data: { content: string; flags: 64; allowed_mentions: { parse: [] } } };
 /** Discord drops a press that has no answer within three seconds; this one is sent in less. */
 export const INTERACTION_ANSWER_MS = 2500;

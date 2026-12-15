@@ -5,7 +5,7 @@
  */
 import { formatEvent } from '../discord/format.ts';
 import { LIMITS } from '../discord/limits.ts';
-import type { DeliveryCapabilities, DiscordPayload } from '../discord/types.ts';
+import type { ActionRowBody, DeliveryCapabilities, DiscordPayload } from '../discord/types.ts';
 import type { Sealer } from '../egress.ts';
 import { renderSummary, threadName, type Reply, type ThreadLabel } from './replies.ts';
 
@@ -97,13 +97,15 @@ function bothForms(full: DiscordPayload[], summary: DiscordPayload[]): DiscordPa
  * Formats one reply for the bot's thread, in both forms. Each form starts the thread when it is the
  * first part to go: starting it again is harmless. The thread's name is a summary line whichever form
  * starts it, so no channel's thread carries a name someone wrote. Intake replies carry no
- * screenshots, so an image file is a contract break.
+ * screenshots, so an image file is a contract break. `buttons` are a question's (`choice.ts`).
  */
-export function replyPayloads(reply: Reply, at: number, target: ReplyTarget, seal: Sealer): DiscordPayload[] {
+export function replyPayloads(reply: Reply, at: number, target: ReplyTarget, seal: Sealer, buttons: ActionRowBody[] = []): DiscordPayload[] {
   const under = target.under && { channelId: target.under.channelId, name: threadName(target.under.label) };
   const one = (markdown: string) => formatEvent({ kind: 'message', title: null, markdown, screenshots: [], at }, { capabilities: BOT_CAPABILITIES, seal }).map((p): DiscordPayload => {
     if (p.files.some(f => f.source.kind !== 'text')) throw new Error('An intake reply carried a screenshot; the bot sends none.');
     return { ...p, write: { kind: 'thread', threadId: target.threadId, under: p.part === 0 ? under : null }, rootReaction: null };
   });
-  return bothForms(one(reply.full.join('\n')), one(renderSummary(reply.summary)));
+  // A question's buttons go on the last part of each form, under its options (`choice.ts`).
+  const last = (parts: DiscordPayload[]) => (buttons.length ? parts.map((p, i) => (i === parts.length - 1 ? { ...p, body: { ...p.body, components: buttons } } : p)) : parts);
+  return bothForms(last(one(reply.full.join('\n'))), last(one(renderSummary(reply.summary))));
 }

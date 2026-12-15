@@ -216,6 +216,13 @@ number together. A request or number that arrived before starting last came
 on, or before a reload, is told to send the request again in the channel. A
 `#work` correction and any other reply in a thread start nothing.
 
+The question also carries one button per option, labelled with the option's
+number and its work type. A press by the request's sender is their number: it
+does exactly what typing it does, and the buttons come off with the press.
+Anyone else's press does nothing and gets a private note. A press while intake
+is paused gets no answer. The buttons need no new Discord permission, and they
+work whether or not steering is on.
+
 Only the owner is asked a question, because only the owner's replies are read
 in a thread. Anyone else whose request has two possible routes is shown both
 and told to send it again in the channel with `#work`. A number answers the
