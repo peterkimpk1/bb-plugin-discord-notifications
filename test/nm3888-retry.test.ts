@@ -237,3 +237,39 @@ test('no Retry while starting is off, or for a request that reads like a merge o
     assert.equal(t.world.spawns.length, 2, 'the two first runs and nothing else');
   } finally { await t.stop(); }
 });
+
+test('a retry that fails can be retried in its own thread, and a run spawned from a run\'s thread has no Retry', async () => {
+  const t = await live({ discordThreadSpawns: true });
+  try {
+    const { id, run } = await start(t);
+    // A spawned child that fails: its card offers no Retry, and a forged press starts nothing.
+    const command = t.send({ channel_id: id, content: 'spawn Add the card tests #chore' });
+    await settled(t, command);
+    await until(() => t.http.created().length === 1);
+    const spawnedThread = t.http.created()[0]!.id;
+    const spawnedRun = t.world.bb.threads.at(-1)!;
+    await fail(t, spawnedThread, spawnedRun);
+    await ticks(200);
+    assert.ok(!labels(t, spawnedThread).includes('Retry'));
+    const forged = await press(t, spawnedThread);
+    await until(() => !!callbackOf(t, forged));
+    assert.equal(note(t, forged).data!.content, 'This run cannot be retried from Discord right now. Use BB.');
+
+    // The first run fails and is retried; the retry fails too, and its own card offers Retry.
+    await fail(t, id, run);
+    await until(() => labels(t, id).includes('Retry'));
+    const first = await press(t, id);
+    await settled(t, first);
+    assert.equal(stateOf(t, first)!.state, 'started', stateOf(t, first)!.detail);
+    await until(() => t.http.created().length === 2);
+    const retryThread = t.http.created()[1]!.id;
+    const retryRun = t.world.bb.threads.at(-1)!;
+    await fail(t, retryThread, retryRun);
+    await until(() => labels(t, retryThread).includes('Retry'));
+    const second = await press(t, retryThread);
+    await settled(t, second);
+    assert.equal(stateOf(t, second)!.state, 'started', stateOf(t, second)!.detail);
+    assert.deepEqual(starts(t).map(s => s.request_id), [id, command, first, second]);
+    assert.equal(t.world.spawns.length, 4);
+  } finally { await t.stop(); }
+});

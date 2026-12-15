@@ -450,11 +450,19 @@ export function createBotIntake(d: BotIntakeDeps) {
     const v = view();
     if (!bound || v.paused || !retryPossible(bound) || !mayReply(p.by, bound, v)) return false;
     if (d.starts!.store.get(bound.originMessageId)?.runThreadId !== p.runId) return false;
-    return d.store.transaction(() => {
-      if (!d.claims!.claim(retryClaim(p.runId), `retry:${p.id}`, now())) return false;
-      d.claims!.claim(retriedMark(p.id), p.runId, now());
-      return d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: bound.request, mentioned: true, retry: { runId: p.runId } }, now());
-    });
+    // The claim and the stored press stand or fall together: a press that was not stored leaves no claim.
+    const unstored = new Error('not stored');
+    try {
+      return d.store.transaction(() => {
+        if (!d.claims!.claim(retryClaim(p.runId), `retry:${p.id}`, now())) return false;
+        d.claims!.claim(retriedMark(p.id), p.runId, now());
+        if (!d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: bound.request, mentioned: true, retry: { runId: p.runId } }, now())) throw unstored;
+        return true;
+      });
+    } catch (error) {
+      if (error === unstored) return false;
+      throw error;
+    }
   }
 
   /**
@@ -480,7 +488,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (signal.aborted) throw new Stopped('stopped');
       if (kind === 'thread' || kind === 'other') return settled(e.id, commit(e, claim, quiet({ state: 'ignored', why: 'the channel record points at a Discord thread or a channel that holds no threads, not at a text channel' })));
     }
-    const enrollment = !bound || spawnBody(e.text) !== null ? d.prepareEnrollment?.() : undefined;
+    // A new thread may come of it: under a channel message, or for the run of a spawn or a retry.
+    const enrollment = !bound || !!e.retry || spawnBody(e.text) !== null ? d.prepareEnrollment?.() : undefined;
     const finish = (planned: Plan): Handled => {
       const plan = withSkipped(planned, d.intake.images.of(e.id), channel, !!bound);
       if (signal.aborted) throw new Stopped('stopped');
