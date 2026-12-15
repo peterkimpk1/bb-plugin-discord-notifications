@@ -9,8 +9,10 @@
  * the thread's id, and a failure shows on the thread in BB, as any environment failure does.
  *
  * The provider is on BB's environment provider API 2 (NM-3938): `create` gets the environment, not
- * the thread, and asks BB for the branch name (`branchName()`). The thread is the one BB lists in the
- * environment. The path belongs to the project's tooling (`ownsPath: false`), so BB runs no setup
+ * the thread, and asks BB for the branch name (`branchName()`). BB names a thread's branch
+ * `<prefix><slug(title)>-<threadId>`, so the thread's id is read from its end: BB links the thread to
+ * the environment only after `create` returns, so no list of the environment's threads has it yet.
+ * The path belongs to the project's tooling (`ownsPath: false`), so BB runs no setup
  * there and nothing calls `setup(path)`; and the path is known only once the command printed it, so
  * there is no `locate()`.
  */
@@ -129,7 +131,6 @@ export function workspaceOperations(d: WorkspaceDeps) {
       if (c.needsTask && !ctx.task) return failed('This project\'s environment command needs a task key');
       const known = d.db.prepare('SELECT path FROM bot_workspaces WHERE path_key=? AND host_id=?').get(ctx.pathKey, ctx.hostId) as { path: string } | undefined;
       if (known && await d.pathsExist(ctx.hostId, known.path, ctx.signal).catch(() => false)) return { status: 'created', path: known.path, ownsPath: false };
-      ctx.report.step('Running the project\'s environment command');
       let result: Awaited<ReturnType<HostClient['call']>>;
       // The machine kills the command's whole process group at the deadline (`src/host/run.ts`). This
       // side waits a little longer for its answer and then gives the call up, which tells the machine
@@ -143,6 +144,7 @@ export function workspaceOperations(d: WorkspaceDeps) {
         if (ctx.signal.aborted) throw error;
         return failed(`BB could not say which thread or branch the environment is for: ${error instanceof Error ? error.message : String(error)}`);
       }
+      ctx.report.step('Running the project\'s environment command');
       const call = new AbortController();
       try {
         result = await bounded(d.host.call('runCommand', {
@@ -173,14 +175,15 @@ const HOST_MS = 10_000;
 const HOST_ANSWER_MS = 30_000;
 
 /**
- * The thread an environment is for: the one BB lists in it. A Discord start creates the thread with
- * its environment, so there is exactly one; an environment made with no thread gets no command run.
+ * The thread an environment is for, from the branch BB names for it: `<prefix><slug(title)>-<threadId>`,
+ * or `<prefix><threadId>` with no title (`PluginEnvironmentProviderSteps.branchName`). An environment made with no thread gets a branch
+ * named after the environment, and no command run: the command is named after the thread.
  */
-export async function threadOf(threads: Pick<BbPluginApi['sdk']['threads'], 'list'>, environmentId: string, signal: AbortSignal): Promise<string> {
-  const listed = z.array(z.object({ id: z.string().min(1), createdAt: z.number() })).parse(await bounded(threads.list({ environmentId, includeHidden: true, limit: 50, signal }), signal, HOST_MS));
-  const first = [...listed].sort((a, b) => a.createdAt - b.createdAt)[0];
-  if (!first) throw new Error(`environment ${environmentId} has no thread, and the command is named after one`);
-  return first.id;
+export function threadOfBranch(branch: string): string {
+  // `<prefix><id>` when the thread has no title: the id may follow the prefix with no dash.
+  const id = /(?<![A-Za-z0-9])(thr_[A-Za-z0-9]+)$/.exec(branch)?.[1];
+  if (!id) throw new Error(`the branch BB named, ${branch}, does not end in a thread id, and the command is named after the thread`);
+  return id;
 }
 
 /** Registers the provider. A project with no command never offers it. */
@@ -206,8 +209,8 @@ export function registerWorkspaceProvider(bb: Pick<BbPluginApi, 'experimental_en
     validate: ({ project, inputs }) => ops.validate(project.id, inputs.task),
     create: ctx => ops.create({
       projectId: ctx.project.id, hostId: ctx.host.id, checkout: ctx.projectCheckout.path, pathKey: ctx.pathKey,
-      threadId: () => threadOf(bb.sdk.threads, ctx.environment.id, ctx.signal),
       // BB names the branch once the thread's title settles, so it is asked for as late as it can be.
+      threadId: async () => threadOfBranch(await ctx.branchName()),
       branch: () => ctx.branchName(),
       task: ctx.inputs.task, request: ctx.inputs.request, signal: ctx.signal, report: ctx.report,
     }),

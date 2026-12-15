@@ -741,14 +741,20 @@ request without a task is not started in that project.
 
 The command runs through the environment provider `discord-project-command`,
 on BB's environment provider API 2 (NM-3938). BB hands `create` the
-environment, not the thread: `BB_THREAD_ID` is the thread BB lists in that
-environment (the run's), and `BB_BRANCH_NAME` is BB's `branchName()`, asked for
-only when the command is about to run. An environment with no thread runs no
-command and fails with a line saying so. The path is the project's tooling's
+environment, not the thread, and links the thread to it only after `create`
+returns. `BB_BRANCH_NAME` is BB's `branchName()`, asked for only when the
+command is about to run, and `BB_THREAD_ID` is the thread id it ends in: BB
+names a thread's branch `<prefix><slug(title)>-<threadId>`, or
+`<prefix><threadId>` with no title. Both are the values version 1 gave. An
+environment with no thread gets a branch named after the environment, runs no
+command, and fails with a line saying so. The path is the project's tooling's
 (`ownsPath: false`), so BB runs no setup script there and the provider never
 calls `setup(path)`; the path is known only once the command printed it, so
 there is no `locate()`. A create BB repeats for the same path key reuses the
-printed path, while it still exists, without running the command again.
+printed path, while it still exists, without running the command again. On
+API 2, BB no longer joins a path another live environment already holds: a
+command that prints such a path fails the start. Commands that name the
+worktree after the thread never do.
 
 The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when

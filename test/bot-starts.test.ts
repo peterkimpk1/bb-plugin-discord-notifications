@@ -451,20 +451,22 @@ test('a project with an environment command gets its worktree from that command 
     t.world.bb.runCommand = () => ({ exitCode: 0, stdout: `> noise\n${JSON.stringify({ path, volumeUuid: 'x' })}\n`, stderr: '', timedOut: false });
     const providers = (t.harness as unknown as { registrations: { environmentProviders: Map<string, { apiVersion?: number; create(ctx: unknown): Promise<unknown> }> } }).registrations.environmentProviders;
     const provider = providers.get('discord-project-command')!;
-    // Environment provider API 2 (NM-3938): `create` gets the environment, and asks BB for the branch.
+    // Environment provider API 2 (NM-3938): `create` gets the environment, not the thread, and asks BB
+    // for the branch, which BB names `<prefix><slug(title)>-<threadId>`. As in BB, the thread is not
+    // linked to the environment yet while create runs.
     assert.equal(provider.apiVersion, 2);
-    const run = spawned(t).length;
+    const branch = 'discord/fix-the-dated-marketing-test-thr_run1';
     const steps: string[] = [];
     const create = () => provider.create({
       project: { id: 'proj_npi' }, host: { id: 'host_peter' }, projectCheckout: { path: '/Users/peterkim/Projects/npi-manager', ownsPath: false }, gitRemote: null,
-      environment: { id: `env_run${run}`, name: null, projectId: 'proj_npi' }, attempt: 1, pathKey: 'pk_1',
-      branchName: async () => { steps.push('branchName'); return 'discord-chore'; },
+      environment: { id: 'env_new1', name: null, projectId: 'proj_npi' }, attempt: 1, pathKey: 'pk_1',
+      branchName: async () => { steps.push('branchName'); return branch; },
       setup: async () => { steps.push('setup'); }, adopt: async () => { steps.push('adopt'); },
       inputs: { task: 'NM-11', request: m }, report: { step() {}, log() {} }, signal: new AbortController().signal,
     });
     assert.deepEqual(await create(), { status: 'created', path, ownsPath: false });
     // The path is the project's tooling's: BB runs no setup there, and nothing asks it to.
-    assert.deepEqual(steps, ['branchName']);
+    assert.ok(steps.length > 0 && steps.every(x => x === 'branchName'), 'it asked BB for the branch, and nothing else');
     // Run once: BB calling create again for the same path key gets the path the command printed.
     assert.deepEqual(await create(), { status: 'created', path, ownsPath: false });
     assert.equal(t.world.bb.hostCalls.length, 1, 'the command ran once');
@@ -473,7 +475,7 @@ test('a project with an environment command gets its worktree from that command 
     assert.deepEqual((call.input as { cwd: string }).cwd, '/Users/peterkim/Projects/npi-manager');
     assert.equal((call.input as { command: string }).command, command);
     assert.deepEqual((call.input as { env: Record<string, string> }).env, {
-      BB_THREAD_ID: 'thr_run1', BB_PROJECT_ID: 'proj_npi', BB_PATH_KEY: 'pk_1', BB_BRANCH_NAME: 'discord-chore', BB_TASK_KEY: 'NM-11', BB_TASK_NUMBER: '11', DISCORD_REQUEST_ID: m,
+      BB_THREAD_ID: 'thr_run1', BB_PROJECT_ID: 'proj_npi', BB_PATH_KEY: 'pk_1', BB_BRANCH_NAME: branch, BB_TASK_KEY: 'NM-11', BB_TASK_NUMBER: '11', DISCORD_REQUEST_ID: m,
     });
   } finally { await t.stop(); }
 });
