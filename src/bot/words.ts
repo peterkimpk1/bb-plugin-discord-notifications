@@ -66,10 +66,12 @@ export interface WorkloadLine {
   now: number;
 }
 
-/** A People name as a line shows it, or a placeholder when it is not shaped like a name. */
+/** A People name as a line shows it: what it has of a name's characters, at most 32, or a placeholder when nothing is left. */
 export function personName(name: string): string {
-  const flat = name.trim();
-  return /^[\p{L}\p{N}][\p{L}\p{N} .'_-]{0,31}$/u.test(flat) ? flat : '(unnamed)';
+  // Characters a name may show; anything else (a mention's <@&>, markup, a link's slashes) is dropped.
+  const kept = name.replace(/[^\p{L}\p{N} .'_(),&-]/gu, '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
+  if (!kept) return '(unnamed)';
+  return kept.length > 32 ? `${kept.slice(0, 31).trimEnd()}…` : kept;
 }
 
 const count = (n: number | null): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;

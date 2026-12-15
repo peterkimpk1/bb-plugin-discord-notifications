@@ -350,9 +350,10 @@ Four words typed at Claudia by themselves are answered and start nothing
 
 Only the word by itself, mentioning the bot and with no file, counts:
 `status page shows the wrong date #chore` is a request like any other and may
-start a run. In a channel that reads every message, and in a run's thread, a
-bare word without the mention is read as before (a request, or a reply to the
-run). A run is named by its request's title only in the channel it was started
+start a run. Without the mention, a bare word in a channel that reads every
+message is ignored (it was said to someone else; it is not a one-word request),
+and in a run's thread it goes to the run like any reply. `status` reads BB for
+at most 15 seconds in all; runs it did not reach are counted as not read. A run is named by its request's title only in the channel it was started
 from; runs from other channels are counted. A start BB has not confirmed is
 listed as not confirmed. Every line is at most 140 characters. Which sources
 Factory could not read is named to the owner only. A word's reply thread is

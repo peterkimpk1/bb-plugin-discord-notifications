@@ -19,7 +19,9 @@ import { GOING, type CountLine, type RunLine, type Stand, type Word, type Worklo
  * How many start records, of everyone's, a word reads to find the sender's: a start record is kept
  * 30 days, so this is every start of that window unless more than this many were made in it.
  */
-const RECORDS_READ = 500;
+const RECORDS_READ = 5_000;
+/** How long one word may spend reading BB, all its reads together: the worker answers one message at a time. */
+export const WORD_MS = 15_000;
 /** How many of BB's threads `status` reads, and how many at once. */
 const BB_READS = 100;
 const READS_AT_ONCE = 8;
@@ -38,6 +40,8 @@ export interface AnswerDeps {
   /** The Discord server a channel is in, as the gateway last said; null when not known. */
   guildOf(channelId: string): string | null;
   people: { get(id: string): Person | null; list(): Person[] };
+  /** How long one word may spend reading BB (`WORD_MS`); tests shorten it. */
+  wordMs?: number;
   /** Factory's `workload_get`. Rejects when Factory is not installed, not running or did not answer. */
   workload?(input: { people: { id: string; name: string; githubLogin: string | null; owner: boolean }[] }, signal: AbortSignal): Promise<unknown>;
 }
@@ -77,17 +81,29 @@ export function createAnswers(d: AnswerDeps) {
   }
 
   /** The sender's start records, or everyone's for the owner's `status`, newest first. */
-  function recordsFor(a: Asker, everyone: boolean): StartRecord[] {
-    if (!d.starts) return [];
-    return d.starts.recent(RECORDS_READ).filter(r => everyone || r.authorId === a.authorId);
+  function recordsFor(a: Asker, everyone: boolean): { records: StartRecord[]; capped: boolean } {
+    if (!d.starts) return { records: [], capped: false };
+    const all = d.starts.recent(RECORDS_READ);
+    // Past the cap, older starts were not read: the reply says so rather than reading as none.
+    return { records: all.filter(r => everyone || r.authorId === a.authorId), capped: all.length >= RECORDS_READ };
   }
 
   /** Where each record's run stands, reading BB for at most `READS_AT_ONCE` at a time. */
+  /** Runs not reached within `WORD_MS` read as unknown: counted as not read, never as finished. */
   async function standsOf(records: StartRecord[], signal: AbortSignal): Promise<{ record: StartRecord; stand: Stand }[]> {
     const found: { record: StartRecord; stand: Stand }[] = new Array(records.length);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(d.wordMs ?? WORD_MS)]);
     let next = 0;
     const one = async () => {
-      for (let i = next++; i < records.length; i = next++) found[i] = { record: records[i]!, stand: await standOf(records[i]!, signal) };
+      for (let i = next++; i < records.length; i = next++) {
+        let stand: Stand;
+        if (deadline.aborted) stand = records[i]!.state === 'confirmed' && records[i]!.runThreadId ? 'unknown' : await standOf(records[i]!, deadline);
+        else {
+          try { stand = await standOf(records[i]!, deadline); }
+          catch (error) { if (signal.aborted) throw error; stand = 'unknown'; }
+        }
+        found[i] = { record: records[i]!, stand };
+      }
     };
     await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, records.length) }, one));
     return found;
@@ -108,7 +124,8 @@ export function createAnswers(d: AnswerDeps) {
     const everyone = isOwner(a);
     // A start BB has not confirmed may be running: it is listed as such, with no read of BB. Every
     // confirmed one is read, the newest first, up to `BB_READS`; the rest are counted as not checked.
-    const records = recordsFor(a, everyone).filter(r => r.state !== 'cleared');
+    const { records: all, capped } = recordsFor(a, everyone);
+    const records = all.filter(r => r.state !== 'cleared');
     const confirmed = records.filter(r => r.state === 'confirmed' && r.runThreadId);
     const checked = new Set(confirmed.slice(0, BB_READS));
     const found = await standsOf(records.filter(r => !confirmed.includes(r) || checked.has(r)), signal);
@@ -117,14 +134,16 @@ export function createAnswers(d: AnswerDeps) {
       { n: found.filter(f => f.stand === 'unknown').length, what: 'unread' },
       { n: confirmed.length - checked.size, what: 'unchecked' },
     ];
-    const tail: say.SummaryLine[] = counts.filter(c => c.n > 0).map(c => ({ countLine: c }));
-    if (!going.length) return say.wordReply([{ say: everyone ? 'status-none-all' : 'status-none-own' }, ...tail]);
+    const tail: say.SummaryLine[] = [...counts.filter(c => c.n > 0).map(c => ({ countLine: c })), ...(capped ? [{ say: 'words-capped' } as const] : [])];
+    // "None right now" only when every run was read.
+    if (!going.length && tail.length === 0) return say.wordReply([{ say: everyone ? 'status-none-all' : 'status-none-own' }, ...tail]);
     return say.wordReply([{ say: everyone ? 'status-all' : 'status-own' }, ...runLines(going, a, STATUS_LINES), ...tail]);
   }
 
   async function mine(a: Asker, signal: AbortSignal): Promise<say.Reply> {
-    const records = recordsFor(a, false).slice(0, MINE_LINES);
-    if (!records.length) return say.wordReply([{ say: 'mine-none' }]);
+    const { records: own, capped } = recordsFor(a, false);
+    const records = own.slice(0, MINE_LINES);
+    if (!records.length) return say.wordReply([{ say: capped ? 'mine-none-capped' : 'mine-none' }]);
     const found = await standsOf(records, signal);
     return say.wordReply([{ say: 'mine-head' }, ...runLines(found, a, MINE_LINES)]);
   }

@@ -68,7 +68,11 @@ test('reply lines pass the length test, whatever their values', () => {
 });
 
 test('a name not shaped like a name and a link not made of snowflakes are not shown', () => {
-  assert.match(renderWorkloadLine({ you: false, name: '<@&123> everyone', runs: { seen: 'all', open: 1, waiting: 0 }, prs: { draft: 0, ready: 0, why: null }, movedAt: null, now: 1 }), /^- \(unnamed\): 1 run, no open PRs$/);
+  const named = (name: string) => renderWorkloadLine({ you: false, name, runs: { seen: 'all', open: 1, waiting: 0 }, prs: { draft: 0, ready: 0, why: null }, movedAt: null, now: 1 });
+  assert.equal(named('<@&123> everyone'), '- 123 everyone: 1 run, no open PRs');
+  assert.equal(named('Ana (QA)'), '- Ana (QA): 1 run, no open PRs');
+  assert.equal(named('<>@/'), '- (unnamed): 1 run, no open PRs');
+  assert.match(named('A'.repeat(60)), /^- A{31}…: /);
   assert.equal(renderRunLine({ title: 'Fix it', stand: 'working', link: { guildId: 'evil.example', threadId: '1'.repeat(18) } }), '- Working: Fix it');
   assert.equal(renderSummary([{ countLine: { n: 0, what: 'more-runs' } }]), '');
 });
@@ -314,7 +318,30 @@ test('a word must mention the bot, and a word with a file is a request with a fi
       await until(() => !['queued', 'handling'].includes(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', id)[0]?.state ?? 'queued'));
       assert.ok(!t.repliesIn(id).some(r => r.includes('**Ask:**')), `${id} was answered as the word`);
     }
+    // The bare word was said to someone: no reply, and no one-word request started.
+    assert.equal(t.rows<{ state: string }>('SELECT state FROM bot_messages WHERE id=?', bare)[0]!.state, 'ignored');
+    assert.deepEqual(t.repliesIn(bare), []);
+    assert.equal(t.world.spawns.length, 0);
   } finally {
     await t.stop();
   }
+});
+
+test('status gives BB one deadline for all its reads, and never says none while some went unread', async () => {
+  const { text } = answersWith([record(1), record(2)], { wordMs: 30, stand: (_runId, signal) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })) });
+  const began = Date.now();
+  const lines = await text('status', BEA);
+  assert.ok(Date.now() - began < 2_000, 'the deadline ended the reads');
+  assert.equal(lines[0], '**Your open runs from Discord.**');
+  assert.ok(lines.includes('2 runs BB could not read just now.'), lines.join('\n'));
+  assert.ok(!lines.some(l => /None right now/.test(l)));
+});
+
+test('past the newest starts read, mine and status say older ones were not read rather than none', async () => {
+  const records = Array.from({ length: 5_000 }, (_, i) => record(10 + i, { authorId: OWNER, state: 'cleared', runThreadId: null }));
+  const { text } = answersWith(records);
+  assert.deepEqual(await text('mine', CAL), ['**Your last runs from Discord.** None among the newest starts I read.']);
+  const status = await text('status', CAL);
+  assert.ok(status.includes('Only the newest starts from Discord were read; older ones are not counted.'), status.join('\n'));
+  assert.ok(!status.some(l => /None right now/.test(l)));
 });

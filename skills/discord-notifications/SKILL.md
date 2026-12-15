@@ -1005,8 +1005,9 @@ A message that is one of four words by itself, mentions the bot and carries
 no file is answered and starts nothing (`src/bot/words.ts`,
 `src/bot/answers.ts`, FV-60 and FV-67). Case does not matter and one closing
 `.`, `!` or `?` is allowed; any other word in the message makes it a request
-like any other. Without the mention (a channel that reads every message, a
-run's thread) the word is read as before.
+like any other. Without the mention, a bare word in a channel that reads every
+message is ignored (not answered, not read as a one-word request), and in a
+run's thread it goes to the run as a reply.
 
 | Word | Owner gets | Anyone else gets |
 | --- | --- | --- |
@@ -1021,7 +1022,8 @@ run's thread) the word is read as before.
   from; runs from other channels are counted. The link needs the server, which
   the gateway names once it is connected. A start BB has not confirmed is
   listed as Not confirmed; `status` reads BB for at most 100 runs, eight at a
-  time, and counts the rest as not checked.
+  time and 15 seconds in all, and counts the rest as not checked or not read.
+  It reads the newest 5,000 start records and says so when there were more.
 - `workload` calls the Factory plugin's `workload_get` with the People records
   (Discord id, name, GitHub login, owner or not). A count Factory could not
   read says unknown, and the sources it named are listed in a full channel
