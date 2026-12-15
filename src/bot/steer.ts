@@ -44,7 +44,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { bbThreadUrl } from '../notification.ts';
-import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
+import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -157,9 +157,14 @@ const PRIVATE = {
 /** The same lines, for the length test (`test/reply-length.test.ts`). */
 export const PRIVATE_NOTES: Readonly<Record<string, string>> = PRIVATE;
 
-/** One pending interaction as the card and a reply read it. */
+/** One question of a pending interaction. `multi`: it takes several options, picked as toggles and sent with Send. */
+interface AskedQuestion { id: string; prompt: string; options: { label: string; value: string }[]; multi: boolean }
+/**
+ * One pending interaction as the card and a reply read it. A question interaction asks one question
+ * or several; with `buttons` every one of them is answered on the card, one at a time (NM-3899).
+ */
 type Waiting =
-  | { kind: 'question'; interactionId: string; questionId: string; prompt: string; options: { label: string; value: string }[]; buttons: boolean; freeText: boolean; why: 'approval' | 'several' | null }
+  | { kind: 'question'; interactionId: string; questions: AskedQuestion[]; buttons: boolean; freeText: boolean; why: 'approval' | 'several' | null }
   | { kind: 'approval'; interactionId: string }
   | { kind: 'other'; interactionId: string };
 
@@ -174,8 +179,13 @@ interface RunRead {
   title: string | null;
 }
 
-/** What a question that was answered from Discord showed, kept while the card still shows it. */
-interface Answered { interactionId: string; prompt: string; options: string[]; picked: number | null; by: string }
+/**
+ * What a question that was answered from Discord showed, kept while the card still shows it. `said`:
+ * the labels picked, for an answer that is not one pick of one question.
+ */
+interface Answered { interactionId: string; prompt: string; options: string[]; picked: number | null; by: string; said?: string }
+/** How far the answer to a run's open questions has come on the card: nothing of it is in BB yet. */
+interface Progress { interactionId: string; at: number; answers: number[][]; selected: Set<number> }
 
 const stopKey = (runId: string) => `steer:stop:${runId}`;
 const answerKey = (runId: string, interactionId: string) => `steer:answer:${runId}:${interactionId}`;
@@ -193,22 +203,26 @@ function nameOf(person: { name: string } | null): string {
   return /^[\p{L}\p{N}][\p{L}\p{N} .'_-]{0,39}$/u.test(name) ? name : 'the owner';
 }
 
-/** A question's options as buttons: one question, one pick, at most `MAX_OPTIONS`, and nothing about approvals. */
+/**
+ * A question interaction's options as buttons: every question has options, at most `MAX_OPTIONS`
+ * each and `MAX_QUESTIONS` questions, and none of them is about approvals. One that fails any of it
+ * is answered in BB, whole.
+ */
 function waitingOf(raw: { id: string; payload?: unknown }): Waiting {
   const q = questionSchema.safeParse(raw.payload);
   if (!q.success) {
     const kind = (raw.payload as { kind?: unknown } | undefined)?.kind;
     return kind === 'approval' ? { kind: 'approval', interactionId: raw.id } : { kind: 'other', interactionId: raw.id };
   }
-  const first = q.data.questions[0]!;
-  const options = (first.options ?? []).map(o => ({ label: o.label, value: o.value }));
-  const several = q.data.questions.length > 1;
-  const approval = asksApproval(first.prompt) || options.some(o => asksApproval(o.label));
-  const buttons = !several && !approval && first.multiSelect !== true && options.length > 0 && options.length <= MAX_OPTIONS
-    && options.every((_, i) => encodeButton({ kind: 'pick', interactionId: raw.id, option: i }) !== null);
+  const questions: AskedQuestion[] = q.data.questions.map(x => ({ id: x.id, prompt: x.prompt, options: (x.options ?? []).map(o => ({ label: o.label, value: o.value })), multi: x.multiSelect === true }));
+  const several = questions.length > 1;
+  const approval = questions.some(x => asksApproval(x.prompt) || x.options.some(o => asksApproval(o.label)));
+  const buttons = !approval && questions.length <= MAX_QUESTIONS && new Set(questions.map(x => x.id)).size === questions.length
+    && questions.every((x, at) => x.options.length > 0 && x.options.length <= MAX_OPTIONS
+      && x.options.every((_, i) => encodeButton({ kind: 'pick', interactionId: raw.id, option: i, question: at }) !== null));
   return {
-    kind: 'question', interactionId: raw.id, questionId: first.id, prompt: first.prompt, options, buttons,
-    freeText: !several && !approval && first.allowFreeText === true, why: approval ? 'approval' : several ? 'several' : null,
+    kind: 'question', interactionId: raw.id, questions, buttons,
+    freeText: !several && !approval && q.data.questions[0]!.allowFreeText === true, why: approval ? 'approval' : several && !buttons ? 'several' : null,
   };
 }
 
@@ -221,8 +235,12 @@ export function createSteering(d: SteerDeps) {
   const last = new Map<string, { shown: string; eventId: string }>();
   /** Questions answered from Discord, by the run's Discord thread. */
   const answered = new Map<string, Answered>();
+  /** Answers being picked on a card, by the run's Discord thread. Kept in memory: after a reload the questions are asked from the first again. */
+  const progress = new Map<string, Progress>();
   /** Calls to BB made from a press right now, by claim key: a second press while one is out does nothing. */
   const busy = new Set<string>();
+  /** The presses on one interaction's questions, in the order they came: each sees what the one before it did. */
+  const picking = new Map<string, Promise<void>>();
   /** Presses already handled, by interaction id: a delivery repeated by the gateway is not answered twice. */
   const pressed = new Set<string>();
   let seq = 0;
@@ -329,7 +347,11 @@ export function createSteering(d: SteerDeps) {
     let prompt: string | null = null;
     let options: CardOption[] = [];
     let open = false;
+    let send: string | null = null;
     const first = finished ? undefined : run.waiting[0];
+    // Picks made so far count only for the questions they were made on.
+    const cur = first?.kind === 'question' && first.buttons && progress.get(row.discord_id)?.interactionId === first.interactionId ? progress.get(row.discord_id)! : null;
+    if (!cur) progress.delete(row.discord_id);
     // An answer stays on the card until the run asks something else. BB still lists the question it
     // answers until BB takes it, which may be after the bot stopped waiting.
     if (first && answered.get(row.discord_id)?.interactionId !== first.interactionId) answered.delete(row.discord_id);
@@ -337,28 +359,35 @@ export function createSteering(d: SteerDeps) {
     if (done) {
       prompt = done.prompt;
       options = done.options.map((label, i) => ({ label, customId: encodeButton({ kind: 'pick', interactionId: done.interactionId, option: i })!, picked: i === done.picked }));
-      const label = done.picked === null ? null : done.options[done.picked];
+      const label = done.said ?? (done.picked === null ? null : done.options[done.picked]);
       notes.push(!full ? 'Answered from Discord.' : label ? `Answered by ${done.by}: ${runText(d.seal, label)}.` : `Answered by ${done.by}.`);
       if (first) notes.push('BB has not confirmed this answer yet.');
     } else if (first?.kind === 'approval') notes.push('This run is waiting on an approval. Give it in BB.');
     else if (first?.kind === 'other') notes.push('This run is waiting on something in BB. Answer it there.');
     else if (first?.kind === 'question') {
-      prompt = first.prompt;
+      // Several questions are asked one at a time: the one the picks so far have come to.
+      const at = cur ? Math.min(cur.at, first.questions.length - 1) : 0;
+      const asked = first.questions[at]!;
+      const count = first.questions.length;
+      prompt = asked.prompt;
       if (first.buttons) {
-        options = first.options.map((o, i) => ({ label: o.label, customId: encodeButton({ kind: 'pick', interactionId: first.interactionId, option: i })!, picked: false }));
+        options = asked.options.map((o, i) => ({ label: o.label, customId: encodeButton({ kind: 'pick', interactionId: first.interactionId, option: i, question: at })!, picked: asked.multi && !!cur?.selected.has(i) }));
         open = true;
+        if (asked.multi) send = encodeButton({ kind: 'send', interactionId: first.interactionId, question: at });
       }
+      const which = count > 1 ? `Question ${at + 1} of ${count}. ` : '';
       notes.push(!full ? (first.freeText ? 'A question is waiting. Reply in this thread to answer it, or answer it in BB.' : 'A question is waiting. Answer it in BB.')
-        : first.why === 'approval' ? 'This question is about merging, deploying or production. Answer it in BB.'
+        : first.why === 'approval' ? (count > 1 ? 'These questions are about merging, deploying or production. Answer them in BB.' : 'This question is about merging, deploying or production. Answer it in BB.')
           : first.why === 'several' ? 'This run asked more than one question. Answer them in BB.'
-            : first.buttons && first.freeText ? 'Pick an option, or reply in this thread to answer.'
-              : first.buttons ? 'Pick an option.'
-                : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
+            : first.buttons && asked.multi ? `${which}Pick every option that applies, then press Send.`
+              : first.buttons && first.freeText ? 'Pick an option, or reply in this thread to answer.'
+                : first.buttons ? `${which}Pick an option.`
+                  : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
     }
     const view: CardView = {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
       bb: run.gone ? null : bbThreadUrl(d.appUrl?.() ?? '', record.projectId, row.run_id),
-      options: full ? options : [], open, stop: !finished && stop === null, level, at: record.sentAt,
+      options: full ? options : [], open, send, stop: !finished && stop === null, level, at: record.sentAt,
       retry: finished && (status === 'failed' || status === 'stopped') && retryable(row.discord_id, row.run_id),
     };
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
@@ -421,7 +450,7 @@ export function createSteering(d: SteerDeps) {
       }
       if (decided.needs) added = d.delivery.postOnce(`steer:needs:${id}`, false, null, `steer:${id}~needs`, lane, BOT, [pingPayload(id, row.author_id, 'This run needs you. See the card above.')], new Map()).queued || added;
       if (decided.finished && decided.ready) added = d.delivery.postOnce(`steer:ready:${id}`, false, null, `steer:${id}~ready`, lane, BOT, [pingPayload(id, row.author_id, 'This run is ready. See the card above.')], new Map()).queued || added;
-      if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); }
+      if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); progress.delete(id); }
       return added;
     })();
   }
@@ -545,14 +574,27 @@ export function createSteering(d: SteerDeps) {
     const runId = d.starts.get(at.bound.originMessageId)?.runThreadId;
     if (!runId) { await refuse('noRun'); return; }
     if (button.kind === 'retry') { await retry(p, at.bound, runId, who, signal); return; }
-    const key = button.kind === 'stop' ? stopKey(runId) : answerKey(runId, button.interactionId);
-    if (queue.claimed(key) || busy.has(key)) { await refuse(button.kind === 'stop' ? 'stopped' : 'answered'); return; }
+    if (button.kind !== 'stop') {
+      // A press on a question: one of several may be needed to answer it, so each waits for the one
+      // before it and then reads how far the answer has come. The claim makes the answer itself one call.
+      const key = answerKey(runId, button.interactionId);
+      if (queue.claimed(key)) { await refuse('answered'); return; }
+      if (!await d.answer(interaction, { type: 6 }, signal)) return;
+      const turn = (picking.get(key) ?? Promise.resolve()).then(() => pick(p.channel_id, runId, button, who, signal)).catch(error => {
+        if (!signal.aborted) d.warn(`discord steering: a press failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      picking.set(key, turn);
+      await turn;
+      if (picking.get(key) === turn) picking.delete(key);
+      return;
+    }
+    const key = stopKey(runId);
+    if (queue.claimed(key) || busy.has(key)) { await refuse('stopped'); return; }
     busy.add(key);
     try {
       // Acknowledged before BB is called; a press Discord did not take does nothing.
       if (!await d.answer(interaction, { type: 6 }, signal)) return;
-      if (button.kind === 'stop') await stop(p.channel_id, runId, who, signal);
-      else await pick(p.channel_id, runId, button, who, signal);
+      await stop(p.channel_id, runId, who, signal);
     } finally { busy.delete(key); }
   }
 
@@ -595,23 +637,56 @@ export function createSteering(d: SteerDeps) {
     changed();
   }
 
-  async function pick(threadId: string, runId: string, button: Extract<NonNullable<ReturnType<typeof decodeButton>>, { kind: 'pick' }>, who: string, signal: AbortSignal) {
+  /**
+   * A press on a question's option, or on Send. It counts only for the question the card has come
+   * to: a button of an earlier or later one does nothing. A toggle and an answer to any question but
+   * the last change the card and reach BB with nothing; the last one sends every answer in one call.
+   */
+  async function pick(threadId: string, runId: string, button: Extract<NonNullable<ReturnType<typeof decodeButton>>, { kind: 'pick' | 'send' }>, who: string, signal: AbortSignal) {
     const run = await readRun(runId, signal).catch(() => null);
     const q = run?.waiting.find(w => w.interactionId === button.interactionId);
-    const option = q?.kind === 'question' && q.buttons ? q.options[button.option] : undefined;
-    if (!q || q.kind !== 'question' || !option) { changed(); return; }
+    if (!q || q.kind !== 'question' || !q.buttons) { changed(); return; }
     const key = answerKey(runId, q.interactionId);
+    // Read again at the moment it counts.
+    if (authorized(threadId, who).why || queue.claimed(key)) return;
+    const had = progress.get(threadId);
+    const cur: Progress = had?.interactionId === q.interactionId ? had : { interactionId: q.interactionId, at: 0, answers: [], selected: new Set() };
+    const current = q.questions[cur.at];
+    if (!current || (button.question ?? 0) !== cur.at) { changed(); return; }
+    if (button.kind === 'pick') {
+      if (!current.options[button.option]) { changed(); return; }
+      if (current.multi) {
+        if (!cur.selected.delete(button.option)) cur.selected.add(button.option);
+        progress.set(threadId, cur);
+        changed();
+        return;
+      }
+      cur.answers[cur.at] = [button.option];
+    } else {
+      if (!current.multi || cur.selected.size === 0) { changed(); return; }
+      cur.answers[cur.at] = [...cur.selected].sort((a, b) => a - b);
+    }
+    cur.at += 1;
+    cur.selected = new Set();
+    progress.set(threadId, cur);
+    if (cur.at < q.questions.length) { changed(); return; }
     const asked = `answering:${who}`;
-    if (authorized(threadId, who).why || !queue.claim(key, asked, now())) return;
-    const shown: Answered = { interactionId: q.interactionId, prompt: q.prompt, options: q.options.map(o => o.label), picked: button.option, by: nameOf(d.people.get(who)) };
+    if (!queue.claim(key, asked, now())) return;
+    const labels = q.questions.map((x, i) => cur.answers[i]!.map(o => x.options[o]!.label).join(', '));
+    const only = q.questions.length === 1 && !q.questions[0]!.multi ? q.questions[0]! : null;
+    const shown: Answered = only
+      ? { interactionId: q.interactionId, prompt: only.prompt, options: only.options.map(o => o.label), picked: cur.answers[0]![0]!, by: nameOf(d.people.get(who)) }
+      : { interactionId: q.interactionId, prompt: q.questions.map(x => x.prompt).join('\n'), options: [], picked: null, by: nameOf(d.people.get(who)), said: labels.join('; ') };
+    const answers = Object.fromEntries(q.questions.map((x, i) => [x.id, { selected: cur.answers[i]!.map(o => x.options[o]!.value) }]));
     try {
-      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [option.value] } } } }), signal, hostMs);
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers } }), signal, hostMs);
       queue.reclaim(key, asked, `answered:${who}`);
       answered.set(threadId, shown);
+      progress.delete(threadId);
     } catch (error) {
       // BB may still take the answer after a deadline or a shutdown: the buttons stay locked on it.
       if (error instanceof Stopped) answered.set(threadId, shown);
-      else queue.release(key, asked);
+      else { queue.release(key, asked); progress.delete(threadId); }
       if (!signal.aborted) d.warn(`discord steering: question on run ${runId} ${error instanceof Stopped ? 'may not be answered: BB did not answer in time' : `not answered: ${error instanceof Error ? error.message : String(error)}`}`);
     }
     changed();
@@ -677,9 +752,10 @@ export function createSteering(d: SteerDeps) {
     if (late) return late;
     const asked = `answering:${e.authorId}`;
     if (!queue.claim(key, asked, now())) return out('refused', 'the question was already answered', 'steer-question');
-    const shown: Answered = { interactionId: q.interactionId, prompt: q.prompt, options: [], picked: null, by: nameOf(d.people.get(e.authorId)) };
+    const one = q.questions[0]!;
+    const shown: Answered = { interactionId: q.interactionId, prompt: one.prompt, options: [], picked: null, by: nameOf(d.people.get(e.authorId)) };
     try {
-      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [q.questionId]: { selected: [], freeText: text } } } }), signal, hostMs);
+      await bounded(d.bb.resolve({ threadId: runId, interactionId: q.interactionId, resolution: { kind: 'user_answer', answers: { [one.id]: { selected: [], freeText: text } } } }), signal, hostMs);
     } catch (error) {
       if (signal.aborted) throw error;
       if (error instanceof Stopped) { answered.set(e.channelId, shown); changed(); return out('unconfirmed', 'BB did not answer in time', 'steer-unknown'); }
