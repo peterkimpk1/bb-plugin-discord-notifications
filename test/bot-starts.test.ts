@@ -262,8 +262,8 @@ test('an unsure reading asks the owner in plain words and starts nothing until t
     assert.equal(factory.asked, 1, 'how often the question fires is reported per channel');
     assert.ok(factory.messages >= 2);
   } finally { await t.stop(); }
-  // A question asked before starts were on said its answer starts nothing, and it does not: the
-  // number is told to send the request again.
+  // A question asked before starts were on said its answer starts nothing, and it does not: only a
+  // question that said its answer starts the request is answered into a run.
   const u = await setup({}, {}, { live: true });
   try {
     const q = await said(u, 'Fix the css cleanup on the dashboard');
@@ -271,7 +271,7 @@ test('an unsure reading asks the owner in plain words and starts nothing until t
     await u.harness.behavior.setSettings({ discordStarts: true });
     u.send({ content: '2', channel_id: q.m });
     await until(() => u.repliesIn(q.m).length === 2);
-    assert.match(u.repliesIn(q.m)[1]!, /^\*\*Not started\.\*\*[\s\S]*send it again in the channel/);
+    assert.match(u.repliesIn(q.m)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
     assert.deepEqual(u.world.spawns, []);
   } finally { await u.stop(); }
 });

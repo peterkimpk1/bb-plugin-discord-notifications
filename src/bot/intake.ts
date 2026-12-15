@@ -557,8 +557,10 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A pick that may start its request (NM-3886): the question was asked about the request this
     // thread was opened under, and the number is that request's own sender's. `origin` is that
     // request as it was recorded when it arrived. A question about a later message in the thread is
-    // answered as before: its number shows the route.
-    const origin = asked && bound && asked.messageId === bound.originMessageId && bound.discordThreadId === bound.originMessageId && e.authorId === bound.authorId
+    // answered as before: its number shows the route. So is a question that did not say its answer
+    // starts the request (`OpenChoice.starts`): what stopped that request then (a tag or a role
+    // mention before its end, a seal that changed it) is not all read again from its stored text.
+    const origin = asked && asked.starts === true && bound && asked.messageId === bound.originMessageId && bound.discordThreadId === bound.originMessageId && e.authorId === bound.authorId
       ? d.store.origin(bound.originMessageId) : null;
     // Meant for the bot: it mentions the bot, or it answers the bot's own question.
     const meant = e.mentioned === true || !!pick;
@@ -1063,7 +1065,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       // it. Every channel starts every work type, so the channel is not asked.
       const startable = o.options.every(x => x.seats.length === 1);
       const does: say.AnswerDoes = !live.mayStart ? 'dry' : !startable ? 'paired' : live.numberStarts ? 'start' : 'resend';
-      const choice = { options, ...about };
+      // Only a question that says its answer starts the request can be answered into a run (`OpenChoice.starts`).
+      const choice = { options, ...about, ...(does === 'start' ? { starts: true } : {}) };
       // Nothing read what the request means: the question names the kinds of work in plain words, and no classifier.
       if (o.kinds) return { ...base, state: 'asked', reply: placed(say.pickKind(o.options, live.plain, machine, does, live.on, live.reach)), choice };
       return { ...base, state: 'asked', reply: placed(live.on ? say.unsure(o.options, live.plain, live.reach, does) : say.question(o.options, machine, live.reach, does)), choice };

@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, hostSetup, JEV_KEY, until, type Host } from './fakes/host.ts';
+import { BOT_USER } from './fakes/discord.ts';
+import { AK, CH, hostSetup, JEV_KEY, nextId, until, type Host } from './fakes/host.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 const live = (settings: Record<string, string | number | boolean> = {}, extra = {}) =>
@@ -48,6 +49,7 @@ test('the question says a number starts it, and the owner\'s number starts the p
     assert.match(question, /^\*\*Which kind of work is this\?\*\* I could not tell, so nothing was started\./);
     assert.match(question, /Reply with its number to start it\./);
     assert.doesNotMatch(question, /only shows the route/);
+    assert.match(t.rows<{ choice: string }>('SELECT choice FROM bot_threads WHERE discord_thread_id=?', q)[0]!.choice, /"starts":true/);
     assert.equal(spawned(t).length, 0);
 
     const n = answer(t, q, '2');
@@ -162,12 +164,14 @@ test('a number that is not an option, and a request the seal changed, start noth
     assert.equal(stateOf(t, miss)!.state, 'asked');
     assert.equal(spawned(t).length, 0);
 
-    // What the seal took out of the request could have been what stops a start.
+    // What the seal took out of the request could have been what stops a start: its question says
+    // the answer starts nothing, and the number starts nothing.
     const sealed = await ask(t, 'Tidy the login page spacing https://localhost/log');
+    assert.match(t.repliesIn(sealed)[0]!, /Your answer shows the route and starts nothing\./);
     const n = answer(t, sealed, '1');
     await settled(t, n);
     await until(() => t.repliesIn(sealed).length === 2);
-    assert.match(t.repliesIn(sealed)[1]!, /I removed a secret or private link from this message, so it cannot start a run/);
+    assert.match(t.repliesIn(sealed)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
     assert.equal(spawned(t).length, 0);
     assert.deepEqual(starts(t), []);
   } finally { await t.stop(); }
@@ -185,5 +189,51 @@ test('with starting off the answer is a dry run, as before', async () => {
     await settled(t, n);
     await until(() => t.repliesIn(q).length === 2);
     assert.match(t.repliesIn(q)[1]!, /^\*\*Dry run\.\*\* This bot starts nothing\./);
+  } finally { await t.stop(); }
+});
+
+// Review read 1 of this change, P0: a pick reads the stored request without the roles it mentioned,
+// so a work-type role before the end, which stops a start, was not seen again when a number answered.
+test('a number never starts a request whose question said its answer starts nothing: a work-type role before the end', async () => {
+  const GUILD = '710000000000000001';
+  const BOT_ROLE = '710000000000000002';
+  const bit = (n: number) => 1n << BigInt(n);
+  interface Role { id: string; name: string; position: number; mentionable: boolean; managed: boolean; permissions: string }
+  const t = await live({}, { rolesTickMs: 20 });
+  try {
+    const roles: Role[] = [
+      { id: GUILD, name: '@everyone', position: 0, mentionable: false, managed: false, permissions: String(bit(10) | bit(16) | bit(35) | bit(38) | bit(6)) },
+      { id: BOT_ROLE, name: 'factory-bot', position: 10, mentionable: false, managed: true, permissions: String(bit(28)) },
+    ];
+    const asGateway = (r: Role) => ({ id: r.id, name: r.name, permissions: r.permissions, position: r.position, managed: r.managed, ...(r.id === BOT_ROLE ? { tags: { bot_id: BOT_USER.id } } : {}) });
+    // The bot makes one role per work type, as it does in a server that lets it; the classifier is unsure.
+    t.http.control.respond = call => {
+      if (call.path === '/v1/systemone') return jev(0.52, 0.46);
+      if (!/^\/guilds\/\d+\/(roles|members)/.test(call.path)) return undefined;
+      if (call.method === 'GET') return Response.json(roles);
+      if (call.method === 'POST' && /^\/guilds\/\d+\/roles$/.test(call.path)) {
+        const role: Role = { id: nextId(), name: String((call.body as { name: string }).name), position: 1, mentionable: true, managed: false, permissions: '0' };
+        roles.push(role);
+        t.gw.dispatch('GUILD_ROLE_CREATE', { guild_id: GUILD, role: asGateway(role) });
+        return Response.json(role);
+      }
+      return Response.json({ message: 'no' }, { status: 403 });
+    };
+    t.gw.dispatch('GUILD_CREATE', { id: GUILD, name: 'Acme', owner_id: '710000000000000009', roles: roles.map(asGateway), channels: [{ id: CH, type: 0, name: 'factory', position: 0 }], members: [{ user: { id: BOT_USER.id }, roles: [BOT_ROLE] }] });
+    await until(() => roles.some(r => r.name === 'chore'), 8000);
+    const chore = roles.find(r => r.name === 'chore')!.id;
+
+    const q = t.send({ content: `<@&${chore}> Tidy the login page spacing`, mention_roles: [chore], guild_id: GUILD });
+    await settled(t, q);
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /Your answer shows the route and starts nothing\./);
+    assert.doesNotMatch(t.repliesIn(q)[0]!, /to start it/);
+    assert.doesNotMatch(t.rows<{ choice: string }>('SELECT choice FROM bot_threads WHERE discord_thread_id=?', q)[0]!.choice, /"starts"/);
+    const n = answer(t, q, '2');
+    await settled(t, n);
+    await until(() => t.repliesIn(q).length === 2);
+    assert.match(t.repliesIn(q)[1]!, /^\*\*Dry run\.\*\* A reply in a thread starts nothing/);
+    assert.equal(spawned(t).length, 0);
+    assert.deepEqual(starts(t), []);
   } finally { await t.stop(); }
 });
