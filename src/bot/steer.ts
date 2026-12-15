@@ -579,8 +579,9 @@ export function createSteering(d: SteerDeps) {
       // before it and then reads how far the answer has come. The claim makes the answer itself one call.
       const key = answerKey(runId, button.interactionId);
       if (queue.claimed(key)) { await refuse('answered'); return; }
-      if (!await d.answer(interaction, { type: 6 }, signal)) return;
-      const turn = (picking.get(key) ?? Promise.resolve()).then(() => pick(p.channel_id, runId, button, who, signal)).catch(error => {
+      // Acknowledged now, and in line now: presses count in the order they came, and one Discord did not take does nothing.
+      const taken = d.answer(interaction, { type: 6 }, signal);
+      const turn = (picking.get(key) ?? Promise.resolve()).then(async () => { if (await taken) await pick(p.channel_id, runId, button, who, signal); }).catch(error => {
         if (!signal.aborted) d.warn(`discord steering: a press failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       picking.set(key, turn);
@@ -670,6 +671,8 @@ export function createSteering(d: SteerDeps) {
     cur.selected = new Set();
     progress.set(threadId, cur);
     if (cur.at < q.questions.length) { changed(); return; }
+    // Every pick still names an option of its question as BB lists them now; otherwise it is asked again.
+    if (!q.questions.every((x, i) => (cur.answers[i] ?? []).length > 0 && cur.answers[i]!.every(o => !!x.options[o]))) { progress.delete(threadId); changed(); return; }
     const asked = `answering:${who}`;
     if (!queue.claim(key, asked, now())) return;
     const labels = q.questions.map((x, i) => cur.answers[i]!.map(o => x.options[o]!.label).join(', '));
