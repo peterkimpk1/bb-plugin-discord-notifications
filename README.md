@@ -98,7 +98,8 @@ The first event creates the run's forum post with its status card. Each later
 event edits that card in place and replies once in the post, so people
 following it see the change. Going back to work after a decision only edits the
 card. Posts carry no BB link and mention no one. The only link is the pull
-request on GitHub.
+request on GitHub. (The bot's run card in a Discord thread is separate: it
+has Open PR and, unless `discordCardBbLink` is off, Open in BB buttons.)
 
 A run gets one post. Once Discord confirms it, every later card write is
 edit-only. When Discord's answer to the create is unknown (a timeout, a 5xx or a

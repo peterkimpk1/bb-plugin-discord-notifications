@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { asksApproval, cardBody, decodeButton, encodeButton, gitHubIssueUrl, mirrorIssues } from '../src/bot/card.ts';
+import { asksApproval, bbLink, cardBody, cardKeep, decodeButton, encodeButton, gitHubIssueUrl, mirrorIssues } from '../src/bot/card.ts';
 import { seal } from './fakes/seal.ts';
 
 test('a GitHub issue link is kept only as the issue\'s own page on github.com', () => {
@@ -66,9 +66,33 @@ test('an option label is run text: a bare token in it never reaches a button', (
   const body = cardBody({
     title: 'Fix the marketing test', taskKey: null, status: 'needs_input', issue: null, pullRequest: null,
     prompt: `Which key, ${token}?`, notes: [], options: [option(`Use ${token}`, 0), option('Keep the old one', 1)],
-    open: true, stop: true, level: 'full', at: 0,
+    open: true, stop: true, level: 'full', at: 0, bb: null,
   }, seal);
   const labels = body.components.flatMap(row => row.components).map(b => b.label);
   assert.deepEqual(labels, ['Use [redacted]', 'Keep the old one', 'Stop']);
   assert.ok(!JSON.stringify(body).includes(token), 'not in the description either');
+});
+
+test('a card links to its pull request and its BB thread, and to nothing else (NM-3887)', () => {
+  const view = (over: Record<string, unknown> = {}) => ({
+    title: 'Fix the marketing test', taskKey: null, status: 'pr_ready' as const, issue: null, prompt: null, notes: [], options: [],
+    pullRequest: 'https://github.com/octo-org/octo-repo/pull/42', bb: 'https://peter.getbb.app/projects/proj_1/threads/thr_1',
+    open: false, stop: false, level: 'full' as const, at: 0, ...over,
+  });
+  const buttons = (v: ReturnType<typeof view>) => cardBody(v, seal).components.flatMap(row => row.components);
+  assert.deepEqual(buttons(view()), [
+    { type: 2, style: 5, label: 'Open PR', url: 'https://github.com/octo-org/octo-repo/pull/42' },
+    { type: 2, style: 5, label: 'Open in BB', url: 'https://peter.getbb.app/projects/proj_1/threads/thr_1' },
+  ]);
+  assert.deepEqual(cardKeep(view()), ['https://peter.getbb.app/projects/proj_1/threads/thr_1']);
+  // A summary channel gets the same links: they are typed values, not run text.
+  assert.equal(buttons(view({ level: 'summary' })).length, 2);
+  // Links come after Stop, on a row of their own.
+  assert.deepEqual(cardBody(view({ stop: true, status: 'working', pullRequest: null }), seal).components.map(row => row.components.map(b => b.label)), [['Stop'], ['Open in BB']]);
+  // Nothing but a GitHub pull request and an https BB page becomes a button; a token never rides along.
+  assert.deepEqual(buttons(view({ pullRequest: 'https://evil.example/pull/1', bb: null })), []);
+  assert.deepEqual(buttons(view({ pullRequest: null, bb: 'http://peter.getbb.app/threads/thr_1' })), []);
+  assert.equal(bbLink('https://user:pw@peter.getbb.app/threads/thr_1?token=abc#x'), 'https://peter.getbb.app/threads/thr_1');
+  assert.equal(bbLink('javascript:alert(1)'), null);
+  assert.deepEqual(cardKeep(view({ bb: null })), []);
 });

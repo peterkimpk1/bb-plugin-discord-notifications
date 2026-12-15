@@ -201,10 +201,14 @@ export interface WebhookBody {
   components?: ActionRowBody[];
 }
 
-/** One row of a message's buttons. Every button names something of this plugin's in its `custom_id`. */
+/**
+ * One row of a message's buttons. A button that acts names something of this plugin's in its
+ * `custom_id`. A link button (style 5) only opens its `url`: the run's pull request on GitHub, or
+ * its thread in BB (NM-3887).
+ */
 export interface ActionRowBody {
   type: 1;
-  components: { type: 2; style: 1 | 3 | 4; label: string; custom_id: string; disabled?: boolean }[];
+  components: ({ type: 2; style: 1 | 3 | 4; label: string; custom_id: string; disabled?: boolean } | { type: 2; style: 5; label: string; url: string })[];
 }
 
 export type FileSource =

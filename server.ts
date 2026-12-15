@@ -105,6 +105,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Steering a run from its Discord thread (FV-16). On by default. Off: a reply in a run's thread gets the dry reply.
     discordSteering: { type: 'boolean', label: 'Steer runs from Discord', default: true,
       description: 'Each run started from Discord gets a card in its Discord thread with its state, its task\'s GitHub issue, its pull request, the question it waits on as buttons, and Stop. Only the owner\'s typed reply in the thread reaches the run, as their next message or as the answer to its question; only the owner\'s presses count. A reply asking to merge, deploy or touch production, and any approval, is refused: do those in BB. The owner is mentioned once when a run needs them and once when it is ready.' },
+    // The run card's Open in BB link button (NM-3887). On by default. Off: the card links only to GitHub.
+    discordCardBbLink: { type: 'boolean', label: 'Show Open in BB on run cards', default: true,
+      description: 'A run\'s card in Discord gets an Open in BB button that links to its thread under the Public BB URL. Everyone in the channel sees the link; only someone signed in to this BB can open it. Off: the card links only to the pull request on GitHub.' },
     // Spawning a child run from a run's Discord thread (FV-44). On by default. Off: a spawn command starts nothing and is told so.
     discordThreadSpawns: { type: 'boolean', label: 'Spawn child runs from a run\'s Discord thread', default: true,
       description: 'In the Discord thread of a run that is still going, the owner\'s typed "spawn <request>" starts a new BB thread whose parent is that run, with "model:<id>" and "effort:<level>" to run it on another model BB lists. It runs in the run\'s project, within the channel\'s ceiling, and gets a Discord thread of its own in the same channel, linked from the run\'s thread. The request routes as a channel message does: a work tag such as #ui if it has one, otherwise the classifier. One that nothing routes to a single kind of work, or with a model BB does not list, a retired model or an effort the model does not take, starts nothing. Only the owner\'s typed text reaches the new run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing. Separate from steering and pause.' },
@@ -140,7 +143,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     token: s.discordBotToken || undefined, paused: s.intakePaused, owner: s.ownerDiscordUserId, appUrl: s.appUrl || bb.server.experimental_appUrl || '',
     starts: { on: s.discordStarts, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
-    steering: s.discordSteering,
+    steering: s.discordSteering, cardBbLink: s.discordCardBbLink,
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
   });
   /**

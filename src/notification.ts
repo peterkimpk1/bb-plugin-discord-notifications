@@ -37,17 +37,21 @@ export function questionDetail(interaction: Interaction): string | null {
  * Today's alert through the formatter: same label, ping rule, BB link and thread field as before.
  * It comes back sealed, and the webhook sends nothing else.
  */
+/** A thread's page in BB under the public URL from settings, or null without one. */
+export function bbThreadUrl(appUrl: string, projectId: string | null | undefined, threadId: string): string | null {
+  if (!appUrl) return null;
+  let base: URL;
+  try { base = new URL(appUrl); } catch { return null; }
+  base.pathname = projectId && projectId !== 'proj_personal'
+    ? `/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`
+    : `/threads/${encodeURIComponent(threadId)}`;
+  base.search = ''; base.hash = '';
+  return base.href;
+}
+
 export function makePayload(notice: Notice, options: { mentionUserId: string; appUrl: string; seal: Sealer }): Sealed<AlertBody> {
   const shouldMention = notice.kind !== 'completed' && notice.kind !== 'stopped';
-  let link: string | null = null;
-  if (options.appUrl) {
-    const base = new URL(options.appUrl);
-    base.pathname = notice.projectId && notice.projectId !== 'proj_personal'
-      ? `/projects/${encodeURIComponent(notice.projectId)}/threads/${encodeURIComponent(notice.threadId)}`
-      : `/threads/${encodeURIComponent(notice.threadId)}`;
-    base.search = ''; base.hash = '';
-    link = base.href;
-  }
+  const link = bbThreadUrl(options.appUrl, notice.projectId, notice.threadId);
   const { body, keep } = formatAlert({
     kind: 'alert', alert: notice.kind, title: notice.title, detail: notice.detail, threadId: notice.threadId, link,
     ping: shouldMention && options.mentionUserId ? { userId: options.mentionUserId } : null, at: notice.occurredAt,
