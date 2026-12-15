@@ -361,7 +361,7 @@ export function fitEmbeds(embeds: Embed[]): Embed[] {
 }
 
 const ALERT_LABELS: Record<AlertKind, string> = {
-  question: 'Question needs your answer', completed: 'Thread completed',
+  question: 'Question needs your answer', approval: 'Approval needed', completed: 'Thread completed',
   stopped: 'Thread stopped', failed: 'Thread failed', test: 'Notification test',
 };
 

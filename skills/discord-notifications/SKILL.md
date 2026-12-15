@@ -19,7 +19,10 @@ Configure the webhook in **Settings → Discord Notifications** using the
 secret webhook URL field. Never put a webhook URL in chat or command arguments.
 Set `appUrl` to the user's BB Connect address so **Open in BB web** links reach
 the exact thread. The optional `mentionUserId` setting pings one Discord user
-for questions, failures, and test messages. Completions and stops never mention users.
+only for an approval decision (NM-3904): a BB approval request, which raises
+an `Approval needed` alert under `notifyQuestions`, or a question about
+merging, deploying, approving or production. Test messages mention too. Other
+questions, failures, completions and stops are posted without a mention.
 Boolean settings are `enabled`, `notifyQuestions`, `notifyStops`,
 `notifyFailures`, and `includeHiddenThreads`. Non-secret settings can also be
 changed with `bb plugin config discord-notifications set <key> <value>`.
@@ -918,9 +921,12 @@ thread gets the dry reply.
   rate-limited one included: the outbox waits out `retry_after` through
   `src/discord/limiter.ts` and sends only the newest. An unchanged card is not
   sent again, even after Discord refused it, until it changes or the settings do.
-- Mentions: the owner is mentioned once when the run first needs them and once
-  when it is ready, each as its own message with `allowed_mentions.users` set
-  to the owner. The bot transport keeps a user there only when it is the owner
+- Mentions (NM-3904): the run's starter is mentioned only when the run waits
+  on an approval decision: a BB approval request, or a question about merging,
+  deploying, approving or production. Neither gets a button, so the mention is
+  its own message with an `Open in BB` link button to the run, once per
+  request, with `allowed_mentions.users` set to that user. A question that is
+  answered on the card, a ready run and a failed one mention no one. The bot transport keeps a user there only when it is the owner
   in settings at that moment (`trustedPing`). Everything else it sends, the
   card and every edit included, has `allowed_mentions` empty.
 - Replies: the owner's typed reply in their run's thread goes to the run as

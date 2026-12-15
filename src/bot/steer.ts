@@ -9,8 +9,11 @@
  * edited in place, and an edit goes out only when what it shows changed: a burst of changes waits
  * `debounceMs` after the last one and becomes one edit, and a newer card replaces an edit still
  * waiting (a rate limit included, which the outbox waits out through `limiter.ts`). A run that
- * finished before it had a card never gets one. The owner is mentioned once when the run first needs
- * them and once when it is ready, each a message of its own; nothing else pings anyone.
+ * finished before it had a card never gets one. The run's starter is mentioned only when the run
+ * waits on an approval decision (Peter, 2026-12-14): an approval request, or a question about
+ * merging, deploying or production. Neither gets a button, so the mention is a message of its own
+ * with a link that opens the run in BB, once per request. A question, a ready run and a failed one
+ * ping no one.
  *
  * The owner acts on their own runs. While collaborators may start runs (NM-3455, `mayReply`), a
  * collaborator acts on the run they started, and the owner on it too. Only in the run's thread, with intake not paused, the channel
@@ -44,7 +47,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { bbThreadUrl } from '../notification.ts';
-import { asksApproval, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
+import { asksApproval, bbLink, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -192,8 +195,8 @@ const answerKey = (runId: string, interactionId: string) => `steer:answer:${runI
 const sendKey = (messageId: string) => `steer:send:${messageId}`;
 const finalKey = (discordId: string) => `steer:final:${discordId}`;
 const cardRunId = (discordId: string) => `card:${discordId}`;
-/** A steering row's id: the run's card, one of its two pings, or a new name for the run's Discord thread. */
-const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs|ready|name[0-9a-f]{12})#\d{3}$/;
+/** A steering row's id: the run's card, a ping for one approval decision (or one of the two older pings), or a new name for the run's Discord thread. */
+const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs(?:[0-9a-f]{12})?|ready|name[0-9a-f]{12})#\d{3}$/;
 /** One rename of a run's Discord thread to `name`: a name is asked for once per thread. */
 const nameId = (name: string) => createHash('sha256').update(name).digest('hex').slice(0, 12);
 
@@ -312,7 +315,8 @@ export function createSteering(d: SteerDeps) {
   /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
   type Row = { discord_id: string; origin: string; run_id: string; channel: string; parent_channel_id: string; author_id: string };
   /** `name`: the Discord thread's new name, when BB now has the run under another title than the one it started with. */
-  interface Decided { view: CardView; finished: boolean; needs: boolean; ready: boolean; name: string | null }
+  /** `approval`: the request the run waits on that only a decision in BB answers, by its id; null when there is none. */
+  interface Decided { view: CardView; finished: boolean; approval: string | null; name: string | null }
 
   /** A run that failed or was stopped, by the words its card uses for it: the only runs Retry is for. */
   const endedBadly = (run: RunRead, stop: ReturnType<typeof stopOf>) =>
@@ -391,7 +395,8 @@ export function createSteering(d: SteerDeps) {
       retry: finished && (status === 'failed' || status === 'stopped') && retryable(row.discord_id, row.run_id),
     };
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
-    return { view, finished, needs: status === 'needs_input', ready: status === 'pr_ready' || status === 'done', name };
+    const approval = first?.kind === 'approval' || (first?.kind === 'question' && first.why === 'approval') ? first.interactionId : null;
+    return { view, finished, approval, name };
   }
 
   async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
@@ -407,11 +412,21 @@ export function createSteering(d: SteerDeps) {
     body: cardBody(view, d.seal), files: [], rootReaction: null, shows: view.level,
     ...(cardKeep(view).length ? { keep: cardKeep(view) } : {}),
   });
-  /** A ping of the owner, the one kind of message that names anyone. */
-  const pingPayload = (discordId: string, owner: string, words: string): DiscordPayload => ({
-    part: 0, write: { kind: 'thread', threadId: discordId, under: null },
-    body: { content: `<@${owner}> ${words}`, allowed_mentions: { parse: [], users: [owner] } }, files: [], rootReaction: null,
-  });
+  /**
+   * A ping, the one kind of message that names anyone: the run waits on an approval decision. It
+   * carries the link that opens the run in BB, where the decision is given, when there is one.
+   */
+  const pingPayload = (discordId: string, owner: string, words: string, bb: string | null): DiscordPayload => {
+    const link = bbLink(bb);
+    return {
+      part: 0, write: { kind: 'thread', threadId: discordId, under: null },
+      body: {
+        content: `<@${owner}> ${words}`, allowed_mentions: { parse: [], users: [owner] },
+        ...(link ? { components: [{ type: 1 as const, components: [{ type: 2 as const, style: 5 as const, label: 'Open in BB', url: link }] }] } : {}),
+      },
+      files: [], rootReaction: null, ...(link ? { keep: [link] } : {}),
+    };
+  };
 
   /** The card's root as the outbox has it: confirmed, sent and never confirmed, or not made. */
   function cardRoot(discordId: string): { messageId: string } | 'unconfirmed' | null {
@@ -448,8 +463,12 @@ export function createSteering(d: SteerDeps) {
         added = d.delivery.postPayloads(eventId, lane, BOT, [payload], new Map()) || added;
         last.set(id, { shown, eventId });
       }
-      if (decided.needs) added = d.delivery.postOnce(`steer:needs:${id}`, false, null, `steer:${id}~needs`, lane, BOT, [pingPayload(id, row.author_id, 'This run needs you. See the card above.')], new Map()).queued || added;
-      if (decided.finished && decided.ready) added = d.delivery.postOnce(`steer:ready:${id}`, false, null, `steer:${id}~ready`, lane, BOT, [pingPayload(id, row.author_id, 'This run is ready. See the card above.')], new Map()).queued || added;
+      // The one mention: an approval decision, once per request. Everything else is on the card, and pings no one.
+      if (decided.approval !== null && !decided.finished) {
+        const one = nameId(decided.approval);
+        added = d.delivery.postOnce(`steer:needs:${id}:${one}`, false, null, `steer:${id}~needs${one}`, lane, BOT,
+          [pingPayload(id, row.author_id, 'This run needs your approval. Open it in BB to decide.', decided.view.bb)], new Map()).queued || added;
+      }
       if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); progress.delete(id); }
       return added;
     })();

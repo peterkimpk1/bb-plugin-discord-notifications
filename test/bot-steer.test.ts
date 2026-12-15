@@ -212,15 +212,30 @@ test('a picked option reaches the run once, locks the buttons and names who answ
   } finally { await t.stop(); }
 });
 
-test('Peter is mentioned exactly once when the run needs him and once when it is ready; nothing else can ping', async () => {
+test('Peter is mentioned only when the run waits on an approval decision, once per request, with a link that opens it in BB; nothing else can ping', async () => {
   const t = await live();
   try {
     const { id, run } = await start(t);
     await cardMessage(t, id);
+    // A question he can answer on the card mentions no one.
     await ask(t, run.id, question(run.id, 'int_q1', 'Ping <@333333333333333333> and @everyone, then <@&444444444444444444>?', ['Yes', 'No']));
+    await until(() => live_(card(t, id)).some(b => b.label === 'Yes'));
+    await ticks();
+    assert.equal(pings(t, id).length, 0, 'a question pings no one');
+    // An approval request cannot be given in Discord: one mention, with the link to the run in BB.
+    t.world.bb.interactions[run.id] = [];
+    await ask(t, run.id, { ...question(run.id, 'int_a1', '', null), payload: { kind: 'approval', availableDecisions: ['allow_once', 'deny'], reason: 'Run the script', subject: { kind: 'command', command: 'npm run x' } } } as never);
     await until(() => pings(t, id).length === 1);
-    assert.match(pings(t, id)[0]!.content, /^<@111111111111111111> This run needs you/);
+    assert.equal(pings(t, id)[0]!.content, '<@111111111111111111> This run needs your approval. Open it in BB to decide.');
     assert.deepEqual(pings(t, id)[0]!.body.allowed_mentions, { parse: [], users: [PETER] });
+    assert.deepEqual(pings(t, id)[0]!.body.components, [{ type: 1, components: [{ type: 2, style: 5, label: 'Open in BB', url: `https://peter.getbb.app/projects/${run.projectId}/threads/${run.id}` }] }]);
+    await t.emit('interaction.pending', run.id, { interaction: t.world.bb.interactions[run.id]![0] });
+    await ticks();
+    assert.equal(pings(t, id).length, 1, 'once for one request');
+    // A question about deploying is a decision for BB too: one more mention, for that request.
+    t.world.bb.interactions[run.id] = [];
+    await ask(t, run.id, question(run.id, 'int_q8', 'Deploy to production now?', ['Yes', 'No']));
+    await until(() => pings(t, id).length === 2);
 
     // A second question in the same run: the card changes, and nobody is mentioned again.
     t.world.bb.interactions[run.id] = [];
@@ -231,8 +246,6 @@ test('Peter is mentioned exactly once when the run needs him and once when it is
     run.status = 'idle';
     run.output = 'Opened the fix.';
     await t.emit('thread.idle', run.id);
-    await until(() => pings(t, id).length === 2);
-    assert.match(pings(t, id)[1]!.content, /^<@111111111111111111> This run is ready/);
     await until(() => /Pull request ready/.test(cardText(card(t, id))));
     // The finished card says where to go next, as links, exactly as sent after the sealer (NM-3887).
     await until(() => buttons(card(t, id)).some(b => b.label === 'Open in BB'));
@@ -245,7 +258,7 @@ test('Peter is mentioned exactly once when the run needs him and once when it is
     await ticks();
     await t.restart();
     await ticks(250);
-    assert.equal(pings(t, id).length, 2, 'once each, across events and a restart');
+    assert.equal(pings(t, id).length, 2, 'a ready run pings no one, across events and a restart');
 
     // Every other message the bot sent in the run's thread could ping no one: not the card, not the
     // question's text (which named a user, a role and @everyone), not a reply.

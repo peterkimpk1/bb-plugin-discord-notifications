@@ -6,7 +6,7 @@ import { createSealer } from './src/egress.ts';
 import { createOutbox, outcomeOf } from './src/outbox.ts';
 import { openDatabase } from './src/db.ts';
 import { createLimiter } from './src/discord/limiter.ts';
-import { makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
+import { approvalDetail, makePayload, questionDetail, sendWebhook, validateWebhook, type Delivery, type Notice, type NoticeKind, type Thread } from './src/notification.ts';
 import { parseWebhookMap, webhookMapSchema } from './src/intake/channels.ts';
 import { configuredSecrets } from './src/intake/secrets.ts';
 import { DEFAULT_IMAGE_MAX_MIB, IMAGE_MAX_MIB_CEILING } from './src/intake/images.ts';
@@ -307,6 +307,9 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // A run the bot started asks something: its card in Discord shows it (`steer.ts`).
     if (thread.originPluginId === BOT_PLUGIN_ID) bot.runChanged();
     if (!current.notifyQuestions) return;
+    // An approval request is the one thing that mentions the user: it cannot be given in Discord, so its alert links the thread.
+    const approval = approvalDetail(interaction);
+    if (approval !== null) { enqueue(thread, 'approval', approval, `approval:${interaction.id}`); return; }
     const detail = questionDetail(interaction);
     if (detail === null) return;
     if (!eligible(thread)) return;

@@ -16,8 +16,10 @@ Open **Settings → Discord Notifications** in BB (under Plugins):
   `thread_id` query parameter for a forum thread.
 - Set **Public BB URL for thread links** to your BB Connect URL.
 - Optionally set **Discord user ID to ping**. Enable Discord developer mode and
-  copy your user ID. Questions, failures, and test messages mention that user.
-  Thread completions and stops send notifications without mentions.
+  copy your user ID. Only an approval decision mentions that user: an approval request,
+  or a question about merging, deploying or production. The alert links the
+  exact thread, where the decision is given. Test messages mention too.
+  Other questions, failures, completions and stops are posted without mentions.
   Only that user can be mentioned; `@everyone`, roles, and
   mentions embedded in a question cannot trigger pings.
 - Questions, stops, and failures are enabled by default. Hidden workers are
