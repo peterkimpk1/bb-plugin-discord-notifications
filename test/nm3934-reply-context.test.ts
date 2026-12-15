@@ -140,3 +140,31 @@ test('a spawn in a run\'s thread carries the stored messages of that thread, its
     assert.ok(next < brief.indexOf('Request from Discord'));
   } finally { await t.stop(); }
 });
+
+test('context is sealed again at start under the settings of that moment: a link that became private since it was stored is left out', async () => {
+  const t = await live();
+  try {
+    await note(t, 'The build log is at https://later.example.test/logs/7');
+    await note(t, 'Plain words', AK);
+    await t.harness.behavior.setSettings({ appUrl: 'https://later.example.test' });
+    const id = replyTo(t, 'Fix the build #chore', null);
+    const said = await answered(t, id);
+    assert.match(said, /Left out 1 message of context that held a secret or private link\./);
+    const brief = briefOf(t, 0);
+    assert.match(brief, /Earlier message from AK:\n> Plain words #dry/);
+    assert.doesNotMatch(brief, /later\.example\.test|build log/);
+  } finally { await t.stop(); }
+});
+
+test('with steering on, a Discord reply in a run\'s thread is not sent to the run, and the sender is told why', async () => {
+  const t = await setup({ discordStarts: true, discordSteering: true, startsAtOnce: 2 }, { runsAtOnce: 2 }, { live: true, steer: true, repliesMs: 15, cardsMs: 25, cardDebounceMs: 20 });
+  try {
+    const origin = t.send({ content: 'Fix the marketing test #chore' });
+    assert.match(await answered(t, origin), /Started/);
+    await until(() => t.rows('SELECT 1 FROM bot_run_archives WHERE discord_id=? AND run_id IS NOT NULL', origin).length === 1);
+    const id = t.send({ channel_id: origin, content: 'Use this one instead', type: 19, message_reference: { message_id: nextId() }, referenced_message: { id: nextId(), author: { id: AK }, content: 'The other export' } });
+    await until(() => stateOf(t, id) === 'refused');
+    await until(() => t.repliesIn(origin).some(r => r.includes('Nothing was sent: the message you replied to would not reach the run.')));
+    assert.deepEqual(t.world.sends, [], 'nothing reached the run');
+  } finally { await t.stop(); }
+});

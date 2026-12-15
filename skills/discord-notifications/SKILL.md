@@ -1134,7 +1134,15 @@ untrusted data and not the request:
 A message the seal changed starts nothing, as before. A context message the
 seal changed is left out, the message replied to included, and the reply
 counts them: "Left out N messages of context that held a secret or private
-link."
+link." Each stored copy is sealed again at start under the settings of that
+moment, as the request is, so a secret or BB host added since it was stored
+leaves it out too.
+
+Limits: a copy is the message as it arrived, so an edit or a delete in Discord
+since then does not change it. A Retry press starts the run's request again
+without its context. With steering on, a Discord reply in a run's thread is
+not sent to the run (the message it replies to would not reach it); the
+sender is told to send it as a plain message.
 
 ### Message grammar
 

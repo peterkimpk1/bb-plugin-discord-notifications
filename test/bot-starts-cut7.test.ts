@@ -304,7 +304,7 @@ test('a reply made before the message is classified names a tag that was not rea
       assert.doesNotMatch(t.repliesIn(question.m)[3]!, /Not read/);
       // A message with a quoted block is settled when it arrives and never read: its one reply names the tag as well.
       const quoted = await reply(t, '> see the note above\nPlease #css fix spacing project: other #chore');
-      assert.match(quoted.text, /^\*\*Not read\.\*\* I read no forward or quote, and a reply only when it mentions me\./);
+      assert.match(quoted.text, /^\*\*Not read\.\*\* I read no forward or quote, and a reply only if it mentions me\./);
       assert.match(quoted.text, NOT_READ('#css', 'project:'));
       assert.doesNotMatch((await reply(t, '> see the note above\nPlease fix spacing #css')).text, /Not read:/);
       // The routing setup cannot be read: the reply is made before any classification.

@@ -123,8 +123,8 @@ const FIXED = {
   'bb-refused': '**Not started.** BB refused the start, and nothing is running. Send it again to retry.',
   'setup-off': `**No route.** I could not read the routing setup. ${NOTHING_STARTED} The owner can check the registry path in plugin settings.`,
   'setup-on': `**No route.** I could not read the routing setup. ${NOTHING_WAS_STARTED} The owner can check the registry path in plugin settings.`,
-  'typed-off': `**Not read.** I read no forward or quote, and a reply only when it mentions me. Send it as a plain message. ${NOTHING_STARTED}`,
-  'typed-on': `**Not read.** I read no forward or quote, and a reply only when it mentions me. Send it as a plain message. ${NOTHING_WAS_STARTED}`,
+  'typed-off': `**Not read.** I read no forward or quote, and a reply only if it mentions me. Mention me, or send a plain message. ${NOTHING_STARTED}`,
+  'typed-on': `**Not read.** I read no forward or quote, and a reply only if it mentions me. Mention me, or send a plain message. ${NOTHING_WAS_STARTED}`,
   'reply-deleted': 'The message you replied to was deleted, so the run has your request alone.',
   'reply-unreadable': 'I could not read the message you replied to, so the run has your request alone.',
   reach: 'In the channel I read only messages that mention me.',
@@ -138,6 +138,7 @@ const FIXED = {
   'steer-approval-waiting': 'This run waits on an approval, so nothing was sent. Give it in BB.',
   'steer-question': 'This run waits on a question, so nothing was sent. Pick an option on the card, or answer in BB.',
   'steer-redacted': 'I removed a secret or private link from your reply, so nothing was sent. Send it again without it.',
+  'steer-reply': 'Nothing was sent: the message you replied to would not reach the run. Send it here as a plain message.',
   'steer-images': 'Images do not reach a run from Discord, so nothing was sent. Add them in BB.',
   'steer-unread': 'I could not read BB, so nothing was sent. Try again.',
   'steer-refused': 'BB did not take it, so nothing was sent. Try again.',
@@ -547,7 +548,6 @@ export const unconfirmed = (s: { hostId: string; title: string; task: string | n
   full: [`**Not confirmed.** BB did not confirm the start, and I will not retry it. It may still be running on ${shownId(s.hostId)}${s.task ? `, and it holds ${s.task}` : ''}. Look in BB for "${s.title}". If it is not there, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.${s.check ? ` ${seatCheck(s.check)}` : ''}`],
   summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }, ...(s.check ? [{ seatCheck: s.check }] : [])],
 });
-/** Made of the registry's seat name and BB's provider id, both typed values. */
 const leftOutLine = (n: number) => `Left out ${n === 1 ? '1 message' : `${n} messages`} of context that held a secret or private link.`;
 
 /**
@@ -561,6 +561,7 @@ export function contextNotes(n: { replied: 'deleted' | 'unreadable' | null; left
   );
 }
 
+/** Made of the registry's seat name and BB's provider id, both typed values. */
 export const seatCheck = (c: { seat: string; provider: string }) =>
   `If BB refused it, the ${c.seat} seat may name a tier or effort BB no longer takes for ${shownId(c.provider)}. Change it on the Seats page.`;
 

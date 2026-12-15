@@ -319,7 +319,9 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // A thread's channel sets the trigger. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
   const named = namedBy(m, view);
-  const byRole = mentions(m, view.self) ? null : botRoleMention(m, view);
+  // A mention of the bot's user typed in the text wins over its role. A reply's ping alone is no
+  // typed mention, so a role mention in a reply to the bot's own message is still read (NM-3934).
+  const byRole = mentions(m, view.self) && typedMention(m.content, view.self) ? null : botRoleMention(m, view);
   const mentioned = mentions(m, view.self) || !!named || !!byRole;
   // In a thread the bot opened, a reply from someone it reads there needs no mention (NM-3885).
   const inOwnThread = !!bound && mayReply(m.author.id, bound, view);

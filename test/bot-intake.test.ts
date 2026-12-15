@@ -340,7 +340,7 @@ test('a Discord reply that does not mention the bot, a forward and a quote are r
       assert.equal(messageRow(t, id)!.body, null, 'nothing of it is kept');
     }
     await until(() => t.repliesIn(q).length === 1 + inThread.length);
-    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* I read no forward or quote, and a reply only when it mentions me\./);
+    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* I read no forward or quote, and a reply only if it mentions me\./);
     // A reply that mentions the bot is read, but it never answers the question: it is asked again.
     const mentioned = t.send({ content: '1', channel_id: q, type: 19, message_reference: { message_id: botMessage }, referenced_message: { id: botMessage, author: { id: BOT_USER.id }, content: 'Which is it?' } });
     await until(() => t.repliesIn(q).length === 2 + inThread.length);

@@ -667,8 +667,10 @@ export function createBotIntake(d: BotIntakeDeps) {
     const author = (id: string) => d.intake.people.get(id)?.name
       ?? (id === s.bot?.id ? 'this bot' : id === (s.owner || null) ? 'the owner' : 'someone with no People record');
     const cut = (text: string) => text.slice(0, CONTEXT_CHARS + 1);
-    const earlier = stored.filter(m => !m.changed).map(m => ({ author: author(m.authorId), text: cut(m.text) }));
-    const r = e.reply;
+    // Sealed again under the settings of this moment, as the request is: a secret added since is left out too.
+    const same = (text: string) => d.intake.seal.text(text) === text;
+    const earlier = stored.filter(m => !m.changed && same(m.text)).map(m => ({ author: author(m.authorId), text: cut(m.text) }));
+    const r = e.reply?.state === 'quoted' && !same(e.reply.text) ? { state: 'changed' as const, messageId: e.reply.messageId } : e.reply;
     const repliedTo: BriefContext['repliedTo'] = !r ? undefined
       : r.state === 'quoted' ? { author: author(r.authorId), text: cut(r.text) }
         : r.state === 'changed' ? 'left-out' : r.state;
@@ -1376,7 +1378,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       const spawned = plan.spawned && started?.state === 'started' ? plan.spawned : null;
       const made = spawned && started ? spawnedReply(started.record, spawned.child, spawned.retry) : started ? started.reply : plan.reply;
       // What a start could not give its run is said with it (NM-3934).
-      const reply = started && made && plan.notes ? { full: [...made.full, ...plan.notes.full], summary: [...made.summary, ...plan.notes.summary] } : made;
+      const reply = started?.state === 'started' && made && plan.notes ? { full: [...made.full, ...plan.notes.full], summary: [...made.summary, ...plan.notes.summary] } : made;
       // A retry that made no start gives the run its retry back, so Retry can be pressed again.
       if (e.retry && !plan.start) d.claims?.release(retryClaim(e.retry.runId), `retry:${e.id}`);
       const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : started ? { action: started.state, why: started.why } : { action: plan.state, why: plan.why };
