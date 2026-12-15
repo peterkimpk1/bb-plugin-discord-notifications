@@ -71,6 +71,7 @@ import { allowed, askedOf, gate, mayReply, placeOf, tagRoles, workRolesOf, type 
 import { loginProblem, type LoginSource } from './logins.ts';
 import type { Kinds } from './kinds.ts';
 import * as say from './replies.ts';
+import { CONTEXT_CHARS, type BriefContext } from '../intake/brief.ts';
 import { safeReason } from './rest.ts';
 import type { OutgoingRow } from '../discord/queue.ts';
 import { own } from '../own.ts';
@@ -257,6 +258,8 @@ interface Plan {
    * thread once BB confirmed the start and Discord opened it; null when it was not opened.
    */
   spawned?: { parent: BoundThread; child: { threadId: string; guildId: string } | null; retry?: boolean };
+  /** Lines a start adds to what it says (NM-3934): the message replied to was gone, or context was left out. */
+  notes?: say.Reply;
   /**
    * The start waits for a spaced provider's last spawn to start (`SPACED_PROVIDERS`): nothing was
    * reserved or called yet. It decides again after the wait, and makes the call then; the plan it
@@ -268,6 +271,9 @@ interface Plan {
 }
 
 const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
+
+/** How many stored messages before a request a start from a reply or a thread carries as context (NM-3934). */
+export const CONTEXT_MESSAGES = 10;
 
 export function createBotIntake(d: BotIntakeDeps) {
   const now = d.now ?? (() => Date.now());
@@ -646,6 +652,34 @@ export function createBotIntake(d: BotIntakeDeps) {
     return { state: 'replied', why: `answered ${word}`, reply, label: { work: null, task: null }, row: null, bind: false };
   }
 
+  /**
+   * The context a start carries (NM-3934): for a Discord reply, the message it replies to as the reply
+   * carried it; in the bot's thread or for a reply, the messages stored before it there, newest last,
+   * at most `CONTEXT_MESSAGES`. Only copies the plugin stored, sealed, when each message arrived: none
+   * is asked of Discord now. A message the seal changed is left out and counted. Null for a plain
+   * message in a channel, which carries none.
+   */
+  function contextOf(e: Envelope, bound: BoundThread | null): { brief: BriefContext; notes: say.Reply | null } | null {
+    if (!e.reply && !bound) return null;
+    const place = bound ? { channelId: bound.discordThreadId, origin: bound.originMessageId } : { channelId: e.channelId, origin: null };
+    const stored = d.store.earlier(place, e.id, e.reply?.messageId ?? null, CONTEXT_MESSAGES);
+    const s = d.current();
+    const author = (id: string) => d.intake.people.get(id)?.name
+      ?? (id === s.bot?.id ? 'this bot' : id === (s.owner || null) ? 'the owner' : 'someone with no People record');
+    const cut = (text: string) => text.slice(0, CONTEXT_CHARS + 1);
+    const earlier = stored.filter(m => !m.changed).map(m => ({ author: author(m.authorId), text: cut(m.text) }));
+    const r = e.reply;
+    const repliedTo: BriefContext['repliedTo'] = !r ? undefined
+      : r.state === 'quoted' ? { author: author(r.authorId), text: cut(r.text) }
+        : r.state === 'changed' ? 'left-out' : r.state;
+    const leftOut = stored.length - earlier.length + (r?.state === 'changed' ? 1 : 0);
+    const replied = r?.state === 'deleted' || r?.state === 'unreadable' ? r.state : null;
+    const notes = replied || leftOut ? say.contextNotes({ replied, leftOut }) : null;
+    return { brief: { earlier, ...(repliedTo ? { repliedTo } : {}), leftOut }, notes };
+  }
+
+  const notesOf = (said: ReturnType<typeof contextOf>) => (said?.notes ? { notes: said.notes } : {});
+
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
@@ -684,7 +718,8 @@ export function createBotIntake(d: BotIntakeDeps) {
     }
     const words = e.text.trim();
     const number = /^\d{1,3}[.)]?$/.test(words) ? Number(words.replace(/[.)]$/, '')) : null;
-    const pick = open && number !== null ? open.options[number - 1] : undefined;
+    // A Discord reply never answers the bot's question: it points at words someone else may have written.
+    const pick = open && number !== null && !e.reply ? open.options[number - 1] : undefined;
     const again = (): Plan => ({ state: 'asked', why: 'the answer was not one of the numbers', reply: early(say.pickAgain(open!.options.length, reachFor(channel, !!bound)), e.text, channel, roles), label: none, row: null });
     // A number that is none of the options, and anything that mentions the bot, is an answer that
     // missed: the question is asked again. Anything else said in the thread is a message of its own,
@@ -792,9 +827,12 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (made) {
       // Whatever this pass classified, the message is about the run that exists: it opens no question.
       const { choice: _choice, ...rest } = plan;
-      return { ...rest, ...(picks ? { choice: null } : {}), label: { work: made.work, task: made.task }, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } };
+      return { ...rest, ...(picks ? { choice: null } : {}), label: { work: made.work, task: made.task }, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) }, ...notesOf(picks ? null : contextOf(e, null)) };
     }
     if (!on || why !== null || c.outcome.kind !== 'route') return plan;
+    // A reply in the channel carries the message it replies to and what was said before it (NM-3934).
+    // A pick's request is the one its question was asked about, which was no reply.
+    const said = picks ? null : contextOf(e, null);
     const ask: StartAsk = {
       message: picks ? origin! : askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt,
       route: c.outcome, projectTagged: c.parsed.spec.project !== undefined,
@@ -803,8 +841,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       // The roles a pick's request mentioned are not kept, and its work is the one picked.
       ...(e.roles && !picks ? { roles: e.roles } : {}),
       ...(picks ? { pick: { holder: askedOf(e) } } : {}),
+      ...(said ? { context: said.brief } : {}),
     };
-    if (!picks) return startFor(claim, ask, plan, signal, rateLimited);
+    if (!picks) return startFor(claim, ask, { ...plan, ...notesOf(said) }, signal, rateLimited);
     // The request is in the channel its thread was opened in: Discord's word for that id, as for a new request.
     const kind = await d.kinds.of(bound!.parentChannelId, signal, true);
     if (signal.aborted) throw new Stopped('stopped');
@@ -833,8 +872,10 @@ export function createBotIntake(d: BotIntakeDeps) {
     const none = { work: null, task: null };
     const reach = reachFor(channel, true);
     const refuse = (why: say.SpawnWhy): Plan => ({ state: 'refused', why: `not spawned: ${why}`, reply: say.spawnRefused(why, reach), label: none, row: null });
+    // What was said in the thread before the command, and the message it replies to (NM-3934).
+    const said = contextOf(e, bound);
     const made = s.store.get(e.id);
-    if (made) return withChild(e, bound, { state: 'replied', why: 'spawned', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal);
+    if (made) return withChild(e, bound, { state: 'replied', why: 'spawned', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) }, ...notesOf(said) }, signal);
     const settings = s.settings();
     if (!settings.on || !settings.spawns || (e.authorId !== (d.current().owner || null) && !settings.collaborators)) return refuse('off');
     const parent = s.store.get(bound.originMessageId);
@@ -872,8 +913,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       classified: { text: body, jev: was.jev, jevError: was.jevError, images, taskProject, addressed: true },
       ...(e.roles ? { roles: e.roles } : {}),
       spawn: { thread: bound.discordThreadId, origin: bound.originMessageId, runId: parent.runThreadId, projectId: parent.projectId },
+      ...(said ? { context: said.brief } : {}),
     };
-    const plan: Plan = { state: 'refused', why: 'not spawned', reply: null, label: { work: o.work, task: null }, row: null };
+    const plan: Plan = { state: 'refused', why: 'not spawned', reply: null, label: { work: o.work, task: null }, row: null, ...notesOf(said) };
     return withChild(e, bound, await startFor(claim, ask, plan, signal, kind === 'rate-limited'), signal);
   }
 
@@ -1332,7 +1374,9 @@ export function createBotIntake(d: BotIntakeDeps) {
       const started = plan.start ? applyStart(plan.start) : null;
       // A spawn BB confirmed is said where it was typed with a link to its own thread; its Started goes in that thread.
       const spawned = plan.spawned && started?.state === 'started' ? plan.spawned : null;
-      const reply = spawned && started ? spawnedReply(started.record, spawned.child, spawned.retry) : started ? started.reply : plan.reply;
+      const made = spawned && started ? spawnedReply(started.record, spawned.child, spawned.retry) : started ? started.reply : plan.reply;
+      // What a start could not give its run is said with it (NM-3934).
+      const reply = started && made && plan.notes ? { full: [...made.full, ...plan.notes.full], summary: [...made.summary, ...plan.notes.summary] } : made;
       // A retry that made no start gives the run its retry back, so Retry can be pressed again.
       if (e.retry && !plan.start) d.claims?.release(retryClaim(e.retry.runId), `retry:${e.id}`);
       const done: Handled = revoked ? { action: revoked.state, why: revoked.why } : started ? { action: started.state, why: started.why } : { action: plan.state, why: plan.why };
