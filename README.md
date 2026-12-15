@@ -369,7 +369,8 @@ enforces that line. The bot never sends into a BB thread. A project can name its
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
 in a process group of its own, which is killed whole when the call answers;
 the result is the shell's own exit, and an exit seen after the deadline is a
-timeout whatever its code: `src/host/run.ts`).
+timeout whatever its code: `src/host/run.ts`), through an environment
+provider on BB's environment provider API 2.
 The message grammar, commands, settings and safety rules are in
 `skills/discord-notifications/SKILL.md`.
 

@@ -407,7 +407,9 @@ test('nothing said in a run\'s Discord thread reaches the run, whatever the send
 test('a run from Discord never raises a legacy webhook alert, even when its spawn answer was lost, and nothing it writes is posted into Discord (finding 9)', async () => {
   const t = await live({ mentionUserId: '555555555555555555', appUrl: 'https://bb.example.com' }, {}, { spawnMs: 50 });
   try {
-    t.world.bb.spawn = 'hang';
+    // BB made the thread and its answer was lost. Not a call that never returns: BB, and the SDK's
+    // harness since 0.6, hold a thread's events until the call that created it settles.
+    t.world.bb.spawn = 'lost';
     const { m, reply } = await said(t, 'Fix the dated marketing test #chore');
     assert.match(reply, /^\*\*Started\.\*\*/, 'BB showed the thread, though the answer never came');
     const run = t.world.bb.threads[0]!.id;
@@ -447,13 +449,25 @@ test('a project with an environment command gets its worktree from that command 
     const path = '/Volumes/Lexar/npi-manager/worktrees/nm-11-thr_run1';
     t.world.bb.paths.add(path);
     t.world.bb.runCommand = () => ({ exitCode: 0, stdout: `> noise\n${JSON.stringify({ path, volumeUuid: 'x' })}\n`, stderr: '', timedOut: false });
-    const providers = (t.harness as unknown as { registrations: { environmentProviders: Map<string, { create(ctx: unknown): Promise<unknown> }> } }).registrations.environmentProviders;
-    const created = await providers.get('discord-project-command')!.create({
-      project: { id: 'proj_npi' }, host: { id: 'host_peter' }, projectCheckout: { path: '/Users/peterkim/Projects/npi-manager', experimental_ownsPath: false },
-      thread: { id: 'thr_run1' }, suggestedBranchName: 'discord-chore', attempt: 1, pathKey: 'pk_1', rebuild: false, previous: null,
-      inputs: { task: 'NM-11', request: m }, report: { step() {}, log() {} }, signal: new AbortController().signal, experimental_claimPath: async () => true,
+    const providers = (t.harness as unknown as { registrations: { environmentProviders: Map<string, { apiVersion?: number; create(ctx: unknown): Promise<unknown> }> } }).registrations.environmentProviders;
+    const provider = providers.get('discord-project-command')!;
+    // Environment provider API 2 (NM-3938): `create` gets the environment, and asks BB for the branch.
+    assert.equal(provider.apiVersion, 2);
+    const run = spawned(t).length;
+    const steps: string[] = [];
+    const create = () => provider.create({
+      project: { id: 'proj_npi' }, host: { id: 'host_peter' }, projectCheckout: { path: '/Users/peterkim/Projects/npi-manager', ownsPath: false }, gitRemote: null,
+      environment: { id: `env_run${run}`, name: null, projectId: 'proj_npi' }, attempt: 1, pathKey: 'pk_1',
+      branchName: async () => { steps.push('branchName'); return 'discord-chore'; },
+      setup: async () => { steps.push('setup'); }, adopt: async () => { steps.push('adopt'); },
+      inputs: { task: 'NM-11', request: m }, report: { step() {}, log() {} }, signal: new AbortController().signal,
     });
-    assert.deepEqual(created, { status: 'created', path, ownsPath: false });
+    assert.deepEqual(await create(), { status: 'created', path, ownsPath: false });
+    // The path is the project's tooling's: BB runs no setup there, and nothing asks it to.
+    assert.deepEqual(steps, ['branchName']);
+    // Run once: BB calling create again for the same path key gets the path the command printed.
+    assert.deepEqual(await create(), { status: 'created', path, ownsPath: false });
+    assert.equal(t.world.bb.hostCalls.length, 1, 'the command ran once');
     const call = t.world.bb.hostCalls[0]!;
     assert.equal(call.hostId, 'host_peter');
     assert.deepEqual((call.input as { cwd: string }).cwd, '/Users/peterkim/Projects/npi-manager');

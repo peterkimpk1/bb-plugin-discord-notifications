@@ -316,8 +316,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         return { id: t.id, title: t.title, environmentId: t.environmentId, projectId: t.projectId, originPluginId: t.originPluginId };
       },
       // As BB does: archived threads are listed only when asked for, and then alone.
-      list: async ({ originPluginId, projectId, limit, offset, archived }: { originPluginId?: string; projectId?: string; limit?: number; offset?: number; archived?: boolean } = {}) =>
-        world.dead.threads ? Promise.reject(new Error('BB is not answering')) : bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId) && !!t.archived === (archived ?? false))
+      list: async ({ originPluginId, projectId, environmentId, limit, offset, archived }: { originPluginId?: string; projectId?: string; environmentId?: string; limit?: number; offset?: number; archived?: boolean } = {}) =>
+        world.dead.threads ? Promise.reject(new Error('BB is not answering')) : bbWorld.threads.filter(t => (!originPluginId || t.originPluginId === originPluginId) && (!projectId || t.projectId === projectId) && (!environmentId || t.environmentId === environmentId) && !!t.archived === (archived ?? false))
           .slice(offset ?? 0, (offset ?? 0) + (limit ?? 1000)).map(({ metadata: _m, archived: _a, ...t }) => ({ ...t, status: t.status ?? 'active' })),
       // One thread as BB has it now, archived or not. A thread BB does not have is BB's `thread_not_found` error, as it is in BB.
       get: async ({ threadId }: { threadId: string }) => {
