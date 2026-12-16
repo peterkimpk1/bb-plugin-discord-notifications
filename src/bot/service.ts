@@ -147,8 +147,10 @@ const runtimeSocket: SocketFactory = url => {
 
 /** The longest request the `start` command takes: it is posted with a line naming its person, within Discord's 2,000 characters. */
 export const COMMAND_REQUEST_MAX = 1800;
+/** BB's MCP `run` tool stops a call after this long; a `start` that outlasts it reaches the client as no answer. */
+export const MCP_CALL_LIMIT_MS = 25_000;
 /** How long the `start` command waits for its request to settle before it says it is still being handled. */
-export const COMMAND_WAIT_MS = 120_000;
+export const COMMAND_WAIT_MS = 20_000;
 /**
  * What a request made with the `start` command came to: the state its message settled in, or
  * `queued`/`handling` while it is not settled, with why. `requestId` is the bot's message carrying it,

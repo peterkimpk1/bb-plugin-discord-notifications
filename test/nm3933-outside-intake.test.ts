@@ -260,3 +260,9 @@ test('a hidden root is not logged, and a model name with brackets is kept (revie
     assert.deepEqual(outside(t).map(row => [row.thread_id, row.model]), [['thr_mcp2', 'claude-opus-4[1m]']]);
   } finally { await t.stop(); }
 });
+
+test('the start command answers inside the time BB allows an MCP call', async () => {
+  const { COMMAND_WAIT_MS, MCP_CALL_LIMIT_MS } = await import('../src/bot/service.ts');
+  // Past its wait the command says the request is still being handled; past BB's limit the client gets nothing.
+  assert.ok(COMMAND_WAIT_MS + 2_000 <= MCP_CALL_LIMIT_MS, `a ${COMMAND_WAIT_MS} ms wait leaves no room under ${MCP_CALL_LIMIT_MS} ms`);
+});
