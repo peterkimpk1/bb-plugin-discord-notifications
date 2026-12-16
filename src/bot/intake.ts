@@ -265,7 +265,7 @@ interface Plan {
    * A spawn command's start (`spawn.ts`): the run thread it was typed in, and the child's own Discord
    * thread once BB confirmed the start and Discord opened it; null when it was not opened.
    */
-  spawned?: { parent: BoundThread; child: { threadId: string; guildId: string } | null; retry?: boolean };
+  spawned?: { parent: BoundThread; child: { threadId: string; guildId: string } | null; retry?: boolean; next?: boolean };
   /** Lines a start adds to what it says (NM-3934): the message replied to was gone, or context was left out. */
   notes?: say.Reply;
   /**
@@ -470,7 +470,12 @@ export function createBotIntake(d: BotIntakeDeps) {
     if (bound.discordThreadId !== bound.originMessageId && !d.claims.claimed(retriedMark(bound.originMessageId))) return false;
     return !asksApproval(bound.request);
   }
-  function admitRetry(p: { id: string; threadId: string; runId: string; by: string }): boolean {
+  /**
+   * `text`: a suggested next action pressed on a finished run's card (NM-3896). It is stored as the
+   * press's request in place of the run's own, and is otherwise a retry: the same claim makes it the
+   * run's one start again, and the same gate decides it.
+   */
+  function admitRetry(p: { id: string; threadId: string; runId: string; by: string; text?: string }): boolean {
     const bound = d.store.thread(p.threadId);
     const v = view();
     if (!bound || v.paused || !retryPossible(bound) || !mayReply(p.by, bound, v)) return false;
@@ -481,7 +486,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       return d.store.transaction(() => {
         if (!d.claims!.claim(retryClaim(p.runId), `retry:${p.id}`, now())) return false;
         d.claims!.claim(retriedMark(p.id), p.runId, now());
-        if (!d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: bound.request, mentioned: true, retry: { runId: p.runId } }, now())) throw unstored;
+        const retry = p.text === undefined ? { runId: p.runId } : { runId: p.runId, next: true };
+        if (!d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: p.text ?? bound.request, mentioned: true, retry }, now())) throw unstored;
         return true;
       });
     } catch (error) {
@@ -1078,11 +1084,15 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function retryFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const none = { work: null, task: null };
-    const refuse = (why: string): Plan => ({ state: 'refused', why: `not retried: ${why}`, reply: say.notRetried(why), label: none, row: null });
+    // A suggested next action (NM-3896) is stored marked as one, with its own text; a retry with the run's request.
+    const next = e.retry!.next === true;
+    const refuse = (why: string): Plan => next
+      ? { state: 'refused', why: `not started: ${why}`, reply: say.notFollowed(why), label: none, row: null }
+      : { state: 'refused', why: `not retried: ${why}`, reply: say.notRetried(why), label: none, row: null };
     const made = s.store.get(e.id);
-    if (made) return withChild(e, bound, { state: 'replied', why: 'retried', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal, true);
+    if (made) return withChild(e, bound, { state: 'replied', why: next ? 'followed up' : 'retried', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal, true, next);
     const before = s.store.get(bound.originMessageId);
-    if (!retryPossible(bound) || !before || before.runThreadId !== e.retry!.runId || bound.authorId !== e.authorId) return refuse('this run can no longer be retried from Discord');
+    if (!retryPossible(bound) || !before || before.runThreadId !== e.retry!.runId || bound.authorId !== e.authorId) return refuse(next ? 'this run can no longer start a follow-up from Discord' : 'this run can no longer be retried from Discord');
     if (!d.store.unchanged(e.id)) return refuse(REDACTED);
     let context: IntakeContext;
     try { context = await d.intake.context(signal); }
@@ -1091,35 +1101,47 @@ export function createBotIntake(d: BotIntakeDeps) {
       return refuse('the routing setup could not be read');
     }
     const reading = { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: {} };
-    // The run's own work stands for a request that named none: what a pick, a rule or the classifier
-    // gave it then is not asked again.
-    const text = parseMessage(e.text, reading).spec.work === undefined ? `${e.text} #${before.work}` : e.text;
+    // A retry: the run's own work stands for a request that named none, so what a pick, a rule or the
+    // classifier gave it then is not asked again. A follow-up is new words, routed as a typed request
+    // is: a tag on its own, and otherwise the classifier, within the same deadline. It carries no image.
+    const tagged = (words: string) => parseMessage(words, reading).spec.work === undefined ? `${words} #${before.work}` : words;
+    let text = next ? e.text : tagged(e.text);
     if (context.seal.text(text) !== text) return refuse(REDACTED);
-    const read = parseMessage(text, reading);
+    let read = parseMessage(text, reading);
     const taskProject = await taskProjectOf(read.spec, signal);
-    const images = keptCount(d.intake.images.of(bound.originMessageId));
-    const classified = { text, jev: null, jevError: null, images, taskProject, addressed: true };
-    const o = routeNow(context, classified, { channel, author: e.authorId, images, taskProject, roles: {} });
+    const images = next ? 0 : keptCount(d.intake.images.of(bound.originMessageId));
+    const was = next && read.spec.work === undefined ? await jevInTime(context, read, channel, images, signal) : { jev: null, jevError: null };
+    let classified = { text, jev: was.jev, jevError: was.jevError, images, taskProject, addressed: true };
+    const under = { channel, author: e.authorId, images, taskProject, roles: {} };
+    let o = routeNow(context, classified, under);
+    // A button cannot answer which kind of work it is: an untagged follow-up nothing routes to one goes
+    // to the work the run it follows ran as, as a retry does.
+    if (next && o.kind !== 'route' && o.kind !== 'refused' && read.spec.work === undefined) {
+      text = tagged(e.text);
+      read = parseMessage(text, reading);
+      classified = { text, jev: null, jevError: null, images, taskProject, addressed: true };
+      o = routeNow(context, classified, under);
+    }
     if (o.kind !== 'route') return refuse(o.kind === 'refused' ? o.why.join('; ') : 'nothing routes it to one kind of work now');
     // The new run's thread is opened in the channel the old run's thread is in: Discord's word for it, as for a new request.
     const kind = await d.kinds.of(bound.parentChannelId, signal, true);
     if (signal.aborted) throw new Stopped('stopped');
     const ask: StartAsk = {
       message: askedOf(e), channel: channel.id, channelUpdatedAt: channel.updatedAt, route: o, projectTagged: read.spec.project !== undefined, classified,
-      retry: { thread: bound.discordThreadId, origin: bound.originMessageId, runId: e.retry!.runId },
+      retry: { thread: bound.discordThreadId, origin: bound.originMessageId, runId: e.retry!.runId, ...(next ? { next } : {}) },
     };
-    const plan: Plan = { state: 'refused', why: 'not retried', reply: null, label: { work: o.work, task: null }, row: null };
-    return withChild(e, bound, await startFor(claim, ask, plan, signal, kind === 'rate-limited'), signal, true);
+    const plan: Plan = { state: 'refused', why: next ? 'not started' : 'not retried', reply: null, label: { work: o.work, task: null }, row: null };
+    return withChild(e, bound, await startFor(claim, ask, plan, signal, kind === 'rate-limited'), signal, true, next);
   }
 
   /**
    * A spawn's or a retry's plan with the new run's own Discord thread: opened once BB confirmed the
    * start, while the command may still be answered. A start that waits (`later`) opens it when it has started.
    */
-  async function withChild(e: Envelope, bound: BoundThread, plan: Plan, signal: AbortSignal, retry = false): Promise<Plan> {
+  async function withChild(e: Envelope, bound: BoundThread, plan: Plan, signal: AbortSignal, retry = false, next = false): Promise<Plan> {
     const later = plan.later;
-    if (later) return { ...plan, later: async () => withChild(e, bound, await later(), signal, retry) };
-    const as = retry ? { retry } : {};
+    if (later) return { ...plan, later: async () => withChild(e, bound, await later(), signal, retry, next) };
+    const as = { ...(retry ? { retry } : {}), ...(next ? { next } : {}) };
     if (plan.start?.outcome.kind !== 'confirmed' || allowed(askedOf(e), view()) || !d.openChild) return { ...plan, spawned: { parent: bound, child: null, ...as } };
     const name = say.threadName({ title: titleOf(e, homeOf(e)?.name ?? 'channel', plan.label.task) });
     const child = await d.openChild(e.id, bound.parentChannelId, name, signal);
@@ -1180,7 +1202,8 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function launch(claim: string, ask: StartAsk, plan: Plan, decided: { verdict: ReturnType<typeof startGate>; began: number }, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const route = ask.route;
-    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: ask.retry ? say.notRetried(why) : say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel), !!ask.pick || !!placeOf(ask.message.channelId, view()).bound)) });
+    // A suggested next action is refused in the words a typed request is (NM-3896); a retry in its own.
+    const refused = (why: string, cap?: string): Plan => ({ ...plan, state: 'refused', why: `not started: ${why}${cap ? ` (cap: ${cap})` : ''}`, reply: ask.retry && !ask.retry.next ? say.notRetried(why) : say.notStarted(why, route, reachFor(d.intake.channels.get(ask.channel), !!ask.pick || !!placeOf(ask.message.channelId, view()).bound)) });
     const { verdict, began } = decided;
     if (verdict.kind === 'revoked') return { ...plan, state: verdict.state, why: verdict.why, reply: null };
     if (verdict.kind === 'refused') return refused(verdict.why, verdict.cap);
@@ -1499,7 +1522,7 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /** What a confirmed spawn says where it was typed: what runs, and its own thread, or that it has none. */
-  const spawnedReply = (r: StartRecord, child: { threadId: string; guildId: string } | null, retry = false): say.Reply => (retry ? say.retried : say.spawned)({
+  const spawnedReply = (r: StartRecord, child: { threadId: string; guildId: string } | null, retry = false, next = false): say.Reply => (next ? say.followed : retry ? say.retried : say.spawned)({
     work: r.work, seat: r.seat, model: r.model, effort: r.effort, task: r.task, moved: r.moved,
     link: child && { guildId: child.guildId, threadId: child.threadId, to: 'child' },
   });
@@ -1524,7 +1547,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       const started = plan.start ? applyStart(plan.start) : null;
       // A spawn BB confirmed is said where it was typed with a link to its own thread; its Started goes in that thread.
       const spawned = plan.spawned && started?.state === 'started' ? plan.spawned : null;
-      const made = spawned && started ? spawnedReply(started.record, spawned.child, spawned.retry) : started ? started.reply : plan.reply;
+      const made = spawned && started ? spawnedReply(started.record, spawned.child, spawned.retry, spawned.next) : started ? started.reply : plan.reply;
       // What a start could not give its run is said with it (NM-3934).
       const reply = started?.state === 'started' && made && plan.notes ? { full: [...made.full, ...plan.notes.full], summary: [...made.summary, ...plan.notes.summary] } : made;
       // A retry that made no start gives the run its retry back, so Retry can be pressed again.
@@ -1560,7 +1583,7 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (child && started && d.store.bind({ discordThreadId: child.threadId, originMessageId: e.id, channel: place.channel.id, parentChannelId: spawned.parent.parentChannelId, authorId: e.authorId, request: e.text }, now())) {
         d.childBound?.(child.threadId);
         afterCommit = enrollment?.([child.threadId]);
-        const first = say.childStarted(started.reply, { guildId: child.guildId, threadId: spawned.parent.discordThreadId, to: spawned.retry ? 'retried' : 'parent' });
+        const first = say.childStarted(started.reply, { guildId: child.guildId, threadId: spawned.parent.discordThreadId, to: spawned.next ? 'followed' : spawned.retry ? 'retried' : 'parent' });
         d.delivery.postPayloads(childEventId(e.id), replyLane(child.threadId), BOT, replyPayloads(first, now(), { threadId: child.threadId, under: null }, d.intake.seal), new Map());
       }
       // A question's buttons go with the question itself, never with what a start says in its place.

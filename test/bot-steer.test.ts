@@ -250,7 +250,9 @@ test('Peter is mentioned only when the run waits on an approval decision, once p
     // The finished card says where to go next, as links, exactly as sent after the sealer (NM-3887).
     await until(() => buttons(card(t, id)).some(b => b.label === 'Open in BB'));
     const links = buttons(card(t, id)) as unknown as { label: string; url?: string; custom_id?: string }[];
-    assert.deepEqual(links.map(b => [b.label, b.url, b.custom_id]), [
+    // An open pull request also suggests addressing its review comments (NM-3896).
+    assert.deepEqual(links.map(b => [b.label, b.url, b.custom_id?.replace(/:[0-9a-f]{12}$/, ':…')]), [
+      ['Address review comments', undefined, 'bbsteer:next:0:…'],
       ['Open PR', 'https://github.com/peterkimpk1/example/pull/42', undefined],
       ['Open in BB', `https://peter.getbb.app/projects/${run.projectId}/threads/${run.id}`, undefined],
     ]);

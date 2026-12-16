@@ -101,7 +101,7 @@ const repliedSchema = z.union([
   z.object({ state: z.literal('quoted'), messageId: messageIdSchema, authorId: messageIdSchema, text: z.string() }),
   z.object({ state: z.enum(['changed', 'deleted', 'unreadable']), messageId: messageIdSchema.nullable() }),
 ]);
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional(), press: z.object({ choice: z.string().regex(/^\d{1,20}$/), work: z.string() }).optional(), retry: z.object({ runId: z.string().min(1).max(128) }).optional(), reply: repliedSchema.optional() });
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional(), press: z.object({ choice: z.string().regex(/^\d{1,20}$/), work: z.string() }).optional(), retry: z.object({ runId: z.string().min(1).max(128), next: z.boolean().optional() }).optional(), reply: repliedSchema.optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),

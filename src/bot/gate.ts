@@ -42,7 +42,7 @@ export interface Envelope {
    * `authorId` the run's starter, whoever pressed, and `text` the request that run was started for.
    * `runId` is the run it retries. It asks for one new start, keyed by its own id.
    */
-  retry?: { runId: string };
+  retry?: { runId: string; next?: boolean };
   /**
    * A Discord reply that mentions the bot (NM-3934): the message it replies to, as the reply carried
    * it when it arrived. Nothing asks Discord for it later. `quoted` holds its author and text, sealed

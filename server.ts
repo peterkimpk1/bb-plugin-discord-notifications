@@ -256,6 +256,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       send: args => bb.sdk.threads.send(args as never),
       stop: args => bb.sdk.threads.stop(args),
       pullRequest,
+      // A finished run's final message, for the `Next:` lines its card suggests (NM-3896).
+      output: args => bb.sdk.threads.output(args),
       // The run's todo list, as BB reports it for the thread: the steps on its card (NM-3889).
       steps: ({ threadId }) => bb.sdk.status.get({ threadId }),
     },

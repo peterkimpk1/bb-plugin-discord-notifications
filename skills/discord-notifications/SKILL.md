@@ -1010,6 +1010,27 @@ thread gets the dry reply.
   back. There is no Retry on a run spawned from another run's thread, on a
   request that reads like a merge, a deploy or an approval, or while starting
   or steering is off.
+- Next actions (NM-3896): the card of a run that finished well suggests what
+  to do next, as buttons: Address review comments while its pull request is
+  open, and up to three `Next:` lines from the end of its final message. The
+  brief of every run started from Discord asks for them (`NEXT_LINES`). A line
+  becomes a button only when the sealer and the run-text rules leave it as it
+  is and its label shows all of it (80 characters, no link or formatting), and
+  never when it reads like a merge, a deploy or an approval
+  (`asksApproval`). A summary-only channel shows the fixed one only. Only the
+  run's starter or the owner can press, once per run, and the buttons come
+  off. On a finished run the press takes the run's one start again (Retry's
+  claim) and starts a follow-up run with the action's words as its request,
+  through the start gate, in its own linked thread (`**Follow-up started.**`).
+  It is routed as a typed request is: its own tag, else the classifier, and
+  when nothing picks one kind of work, the work the old run ran as, since a
+  button cannot answer which. Its brief names the run it follows, so it builds
+  on that run's branch. A refusal says `**Not started.**` and the same reason a
+  typed request gets, and the buttons come back. On a run that is going again
+  the press is sent to it as a steer under its own claim
+  (`steer:next:<run>`), so Retry stays for that run, and the card follows the
+  run again; a run that waits on something takes nothing, and its card shows
+  what it waits on.
 
 ### Words typed at the bot: status, mine, help, workload
 
