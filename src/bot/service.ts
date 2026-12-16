@@ -35,7 +35,9 @@ import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource, UsageSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
-import { createStartStore, dayOf, REDACTED, type StartSettings } from './starts.ts';
+import { AT_REST, createStartStore, dayOf, isGone, REDACTED, type StartSettings } from './starts.ts';
+import { createAnswers, type AnswerDeps } from './answers.ts';
+import { bounded } from '../lifecycle.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
 import { placeOf, quotesText } from './gate.ts';
@@ -85,6 +87,8 @@ export interface LiveDeps {
   evidence?: RunEvidence;
   /** What steering calls in BB (`steer.ts`). Without it nothing is steered, whatever the setting says. */
   steer?: SteerSource;
+  /** Factory's `workload_get`, for `workload` typed at the bot (`words.ts`). Without it the word says Factory did not answer. */
+  workload?: AnswerDeps['workload'];
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -236,7 +240,31 @@ export function createBot(
   }) : null;
   /** The bot opened a run's Discord thread: the run's archive row, and a look at its card. */
   const runThreadOpened = (id: string) => { recordCreatedRunThread(intake.db, id); steering?.changed(); };
+  /** How long one read of a run's thread may take for a word's answer. */
+  const STAND_MS = 10_000;
+  /** The words typed at the bot (`words.ts`): read-only answers from the start records, BB and Factory. */
+  const answers = createAnswers({
+    starts, store, people: intake.people,
+    // The card's own reading when there is one; else BB's status alone.
+    stand: steering ? (runId, signal) => steering.runStand(runId, signal) : async (runId, signal) => {
+      if (!live) return null;
+      try {
+        const thread = await bounded(live.threads.get({ threadId: runId }), signal, STAND_MS) as { status?: unknown; deletedAt?: unknown };
+        if (thread.deletedAt) return 'stopped';
+        return thread.status === 'error' ? 'failed' : AT_REST.has(String(thread.status)) ? 'done' : 'working';
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return isGone(error) ? 'stopped' : null;
+      }
+    },
+    guildOf: channelId => {
+      const s = settings.current();
+      return s.token && isBotToken(s.token) ? directory.guildsOf(tokenHash(s.token), [channelId]).get(channelId) ?? null : null;
+    },
+    ...(live?.workload ? { workload: live.workload } : {}),
+  });
   const handler = createBotIntake({
+    words: answers,
     prepareEnrollment,
     senders,
     ...(steering ? { steer: steering } : {}),

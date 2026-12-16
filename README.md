@@ -333,6 +333,34 @@ the parent's thread gets a confirmation linking to it, with no BB link.
 The card of a run that failed or was stopped has a Retry button: the starter
 or the owner presses it, and the same request starts again as a new run in
 its own linked thread, once per run, through the same start gate.
+
+Four words typed at Claudia by themselves are answered and start nothing
+(FV-60, FV-67, `src/bot/words.ts`, `src/bot/answers.ts`):
+
+- `status`: the sender's runs from Discord that are still going, one line
+  each, with the link to each card. The owner gets everyone's.
+- `mine`: the sender's last five runs from Discord and how each ended.
+- `help`: three lines on how to ask, steer and stop.
+- `workload`: per person, open runs, runs waiting and open pull requests,
+  with when each last moved, from the Factory plugin's `workload_get`. The
+  owner gets a line for every People record and themselves; anyone else gets
+  their own line. A count Factory could not read shows as unknown, never as
+  zero, and a person whose runs are in their own BB shows as not visible
+  here, never as idle.
+
+Only the word by itself, mentioning the bot and with no file, counts:
+`status page shows the wrong date #chore` is a request like any other and may
+start a run. Without the mention, a bare word in a channel that reads every
+message is ignored (it was said to someone else; it is not a one-word request),
+and in a run's thread it goes to the run like any reply. A word with a file is
+a request with a file, read as one. `status` reads BB for
+at most 15 seconds in all; runs it did not reach are counted as not read. A run is named by its request's title only in the channel it was started
+from; runs from other channels are counted. A start BB has not confirmed is
+listed as not confirmed. Every line is at most 140 characters. Which sources
+Factory could not read is named to the owner only. A word's reply thread is
+not bound to a request, so Factory does not list it. The owner's `workload` and
+`status` are posted in the thread under their message, so everyone who can
+read that channel sees them.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,

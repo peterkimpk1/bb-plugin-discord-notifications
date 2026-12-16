@@ -79,6 +79,8 @@ import { asksApproval, retriedMark, retryClaim } from './card.ts';
 import { optionsKey, workButtons } from './choice.ts';
 import type { ActionRowBody } from '../discord/types.ts';
 import { spawnBody, spawnRoute } from './spawn.ts';
+import { wordOf, type Word } from './words.ts';
+import type { Answers } from './answers.ts';
 import type { Catalog } from '../intake/seats.ts';
 import type { UsageSource } from './logins.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -150,6 +152,8 @@ export interface BotIntakeDeps {
   childBound?(threadId: string): void;
   /** Which providers are signed in on a machine. Without it no reply names a login, and nothing starts. */
   logins?: LoginSource;
+  /** The answers to `status`, `mine`, `help` and `workload` typed at the bot (`words.ts`). Without it the words are requests like any other. */
+  words?: Pick<Answers, 'answer'>;
   now?: () => number;
   /** A clock that only goes forward, for how long a read of BB took: the wall clock can be set back. */
   mono?: () => number;
@@ -259,6 +263,8 @@ interface Plan {
    * resolves to is what the commit applies.
    */
   later?: () => Promise<Plan>;
+  /** False: a reply to a channel message opens its thread without binding it to a request (`wordFor`). */
+  bind?: false;
 }
 
 const firstSentence = (s: string) => /^[^.!?]*[.!?]?/.exec(s.trim())?.[0] ?? s;
@@ -631,6 +637,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     return say.withNotRead(reply, parseMessage(text, { workKeys: reg instanceof Error ? [] : Object.keys(reg.work), keywords: channel.keywords, roles }).misplaced);
   }
 
+  /**
+   * The answer to a word (`words.ts`). Its thread holds no request, so it is not bound: nothing typed
+   * in it later is read as a reply to a request, and it is not one of the requests Factory lists.
+   */
+  async function wordFor(word: Word, e: Envelope, channel: Channel, signal: AbortSignal): Promise<Plan> {
+    const reply = await d.words!.answer(word, { authorId: e.authorId, owner: d.current().owner || null, channel: channel.id }, signal);
+    return { state: 'replied', why: `answered ${word}`, reply, label: { work: null, task: null }, row: null, bind: false };
+  }
+
   async function planFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread | null, signal: AbortSignal, rateLimited: boolean): Promise<Plan> {
     const none = { work: null, task: null };
     const on = live();
@@ -647,6 +662,15 @@ export function createBotIntake(d: BotIntakeDeps) {
     // collaborators may start runs (`mayReply`, NM-3455). The gate let no one else's reply in.
     // A Retry press (`admitRetry`): never steered, spawned or classified, whatever it comes to.
     if (e.retry) return bound ? retryFor(e, claim, channel, bound, signal) : { state: 'ignored', why: 'the run this press retries has no thread now', reply: null, label: none, row: null };
+    // A word typed at the bot by itself (`words.ts`): answered, never classified, steered or started.
+    // It must mention the bot: in a channel that reads every message a bare "help" may be said to
+    // someone else, and in a run's thread a bare word is a reply to the run like any other. A word
+    // with a file is a request with a file, read as one.
+    const word = d.words && e.mentioned === true ? wordOf(e.text) : null;
+    if (word && d.intake.images.of(e.id).length === 0) return wordFor(word, e, channel, signal);
+    // A bare word in a channel that reads every message is said to someone, not asked of the bot:
+    // it is neither answered nor read as a one-word request. In a run's thread it goes to the run.
+    if (d.words && !bound && e.mentioned !== true && wordOf(e.text) && d.intake.images.of(e.id).length === 0) return { state: 'ignored', why: 'a word without a mention', reply: null, label: none, row: null };
     const acts = !!bound && mayReply(e.authorId, bound, view());
     // A spawn command in a thread (`spawn.ts`): never steered, whatever it comes to.
     const body = bound && !open && d.starts && acts ? spawnBody(e.text) : null;
@@ -1329,7 +1353,7 @@ export function createBotIntake(d: BotIntakeDeps) {
         ? { threadId: place.bound.discordThreadId, under: null }
         : { threadId: e.id, under: { channelId: e.channelId, label: { title: titleOf(e, place.channel.name, plan.label.task) } } };
       // A thread started on a message has the message's id, so the binding can be written before Discord is asked.
-      if (!place.bound && d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now())) {
+      if (!place.bound && plan.bind !== false && d.store.bind({ discordThreadId: e.id, originMessageId: e.id, channel: place.channel.id, parentChannelId: e.channelId, authorId: e.authorId, request: e.text }, now())) {
         afterCommit = enrollment?.([e.id]);
       }
       if (plan.choice !== undefined) d.store.setChoice(target.threadId, plan.choice);

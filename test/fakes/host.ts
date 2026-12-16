@@ -72,6 +72,8 @@ const canonicalKey = (key: string) => key.toUpperCase().replace(/-0+(?=\d)/, '-'
 /** BB as the plugin sees it when starting runs: threads, machines, logins and the tasks plugin. */
 export interface FakeBb {
   threads: FakeThread[];
+  /** The Factory plugin's RPC methods, by name (`workload_get`). Unset: Factory is not installed, and a call to it throws. */
+  factory?: Record<string, (input: Record<string, unknown>) => unknown>;
   /** What the next spawn calls do: answer; fail and create nothing; create the thread but lose the answer; create it and never answer. */
   spawn: 'ok' | 'error' | 'lost' | 'hang';
   /** While set, a spawn waits for it before doing anything. */
@@ -282,7 +284,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
         if (pluginId === 'tasks' && method === 'getTaskByKey' && bbWorld.tasksHold) await bbWorld.tasksHold;
-        const out = pluginId === 'tasks' ? tasksRpc(method, input) : pluginId === 'bb--github-pr-status' && method === 'pullRequests' ? pullRequests(input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
+        const factoryMethod = pluginId === 'factory-views' ? bbWorld.factory?.[method] : undefined;
+        const out = pluginId === 'tasks' ? tasksRpc(method, input) : pluginId === 'bb--github-pr-status' && method === 'pullRequests' ? pullRequests(input) : factoryMethod ? factoryMethod(input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
         return outputSchema ? outputSchema.parse(out) : out;
       },
     },
