@@ -246,6 +246,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       send: args => bb.sdk.threads.send(args as never),
       stop: args => bb.sdk.threads.stop(args),
       pullRequest,
+      // The run's todo list, as BB reports it for the thread: the steps on its card (NM-3889).
+      steps: ({ threadId }) => bb.sdk.status.get({ threadId }),
     },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);

@@ -305,7 +305,9 @@ it continues in BB, with the run's GitHub pull request link and no mention; a
 failed run gets a short failure line instead of its text. With
 `discordSteering` on (the default, `src/bot/steer.ts`), the run also gets a
 card in that thread with its state, its task's GitHub issue, its pull request,
-the question it waits on as buttons, and Stop. The owner's typed reply there
+its steps (NM-3889: at most five lines of the todo list BB keeps for the run,
+done, current and next, each line sealed like other run text), the question it
+waits on as buttons, and Stop. The owner's typed reply there
 goes to the run, only the owner's presses count, and merging, deploying,
 production and approvals stay in BB. With `discordThreadSpawns` on (off by
 default, `src/bot/spawn.ts`) and starting runs on, the owner's
