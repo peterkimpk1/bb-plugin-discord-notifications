@@ -464,7 +464,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
     const before = v.starts.get(again.origin);
     if (before?.state !== 'confirmed' || before.runThreadId !== again.runId) return no('this thread\'s run is not a run BB confirmed');
     if (facts.parent === undefined || facts.parent === null) return no('BB could not be read, so it cannot be told whether this run has ended');
-    if (facts.parent === 'going') return no('this run is going again, so there is nothing to retry');
+    if (facts.parent === 'going') return no(again.next ? 'this run is going again; reply in its thread instead' : 'this run is going again, so there is nothing to retry');
   } else if (place.bound) return no('a reply in a thread starts nothing');
   if (v.kind === 'rate-limited') return no('Discord rate limited the channel check; send it again');
   if (v.kind === null) return no('Discord has not said what kind of channel this is; send it again');
@@ -617,6 +617,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
         collaborator, request: ask.classified.text, startedFromDiscord: true, whole: true, permissionMode,
         ...(collaborator ? { requester: { name: person.name, discordUserId: person.discordUserId, githubLogin: person.githubLogin } } : {}),
         ...(ask.classified.images > 0 ? { images: ask.classified.images } : {}),
+        ...(ask.retry?.next ? { followsRun: ask.retry.runId } : {}),
       }),
       parentThreadId: from?.runId ?? null,
     },

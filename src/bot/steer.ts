@@ -199,6 +199,8 @@ const stopKey = (runId: string) => `steer:stop:${runId}`;
 const answerKey = (runId: string, interactionId: string) => `steer:answer:${runId}:${interactionId}`;
 const sendKey = (messageId: string) => `steer:send:${messageId}`;
 const finalKey = (discordId: string) => `steer:final:${discordId}`;
+/** The claim that a suggested next action was sent to a run going again (NM-3896): one per run, apart from its one start again (`retryClaim`). */
+const nextKey = (runId: string) => `steer:next:${runId}`;
 const cardRunId = (discordId: string) => `card:${discordId}`;
 /** A steering row's id: the run's card, a ping for one approval decision (or one of the two older pings), or a new name for the run's Discord thread. */
 const STEER_ROW = /^steer:(\d{1,20})~(card\d+-\d+|needs(?:[0-9a-f]{12})?|ready|name[0-9a-f]{12})#\d{3}$/;
@@ -396,7 +398,7 @@ export function createSteering(d: SteerDeps) {
                   : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
     }
     // What to do next (NM-3896): only on a run that finished well, while its one start again is unused.
-    const next = finished && (status === 'done' || status === 'pr_ready') && retryable(row.discord_id, row.run_id)
+    const next = finished && (status === 'done' || status === 'pr_ready') && retryable(row.discord_id, row.run_id) && !queue.claimed(nextKey(row.run_id))
       ? await suggestionsOf(row.run_id, pullRequest, full, signal) : [];
     if (next.length) offered.set(row.discord_id, next); else offered.delete(row.discord_id);
     const view: CardView = {
@@ -670,8 +672,10 @@ export function createSteering(d: SteerDeps) {
   }
 
   /**
-   * A press of a suggested next action (NM-3896). One per run, shared with Retry (`retryClaim`): a
-   * second press, of it or of another, gets a private line, and the buttons come off. The press is
+   * A press of a suggested next action (NM-3896). One per run: a follow-up takes the run's one start
+   * again (`retryClaim`, Retry's), and a steer its own claim (`nextKey`), so a steered run that later
+   * fails can still be retried. A second press, of it or of another, gets a private line, and the
+   * buttons come off. The press is
    * acknowledged before BB is read. Its text is the one the card showed, named by the button's digest.
    * A run going again takes it as a steer, as a typed reply would be, and its card is followed again.
    * A finished run's press goes to intake, which starts it as a follow-up run through the start gate,
@@ -680,38 +684,44 @@ export function createSteering(d: SteerDeps) {
   async function nextAction(p: z.infer<typeof pressSchema>, bound: BoundThread, runId: string, button: Extract<NonNullable<ReturnType<typeof decodeButton>>, { kind: 'next' }>, who: string, signal: AbortSignal) {
     const interaction = { id: p.id, token: p.token };
     const refuse = (why: keyof typeof PRIVATE) => d.answer(interaction, { type: 4, data: { content: PRIVATE[why], flags: 64, allowed_mentions: { parse: [] } } }, signal);
+    // One press per run: a follow-up takes the run's one start again, a steer its own claim.
     const key = retryClaim(runId);
-    if (queue.claimed(key) || busy.has(key)) { await refuse('nexted'); return; }
+    const sent = nextKey(runId);
+    if (queue.claimed(key) || queue.claimed(sent) || busy.has(key)) { await refuse('nexted'); return; }
     if (!d.retry?.possible(bound)) { await refuse('noNext'); return; }
     busy.add(key);
+    /** A run going again is followed by its card again: it shows what the run does or waits on now, and no suggestion. */
+    const followAgain = () => { offered.delete(p.channel_id); queue.release(finalKey(p.channel_id), 'card'); changed(); };
     try {
       if (!await d.answer(interaction, { type: 6 }, signal)) return;
       const run = await readRun(runId, signal).catch(() => null);
       if (!run) return;
+      const going = !finishedRun(run, stopOf(runId));
       const shown = offered.get(p.channel_id) ?? await suggestionsOf(runId, run.environmentId ? await pullRequestOf(run.environmentId, signal) : null, level(bound) === 'full', signal);
       const chosen = shown[button.index];
       // Read again at the moment it is taken: the presser, and the text the button was made for.
-      if (!chosen || nextDigest(chosen.text) !== button.digest || asksApproval(chosen.text) || authorized(p.channel_id, who).why) { await redraw(p.channel_id); return; }
-      if (finishedRun(run, stopOf(runId))) {
+      if (!chosen || nextDigest(chosen.text) !== button.digest || asksApproval(chosen.text) || authorized(p.channel_id, who).why) {
+        if (going) followAgain(); else await redraw(p.channel_id);
+        return;
+      }
+      if (!going) {
         d.retry.admit({ id: p.id, threadId: p.channel_id, runId, by: who, text: chosen.text });
         await redraw(p.channel_id);
         return;
       }
-      // Going again: a steer, held to what a typed reply is (`reply`).
-      if (run.waiting.length > 0) return;
-      const asked = `next:${who}`;
-      if (!queue.claim(key, asked, now())) return;
-      offered.delete(p.channel_id);
+      // Going again: a steer, held to what a typed reply is (`reply`). A run that waits on something
+      // takes nothing; its card shows what it waits on.
+      if (run.waiting.length > 0) { followAgain(); return; }
+      const asked = `sending:${who}`;
+      if (!queue.claim(sent, asked, now())) return;
       try {
         await bounded(d.bb.send({ threadId: runId, input: [{ type: 'text', text: chosen.text, mentions: [] }], mode: 'steer-if-active' }), signal, hostMs);
-        queue.reclaim(key, asked, `steered:${who}`);
+        queue.reclaim(sent, asked, `sent:${who}`);
       } catch (error) {
-        if (!(error instanceof Stopped)) queue.release(key, asked);
+        if (!(error instanceof Stopped)) queue.release(sent, asked);
         if (!signal.aborted) d.warn(`discord steering: next action on run ${runId} ${error instanceof Stopped ? 'may not be sent: BB did not answer in time' : `not sent: ${error instanceof Error ? error.message : String(error)}`}`);
       }
-      // The card follows the run again until it finishes again, without the buttons.
-      queue.release(finalKey(p.channel_id), 'card');
-      changed();
+      followAgain();
     } finally { busy.delete(key); }
   }
 

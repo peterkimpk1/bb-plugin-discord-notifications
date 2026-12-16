@@ -461,7 +461,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       return d.store.transaction(() => {
         if (!d.claims!.claim(retryClaim(p.runId), `retry:${p.id}`, now())) return false;
         d.claims!.claim(retriedMark(p.id), p.runId, now());
-        if (!d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: p.text ?? bound.request, mentioned: true, retry: { runId: p.runId } }, now())) throw unstored;
+        const retry = p.text === undefined ? { runId: p.runId } : { runId: p.runId, next: true };
+        if (!d.store.admit({ id: p.id, channelId: p.threadId, authorId: bound.authorId, where: 'thread', text: p.text ?? bound.request, mentioned: true, retry }, now())) throw unstored;
         return true;
       });
     } catch (error) {
@@ -844,15 +845,15 @@ export function createBotIntake(d: BotIntakeDeps) {
   async function retryFor(e: Envelope, claim: string, channel: Channel, bound: BoundThread, signal: AbortSignal): Promise<Plan> {
     const s = d.starts!;
     const none = { work: null, task: null };
-    // A suggested next action (NM-3896) is stored with its own text; a retry with the run's request.
-    const next = e.text !== bound.request;
+    // A suggested next action (NM-3896) is stored marked as one, with its own text; a retry with the run's request.
+    const next = e.retry!.next === true;
     const refuse = (why: string): Plan => next
       ? { state: 'refused', why: `not started: ${why}`, reply: say.notFollowed(why), label: none, row: null }
       : { state: 'refused', why: `not retried: ${why}`, reply: say.notRetried(why), label: none, row: null };
     const made = s.store.get(e.id);
     if (made) return withChild(e, bound, { state: 'replied', why: next ? 'followed up' : 'retried', reply: null, label: { work: made.work, task: made.task }, row: null, start: { requestId: made.requestId, outcome: await reconcile(made, null, signal) } }, signal, true, next);
     const before = s.store.get(bound.originMessageId);
-    if (!retryPossible(bound) || !before || before.runThreadId !== e.retry!.runId || bound.authorId !== e.authorId) return refuse('this run can no longer be retried from Discord');
+    if (!retryPossible(bound) || !before || before.runThreadId !== e.retry!.runId || bound.authorId !== e.authorId) return refuse(next ? 'this run can no longer start a follow-up from Discord' : 'this run can no longer be retried from Discord');
     if (!d.store.unchanged(e.id)) return refuse(REDACTED);
     let context: IntakeContext;
     try { context = await d.intake.context(signal); }
@@ -861,15 +862,27 @@ export function createBotIntake(d: BotIntakeDeps) {
       return refuse('the routing setup could not be read');
     }
     const reading = { workKeys: Object.keys(context.registry.work), keywords: channel.keywords, roles: {} };
-    // The run's own work stands for a request that named none: what a pick, a rule or the classifier
-    // gave it then is not asked again.
-    const text = parseMessage(e.text, reading).spec.work === undefined ? `${e.text} #${before.work}` : e.text;
+    // A retry: the run's own work stands for a request that named none, so what a pick, a rule or the
+    // classifier gave it then is not asked again. A follow-up is new words, routed as a typed request
+    // is: a tag on its own, and otherwise the classifier, within the same deadline. It carries no image.
+    const tagged = (words: string) => parseMessage(words, reading).spec.work === undefined ? `${words} #${before.work}` : words;
+    let text = next ? e.text : tagged(e.text);
     if (context.seal.text(text) !== text) return refuse(REDACTED);
-    const read = parseMessage(text, reading);
+    let read = parseMessage(text, reading);
     const taskProject = await taskProjectOf(read.spec, signal);
-    const images = keptCount(d.intake.images.of(bound.originMessageId));
-    const classified = { text, jev: null, jevError: null, images, taskProject, addressed: true };
-    const o = routeNow(context, classified, { channel, author: e.authorId, images, taskProject, roles: {} });
+    const images = next ? 0 : keptCount(d.intake.images.of(bound.originMessageId));
+    const was = next && read.spec.work === undefined ? await jevInTime(context, read, channel, images, signal) : { jev: null, jevError: null };
+    let classified = { text, jev: was.jev, jevError: was.jevError, images, taskProject, addressed: true };
+    const under = { channel, author: e.authorId, images, taskProject, roles: {} };
+    let o = routeNow(context, classified, under);
+    // A button cannot answer which kind of work it is: an untagged follow-up nothing routes to one goes
+    // to the work the run it follows ran as, as a retry does.
+    if (next && o.kind !== 'route' && o.kind !== 'refused' && read.spec.work === undefined) {
+      text = tagged(e.text);
+      read = parseMessage(text, reading);
+      classified = { text, jev: null, jevError: null, images, taskProject, addressed: true };
+      o = routeNow(context, classified, under);
+    }
     if (o.kind !== 'route') return refuse(o.kind === 'refused' ? o.why.join('; ') : 'nothing routes it to one kind of work now');
     // The new run's thread is opened in the channel the old run's thread is in: Discord's word for it, as for a new request.
     const kind = await d.kinds.of(bound.parentChannelId, signal, true);

@@ -325,8 +325,9 @@ The card of a run that finished well suggests what to do next (NM-3896):
 Address review comments while its pull request is open, and up to three
 `Next:` lines from its final message, never one that reads like a merge, a
 deploy or an approval. The starter or the owner presses one, once per run: on a
-finished run it starts a follow-up run through the same start gate, in its own
-linked thread; on a run going again it is sent to the run as a steer.
+finished run it starts a follow-up run through the same start gate, routed as a
+typed request is, in its own linked thread; on a run going again it is sent to
+the run as a steer.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,

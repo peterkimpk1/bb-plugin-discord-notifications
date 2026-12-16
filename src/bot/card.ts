@@ -148,8 +148,8 @@ export const runText = (seal: Sealer, text: string): string => redactRunText(sea
 export const MAX_NEXT = 4;
 /** The most `Next:` lines taken from a run's final message. */
 export const MAX_PROPOSED = 3;
-/** The longest a proposed next action may be and still be a button: the text it sends is the label. */
-const NEXT_TEXT = 200;
+/** The longest a proposed next action may be: its whole text is its button's label, which Discord cuts at 80. */
+const NEXT_TEXT = 80;
 /** A line of a run's final message that proposes a next action: `Next:`, maybe as a list item or in bold. */
 const NEXT_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Next:(?:\*\*)?[ \t]*(.+?)[ \t]*$/;
 /** What a pull request that is open suggests (NM-3896): the words such a press sends or starts, before the pull request's link. */
@@ -169,7 +169,9 @@ export function proposedNext(output: string, seal: Sealer): string[] {
   const out: string[] = [];
   for (const line of output.split(/\r?\n/)) {
     const text = NEXT_LINE.exec(line)?.[1]?.replace(/\s+/g, ' ').trim();
-    if (!text || text.length > NEXT_TEXT || runText(seal, text) !== text || seal.text(text) !== text) continue;
+    // What the button shows is all it sends: a line the label would cut, or show other than written
+    // (a link as its words, Markdown as its letters), is no button.
+    if (!text || text.length > NEXT_TEXT || runText(seal, text) !== text || seal.text(text) !== text || plainField(text, BUTTON_LABEL, { seal }) !== text) continue;
     if (asksApproval(text) || out.includes(text)) continue;
     out.push(text);
   }

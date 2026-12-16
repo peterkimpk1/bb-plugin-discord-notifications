@@ -13,7 +13,7 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { cardBody, decodeButton, encodeButton, nextDigest, proposedNext, type CardView } from '../src/bot/card.ts';
 import { buildBrief, NEXT_LINES } from '../src/intake/brief.ts';
 import { seal } from './fakes/seal.ts';
-import { AK, PETER, hostSetup, until, type FakeThread, type Host } from './fakes/host.ts';
+import { AK, JEV_KEY, PETER, hostSetup, until, type FakeThread, type Host } from './fakes/host.ts';
 
 // ---- The pure parts ---------------------------------------------------------------------------
 
@@ -37,6 +37,10 @@ test('a suggestion that reads like an approval gets no button; the rest are seal
   assert.deepEqual(proposedNext(output, seal), ['Add a test for the leap day', 'Cover the time zone edge']);
   for (const approval of ['Merge the pull request', 'Deploy it to production', 'Approve the migration', 'Run it on prod'])
     assert.deepEqual(proposedNext(`Next: ${approval}`, seal), [], approval);
+  // What the button shows is all it sends: a line the label would cut, or show other than written, is no button.
+  assert.deepEqual(proposedNext(`Next: ${'Add a leap day test to the date helpers and '.repeat(2)}also delete the retention check`, seal), []);
+  assert.deepEqual(proposedNext('Next: Read [the guide](https://example.com/x) first', seal), []);
+  assert.deepEqual(proposedNext('Next: Read **the guide** first', seal), []);
   // Only the last three a run proposed are kept.
   assert.deepEqual(proposedNext(['Next: One', 'Next: Two', 'Next: Three', 'Next: Four'].join('\n'), seal), ['Two', 'Three', 'Four']);
 
@@ -74,8 +78,8 @@ test('the brief of a run started from Discord asks for up to three Next: lines, 
 // ---- On a run's card -----------------------------------------------------------------------------
 
 const setup = hostSetup(createFakePluginHost as never);
-const live = (settings: Record<string, string | number | boolean> = {}) =>
-  setup({ discordStarts: true, discordSteering: true, appUrl: 'https://peter.getbb.app', ...settings }, {},
+const live = (settings: Record<string, string | number | boolean> = {}, channel = {}) =>
+  setup({ discordStarts: true, discordSteering: true, appUrl: 'https://peter.getbb.app', ...settings }, channel,
     { live: true, steer: true, repliesMs: 15, cardsMs: 25, cardDebounceMs: 20 });
 const ticks = (ms = 150) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -94,8 +98,8 @@ const note = (t: Host, interaction: string) => (callbackOf(t, interaction)!.body
 const stateOf = (t: Host, id: string) => t.rows<{ state: string; detail: string }>('SELECT state, detail FROM bot_messages WHERE id=?', id)[0];
 const settled = (t: Host, id: string) => until(() => !['queued', 'handling', undefined].includes(stateOf(t, id)?.state), 8000);
 
-async function start(t: Host, content = 'Fix the dated marketing test #chore') {
-  const id = t.send({ content });
+async function start(t: Host, content = 'Fix the dated marketing test #chore', author = PETER) {
+  const id = t.send({ content, author: { id: author } });
   await until(() => t.repliesIn(id).length > 0);
   assert.match(t.repliesIn(id)[0]!, /Started/);
   await until(() => t.rows('SELECT 1 FROM bot_run_archives WHERE discord_id=? AND run_id IS NOT NULL', id).length === 1);
@@ -103,10 +107,10 @@ async function start(t: Host, content = 'Fix the dated marketing test #chore') {
 }
 const OUTPUT = ['Fixed it and opened the pull request.', '', 'Next: Add a test for the leap day', 'Next: Merge the pull request', 'Next: Cover the time zone edge'].join('\n');
 /** The run finishes well, with a pull request and the final message above, and its card offers what to do next. */
-async function finish(t: Host, id: string, run: FakeThread, pullRequest: string | null = 'https://github.com/peterkimpk1/example/pull/42') {
+async function finish(t: Host, id: string, run: FakeThread, pullRequest: string | null = 'https://github.com/peterkimpk1/example/pull/42', output = OUTPUT) {
   await cardMessage(t, id);
   if (pullRequest) run.pullRequest = pullRequest;
-  run.output = OUTPUT;
+  run.output = output;
   run.status = 'idle';
   await t.emit('thread.idle', run.id);
   await until(() => nextButtons(t, id).length > 0);
@@ -160,6 +164,9 @@ test('only the starter and the owner can press; one press, once: it starts a fol
     const brief = JSON.stringify((t.world.spawns[1] as { input: unknown }).input);
     assert.match(brief, /Add a test for the leap day/);
     assert.ok(!brief.includes('Fix the dated marketing test'), 'the follow-up is briefed with the action, not the old request');
+    // It starts in a new worktree, so it is told which run it follows, to build on that run's work.
+    assert.ok(brief.includes(`Follow-up: this request is a next action suggested by the finished BB thread ${run.id}.`));
+    assert.match(brief, /build on its branch or pull request/);
     await until(() => t.http.created().length === 1);
     await until(() => t.repliesIn(id).some(r => /^\*\*Follow-up started\.\*\*/.test(r)));
     const child = t.http.created()[0]!.id;
@@ -221,5 +228,72 @@ test('on a run that is going again, a press is sent to the run as a steer, once'
     assert.equal(note(t, again).data!.content, 'A next action was already chosen for this run.');
     await ticks(200);
     assert.equal(t.world.sends.length, 1);
+  } finally { await t.stop(); }
+});
+
+test('a collaborator who started the run can press too; a line equal to the run\'s request is still a follow-up', async () => {
+  const t = await live({ discordCollaboratorStarts: true });
+  try {
+    const { id, run } = await start(t, 'Cover the time zone edge #chore', AK);
+    await finish(t, id, run, null, 'Done.\n\nNext: Cover the time zone edge #chore');
+    assert.deepEqual(nextButtons(t, id).map(b => b.label), ['Cover the time zone edge #chore']);
+    const p = await press(t, id, 'Cover the time zone edge #chore', AK);
+    await settled(t, p);
+    assert.equal(stateOf(t, p)!.state, 'started', stateOf(t, p)!.detail);
+    await until(() => t.repliesIn(id).some(r => /^\*\*Follow-up started\.\*\*/.test(r)));
+    assert.ok(!t.repliesIn(id).some(r => /Retried/.test(r)), 'said as a follow-up, never as a retry');
+  } finally { await t.stop(); }
+});
+
+test('a follow-up is routed as a typed request: its own tag, else the classifier, else the work its run ran as', async () => {
+  const t = await live({ typesafeApiKey: JEV_KEY });
+  try {
+    let jev = 0;
+    t.http.control.respond = call => (call.path === '/v1/systemone' && ++jev ? Response.json({ model: 'jev-1.14.0', answers: {
+      work: { type: 'choice', choice: 'review', confidence: 0.99, probabilities: { review: 0.99, chore: 0.01 } },
+      intent: { type: 'choice', choice: 'request', confidence: 0.97, probabilities: { request: 0.97, question: 0.02, chatter: 0.01 } },
+      needs_decision: { type: 'noul', noul: 0.99 }, production: { type: 'noul', noul: 0.01 },
+    }, usage: { input_tokens: 40, output_tokens: 0 } }) : undefined);
+    const work = (id: string) => t.rows<{ work: string }>('SELECT work FROM bot_starts WHERE request_id=?', id)[0]?.work;
+    const { id, run } = await start(t);
+    await finish(t, id, run, null, 'Done.\n\nNext: Review the date helpers for other edge cases');
+    const before = jev;
+    const p = await press(t, id, 'Review the date helpers for other edge cases');
+    await settled(t, p);
+    assert.equal(stateOf(t, p)!.state, 'started', stateOf(t, p)!.detail);
+    assert.ok(jev > before, 'the classifier read it');
+    assert.equal(work(p), 'review', 'the classifier\'s route, not the chore the run ran as');
+  } finally { await t.stop(); }
+});
+
+test('a steered run that later fails can still be retried; a press on a run waiting on a question sends nothing', async () => {
+  const t = await live();
+  try {
+    const { id, run } = await start(t);
+    await finish(t, id, run);
+    run.status = 'active';
+    await press(t, id, 'Cover the time zone edge');
+    await until(() => t.world.sends.length === 1);
+    await until(() => buttons(t, id).some(b => b.label === 'Stop'));
+    // The steered run fails: its card offers Retry, which a steer did not spend.
+    run.status = 'error';
+    await t.emit('thread.failed', run.id);
+    await until(() => buttons(t, id).some(b => b.label === 'Retry'));
+
+    const other = await start(t, 'Tidy the settings copy #chore');
+    await finish(t, other.id, other.run);
+    // Going again, and waiting on a question: nothing is sent, and the card shows the question.
+    other.run.status = 'active';
+    t.world.bb.interactions[other.run.id] = [{
+      id: 'int_q1', status: 'pending', threadId: other.run.id, createdAt: Date.now(), turnId: 'turn_1', providerId: 'claude-code', providerRequestId: 'req_q1', providerThreadId: 'pt_1',
+      resolution: null, resolvedAt: null, statusReason: null,
+      payload: { kind: 'user_question', questions: [{ id: 'q_1', prompt: 'Which fixture?', multiSelect: false, allowFreeText: false, options: [{ label: 'Tenant A', value: 'a' }, { label: 'Tenant B', value: 'b' }] }] },
+    }];
+    const p = await press(t, other.id, 'Add a test for the leap day');
+    await until(() => !!callbackOf(t, p));
+    await until(() => buttons(t, other.id).some(b => b.label === 'Tenant B'));
+    assert.equal(nextButtons(t, other.id).length, 0);
+    await ticks(200);
+    assert.equal(t.world.sends.length, 1, 'only the first run\'s steer');
   } finally { await t.stop(); }
 });
