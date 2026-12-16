@@ -981,6 +981,21 @@ thread gets the dry reply.
   back. There is no Retry on a run spawned from another run's thread, on a
   request that reads like a merge, a deploy or an approval, or while starting
   or steering is off.
+- Next actions (NM-3896): the card of a run that finished well suggests what
+  to do next, as buttons: Address review comments while its pull request is
+  open, and up to three `Next:` lines from the end of its final message. The
+  brief of every run started from Discord asks for them (`NEXT_LINES`). A line
+  becomes a button only when the sealer and the run-text rules leave it as it
+  is, and never when it reads like a merge, a deploy or an approval
+  (`asksApproval`). A summary-only channel shows the fixed one only. Only the
+  run's starter or the owner can press, once per run: the press takes the
+  run's one start again, the same claim as Retry, and the buttons come off. On
+  a finished run the press starts a follow-up run with the action's words as
+  its request, routed to the work the old run ran as, through the start gate,
+  in its own linked thread (`**Follow-up started.**`). A refusal says
+  `**Not started.**` and the same reason a typed request gets, and the buttons
+  come back. On a run that is going again the press is sent to it as a steer,
+  and the card follows the run again.
 
 ### Spawning a child run
 

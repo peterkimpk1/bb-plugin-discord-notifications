@@ -10,6 +10,7 @@
  * makes itself: the pull request on GitHub and the run's own BB thread (NM-3887). A channel
  * that shows summaries only gets fixed words and typed values: no title, no question, no names.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
@@ -81,9 +82,11 @@ export function mirrorIssues(config: () => { path: string; repo: string }) {
   };
 }
 
-/** What a card's button names: Stop, Retry (NM-3888), or one option of one pending BB question. */
+/** What a card's button names: Stop, Retry (NM-3888), a suggested next action (NM-3896), or one option of one pending BB question. */
 export type Button =
   | { kind: 'stop' } | { kind: 'retry' }
+  /** A suggested next action: its place on the card and the digest of its text (`nextDigest`), so a press names that text and no other. */
+  | { kind: 'next'; index: number; digest: string }
   /** `question`: which of the interaction's questions the option is of (NM-3899); the first when left out. */
   | { kind: 'pick'; interactionId: string; option: number; question?: number }
   /** Sends what is selected for a question that takes several options (NM-3899). */
@@ -100,6 +103,7 @@ const RETRY_ID = `${BUTTON_PREFIX}retry`;
 export const retryClaim = (runId: string) => `steer:retry:${runId}`;
 /** The claim that marks a press as a retry: the thread opened for its run is a retry's, not a spawn's. */
 export const retriedMark = (pressId: string) => `steer:retried:${pressId}`;
+const NEXT_ID = new RegExp(`^${BUTTON_PREFIX}next:([0-3]):([0-9a-f]{12})$`);
 const PICK_ID = new RegExp(`^${BUTTON_PREFIX}pick:([A-Za-z0-9_-]{1,64}):(\\d{1,2})(?::([1-8]))?$`);
 const SEND_ID = new RegExp(`^${BUTTON_PREFIX}send:([A-Za-z0-9_-]{1,64}):([0-8])$`);
 
@@ -109,6 +113,7 @@ export function encodeButton(button: Button): string | null;
 export function encodeButton(button: Button): string | null {
   if (button.kind === 'stop') return STOP_ID;
   if (button.kind === 'retry') return RETRY_ID;
+  if (button.kind === 'next') return Number.isInteger(button.index) && button.index >= 0 && button.index < MAX_NEXT && /^[0-9a-f]{12}$/.test(button.digest) ? `${BUTTON_PREFIX}next:${button.index}:${button.digest}` : null;
   const question = button.question ?? 0;
   if (!INTERACTION_ID.test(button.interactionId) || !Number.isInteger(question) || question < 0 || question >= MAX_QUESTIONS) return null;
   if (button.kind === 'send') return `${BUTTON_PREFIX}send:${button.interactionId}:${question}`;
@@ -122,6 +127,8 @@ export function encodeButton(button: Button): string | null {
 export function decodeButton(customId: string): Button | null {
   if (customId === STOP_ID) return { kind: 'stop' };
   if (customId === RETRY_ID) return { kind: 'retry' };
+  const next = NEXT_ID.exec(customId);
+  if (next) return { kind: 'next', index: Number(next[1]), digest: next[2]! };
   const sent = SEND_ID.exec(customId);
   if (sent) return { kind: 'send', interactionId: sent[1]!, question: Number(sent[2]) };
   const m = PICK_ID.exec(customId);
@@ -136,6 +143,45 @@ export function decodeButton(customId: string): Button | null {
  * the formatter, which then seals it, makes BB links labels and neutralizes mentions.
  */
 export const runText = (seal: Sealer, text: string): string => redactRunText(seal.redact(text));
+
+/** The most suggested next actions a card shows: one fixed by the run's state, and up to three the run proposed. */
+export const MAX_NEXT = 4;
+/** The most `Next:` lines taken from a run's final message. */
+export const MAX_PROPOSED = 3;
+/** The longest a proposed next action may be and still be a button: the text it sends is the label. */
+const NEXT_TEXT = 200;
+/** A line of a run's final message that proposes a next action: `Next:`, maybe as a list item or in bold. */
+const NEXT_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Next:(?:\*\*)?[ \t]*(.+?)[ \t]*$/;
+/** What a pull request that is open suggests (NM-3896): the words such a press sends or starts, before the pull request's link. */
+export const ADDRESS_REVIEW = 'Address the review comments on';
+
+/** The digest a suggested action's button carries, so a press acts on that text and no other. */
+export const nextDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 12);
+
+/**
+ * The next actions a run proposed (NM-3896): the `Next:` lines of its final message, at most
+ * `MAX_PROPOSED`, the last ones when it wrote more. A line keeps its words only when the sealer and
+ * the run-text rules leave it as it is: a button sends its text, and text with a part taken out
+ * means something else. One that reads like a merge, a deploy or an approval gets no button
+ * (`asksApproval`), and nor does one that repeats another, or is too long to be a label.
+ */
+export function proposedNext(output: string, seal: Sealer): string[] {
+  const out: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const text = NEXT_LINE.exec(line)?.[1]?.replace(/\s+/g, ' ').trim();
+    if (!text || text.length > NEXT_TEXT || runText(seal, text) !== text || seal.text(text) !== text) continue;
+    if (asksApproval(text) || out.includes(text)) continue;
+    out.push(text);
+  }
+  return out.slice(-MAX_PROPOSED);
+}
+
+/**
+ * One suggested next action on a card: the text a press sends or starts, and its button's id.
+ * `fixed`: the plugin's own label for one the run's state suggests; absent for one the run proposed,
+ * whose label is its text.
+ */
+export interface CardNext { text: string; customId: string; fixed?: string }
 
 /** One option of the question on a card. `picked` marks the answer once the buttons are locked. */
 export interface CardOption { label: string; customId: string; picked: boolean }
@@ -166,6 +212,11 @@ export interface CardView {
   stop: boolean;
   /** Whether Retry is shown: the run failed or was stopped, and its request may be started again from here (NM-3888). */
   retry?: boolean;
+  /**
+   * Suggested next actions (NM-3896), as buttons: fixed ones by the run's state and the run's own
+   * `Next:` lines, already through `proposedNext`. Empty where nothing is suggested or one was pressed.
+   */
+  next?: CardNext[];
   level: 'full' | 'summary';
   /** When the run was asked for: the card's timestamp, so the same state renders the same card. */
   at: number;
@@ -219,6 +270,10 @@ export function cardBody(view: CardView, seal: Sealer): CardBody {
   ];
   if (acts.length) rows.push({ type: 1, components: acts });
   if (view.retry) rows.push({ type: 1, components: [{ type: 2, style: 1, label: 'Retry', custom_id: RETRY_ID }] });
+  // What to do next, one row: run text, so a summary channel gets only the fixed ones (NM-3896).
+  const next: ButtonComponent[] = (view.next ?? []).slice(0, MAX_NEXT).filter(n => full || n.fixed)
+    .map((n, i) => ({ type: 2 as const, style: 1 as const, label: n.fixed ?? (plainField(runText(seal, n.text), BUTTON_LABEL, inline) || `Next ${i + 1}`), custom_id: n.customId }));
+  if (next.length && rows.length < 4) rows.push({ type: 1, components: next });
   // Where to go next, as links: they act on nothing, so anyone may press them (NM-3887).
   const bb = bbLink(view.bb);
   const links: ButtonComponent[] = [

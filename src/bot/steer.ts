@@ -47,7 +47,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { bbThreadUrl } from '../notification.ts';
-import { asksApproval, bbLink, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
+import { ADDRESS_REVIEW, asksApproval, bbLink, cardBody, cardKeep, decodeButton, encodeButton, MAX_NEXT, MAX_OPTIONS, MAX_QUESTIONS, nextDigest, proposedNext, retryClaim, runText, type CardNext, type CardOption, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -65,6 +65,8 @@ export interface SteerSource {
   stop(input: { threadId: string }): Promise<unknown>;
   /** The pull request on an environment's branch: its row from the GitHub PR Status plugin. */
   pullRequest(input: { environmentId: string }): Promise<unknown>;
+  /** The thread's last assistant text (`threads.output`): where a finished run's `Next:` lines are read (NM-3896). */
+  output?(input: { threadId: string }): Promise<unknown>;
 }
 
 export interface SteerDeps {
@@ -92,7 +94,7 @@ export interface SteerDeps {
    * as a request to start it again, under the claim that makes it the run's one retry; true only when
    * it was stored.
    */
-  retry?: { possible(bound: BoundThread): boolean; admit(press: { id: string; threadId: string; runId: string; by: string }): boolean };
+  retry?: { possible(bound: BoundThread): boolean; admit(press: { id: string; threadId: string; runId: string; by: string; text?: string }): boolean };
   /** Called after rows were queued, so the delivery service sends them now. */
   queued(): void;
   warn(line: string): void;
@@ -143,6 +145,7 @@ const questionSchema = z.object({
   }).passthrough()).min(1),
 }).passthrough();
 const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
+const outputSchema = z.object({ output: z.string().nullish() }).passthrough();
 
 /** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
 const PRIVATE = {
@@ -156,6 +159,8 @@ const PRIVATE = {
   answered: 'This question was already answered.',
   retried: 'This run was already retried.',
   noRetry: 'This run cannot be retried from Discord right now. Use BB.',
+  nexted: 'A next action was already chosen for this run.',
+  noNext: 'This next action cannot be taken from Discord right now. Use BB.',
 } as const;
 /** The same lines, for the length test (`test/reply-length.test.ts`). */
 export const PRIVATE_NOTES: Readonly<Record<string, string>> = PRIVATE;
@@ -246,6 +251,8 @@ export function createSteering(d: SteerDeps) {
   const picking = new Map<string, Promise<void>>();
   /** Presses already handled, by interaction id: a delivery repeated by the gateway is not answered twice. */
   const pressed = new Set<string>();
+  /** The next actions each finished run's card offers, by its Discord thread, until one is pressed (NM-3896). */
+  const offered = new Map<string, CardNext[]>();
   let seq = 0;
 
   /** The gateway run cards are kept for, while there is one. */
@@ -388,8 +395,12 @@ export function createSteering(d: SteerDeps) {
                 : first.buttons ? `${which}Pick an option.`
                   : first.freeText ? 'Reply in this thread to answer.' : 'Answer it in BB.');
     }
+    // What to do next (NM-3896): only on a run that finished well, while its one start again is unused.
+    const next = finished && (status === 'done' || status === 'pr_ready') && retryable(row.discord_id, row.run_id)
+      ? await suggestionsOf(row.run_id, pullRequest, full, signal) : [];
+    if (next.length) offered.set(row.discord_id, next); else offered.delete(row.discord_id);
     const view: CardView = {
-      title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
+      title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes, next,
       bb: run.gone ? null : bbThreadUrl(d.appUrl?.() ?? '', record.projectId, row.run_id),
       options: full ? options : [], open, send, stop: !finished && stop === null, level, at: record.sentAt,
       retry: finished && (status === 'failed' || status === 'stopped') && retryable(row.discord_id, row.run_id),
@@ -397,6 +408,22 @@ export function createSteering(d: SteerDeps) {
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
     const approval = first?.kind === 'approval' || (first?.kind === 'question' && first.why === 'approval') ? first.interactionId : null;
     return { view, finished, approval, name };
+  }
+
+  /**
+   * The next actions a run's card suggests (NM-3896), each with its button: Address review comments
+   * while its pull request is open, then the `Next:` lines of its final message (`proposedNext`),
+   * which a channel that shows summaries never reads. A final message BB cannot give now gives none.
+   */
+  async function suggestionsOf(runId: string, pullRequest: string | null, full: boolean, signal: AbortSignal): Promise<CardNext[]> {
+    const texts: { text: string; fixed?: string }[] = pullRequest ? [{ text: `${ADDRESS_REVIEW} ${pullRequest}`, fixed: 'Address review comments' }] : [];
+    if (full && d.bb.output) {
+      try {
+        const read = outputSchema.safeParse(await bounded(d.bb.output({ threadId: runId }), signal, hostMs));
+        if (read.success && read.data.output) texts.push(...proposedNext(read.data.output, d.seal).map(text => ({ text })));
+      } catch (error) { if (signal.aborted) throw error; }
+    }
+    return texts.slice(0, MAX_NEXT).map((t, index) => ({ ...t, customId: encodeButton({ kind: 'next', index, digest: nextDigest(t.text) })! }));
   }
 
   async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
@@ -470,6 +497,7 @@ export function createSteering(d: SteerDeps) {
           [pingPayload(id, row.author_id, 'This run needs your approval. Open it in BB to decide.', decided.view.bb)], new Map()).queued || added;
       }
       if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); progress.delete(id); }
+      if (!decided.view.next?.length) offered.delete(id);
       return added;
     })();
   }
@@ -593,6 +621,7 @@ export function createSteering(d: SteerDeps) {
     const runId = d.starts.get(at.bound.originMessageId)?.runThreadId;
     if (!runId) { await refuse('noRun'); return; }
     if (button.kind === 'retry') { await retry(p, at.bound, runId, who, signal); return; }
+    if (button.kind === 'next') { await nextAction(p, at.bound, runId, button, who, signal); return; }
     if (button.kind !== 'stop') {
       // A press on a question: one of several may be needed to answer it, so each waits for the one
       // before it and then reads how far the answer has come. The claim makes the answer itself one call.
@@ -638,6 +667,58 @@ export function createSteering(d: SteerDeps) {
       if (run && endedBadly(run, stopOf(runId)) && !authorized(p.channel_id, who).why) d.retry.admit({ id: p.id, threadId: p.channel_id, runId, by: who });
       await redraw(p.channel_id);
     } finally { busy.delete(key); }
+  }
+
+  /**
+   * A press of a suggested next action (NM-3896). One per run, shared with Retry (`retryClaim`): a
+   * second press, of it or of another, gets a private line, and the buttons come off. The press is
+   * acknowledged before BB is read. Its text is the one the card showed, named by the button's digest.
+   * A run going again takes it as a steer, as a typed reply would be, and its card is followed again.
+   * A finished run's press goes to intake, which starts it as a follow-up run through the start gate,
+   * in its own linked thread, or says why not.
+   */
+  async function nextAction(p: z.infer<typeof pressSchema>, bound: BoundThread, runId: string, button: Extract<NonNullable<ReturnType<typeof decodeButton>>, { kind: 'next' }>, who: string, signal: AbortSignal) {
+    const interaction = { id: p.id, token: p.token };
+    const refuse = (why: keyof typeof PRIVATE) => d.answer(interaction, { type: 4, data: { content: PRIVATE[why], flags: 64, allowed_mentions: { parse: [] } } }, signal);
+    const key = retryClaim(runId);
+    if (queue.claimed(key) || busy.has(key)) { await refuse('nexted'); return; }
+    if (!d.retry?.possible(bound)) { await refuse('noNext'); return; }
+    busy.add(key);
+    try {
+      if (!await d.answer(interaction, { type: 6 }, signal)) return;
+      const run = await readRun(runId, signal).catch(() => null);
+      if (!run) return;
+      const shown = offered.get(p.channel_id) ?? await suggestionsOf(runId, run.environmentId ? await pullRequestOf(run.environmentId, signal) : null, level(bound) === 'full', signal);
+      const chosen = shown[button.index];
+      // Read again at the moment it is taken: the presser, and the text the button was made for.
+      if (!chosen || nextDigest(chosen.text) !== button.digest || asksApproval(chosen.text) || authorized(p.channel_id, who).why) { await redraw(p.channel_id); return; }
+      if (finishedRun(run, stopOf(runId))) {
+        d.retry.admit({ id: p.id, threadId: p.channel_id, runId, by: who, text: chosen.text });
+        await redraw(p.channel_id);
+        return;
+      }
+      // Going again: a steer, held to what a typed reply is (`reply`).
+      if (run.waiting.length > 0) return;
+      const asked = `next:${who}`;
+      if (!queue.claim(key, asked, now())) return;
+      offered.delete(p.channel_id);
+      try {
+        await bounded(d.bb.send({ threadId: runId, input: [{ type: 'text', text: chosen.text, mentions: [] }], mode: 'steer-if-active' }), signal, hostMs);
+        queue.reclaim(key, asked, `steered:${who}`);
+      } catch (error) {
+        if (!(error instanceof Stopped)) queue.release(key, asked);
+        if (!signal.aborted) d.warn(`discord steering: next action on run ${runId} ${error instanceof Stopped ? 'may not be sent: BB did not answer in time' : `not sent: ${error instanceof Error ? error.message : String(error)}`}`);
+      }
+      // The card follows the run again until it finishes again, without the buttons.
+      queue.release(finalKey(p.channel_id), 'card');
+      changed();
+    } finally { busy.delete(key); }
+  }
+
+  /** What a run's thread's channel shows now, or null when its record no longer points where the thread is. */
+  function level(bound: BoundThread): 'full' | 'summary' | null {
+    const channel = d.channels.get(bound.channel);
+    return channel?.discordChannelId === bound.parentChannelId ? channel.level : null;
   }
 
   async function stop(threadId: string, runId: string, who: string, signal: AbortSignal) {

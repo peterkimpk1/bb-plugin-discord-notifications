@@ -28,12 +28,17 @@ export function startTier(seat: { provider: string; serviceTier?: string | undef
  */
 export const TRACKER_MISSING = 'If a BB Tasks or tracker command fails because the project is not found on this machine (for example `project not found: NM`), that is expected for a run started from Discord on a machine whose BB does not have that project: skip that write without retrying and put the handoff in your final reply. It is not a blocker.';
 export const COLLABORATOR_TASKS = 'A collaborator asked for this, and the run may be on their machine, where the owner\'s BB Tasks projects are not available. Do not create, update or comment on BB Tasks, and do not ask for tracker access: put your results and handoff in your final reply, and Peter records them.';
+/**
+ * What a run started from Discord may end with (NM-3896): up to three `Next:` lines, which its card
+ * shows as buttons. The plugin drops any that reads like a merge, a deploy or an approval.
+ */
+export const NEXT_LINES = 'Next actions: you may end your final message with up to three lines that each start with "Next:", each one follow-up the requester could ask for next, in one short sentence of plain words. Each becomes a button in Discord that sends those words as a new request, so never propose merging, deploying, approving or touching production.';
 const reportingLine = (b: { task: string | null; startedFromDiscord?: boolean | undefined; collaborator: boolean }): string[] => {
   if (!b.startedFromDiscord) return ['Reporting: blockers and decisions only. Results go on the task.'];
   const where = b.collaborator ? 'Results go in your final reply.'
     : b.task ? `Results go on ${b.task}.`
       : 'Results go in your final reply; this request names no task, so create none.';
-  return [`Reporting: blockers and decisions only. ${where}`, b.collaborator ? COLLABORATOR_TASKS : TRACKER_MISSING];
+  return [`Reporting: blockers and decisions only. ${where}`, b.collaborator ? COLLABORATOR_TASKS : TRACKER_MISSING, NEXT_LINES];
 };
 const PR_WORDS = { none: 'commit on the branch; open no pull request', draft: 'open a draft pull request at most', ready: 'open a ready pull request at most' } as const;
 

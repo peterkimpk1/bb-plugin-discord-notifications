@@ -275,7 +275,8 @@ export interface StartAsk {
   retry?: RetryOf;
 }
 
-export interface RetryOf { thread: string; origin: string; runId: string }
+/** `next`: a suggested next action pressed on the run's card (NM-3896), not Retry: its text is the action's, not the run's request. */
+export interface RetryOf { thread: string; origin: string; runId: string; next?: boolean }
 
 export interface SpawnFrom { thread: string; origin: string; runId: string; projectId: string }
 

@@ -246,6 +246,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       send: args => bb.sdk.threads.send(args as never),
       stop: args => bb.sdk.threads.stop(args),
       pullRequest,
+      // A finished run's final message, for the `Next:` lines its card suggests (NM-3896).
+      output: args => bb.sdk.threads.output(args),
     },
   };
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
