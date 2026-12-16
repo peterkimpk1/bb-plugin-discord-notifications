@@ -43,6 +43,18 @@ will not be sent again; `test` exits non-zero for `failed` and `unknown`.
 Status and logs never print the webhook URL or its token.
 
 ```sh
+bb discord-notifications start "<request>" --person <name or Discord id> --channel <channel> [--json]
+```
+
+`start` (NM-3933) is what an agent or MCP client calls in place of `bb thread
+spawn` when it starts work for a person. The bot posts the request in the
+channel as its own message, which mentions no one, and from there it is that
+person's own Discord message: the same ledger row, route, start gate, thread
+and card. A root BB thread started any other way is logged once as **started
+outside intake** (its machine, provider and model, no text), and counted in
+`status` and on the Intake page. Nothing stops such a start.
+
+```sh
 bb discord-notifications preview --file reply.md [--event ui] [--image shot.png#"alt text"]
 bb discord-notifications sample [--again]
 ```
@@ -323,6 +335,43 @@ the parent's thread gets a confirmation linking to it, with no BB link.
 The card of a run that failed or was stopped has a Retry button: the starter
 or the owner presses it, and the same request starts again as a new run in
 its own linked thread, once per run, through the same start gate.
+
+Four words typed at Claudia by themselves are answered and start nothing
+(FV-60, FV-67, `src/bot/words.ts`, `src/bot/answers.ts`):
+
+- `status`: the sender's runs from Discord that are still going, one line
+  each, with the link to each card. The owner gets everyone's.
+- `mine`: the sender's last five runs from Discord and how each ended.
+- `help`: three lines on how to ask, steer and stop.
+- `workload`: per person, open runs, runs waiting and open pull requests,
+  with when each last moved, from the Factory plugin's `workload_get`. The
+  owner gets a line for every People record and themselves; anyone else gets
+  their own line. A count Factory could not read shows as unknown, never as
+  zero, and a person whose runs are in their own BB shows as not visible
+  here, never as idle.
+
+Only the word by itself, mentioning the bot and with no file, counts:
+`status page shows the wrong date #chore` is a request like any other and may
+start a run. Without the mention, a bare word in a channel that reads every
+message is ignored (it was said to someone else; it is not a one-word request),
+and in a run's thread it goes to the run like any reply. A word with a file is
+a request with a file, read as one. `status` reads BB for
+at most 15 seconds in all; runs it did not reach are counted as not read. A run is named by its request's title only in the channel it was started
+from; runs from other channels are counted. A start BB has not confirmed is
+listed as not confirmed. Every line is at most 140 characters. Which sources
+Factory could not read is named to the owner only. A word's reply thread is
+not bound to a request, so Factory does not list it. The owner's `workload` and
+`status` are posted in the thread under their message, so everyone who can
+read that channel sees them.
+
+A Discord reply that mentions the bot is read like a new message (NM-3934):
+its own text is the request, and its brief quotes the message it replies to
+under the author's People name, after up to 10 messages the bot stored before
+it in that channel, as context and not as the request. A spawn command carries
+its thread's stored messages the same way. Context comes only from the sealed
+copies the plugin already stored, never from Discord at start time; a context
+message the seal changed is left out and counted in the reply. A forward, and
+a reply with no mention typed in it, are still refused.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,
@@ -371,7 +420,8 @@ enforces that line. The bot never sends into a BB thread. A project can name its
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
 in a process group of its own, which is killed whole when the call answers;
 the result is the shell's own exit, and an exit seen after the deadline is a
-timeout whatever its code: `src/host/run.ts`).
+timeout whatever its code: `src/host/run.ts`), through an environment
+provider on BB's environment provider API 2.
 The message grammar, commands, settings and safety rules are in
 `skills/discord-notifications/SKILL.md`.
 
@@ -478,6 +528,68 @@ committed save always answers with the token of the bytes written, even when
 the plugin stops before it answers; reading the seats again afterwards can fail
 on its own without undoing it. The next start
 reads the new file; a run already started keeps its model.
+
+### Questions and scoping on the bb harness (FV-68)
+
+With `discordHarness` on (off by default, `src/bot/harness.ts`) and starting
+runs on, two kinds of message go to a BB thread on bb's harness provider
+(`bb-harness`), which runs in the bb server with no worktree and no machine:
+
+- a question: a message routed to the registry's `questionWork` (else the
+  criteria's, `triage`);
+- an unclear request: one the classifier read and scored below
+  `routeThreshold`, which would otherwise get "Which kind of work is this?".
+
+Only the owner's own message goes there, and only one that would start a run
+as it is: addressed to the bot, unchanged by the seal, with no tag but a work
+tag, and a route that fits the channel's and the owner's ceilings. A
+collaborator's message routes as before. The harness thread runs on
+`discordHarnessModel` (default `account-pool-claude/claude-haiku-5-5`), is
+filed under the project the message routed in, and is attributed to the
+request by `discordHarness` metadata, so nothing takes it for a run. Its brief
+lets it read BB and the Factory and forbids starting, messaging or stopping a
+thread, merging, pushing, deploying and answering an approval; the request is
+quoted as data. That is the brief's rule only: bb 0.52.0's harness offers the
+`full` permission mode alone, with shell, file and BB SDK tools on the bb
+server, and a spawn cannot narrow them. Only the owner's messages are sent to
+it, but anything it reads in BB and the Factory, which other people write
+(tasks, threads, collaborators' asks and pull requests), can steer it as well.
+Turn it on knowing that, and prefer a stronger model than the default for
+`discordHarnessModel`.
+
+The bot says "Looking into it" (a question) or "A few questions first" (an
+unclear request) in the Discord thread under the message. When the harness
+thread comes to rest, its last reply is posted there once, redacted and cut to
+one message as a run's final reply is. The owner's later messages in that
+thread go to the same harness thread as its next message, quoted, and each
+gets the answer from the turn it started. One sent while an answer is still
+due, or while the harness thread is working (continued in BB), is refused, so
+every answer is posted for the message it answers. A Discord reply is not
+taken by the seat: it routes as before, with its context (NM-3934). In a
+seat's thread a Discord reply other than `start` is not sent on, and the
+sender is told to send a plain message. A harness thread that fails,
+or has not answered in 30 minutes, gets a short failure line, and the thread
+takes messages again.
+
+For an unclear request, the harness thread asks its scoping questions, then
+ends a reply with `SCOPED REQUEST` and the request in one paragraph ending in
+one work tag. A scoped request with any other tag, a mention or `#dry` is not
+kept. The bot posts it under "Scoped request" with "Reply `start` here to
+start it as written". The owner's `start` starts that text as the request's
+own run, through the same start gate as any start (as a number
+picked under the bot's question does): the start record, thread and card are
+the request's, every ceiling, People record and limit holds, and the scoped
+text is the run's brief. It starts at most once, and a refusal is said in the
+thread as any refusal is. A channel that shows summaries never shows the
+scoped text, so `start` there starts nothing. After the run starts, the thread
+is the run's.
+
+The seat is used only while BB's provider list has `bb-harness` with that
+model. With the setting off, the harness signed out or missing, or a spawn BB
+did not take, the message routes exactly as before; turned off, the seat also
+lets go of the threads it took. A crash between the harness spawn and the
+commit that records it can leave a second harness thread, of which only the
+second is followed, and a crash after a follow-up was sent can send it again.
 
 ### Four work types, fallbacks and efforts (FV-42)
 

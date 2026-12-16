@@ -146,4 +146,9 @@ test('a mention of the role Discord made for the bot counts as a mention of the 
   assert.equal(sent(`<@&${OTHER}> Fix the save icon`, [OTHER]).kind, 'skip', 'another role is not the bot');
   // Without the directory's answer no role addresses the bot.
   assert.equal(gate(message(`<@&${ROLE}> Fix it`, { guild_id: '600000000000000001', mention_roles: [ROLE] }), view()).kind, 'skip');
+  // A reply to the bot's own message pings the bot's user with nothing typed: the role mention is
+  // still read, and taken off the text (NM-3934).
+  const replied = { id: '900000000000000009', author: { id: BOT }, content: 'Started.' };
+  const c = gate(message(`<@&${ROLE}> Fix the save icon`, { guild_id: '600000000000000001', mention_roles: [ROLE], mentions: [{ id: BOT }], type: 19, message_reference: { message_id: replied.id }, referenced_message: replied }), v);
+  assert.deepEqual(c.kind === 'admit' && [c.envelope.text, c.envelope.reply], ['Fix the save icon', { state: 'quoted', messageId: replied.id, authorId: BOT, text: 'Started.' }]);
 });

@@ -51,17 +51,23 @@ export const runReplyEventId = (messageId: string) => `bot:${messageId}~run`;
  * `~child` keeps it apart from the command's reply in the parent's thread.
  */
 export const childEventId = (messageId: string) => `bot:${messageId}~child`;
+/**
+ * The harness seat's answer to one Discord message (NM-3936, `harness.ts`): the request, or a
+ * follow-up in its thread. `~seat` keeps it apart from the message's own reply, its reactions and the
+ * final reply of the run the request may start later. It is sent and checked like a reply (`sendable`).
+ */
+export const seatEventId = (messageId: string) => `bot:${messageId}~seat`;
 /** Replies in one Discord thread go out in the order they were queued, and so do the reactions on its messages. */
 export const replyLane = (threadId: string) => `bot:${threadId}`;
 /**
  * What a queued row is, from its id: a reply to a Discord message, a reaction on one, the final
- * reply of the run it started, or the first message in the thread of the run it spawned; and that
- * message's id.
+ * reply of the run it started, the first message in the thread of the run it spawned, or the
+ * harness seat's answer to it; and that message's id.
  */
-export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | 'reaction' | 'run' | 'child'; step?: 'seen' | 'answered' } | null {
-  const m = /^bot:(\d{1,20})(?:~(seen|answered|run|child))?#\d+$/.exec(rowId);
+export function repliedTo(rowId: string): { messageId: string; kind: 'reply' | 'reaction' | 'run' | 'child' | 'seat'; step?: 'seen' | 'answered' } | null {
+  const m = /^bot:(\d{1,20})(?:~(seen|answered|run|child|seat))?#\d+$/.exec(rowId);
   if (!m) return null;
-  if (m[2] === 'run' || m[2] === 'child') return { messageId: m[1]!, kind: m[2] };
+  if (m[2] === 'run' || m[2] === 'child' || m[2] === 'seat') return { messageId: m[1]!, kind: m[2] };
   return m[2] ? { messageId: m[1]!, kind: 'reaction', step: m[2] as 'seen' | 'answered' } : { messageId: m[1]!, kind: 'reply' };
 }
 

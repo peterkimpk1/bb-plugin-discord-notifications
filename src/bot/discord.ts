@@ -119,7 +119,10 @@ export const messageSchema = z.object({
   edited_timestamp: z.string().nullable().optional(),
   /** A reply (`type` 0) or a forward (`type` 1) points at another message. */
   message_reference: z.object({ type: z.number().int().optional(), message_id: snowflake.optional() }).optional(),
-  /** Present on a Discord reply. Only its presence is read; nothing inside it is. */
+  /**
+   * Present on a Discord reply: the message replied to, or null when it was deleted. Read on its own
+   * (`repliedSchema`), so one this schema did not expect never drops the reply.
+   */
   referenced_message: z.unknown().optional(),
   message_snapshots: z.array(z.unknown()).optional(),
   /**
@@ -140,6 +143,9 @@ export const messageSchema = z.object({
   attachments: z.array(z.unknown()).optional(),
 });
 export type DiscordMessage = z.infer<typeof messageSchema>;
+
+/** The message a Discord reply replies to, as the reply carries it (NM-3934): who wrote it, and its text. */
+export const repliedSchema = z.object({ id: snowflake, author: z.object({ id: snowflake }), content: z.string() });
 
 export const gatewayBotSchema = z.object({
   url: z.string().url(),

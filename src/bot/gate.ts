@@ -11,7 +11,7 @@ import type { Channel } from '../intake/channels.ts';
 import type { NewImage } from '../intake/images.ts';
 import type { Person } from '../intake/people.ts';
 import { admitFiles, carriesFile } from './attachments.ts';
-import { PERSON_MESSAGE_TYPES, sentAt, type DiscordMessage } from './discord.ts';
+import { PERSON_MESSAGE_TYPES, repliedSchema, sentAt, type DiscordMessage } from './discord.ts';
 import type { BoundThread } from './store.ts';
 
 /**
@@ -43,7 +43,18 @@ export interface Envelope {
    * `runId` is the run it retries. It asks for one new start, keyed by its own id.
    */
   retry?: { runId: string };
+  /**
+   * A Discord reply that mentions the bot (NM-3934): the message it replies to, as the reply carried
+   * it when it arrived. Nothing asks Discord for it later. `quoted` holds its author and text, sealed
+   * when the reply was stored; `changed` is one the seal changed, kept without its text; `deleted` is
+   * one Discord said is gone; `unreadable` one whose form was not the one expected.
+   */
+  reply?: RepliedTo;
 }
+
+export type RepliedTo =
+  | { state: 'quoted'; messageId: string; authorId: string; text: string }
+  | { state: 'changed' | 'deleted' | 'unreadable'; messageId: string | null };
 
 /**
  * The work-type roles a message mentioned: its server and the role ids, and nothing else. Every later
@@ -141,6 +152,8 @@ export type Admission =
 /** Code is never read as a quote: a `>` shell prompt inside a fence is not someone else's words. */
 const QUOTE_LINE = /^\s*>{1,3}\s/m;
 const stripCode = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/`[^`\n]*`/g, '');
+/** Whether text quotes someone (a `>` line outside code): words its sender may not have written. Such a message is refused, typed or sent with the `start` command. */
+export const quotesText = (text: string) => QUOTE_LINE.test(stripCode(text));
 const DEFAULT_TYPE = 0;
 const FORWARD = 1;
 
@@ -199,6 +212,17 @@ export function allowed(at: Asked, view: GateView): { state: Refusal; why: strin
 
 /** Whether the message mentions the bot's own user. Unknown before READY, so nothing counts as one. */
 export const mentions = (m: Pick<DiscordMessage, 'mentions'>, self: string | null) => !!self && (m.mentions ?? []).some(u => u.id === self);
+
+/** A mention of the bot's own user typed in the text: `<@id>` or the older `<@!id>`, anywhere in it. */
+const typedMention = (content: string, self: string | null) => !!self && new RegExp(`<@!?${self}>`).test(content);
+
+/** What a reply carries of the message it replies to, read on its own so nothing in it can drop the reply. */
+function repliedTo(m: DiscordMessage): RepliedTo {
+  const messageId = m.message_reference?.message_id ?? null;
+  if (m.referenced_message === null) return { state: 'deleted', messageId };
+  const read = repliedSchema.safeParse(m.referenced_message);
+  return read.success ? { state: 'quoted', messageId: read.data.id, authorId: read.data.author.id, text: read.data.content } : { state: 'unreadable', messageId };
+}
 
 /**
  * The message without the mention that addresses the bot: one mention of the bot's own user, `<@id>`
@@ -295,7 +319,9 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   // A thread's channel sets the trigger. A thread whose channel was removed is read as the default.
   const home = channel ?? view.channel(bound!.channel);
   const named = namedBy(m, view);
-  const byRole = mentions(m, view.self) ? null : botRoleMention(m, view);
+  // A mention of the bot's user typed in the text wins over its role. A reply's ping alone is no
+  // typed mention, so a role mention in a reply to the bot's own message is still read (NM-3934).
+  const byRole = mentions(m, view.self) && typedMention(m.content, view.self) ? null : botRoleMention(m, view);
   const mentioned = mentions(m, view.self) || !!named || !!byRole;
   // In a thread the bot opened, a reply from someone it reads there needs no mention (NM-3885).
   const inOwnThread = !!bound && mayReply(m.author.id, bound, view);
@@ -308,17 +334,22 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   if (no) return settle(no.state, no.why);
   if (m.edited_timestamp) return settle('ignored', 'it was edited');
 
-  // Only a message its author typed is read. A Discord reply, a forward and a quote all carry or
-  // point at words someone else may have written, so none of them is read, whoever they point at.
-  // The sender is told so only when the message mentions the bot. Nothing reads such a message, so
-  // nothing else can tell one meant for the bot from people talking to each other, and where the
-  // channel reads every message the bot stays out of that.
+  // Only a message its author typed is read as the request. A forward and a quote carry words
+  // someone else may have written as if they were the sender's, so neither is read, whoever they
+  // point at. The sender is told so only when the message mentions the bot. Nothing reads such a
+  // message, so nothing else can tell one meant for the bot from people talking to each other, and
+  // where the channel reads every message the bot stays out of that.
   const here = !mentioned ? null : bound ? { threadId: m.channel_id, under: null } : { threadId: m.id, under: { channelId: m.channel_id } };
   if (m.message_snapshots?.length || m.message_reference?.type === FORWARD) return settle('refused', 'it forwards another message', here);
-  // People reply to each other in a channel all day; the bot stays out of that. In its own thread it says why.
-  // Discord sends `referenced_message` only on a reply, as null when the message replied to was deleted.
-  if (m.type !== DEFAULT_TYPE || m.message_reference || m.referenced_message !== undefined) return settle('refused', 'it is a Discord reply to another message', bound ? here : null);
-  if (QUOTE_LINE.test(stripCode(content))) return settle('refused', 'it quotes text', here);
+  // A Discord reply is read when its sender typed a mention of the bot in it (NM-3934): its own text
+  // is the request, and the message it replies to goes to the run as context, never as the request.
+  // Discord's reply ping puts the author replied to in `mentions` with nothing typed, so a reply to
+  // the bot's own message is no mention of it. People reply to each other in a channel all day; the
+  // bot stays out of that. In its own thread it says why. Discord sends `referenced_message` only on
+  // a reply, as null when the message replied to was deleted.
+  const replying = m.type !== DEFAULT_TYPE || !!m.message_reference || m.referenced_message !== undefined;
+  if (replying && !typedMention(m.content, view.self) && !named && !byRole) return settle('refused', 'it is a Discord reply to another message and does not mention the bot', bound ? here : null);
+  if (quotesText(content)) return settle('refused', 'it quotes text', here);
   // A screenshot with no words is a request too: its bytes decide whether it is one. Anything refused above downloads nothing.
   if (!content.trim() && !carriesFile(m.attachments)) return settle('ignored', 'it has no text and no attachment');
 
@@ -326,7 +357,7 @@ export function gate(m: DiscordMessage, view: GateView): Admission {
   const roles = workRolesOf(m, view);
   return {
     kind: 'admit',
-    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}), ...(roles ? { roles } : {}) },
+    envelope: { id: m.id, channelId: m.channel_id, authorId: m.author.id, where: bound ? 'thread' : 'channel', text: content, ...(mentioned ? { mentioned } : {}), ...(roles ? { roles } : {}), ...(replying ? { reply: repliedTo(m) } : {}) },
     ...admitFiles(m.attachments),
   };
 }

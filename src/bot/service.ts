@@ -18,11 +18,12 @@
  */
 import { createSenders } from './senders.ts';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { DiscordDelivery } from '../discord/delivery.ts';
 import type { Limiter } from '../discord/limiter.ts';
 import type { DiscordTransport } from '../discord/types.ts';
-import { botInteractionAnswer, botOpenThread, botTransport, type InteractionAnswer } from '../discord/webhook.ts';
+import { botInteractionAnswer, botOpenThread, botPostMessage, botTransport, type InteractionAnswer } from '../discord/webhook.ts';
 import { CHOICE_NOTES, decodeWorkButton } from './choice.ts';
 import type { Intake } from '../intake/service.ts';
 import { firstIdAt, INTENTS, isBotToken, messageSchema, readySchema, type BotUser, type DiscordMessage } from './discord.ts';
@@ -34,14 +35,17 @@ import { DOWNLOAD_MS, fetchImage } from './attachments.ts';
 import { createBotIntake, type StartDeps } from './intake.ts';
 import type { LoginSource, UsageSource } from './logins.ts';
 import type { TaskSource } from '../intake/tasks.ts';
-import { createStartStore, dayOf, type StartSettings } from './starts.ts';
+import { AT_REST, createStartStore, dayOf, isGone, REDACTED, type StartSettings } from './starts.ts';
+import { createAnswers, type AnswerDeps } from './answers.ts';
+import { bounded } from '../lifecycle.ts';
 import { createRest, discordTime, safeReason } from './rest.ts';
 import { BOT_CAPABILITIES, replyEventId } from './seam.ts';
-import { placeOf } from './gate.ts';
+import { placeOf, quotesText } from './gate.ts';
 import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPlace } from './history.ts';
-import { createBotStore, tokenHash } from './store.ts';
+import { createBotStore, tokenHash, type MessageState } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createRunReplies, type RunSource } from './run-replies.ts';
+import { createHarness, DEFAULT_HARNESS_MODEL, type HarnessSettings, type HarnessSource } from './harness.ts';
 import type { AttachmentSource, ClipShrinker, RunEvidence } from '../evidence/collect.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
@@ -56,6 +60,8 @@ export interface BotSettings {
   /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
   imageMaxMiB: number;
   starts: StartSettings;
+  /** The harness seat (`discordHarness`, `discordHarnessModel`, NM-3936). Absent: off. */
+  harness?: HarnessSettings;
   /** Whether a run's card links to its BB thread (`discordCardBbLink`, NM-3887). */
   cardBbLink?: boolean;
   /** Steering a run from its Discord thread (`discordSteering`, `steer.ts`). Off by default. */
@@ -84,6 +90,10 @@ export interface LiveDeps {
   evidence?: RunEvidence;
   /** What steering calls in BB (`steer.ts`). Without it nothing is steered, whatever the setting says. */
   steer?: SteerSource;
+  /** Factory's `workload_get`, for `workload` typed at the bot (`words.ts`). Without it the word says Factory did not answer. */
+  workload?: AnswerDeps['workload'];
+  /** What the harness seat calls in BB (`harness.ts`). Without it no message goes to the seat, whatever the setting says. */
+  harness?: HarnessSource;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -135,6 +145,20 @@ const runtimeSocket: SocketFactory = url => {
   return new WebSocket(url) as unknown as SocketLike;
 };
 
+/** The longest request the `start` command takes: it is posted with a line naming its person, within Discord's 2,000 characters. */
+export const COMMAND_REQUEST_MAX = 1800;
+/** How long the `start` command waits for its request to settle before it says it is still being handled. */
+export const COMMAND_WAIT_MS = 120_000;
+/**
+ * What a request made with the `start` command came to: the state its message settled in, or
+ * `queued`/`handling` while it is not settled, with why. `requestId` is the bot's message carrying it,
+ * null when nothing was posted; `discordThreadId` the thread under it, once one was bound.
+ */
+export interface CommandStart {
+  state: MessageState; why: string | null; requestId: string | null; discordThreadId: string | null;
+  runThreadId: string | null; work: string | null; title: string | null;
+}
+
 const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
 export function createBot(
@@ -156,6 +180,16 @@ export function createBot(
   });
   /** Looks at the runs for a final reply now, while the bot runs; null while it does not. */
   let checkReplies: (() => void) | null = null;
+  /** The harness seat (NM-3936): a question or an unclear request answered and scoped on `bb-harness`. */
+  const harness = live?.harness ? createHarness({
+    db: intake.db, seal: intake.seal, source: live.harness, catalog: live.catalog,
+    settings: () => settings.current().harness ?? { on: false, model: DEFAULT_HARNESS_MODEL },
+    works: () => { const reg = intake.registry(); return reg && !(reg instanceof RegistryError) ? Object.keys(reg.work) : []; },
+    inScope: ({ discordThreadId }) => { const t = store.thread(discordThreadId); return !!t && intake.channels.get(t.channel)?.discordChannelId === t.parentChannelId; },
+    delivery: outbox.delivery, paused: () => settings.current().paused, queued: () => outbox.wake?.(),
+  }) : null;
+  /** Looks for the harness seat's answers now, while the bot runs; null while it does not. */
+  let checkAnswers: (() => void) | null = null;
   // A role's name is reduced as it arrives to the work key it equals, of the registry's and every
   // recorded work type (`role-names.ts`); the directory never keeps the name.
   const directory = createDirectory(intake.db, intake.seal, () => {
@@ -221,13 +255,38 @@ export function createBot(
   }) : null;
   /** The bot opened a run's Discord thread: the run's archive row, and a look at its card. */
   const runThreadOpened = (id: string) => { recordCreatedRunThread(intake.db, id); steering?.changed(); };
+  /** How long one read of a run's thread may take for a word's answer. */
+  const STAND_MS = 10_000;
+  /** The words typed at the bot (`words.ts`): read-only answers from the start records, BB and Factory. */
+  const answers = createAnswers({
+    starts, store, people: intake.people,
+    // The card's own reading when there is one; else BB's status alone.
+    stand: steering ? (runId, signal) => steering.runStand(runId, signal) : async (runId, signal) => {
+      if (!live) return null;
+      try {
+        const thread = await bounded(live.threads.get({ threadId: runId }), signal, STAND_MS) as { status?: unknown; deletedAt?: unknown };
+        if (thread.deletedAt) return 'stopped';
+        return thread.status === 'error' ? 'failed' : AT_REST.has(String(thread.status)) ? 'done' : 'working';
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return isGone(error) ? 'stopped' : null;
+      }
+    },
+    guildOf: channelId => {
+      const s = settings.current();
+      return s.token && isBotToken(s.token) ? directory.guildsOf(tokenHash(s.token), [channelId]).get(channelId) ?? null : null;
+    },
+    ...(live?.workload ? { workload: live.workload } : {}),
+  });
   const handler = createBotIntake({
+    words: answers,
     prepareEnrollment,
     senders,
     ...(steering ? { steer: steering } : {}),
     ...(queue ? { claims: queue } : {}),
     ...(queue ? { openChild: (commandId: string, channelId: string, name: string, signal: AbortSignal) => openChild(queue, commandId, channelId, name, signal) } : {}),
     childBound: runThreadOpened,
+    ...(harness ? { harness, harnessChanged: () => checkAnswers?.() } : {}),
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.spacingMs ? { spacingMs: deps.spacingMs } : {}),
@@ -290,6 +349,66 @@ export function createBot(
     if (opened.kind === 'refused') claims.release(key, 'opening');
     bb.log.warn(line(`discord: the thread of the run spawned by message ${commandId} was not opened: ${opened.error}`));
     return null;
+  }
+
+  /**
+   * A request made with the `start` command (NM-3933), for a client that cannot type in Discord: an
+   * MCP client calls it in place of `bb thread spawn`. The bot posts the request in the channel as its
+   * own message, which mentions no one, and admits that message as its person's own message that
+   * mentions the bot (`admitCommand`). From there it is that message typed in Discord: the same
+   * routing and ledger row, the same start gate, and the run's thread and card open under it.
+   *
+   * What is refused here posts nothing: a person with no People record, a channel with no Discord
+   * channel, the bot not running, intake paused, starting off, a collaborator while collaborators may
+   * not start runs, and a request the seal would change. Everything else is the start gate's.
+   * It waits for the message to settle, at most `waitMs`; a start still being made is `handling`.
+   */
+  async function startFromCommand(input: { person: string; channel: string; text: string; waitMs?: number; fromThread?: string | null }, signal: AbortSignal): Promise<CommandStart> {
+    const no = (why: string): CommandStart => ({ state: 'refused', why, requestId: null, discordThreadId: null, runThreadId: null, work: null, title: null });
+    const s = settings.current();
+    if (!s.token || !isBotToken(s.token) || !botRunning()) return no('the Discord bot is not running');
+    if (s.paused) return no('intake is paused');
+    if (!s.starts.on || !store.windows.current()) return no('starting runs from Discord is off');
+    const who = input.person.trim().toLowerCase();
+    const people = intake.people.list();
+    const named = people.filter(p => p.name.trim().toLowerCase() === who);
+    const person = people.find(p => p.discordUserId === input.person.trim()) ?? (named.length === 1 ? named[0]! : null);
+    if (!person) return no(named.length > 1 ? 'more than one People record has that name; give the Discord user id' : 'no People record names that person');
+    if (person.discordUserId !== s.owner && !s.starts.collaborators) return no('only the owner\'s requests start runs');
+    // Called from inside a run this plugin started: the run's agent asks for its own starter only, never
+    // for anyone else, so a collaborator's run cannot start work on the owner's machine.
+    const caller = input.fromThread ? intake.db.prepare('SELECT author_id FROM bot_starts WHERE run_thread_id=?').get(input.fromThread) as { author_id: string } | undefined : undefined;
+    if (caller && caller.author_id !== person.discordUserId) return no('a run may start work only for the person who started it');
+    const where = input.channel.trim().toLowerCase();
+    const channel = intake.channels.list().find(c => c.id === where || c.name.trim().toLowerCase() === where.replace(/^#/, ''));
+    if (!channel?.discordChannelId) return no(channel ? 'that channel record names no Discord channel' : 'no channel record has that name');
+    const text = input.text.trim();
+    if (!text) return no('the request is empty');
+    if (text.length > COMMAND_REQUEST_MAX) return no(`the request is longer than ${COMMAND_REQUEST_MAX} characters`);
+    if (intake.seal.text(text) !== text) return no(REDACTED);
+    // Words someone else may have written are not read from Discord (`gate.ts`), nor from here.
+    if (quotesText(text)) return no('it quotes text');
+    const content = intake.seal.data(`${text}\n-# Asked through BB for ${person.name}`);
+    const posted = await botPostMessage({ token: s.token, limiter: outbox.limiter, ...(deps.fetch ? { fetch: deps.fetch } : {}) }, channel.discordChannelId, content, signal);
+    if (posted.kind !== 'posted') {
+      bb.log.warn(line(`discord: a start command's request was not posted: ${posted.error}`));
+      return no(posted.kind === 'refused' ? 'Discord refused the request\'s message' : 'Discord may or may not show the request\'s message; it was not started');
+    }
+    const admitted = handler.admitCommand({ id: posted.id, channelId: channel.discordChannelId, authorId: person.discordUserId, text });
+    if (admitted.kind === 'settled') return { ...no(admitted.why), state: admitted.state, requestId: posted.id };
+    kick();
+    const until = mono() + (input.waitMs ?? COMMAND_WAIT_MS);
+    for (;;) {
+      const state = store.stateOf(posted.id);
+      if ((state !== 'queued' && state !== 'handling') || mono() >= until || signal.aborted) break;
+      await delay(100, undefined, { signal }).catch(() => undefined);
+    }
+    const row = intake.db.prepare('SELECT state, detail FROM bot_messages WHERE id=?').get(posted.id) as { state: MessageState; detail: string | null } | undefined;
+    const made = starts.get(posted.id);
+    return {
+      state: row?.state ?? 'queued', why: row?.detail ?? null, requestId: posted.id,
+      discordThreadId: store.thread(posted.id) ? posted.id : null, runThreadId: made?.runThreadId ?? null, work: made?.work ?? null, title: made?.title ?? null,
+    };
   }
   let state: BotState = { kind: 'off' };
   const shownState = (): BotState => state.kind === 'ready' && !state.alive() ? { kind: 'stale' } : state;
@@ -671,6 +790,15 @@ export function createBot(
         checkReplies = lookForReplies;
         lookForReplies();
         const repliesTimer = setInterval(lookForReplies, deps.repliesMs ?? 60_000);
+        // The harness seat's answers, with this run's token only, like a run's final reply.
+        const lookForAnswers = () => {
+          void harness?.sweep(() => !run.signal.aborted && settings.current().token === token, run.signal).catch(error => {
+            if (!run.signal.aborted) bb.log.warn(line(`discord harness answers: ${safeReason(error)}`));
+          });
+        };
+        checkAnswers = lookForAnswers;
+        lookForAnswers();
+        const answersTimer = setInterval(lookForAnswers, deps.repliesMs ?? 60_000);
         // Runs' cards are kept with this run's token only, like their final replies (`steer.ts`).
         steering?.attach(() => !run.signal.aborted && settings.current().token === token, run.signal);
         const cardsTimer = setInterval(() => steering?.look(), deps.cardsMs ?? 15_000);
@@ -719,6 +847,8 @@ export function createBot(
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
         clearInterval(repliesTimer);
+        clearInterval(answersTimer);
+        if (checkAnswers === lookForAnswers) checkAnswers = null;
         clearInterval(cardsTimer);
         if (checkReplies === lookForReplies) checkReplies = null;
         connection = null;
@@ -795,7 +925,7 @@ export function createBot(
       return sender.transport;
     },
     /** A thread this plugin started came to rest: its final reply is looked for now (`run-replies.ts`), and its card changes. */
-    runRested() { checkReplies?.(); steering?.changed(); },
+    runRested() { checkReplies?.(); checkAnswers?.(); steering?.changed(); },
     /** Something a run this plugin started shows changed in BB (a question, an approval): its card changes (`steer.ts`). */
     runChanged() { steering?.changed(); },
     /** Call from the settings listener. A new or removed token restarts the bot. */
@@ -880,6 +1010,7 @@ export function createBot(
       if (cleared) lookAtRoles();
       return { cleared };
     },
+    startFromCommand,
     /** The owner says a start BB never showed no longer counts (`starts.ts`). */
     clearStart(requestId: string): { cleared: boolean; state: string | null } {
       const cleared = starts.clear(requestId);

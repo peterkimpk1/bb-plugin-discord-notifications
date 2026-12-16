@@ -417,10 +417,12 @@ a pause still stops everything. With it on, a message starts one BB thread only
 when all of these hold, read again just before the spawn call:
 
 - The owner (`ownerDiscordUserId`) typed it as a new message in a configured
-  channel. A Discord reply, forward, quote, edit, webhook, bot or `#dry` starts
-  nothing. So does every reply in a thread, with one exception: the owner's
-  number under the bot's question about their own channel request starts that
-  request (NM-3886). Nothing typed in a run's Discord thread reaches the run.
+  channel, or as a Discord reply there that mentions the bot (see **Replies
+  and context**). A forward, quote, edit, webhook, bot, `#dry` or a Discord
+  reply that does not mention the bot starts nothing. So does every reply in a
+  thread, with one exception: the owner's number under the bot's question
+  about their own channel request starts that request (NM-3886). Nothing typed
+  in a run's Discord thread reaches the run.
 - The configured channel is a text or announcement channel, by Discord's own
   word for its id (`GET /channels/{id}`, asked once per id and load). A thread
   has an id like a channel's, so the Channels page refuses to save a record
@@ -739,6 +741,23 @@ thread; it gets `BB_THREAD_ID`, `BB_TASK_KEY`, `BB_TASK_NUMBER`,
 last line of output is `{"path": "/absolute/path"}`. With `"needsTask": true` a
 request without a task is not started in that project.
 
+The command runs through the environment provider `discord-project-command`,
+on BB's environment provider API 2 (NM-3938). BB hands `create` the
+environment, not the thread, and links the thread to it only after `create`
+returns. `BB_BRANCH_NAME` is BB's `branchName()`, asked for only when the
+command is about to run, and `BB_THREAD_ID` is the thread id it ends in: BB
+names a thread's branch `<prefix><slug(title)>-<threadId>`, or
+`<prefix><threadId>` with no title. Both are the values version 1 gave. An
+environment with no thread gets a branch named after the environment, runs no
+command, and fails with a line saying so. The path is the project's tooling's
+(`ownsPath: false`), so BB runs no setup script there and the provider never
+calls `setup(path)`; the path is known only once the command printed it, so
+there is no `locate()`. A create BB repeats for the same path key reuses the
+printed path, while it still exists, without running the command again. On
+API 2, BB no longer joins a path another live environment already holds: a
+command that prints such a path fails the start. Commands that name the
+worktree after the thread never do.
+
 The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
 the command's shell has exited and left something running behind it. So nothing the
@@ -942,8 +961,8 @@ thread gets the dry reply.
 - Replies: the owner's typed reply in their run's thread goes to the run as
   their next message (`threads.send`, mode `steer-if-active`), or answers the
   run's question when it is the only one and takes text. Nothing classifies it.
-  Anyone else's reply, an edit, a Discord reply, a forward and a quote are not
-  read (`gate.ts`). A reply to a finished run, one with images only, one the
+  Anyone else's reply, an edit, a Discord reply that does not mention the bot,
+  a forward and a quote are not read (`gate.ts`). A reply to a finished run, one with images only, one the
   sealer changed, and one while the run waits on a question with options or on
   an approval send nothing, and the reply says why.
 - Approvals stay in BB: a reply that asks to merge, deploy, approve or touch
@@ -991,6 +1010,43 @@ thread gets the dry reply.
   back. There is no Retry on a run spawned from another run's thread, on a
   request that reads like a merge, a deploy or an approval, or while starting
   or steering is off.
+
+### Words typed at the bot: status, mine, help, workload
+
+A message that is one of four words by itself, mentions the bot and carries
+no file is answered and starts nothing (`src/bot/words.ts`,
+`src/bot/answers.ts`, FV-60 and FV-67). Case does not matter and one closing
+`.`, `!` or `?` is allowed; any other word in the message makes it a request
+like any other. Without the mention, a bare word in a channel that reads every
+message is ignored (not answered, not read as a one-word request), and in a
+run's thread it goes to the run as a reply.
+
+| Word | Owner gets | Anyone else gets |
+| --- | --- | --- |
+| `status` | every run from Discord still going | their own runs still going |
+| `mine` | their own last five runs and how each ended | the same, their own |
+| `help` | three lines: ask, steer, stop | the same |
+| `workload` | a line per People record and themselves | their own line |
+
+- A run line is `- <Working|Waiting|Done|Failed|Stopped|Not confirmed|Cleared|Unknown>: <request title> · <card link>`.
+  Where it stands is the card's reading of BB now. The title is the request's
+  own (the Discord thread's name), shown only in the channel the run started
+  from; runs from other channels are counted. The link needs the server, which
+  the gateway names once it is connected. A start BB has not confirmed is
+  listed as Not confirmed; `status` reads BB for at most 100 runs, eight at a
+  time and 15 seconds in all, and counts the rest as not checked or not read.
+  It reads the newest 5,000 start records and says so when there were more.
+- `workload` calls the Factory plugin's `workload_get` with the People records
+  (Discord id, name, GitHub login, owner or not). A count Factory could not
+  read says unknown, and the sources it named are listed in a full channel
+  to the owner (a collaborator, and a summary channel, are told only that some
+  were not read). Someone Factory left out reads as unknown. A collaborator with
+  no run here reads "runs not visible here": their own BB's runs are not
+  visible to this one. Factory not installed or not answering says so.
+- Every line is at most 140 characters (`test/typed-words.test.ts`).
+- In a run's thread a bare word goes to the run as a reply; mention the bot to
+  ask it. A word's reply thread under a channel message is not bound to a
+  request, so `contributors.threads` does not list it.
 
 ### Spawning a child run
 
@@ -1047,15 +1103,118 @@ is not sent to the run, and the reply says spawning is off.
   moment before the spawn call: `discordThreadSpawns`, `discordStarts`,
   `intakePaused`, `ownerDiscordUserId`, the channel record and its list, and
   the parent run still going in BB (by the rule a steering reply is held to).
-  Anyone else's command, an edit, a Discord reply, a forward or a quote, a
-  command in the thread of a finished run, one while paused, one in a revoked
-  channel and one with the switch off start nothing. A command that asks to
+  Anyone else's command, an edit, a Discord reply that does not mention the
+  bot, a forward or a quote, a command in the thread of a finished run, one
+  while paused, one in a revoked channel and one with the switch off start
+  nothing. A command carries the thread's stored messages as context (see
+  **Replies and context**). A command that asks to
   merge, deploy, approve or touch production is refused with a line saying to
   do it in BB. Turning `discordThreadSpawns` on or off restarts the one-minute
   wait before any run can start from Discord, so a command sent while it was
   off never spawns.
 - `status` shows `threadSpawns`: `on` (the setting) and `active` (it, starting
   runs from Discord, the bot running and intake not paused).
+
+### Replies and context
+
+NM-3934. A Discord reply that mentions the bot (a typed `@` mention, the
+bot's role or its name at the start) is read like a new message: its own text
+is the request, and it may start a run under every rule in **Starting runs**.
+A forward is still refused, and so is a reply with no mention typed in it.
+A reply never answers the bot's numbered question.
+
+A start from a reply in a channel, and a spawn command in a run's thread,
+carry context in the run's brief. It comes before the request, marked as
+untrusted data and not the request:
+
+- The message replied to, quoted under its author's name from the People
+  record (`the owner`, `this bot` or `someone with no People record` when
+  there is none). Its text is the copy the reply carried when it arrived,
+  sealed when the reply was stored. When Discord says it was deleted, or its
+  form could not be read, the run has the request alone, and the brief and
+  the reply say so.
+- The messages stored before the request in the same channel (for a reply) or
+  in the thread and the request the thread was opened under (for a spawn),
+  oldest first, at most 10, each cut to 1000 characters. Only copies the
+  plugin already stored are used: the ledger's sealed text of each message it
+  handled. Nothing is asked of Discord at start time, so a message the bot
+  never stored (one it skipped, refused, or sent to a run as a steering reply)
+  is not in it.
+
+A message the seal changed starts nothing, as before. A context message the
+seal changed is left out, the message replied to included, and the reply
+counts them: "Left out N messages of context that held a secret or private
+link." Each stored copy is sealed again at start under the settings of that
+moment, as the request is, so a secret or BB host added since it was stored
+leaves it out too.
+
+Limits: a copy is the message as it arrived, so an edit or a delete in Discord
+since then does not change it. A Retry press starts the run's request again
+without its context. With steering on, a Discord reply in a run's thread is
+not sent to the run (the message it replies to would not reach it); the
+sender is told to send it as a plain message.
+
+### Questions and scoping on the bb harness (FV-68)
+
+With `discordHarness` on (off by default, `src/bot/harness.ts`) and starting
+runs on, two kinds of message go to a BB thread on bb's harness provider
+(`bb-harness`), which runs in the bb server with no worktree and no machine:
+
+- a question: a message routed to the registry's `questionWork` (else the
+  criteria's, `triage`);
+- an unclear request: one the classifier read and scored below
+  `routeThreshold`, which would otherwise get "Which kind of work is this?".
+
+Only the owner's own message goes there, and only one that would start a run
+as it is: addressed to the bot, unchanged by the seal, with no tag but a work
+tag, and a route that fits the channel's and the owner's ceilings. A
+collaborator's message routes as before. The harness thread runs on
+`discordHarnessModel` (default `account-pool-claude/claude-haiku-5-5`), is
+filed under the project the message routed in, and is attributed to the
+request by `discordHarness` metadata, so nothing takes it for a run. Its brief
+lets it read BB and the Factory and forbids starting, messaging or stopping a
+thread, merging, pushing, deploying and answering an approval; the request is
+quoted as data. That is the brief's rule only: bb 0.52.0's harness offers the
+`full` permission mode alone, with shell, file and BB SDK tools on the bb
+server, and a spawn cannot narrow them. Only the owner's messages are sent to
+it, but anything it reads in BB and the Factory, which other people write
+(tasks, threads, collaborators' asks and pull requests), can steer it as well.
+Turn it on knowing that, and prefer a stronger model than the default for
+`discordHarnessModel`.
+
+The bot says "Looking into it" (a question) or "A few questions first" (an
+unclear request) in the Discord thread under the message. When the harness
+thread comes to rest, its last reply is posted there once, redacted and cut to
+one message as a run's final reply is. The owner's later messages in that
+thread go to the same harness thread as its next message, quoted, and each
+gets the answer from the turn it started. One sent while an answer is still
+due, or while the harness thread is working (continued in BB), is refused, so
+every answer is posted for the message it answers. A Discord reply is not
+taken by the seat: it routes as before, with its context (NM-3934). In a
+seat's thread a Discord reply other than `start` is not sent on, and the
+sender is told to send a plain message. A harness thread that fails,
+or has not answered in 30 minutes, gets a short failure line, and the thread
+takes messages again.
+
+For an unclear request, the harness thread asks its scoping questions, then
+ends a reply with `SCOPED REQUEST` and the request in one paragraph ending in
+one work tag. A scoped request with any other tag, a mention or `#dry` is not
+kept. The bot posts it under "Scoped request" with "Reply `start` here to
+start it as written". The owner's `start` starts that text as the request's
+own run, through the same start gate as any start (as a number
+picked under the bot's question does): the start record, thread and card are
+the request's, every ceiling, People record and limit holds, and the scoped
+text is the run's brief. It starts at most once, and a refusal is said in the
+thread as any refusal is. A channel that shows summaries never shows the
+scoped text, so `start` there starts nothing. After the run starts, the thread
+is the run's.
+
+The seat is used only while BB's provider list has `bb-harness` with that
+model. With the setting off, the harness signed out or missing, or a spawn BB
+did not take, the message routes exactly as before; turned off, the seat also
+lets go of the threads it took. A crash between the harness spawn and the
+commit that records it can leave a second harness thread, of which only the
+second is followed, and a crash after a follow-up was sent can send it again.
 
 ### Message grammar
 
@@ -1233,13 +1392,52 @@ allow-list as that Discord user. `--channel history` uses every registry seat
 with no ceiling. `learn` runs the learning pass now. `seed` indexes BB history
 incrementally and classifies new seed messages.
 
+### Starting a run outside Discord (NM-3933)
+
+An agent or MCP client that starts work for a person calls this in place of
+`bb thread spawn`:
+
+```sh
+bb discord-notifications start "Tidy the dated fixture records #chore" --person Peter --channel factory --json
+```
+
+`--person` is a name or Discord user id from the People page; `--channel` a
+channel name from the Channels page. The bot posts the request in that channel
+as its own message, with a line naming the person and no mention, and the
+message is then that person's own Discord message that mentions the bot: the
+same ledger row, route, start gate, thread and card. It refuses, posting
+nothing, a person with no People record, a collaborator while collaborators may
+not start runs, a channel with no Discord channel, a request the sealer would
+change, a request that quotes a line (`> `, outside code), the bot not running,
+intake paused or starting off. Called from inside a run this plugin started, it
+starts work only for that run's starter. Everything else is the start gate's,
+which answers in the request's thread as it does for a typed message.
+
+It prints the state the request settled in, why, the request's id, its Discord
+thread and the BB thread it started (`--json` adds `final`). It exits 0 for
+`started` and for a request still open: `asked` (the answer in its Discord
+thread starts it), `unconfirmed` (BB has not confirmed the thread yet), or
+`queued`/`handling` after two minutes. Do not send an open request again: each
+call posts a new message, which is a second request. It exits 1 for a request
+that ended without starting.
+
+A root BB thread started any other way (over BB's MCP endpoint, in BB, by
+another plugin, or a fork) has no gate record. A hidden helper thread is not
+counted. The plugin logs each once as **started
+outside intake**, with its machine, provider and model and no text
+(`intake_outside`, `src/intake/outside.ts`), and counts them in `status`
+(`intake.outsideIntake`) and on the Intake page. Nothing stops such a start: the
+count measures how often the door is bypassed. Factory names the person for a
+start made through the command, and shows **Outside intake** for the rest.
+
 ### Order of decisions
 
 Refusals first (grammar, allow-list, project, production), then an
 explicit specifier, then a message that is only images (the person picks, see
 **Images**), then an applied keyword rule, then Jev. Below the
 `routeThreshold` setting (default 0.7) it offers the two most likely routes
-and never guesses. The channel ceiling bounds every route.
+and never guesses; with `discordHarness` on, the harness seat scopes it
+instead (**Questions and scoping on the bb harness**). The channel ceiling bounds every route.
 
 ### People
 
@@ -1271,10 +1469,14 @@ it. The answer is recorded in that same step and never changes:
   for them, is not the owner in a bot thread, or
   the message was edited or has neither text nor any attachment. What a file
   is, is decided from its bytes, never from what the sender declared.
-- `refused`: a Discord reply, a forwarded message or a quote (`>` outside
-  code), whoever it points at. These can carry someone else's words, so none is
-  read. A Discord reply in a channel gets no answer; a forward or a quote, and
-  any of the three in a bot thread, gets a fixed "not read" notice.
+- `refused`: a forwarded message or a quote (`>` outside code), whoever it
+  points at, and a Discord reply with no mention of the bot typed in it. These
+  can carry someone else's words, so none is read. Discord's reply ping puts
+  the author replied to in `mentions` with nothing typed, so a reply to the
+  bot's own message is no mention of it. A Discord reply in a channel gets no
+  answer; a forward or a quote, and any of the three in a bot thread, gets a
+  fixed "not read" notice. A Discord reply that mentions the bot is read (see
+  **Replies and context**).
 - Otherwise it is queued and gets its 👀 in the same step. Only its id,
   channel, author, place, text and whether it mentioned the bot are kept, the
   text through the sealer, and the text is dropped once it is settled. Its
@@ -1408,8 +1610,10 @@ answered later, and a reply not yet sent is dropped) and `intakeImageMaxMiB`
 (default on) and `projectEnvironments` (empty: BB's own worktree) are described under
 **Starting runs**, `discordRunReplies` (default on) under **A finished
 run's reply**, `discordSteering` (default off), `trackerMirrorCache` and
-`githubIssueRepo` (both empty) under **Steering a run**, and
-`discordThreadSpawns` (default off) under **Spawning a child run**. Channels and their webhooks are managed on
+`githubIssueRepo` (both empty) under **Steering a run**,
+`discordThreadSpawns` (default off) under **Spawning a child run**, and
+`discordHarness` (default off) and `discordHarnessModel` under **Questions and
+scoping on the bb harness**. Channels and their webhooks are managed on
 the **Discord intake** page. A channel webhook is write-only and never shown
 again. The default channel is the existing notifications webhook, and
 notifications are unchanged.

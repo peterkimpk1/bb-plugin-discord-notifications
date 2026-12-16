@@ -318,6 +318,26 @@ export function createSteering(d: SteerDeps) {
     }
   }
 
+  /**
+   * Where a run stands, by the words its card uses (`decide`), read from BB now: what `status` and
+   * `mine` typed at the bot say of it (`words.ts`). Null when BB could not be read. Rejects only when
+   * `signal` aborts.
+   */
+  async function runStand(runId: string, signal: AbortSignal): Promise<'working' | 'waiting' | 'done' | 'failed' | 'stopped' | null> {
+    let run: RunRead;
+    try { run = await readRun(runId, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+    const stop = stopOf(runId);
+    const finished = finishedRun(run, stop);
+    if (run.gone || stop?.state === 'stopped' || (stop && finished)) return 'stopped';
+    if (run.status === 'error') return 'failed';
+    if (run.waiting.length > 0) return 'waiting';
+    return finished ? 'done' : 'working';
+  }
+
   // ---- The card --------------------------------------------------------------------------------
 
   /** A run's Discord thread, the request its start is under (the thread's own id, or a spawn command's), and its run. */
@@ -771,6 +791,8 @@ export function createSteering(d: SteerDeps) {
     if (finishedRun(run, stopOf(runId))) return out('refused', 'the run has finished', 'steer-finished');
     if (asksApproval(e.text)) return out('refused', 'it asks to merge, deploy, approve or touch production', 'steer-approval');
     if (run.waiting.some(w => w.kind === 'approval')) return out('refused', 'the run waits on an approval', 'steer-approval-waiting');
+    // The message a Discord reply replies to would not reach the run, so the reply would say less than its sender meant (NM-3934).
+    if (e.reply) return out('refused', 'it is a Discord reply, and the message it replies to would not reach the run', 'steer-reply');
     if (!facts.unchanged) return out('refused', 'the sealer changed the text', 'steer-redacted');
     const text = e.text.trim();
     if (!text) return out('refused', 'it has no text, and images do not reach a run', 'steer-images');
@@ -862,6 +884,7 @@ export function createSteering(d: SteerDeps) {
     press,
     reply,
     runState,
+    runStand,
     sendable,
   };
 }

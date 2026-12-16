@@ -49,7 +49,7 @@ import type { EvidenceMessage, RunEvidence } from '../evidence/collect.ts';
 import type { Intake } from '../intake/service.ts';
 import { TASK_KEY } from '../intake/tasks.ts';
 import { bounded } from '../lifecycle.ts';
-import { runFailed, runFinished } from './replies.ts';
+import { runFailed, runFinished, type Reply } from './replies.ts';
 import { BOT, BOT_CAPABILITIES, replyLane, replyPayloads, runReplyEventId } from './seam.ts';
 import { AT_REST, isGone } from './starts.ts';
 
@@ -118,18 +118,18 @@ function cut(text: string, room: number): string {
 }
 
 /**
- * The reply's payloads, both forms, with the full form in exactly one message and no attached
- * file: the text is cut shorter until the formatter fits it in one.
+ * A reply of text a BB thread wrote, both forms, with the full form in exactly one message and no
+ * attached file: the text is redacted, then cut shorter until the formatter fits it in one. `head`
+ * goes before it and `tail` after it, whole; both are text the plugin wrote or already redacted.
  */
-function runReplyPayloads(output: string, pullRequest: string | null, threadId: string, at: number, seal: Sealer): DiscordPayload[] {
-  const text = redactRunText(seal.redact(output)).trim();
-  const tail = pullRequest ? `\n\nPull request: ${pullRequest}` : '';
-  const build = (body: string, more: boolean) => replyPayloads(runFinished(`${HEAD}\n${body}${more ? `\n\n${CONTINUES}` : ''}${tail}`), at, { threadId, under: null }, seal);
+export function cappedPayloads(o: { head: string; text: string; tail: string; threadId: string; at: number; seal: Sealer; reply: (markdown: string) => Reply }): DiscordPayload[] {
+  const text = redactRunText(o.seal.redact(o.text)).trim();
+  const build = (body: string, more: boolean) => replyPayloads(o.reply(`${o.head}\n${body}${more ? `\n\n${CONTINUES}` : ''}${o.tail}`), o.at, { threadId: o.threadId, under: null }, o.seal);
   const one = (payloads: DiscordPayload[]) => {
     const full = payloads.filter(p => p.shows === 'full');
     return full.length === 1 && full[0]!.files.length === 0;
   };
-  let room = LIMITS.content - HEAD.length - CONTINUES.length - tail.length - 32;
+  let room = LIMITS.content - o.head.length - CONTINUES.length - o.tail.length - 32;
   if (text.length <= room) {
     const whole = build(text, false);
     if (one(whole)) return whole;
@@ -140,6 +140,10 @@ function runReplyPayloads(output: string, pullRequest: string | null, threadId: 
   }
   return build('', true);
 }
+
+/** A finished run's reply (`cappedPayloads`), with its pull request link after it. */
+const runReplyPayloads = (output: string, pullRequest: string | null, threadId: string, at: number, seal: Sealer) =>
+  cappedPayloads({ head: HEAD, text: output, tail: pullRequest ? `\n\nPull request: ${pullRequest}` : '', threadId, at, seal, reply: runFinished });
 
 const failurePayloads = (threadId: string, at: number, seal: Sealer) => replyPayloads(runFailed(), at, { threadId, under: null }, seal);
 

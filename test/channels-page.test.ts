@@ -42,6 +42,7 @@ const overview: Overview = {
     state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: true, threadSpawns: { on: false, active: false },
     collaboratorStarts: { on: false, active: false }, channels: 1, today: {}, starts: {}, roles: { state: 'off', checkedAt: null, servers: [] },
   },
+  outsideIntake: { total: 0, today: 0 },
 };
 const people: PersonView[] = [
   { discordUserId: PETER, name: 'Peter', hostId: 'host_peter', projectIds: ['proj_npi'], ceiling: { seats: ['general'], permissionMode: 'auto', pullRequest: 'ready' }, githubLogin: null, updatedAt: 1, isOwner: true },

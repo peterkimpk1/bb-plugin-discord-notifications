@@ -134,10 +134,14 @@ test('pause wins over everything the bot would otherwise record, and is never a 
 
 test('a reply, a forward and a quote are refused whoever they point at; a refusal never precedes the allow-list', () => {
   const reference = { message_reference: { message_id: '1' } };
-  // A Discord reply: silent in the channel, told why in the bot's thread.
+  // A Discord reply with no mention typed in it: silent in the channel, told why in the bot's thread.
+  // Discord's reply ping puts the bot in `mentions` when the reply is to the bot's own message; that is no mention (NM-3934).
+  const pinged = { content: 'Fix it #chore', mentions: [{ id: BOT }] };
   for (const over of [{ type: 19, ...reference }, { type: 19 }, reference, { referenced_message: null }, { referenced_message: { author: { id: '999999999999999999' } } }]) {
-    assert.equal(kind(over), 'refused', JSON.stringify(over));
-    assert.equal(kind({ ...over, channel_id: THREAD }), 'refused+notice', JSON.stringify(over));
+    assert.equal(kind({ ...over, ...pinged }), 'refused', JSON.stringify(over));
+    assert.equal(kind({ ...over, ...pinged, channel_id: THREAD }), 'refused+notice', JSON.stringify(over));
+    // One that mentions the bot is read (NM-3934).
+    assert.equal(kind(over), 'admit', JSON.stringify(over));
   }
   // A forward and a quote: told why in both places.
   for (const over of [{ message_reference: { type: 1, message_id: '1' } }, { message_snapshots: [{}] }, { content: '> someone said\nrun it' }, { content: 'a\n   >>> block' }, { content: '>> two' }]) {
