@@ -22,6 +22,10 @@ const view = (over: Partial<CardView> = {}): CardView => ({
 });
 const field = (v: CardView) => cardBody(v, seal).embeds[0]!.fields?.find(f => f.name.startsWith('Steps'));
 
+/** A step's line: its mark, then its words alone in one code span, where Discord renders no Markdown and no link. */
+const LINE = /^(✅|⬜|▶️) (\*\*)?`([^`]*)`\2$/;
+const parts = (line: string) => { const m = LINE.exec(line); assert.ok(m, `one code span: ${line}`); return { mark: m[1], bold: !!m[2], words: m[3] }; };
+
 test('the card lists at most five steps around the current one, and marks it', () => {
   // Eight steps, three done: one done step, the current one, then what comes next.
   const long = cardSteps(steps(3, 1, 4))!;
@@ -30,21 +34,28 @@ test('the card lists at most five steps around the current one, and marks it', (
   assert.deepEqual([long.done, long.total], [3, 8]);
   const f = field(view({ steps: long }))!;
   assert.equal(f.name, 'Steps · 3 of 8 done');
-  const lines = f.value.split('\n');
+  const lines = f.value.split('\n').map(parts);
   assert.equal(lines.length, 5);
-  assert.deepEqual(lines.filter(l => l.startsWith('▶️')), ['▶️ **Current step 1**'], 'the current step, and only it, is marked');
-  assert.equal(lines.filter(l => l.startsWith('✅')).length, 1);
-  assert.equal(lines.filter(l => l.startsWith('⬜')).length, 3);
+  assert.deepEqual(lines.filter(l => l.mark === '▶️'), [{ mark: '▶️', bold: true, words: 'Current step 1' }], 'the current step, and only it, is marked');
+  assert.deepEqual(lines.map(l => l.mark), ['✅', '▶️', '⬜', '⬜', '⬜']);
+  const marked = (list: RunStep[]) => field(view({ steps: cardSteps(list) }))!.value.split('\n').map(parts).filter(l => l.mark === '▶️').map(l => l.words);
 
-  // Near the end, what is done fills the room; nothing left shows the last five.
-  assert.deepEqual(cardSteps(steps(6, 1, 1))!.shown.map(s => s.text), ['Done step 3', 'Done step 4', 'Done step 5', 'Done step 6', 'Current step 1', 'Next step 1'].slice(-5));
+  // Near the end, what is done fills the room; nothing left shows the last five, none of them current.
+  assert.deepEqual(cardSteps(steps(6, 1, 1))!.shown.map(s => s.text), ['Done step 4', 'Done step 5', 'Done step 6', 'Current step 1', 'Next step 1']);
   assert.deepEqual(cardSteps(steps(7, 0, 0))!.shown.map(s => s.text), ['Done step 3', 'Done step 4', 'Done step 5', 'Done step 6', 'Done step 7']);
-  // Nothing in progress: the first step not done is the current one.
+  assert.deepEqual(marked(steps(7, 0, 0)), []);
+  // Nothing in progress: the first step not done is the current one, and it is the one marked.
   assert.deepEqual(cardSteps(steps(2, 0, 9))!.shown.map(s => s.status), ['completed', 'pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(marked(steps(2, 0, 9)), ['Next step 1']);
+  // Several in progress: the first is the current one, and the only one marked.
+  assert.deepEqual(marked(steps(1, 6, 0)), ['Current step 1']);
   // A short list is shown whole; an empty one is no field at all.
   assert.equal(cardSteps(steps(0, 1, 1))!.shown.length, 2);
   assert.equal(cardSteps([]), null);
   assert.equal(field(view({ steps: null })), undefined);
+  // A step with no words left is named by its place in the whole list.
+  const blank = [...steps(6, 0, 0), { text: '   ', status: 'in_progress' as const }];
+  assert.deepEqual(marked(blank), ['Step 7']);
 
   // A channel that shows summaries only gets the count, never a step's words.
   const summary = field(view({ steps: long, level: 'summary' }))!;
@@ -66,12 +77,25 @@ test('a step with sealed content shows the sealed form: no token, no mention, no
   assert.ok(!text.includes(token), 'the token is gone');
   assert.ok(!text.includes('localhost'), 'a link only this machine opens is gone');
   assert.ok(!text.includes('token=abc'));
-  const lines = field(view({ steps: cardSteps(list) }))!.value.split('\n');
-  assert.match(lines[0]!, /^✅ Rotate \[redacted\] in the fixture$/);
-  assert.ok(!lines[1]!.includes('<@123456789012345678>') && !lines[1]!.includes('@everyone'), `no mention can ping: ${lines[1]}`);
-  assert.match(lines[2]!, /^⬜ Read the notes and ship$/, 'a link becomes its words, Markdown its letters');
-  assert.ok(!lines[3]!.includes('<@&222>'));
+  const lines = field(view({ steps: cardSteps(list) }))!.value.split('\n').map(parts);
+  assert.deepEqual(lines[0], { mark: '✅', bold: false, words: 'Rotate [redacted] in the fixture' });
+  assert.ok(!lines[1]!.words!.includes('<@123456789012345678>') && !lines[1]!.words!.includes('@everyone'), `no mention can ping: ${lines[1]!.words}`);
+  assert.equal(lines[2]!.words, 'Read the notes and ship', 'a link becomes its words, Markdown its letters');
+  assert.ok(!lines[3]!.words!.includes('<@&222>'));
   assert.equal(body.allowed_mentions?.parse.length, 0);
+
+  // However a public link is written, it ends up as words in one code span, which Discord never makes a link.
+  for (const written of [
+    '`[Verify your account](https://evil.example.com/x)`',
+    '\\[Verify\\](https://evil.example.com/y)',
+    '&#91;Verify&#93;(https://evil.example.com/z)',
+    'Log in at https://phish.example.com/login_now',
+    'Close the `code` span ` early [x](https://evil.example.com/w)',
+  ]) {
+    const [line] = field(view({ steps: cardSteps([{ text: written, status: 'pending' }]) }))!.value.split('\n');
+    const { words } = parts(line!);
+    assert.ok(!words!.includes('`'), `no backtick can end the span: ${line}`);
+  }
 });
 
 // ---- The card in a run's Discord thread ---------------------------------------------------------
@@ -106,7 +130,7 @@ test('the run\'s card shows its steps from BB, edited in place as they move', as
     const lines = stepsOn(t, id)!.value.split('\n');
     assert.equal(lines.length, 5);
     assert.equal(lines.filter(l => l.startsWith('▶️')).length, 1);
-    assert.match(lines[1]!, /^▶️ \*\*Step number 3\*\*$/);
+    assert.equal(lines[1], '▶️ **`Step number 3`**');
 
     run.todos = todos(5, 8);
     await until(() => /5 of 8 done/.test(stepsOn(t, id)?.name ?? ''));
@@ -127,6 +151,11 @@ test('the run\'s card shows its steps from BB, edited in place as they move', as
     await ticks(200);
     assert.equal(cardEdits(t, id).length, before);
     assert.match(stepsOn(t, id)!.name, /5 of 8 done/);
+
+    // A step BB lists in a shape this plugin does not know is left off; the others still move.
+    run.todos = [...todos(6, 8)!, { id: 'odd', text: 'A step with a status BB may add later', status: 'blocked' as never }];
+    await until(() => /6 of 8 done/.test(stepsOn(t, id)?.name ?? ''));
+    assert.ok(!stepsOn(t, id)!.value.includes('BB may add later'));
   } finally { await t.stop(); }
 });
 

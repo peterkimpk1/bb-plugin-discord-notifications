@@ -139,44 +139,47 @@ export const runText = (seal: Sealer, text: string): string => redactRunText(sea
 
 /** One step of a run's own list as BB reports it (the thread's todo list), in its order. */
 export interface RunStep { text: string; status: 'completed' | 'in_progress' | 'pending' }
-/** The steps a card shows (FV-59, NM-3889): a window of the run's list, and how far the whole list has come. */
-export interface CardSteps { shown: RunStep[]; done: number; total: number }
+/**
+ * The steps a card shows (FV-59, NM-3889): a window of the run's list, where it starts in the list
+ * (`from`), which of the shown steps is the current one (`current`, null when every step is done),
+ * and how far the whole list has come.
+ */
+export interface CardSteps { shown: RunStep[]; from: number; current: number | null; done: number; total: number }
 /** The most steps a card lists. */
 export const MAX_STEPS = 5;
 /** The longest one step's line may be, its mark left out. */
 const STEP_LINE = 120;
-const STEP_MARK: Record<RunStep['status'], string> = { completed: '✅', in_progress: '▶️', pending: '⬜' };
 
 /**
  * The part of a run's list a card shows: at most `MAX_STEPS` steps around the current one, the first
  * in progress or else the first not done. One done step comes before it and what is next after it;
  * near the end of the list, more of what is done fills the room. A list with nothing left shows its
- * last steps. Null for an empty list.
+ * last steps and no current one. Null for an empty list.
  */
 export function cardSteps(items: readonly RunStep[]): CardSteps | null {
   if (items.length === 0) return null;
   const done = items.filter(s => s.status === 'completed').length;
   let at = items.findIndex(s => s.status === 'in_progress');
   if (at < 0) at = items.findIndex(s => s.status === 'pending');
-  if (at < 0) at = items.length - 1;
-  const from = Math.max(0, Math.min(at - 1, items.length - MAX_STEPS));
-  return { shown: items.slice(from, from + MAX_STEPS), done, total: items.length };
+  const from = Math.max(0, Math.min((at < 0 ? items.length : at) - 1, items.length - MAX_STEPS));
+  // Only the steps a card can show are kept. Their words are cut after the sealer read them, never before.
+  const shown = items.slice(from, from + MAX_STEPS).map(s => ({ text: s.text, status: s.status }));
+  return { shown, from, current: at < 0 ? null : at - from, done, total: items.length };
 }
-
-/** Discord Markdown a step's words could carry, written as the plain characters they are. */
-const escapeMarkdown = (text: string) => text.replace(/[\\*_~`|]/g, ch => `\\${ch}`);
 
 /**
  * The card's Steps field. Every step is run text: it goes through `runText` and the formatter's last
- * pass, so it can name no secret and mention no one, and then shows as words, never as Markdown. A
- * channel that shows summaries only gets the count alone.
+ * pass, so it can name no secret and mention no one. It is then shown in a code span, where Discord
+ * renders no Markdown, no masked link and no bare link, whatever the words were written as. The
+ * current step is the one marked; a channel that shows summaries only gets the count alone.
  */
 function stepsField(steps: CardSteps, full: boolean, seal: Sealer): { name: string; value: string } {
   if (!full) return { name: 'Steps', value: `${steps.done} of ${steps.total} done` };
   const inline = { seal };
   const lines = steps.shown.slice(0, MAX_STEPS).map((s, i) => {
-    const words = escapeMarkdown(plainField(runText(seal, s.text), STEP_LINE, inline)) || `Step ${i + 1}`;
-    return `${STEP_MARK[s.status]} ${s.status === 'in_progress' ? `**${words}**` : words}`;
+    const words = plainField(runText(seal, s.text), STEP_LINE, inline).replace(/`/g, "'").trim() || `Step ${steps.from + i + 1}`;
+    if (i === steps.current) return `▶️ **\`${words}\`**`;
+    return `${s.status === 'completed' ? '✅' : '⬜'} \`${words}\``;
   });
   return { name: `Steps · ${steps.done} of ${steps.total} done`, value: lines.join('\n') };
 }

@@ -146,11 +146,9 @@ const questionSchema = z.object({
   }).passthrough()).min(1),
 }).passthrough();
 const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
-const stepsSchema = z.object({
-  pendingTodos: z.object({
-    items: z.array(z.object({ text: z.string(), status: z.enum(['completed', 'in_progress', 'pending']) }).passthrough()),
-  }).passthrough().nullable(),
-}).passthrough();
+const stepsSchema = z.object({ pendingTodos: z.object({ items: z.array(z.unknown()) }).passthrough().nullable() }).passthrough();
+/** One step BB lists. One of another shape, or with a status this plugin does not know, is left off the card; the rest still show. */
+const stepSchema = z.object({ text: z.string(), status: z.enum(['completed', 'in_progress', 'pending']) }).passthrough();
 
 /** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
 const PRIVATE = {
@@ -419,7 +417,8 @@ export function createSteering(d: SteerDeps) {
     try {
       const read = stepsSchema.safeParse(await bounded(d.bb.steps({ threadId: runId }), signal, hostMs));
       if (!read.success) return stepsShown.get(discordId) ?? null;
-      const steps = cardSteps(read.data.pendingTodos?.items.map(i => ({ text: i.text, status: i.status })) ?? []);
+      const items = (read.data.pendingTodos?.items ?? []).flatMap(raw => { const i = stepSchema.safeParse(raw); return i.success ? [{ text: i.data.text, status: i.data.status }] : []; });
+      const steps = cardSteps(items);
       stepsShown.set(discordId, steps);
       return steps;
     } catch (error) {
@@ -474,10 +473,10 @@ export function createSteering(d: SteerDeps) {
         [{ part: 0, write: { kind: 'rename', threadId: id, name: decided.name }, body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null }], new Map()).queued;
       const root = cardRoot(id);
       // A run that finished before it had a card gets none, and is never looked at again.
-      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); return named; }
+      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); stepsShown.delete(id); return named; }
       // Discord may show a card the outbox never heard back about: it is not posted again, and nothing
       // can edit it, so the run is left as it is.
-      if (root === 'unconfirmed') { if (decided.finished) queue.claim(finalKey(id), 'unconfirmed', now()); return named; }
+      if (root === 'unconfirmed') { if (decided.finished) { queue.claim(finalKey(id), 'unconfirmed', now()); stepsShown.delete(id); } return named; }
       let added = named;
       const payload = cardPayload(id, decided.view);
       const shown = JSON.stringify(payload.body);
