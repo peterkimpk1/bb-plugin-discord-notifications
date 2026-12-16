@@ -96,7 +96,12 @@ export const toChoice = (stored: string | null): OpenChoice | null => {
 
 /** Ids only: Discord's snowflakes. A role's work is read again each time (`tagRoles`), never stored. */
 const roleMentionsSchema = z.object({ guildId: z.string().regex(/^\d{1,20}$/), ids: z.array(z.string().regex(/^\d{1,20}$/)) });
-const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional(), press: z.object({ choice: z.string().regex(/^\d{1,20}$/), work: z.string() }).optional(), retry: z.object({ runId: z.string().min(1).max(128), next: z.boolean().optional() }).optional() });
+const messageIdSchema = z.string().regex(/^\d{1,20}$/);
+const repliedSchema = z.union([
+  z.object({ state: z.literal('quoted'), messageId: messageIdSchema, authorId: messageIdSchema, text: z.string() }),
+  z.object({ state: z.enum(['changed', 'deleted', 'unreadable']), messageId: messageIdSchema.nullable() }),
+]);
+const envelopeSchema = z.object({ id: z.string(), channelId: z.string(), authorId: z.string(), where: z.enum(['channel', 'thread']), text: z.string(), mentioned: z.boolean().optional(), roles: roleMentionsSchema.optional(), press: z.object({ choice: z.string().regex(/^\d{1,20}$/), work: z.string() }).optional(), retry: z.object({ runId: z.string().min(1).max(128), next: z.boolean().optional() }).optional(), reply: repliedSchema.optional() });
 const threadRow = z.object({
   discord_thread_id: z.string(), origin_message_id: z.string(), channel: z.string(), parent_channel_id: z.string(), author_id: z.string(), request: z.string(),
   choice: z.string().nullable(),
@@ -131,11 +136,15 @@ export function createBotStore(db: Db, seal: Sealer) {
      * recorded, across duplicates, resumes and restarts.
      */
     admit(given: Envelope, now = Date.now()): boolean {
-      const e = open(seal.data(given));
+      const sealed = open(seal.data(given));
       // The one moment both texts are in hand. Whether they differ is kept, and the typed one is not:
       // a message the seal changed starts no run (`unchanged`), so the stored text is the typed text
       // wherever a start is decided.
-      const changed = e.text === given.text ? 0 : 1;
+      const changed = sealed.text === given.text ? 0 : 1;
+      // The message a reply replies to is context, never the request (NM-3934). One the seal changed
+      // is kept without its text, so what reaches a run is only ever words as they were written.
+      const e = sealed.reply?.state === 'quoted' && given.reply?.state === 'quoted' && sealed.reply.text !== given.reply.text
+        ? { ...sealed, reply: { state: 'changed' as const, messageId: sealed.reply.messageId } } : sealed;
       // The start window open at this moment goes on the row, in the same statement: whether starting
       // runs was on when the message arrived is read from the message, never worked out from clocks.
       return db.prepare(`INSERT INTO bot_messages(id,discord_channel_id,author_id,state,body,created_at,updated_at,start_window,seal_changed,mentioned)
@@ -212,6 +221,20 @@ export function createBotStore(db: Db, seal: Sealer) {
     settle(id: string, claim: string, state: Settled, detail: string, now = Date.now()): boolean {
       return db.prepare("UPDATE bot_messages SET state=?, detail=?, body=NULL, claim=NULL, updated_at=? WHERE id=? AND state='handling' AND claim=?")
         .run(state, seal.text(detail).slice(0, 500), now, id, claim).changes === 1;
+    },
+    /**
+     * Up to `limit` messages stored before `before` in `place`, newest last (NM-3934): the ones in the
+     * channel or bot thread `channelId`, and the message `origin` a thread was opened under. Each is
+     * the copy the ledger kept, sealed when it was handled, with whether the seal changed it: nothing
+     * here asks Discord. `except` is left out (the message a reply replies to, quoted on its own).
+     */
+    earlier(place: { channelId: string; origin: string | null }, before: string, except: string | null, limit: number): { id: string; authorId: string; text: string; changed: boolean }[] {
+      const rows = db.prepare(`SELECT m.id, m.author_id AS authorId, m.seal_changed AS changed, i.text FROM bot_messages m
+        JOIN intake_messages i ON i.id = 'discord:' || m.id
+        WHERE (m.discord_channel_id = ? OR m.id = ?) AND m.id IS NOT ?
+          AND (length(m.id) < length(?) OR (length(m.id) = length(?) AND m.id < ?))
+        ORDER BY length(m.id) DESC, m.id DESC LIMIT ?`).all(place.channelId, place.origin, except, before, before, before, limit) as { id: string; authorId: string; changed: number | null; text: string }[];
+      return rows.reverse().map(r => ({ id: r.id, authorId: r.authorId, text: r.text, changed: r.changed !== 0 }));
     },
     /** Whether the message still waits to be handled: an image download writes only then. */
     waits(id: string): boolean {

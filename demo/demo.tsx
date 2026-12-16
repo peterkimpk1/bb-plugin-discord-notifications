@@ -41,6 +41,7 @@ const overview: Overview = {
   options: { permissionModes: ['accept-edits', 'auto', 'full'], pullRequest: ['none', 'draft', 'ready'] },
   hosts: [{ id: 'host_mini', name: 'Owner\'s Mac mini', status: 'connected' }, { id: 'host_ana', name: 'Ana\'s laptop', status: 'disconnected' }],
   bot: { state: 'ready', reason: null, user: 'factory-bot', paused: false, startsOn: false, threadSpawns: { on: false, active: false }, collaboratorStarts: { on: false, active: false }, channels: 2, today: { replied: 4, asked: 1 }, starts: {}, roles: { state: 'ok', checkedAt: NOW - 60_000, servers: [] } },
+  outsideIntake: { total: 3, today: 1 },
 };
 
 let people: PersonView[] = [

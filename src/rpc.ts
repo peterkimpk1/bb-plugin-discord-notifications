@@ -90,6 +90,8 @@ export const overviewSchema = z.object({
   /** BB machines a People record can name. */
   hosts: z.array(z.object({ id: z.string(), name: z.string(), status: z.enum(['connected', 'disconnected']) })),
   bot: botStatusSchema,
+  /** Root threads started outside intake (NM-3933), in all and today. */
+  outsideIntake: z.object({ total: z.number(), today: z.number() }),
 });
 
 export type Overview = z.infer<typeof overviewSchema>;

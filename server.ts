@@ -15,7 +15,8 @@ import { forgetChannelHistory } from './src/bot/history.ts';
 import { createBot, type BotDeps, type BotSettings, type LiveDeps } from './src/bot/service.ts';
 import { providerLoginSource, providerUsageSource } from './src/bot/logins.ts';
 import { catalogFrom } from './src/intake/seats.ts';
-import { PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
+import { dayOf, PLUGIN_ID as BOT_PLUGIN_ID } from './src/bot/starts.ts';
+import { DEFAULT_HARNESS_MODEL } from './src/bot/harness.ts';
 import { parseProjectEnvironments, projectEnvironmentsSchema, registerWorkspaceProvider } from './src/bot/workspace.ts';
 import { bbTaskSource } from './src/intake/tasks.ts';
 import { BOT } from './src/bot/seam.ts';
@@ -31,6 +32,7 @@ import { runsListSchema } from './src/team-feed/engine.ts';
 import { createTeamFeed, teamFeedTarget, type Observed } from './src/team-feed/store.ts';
 import { bbTaskAttachmentSource, createRunEvidence } from './src/evidence/collect.ts';
 import { ffmpegShrinker } from './src/evidence/clip.ts';
+import { createOutsideLog } from './src/intake/outside.ts';
 
 export { rpcContract };
 
@@ -114,6 +116,11 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     // Collaborators starting runs from Discord (FV-14, NM-3455). On by default. Off: everyone but the owner gets a dry run.
     discordCollaboratorStarts: { type: 'boolean', label: 'Let collaborators start runs from Discord', default: true,
       description: 'A collaborator with a People record can start, in any channel the bot reads, a BB thread from their own typed message, without asking you: only on the BB machine you assigned them in People, only in a project both the channel and their record allow, within both ceilings\' seats, in the same permission mode and with the same pull-request limit as yours. The same grammar, routing and redaction rules apply, and the brief names them from their People record. They can steer, answer, stop and spawn from their own run\'s thread only, when those switches are on; you can act on every run. Needs "Start runs from Discord" on too. A message sent before it was turned on or off starts nothing.' },
+    // The harness seat (FV-68, NM-3936). Off by default.
+    discordHarness: { type: 'boolean', label: 'Answer and scope on the bb harness', default: false,
+      description: 'Your own question, and your own request the classifier is unsure of, goes to a BB thread on the bb harness provider, which runs in the bb server with no worktree or machine. It answers a question in the request\'s Discord thread, and asks an unclear request\'s scoping questions there; your replies in the thread go on with it. Once the request is clear it writes it out, and your "start" in the thread starts it through the same checks as any start. Its brief lets it read BB and the Factory and change nothing, but bb\'s harness runs with full permissions on the bb server: only your own messages are sent to it (collaborators\' route as before), yet what it reads in BB and the Factory, which others write, can steer it too. Needs "Start runs from Discord" on. Off, or with the harness signed out, messages route as before.' },
+    discordHarnessModel: { type: 'string', label: 'Harness model', default: DEFAULT_HARNESS_MODEL,
+      description: 'The model the harness seat runs on, as BB lists it for the bb-harness provider.' },
     trackerMirrorCache: { type: 'string', label: 'Tracker mirror cache file', default: '',
       description: 'Absolute path to the tracker mirror\'s mirror-cache.json. A run\'s card links its task\'s GitHub issue when the mirror made one. Empty: no issue link.' },
     githubIssueRepo: { type: 'string', label: 'GitHub repository of mirrored issues', default: '',
@@ -144,6 +151,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
     starts: { on: s.discordStarts, environments: parseProjectEnvironments(s.projectEnvironments), replies: s.discordRunReplies, spawns: s.discordThreadSpawns, collaborators: s.discordCollaboratorStarts },
     imageMaxMiB: s.intakeImageMaxMiB,
     steering: s.discordSteering, cardBbLink: s.discordCardBbLink,
+    harness: { on: s.discordHarness, model: s.discordHarnessModel.trim() || DEFAULT_HARNESS_MODEL },
     mirror: { path: s.trackerMirrorCache, repo: s.githubIssueRepo },
   });
   /**
@@ -237,6 +245,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       pullRequest,
     },
     evidence,
+    // `workload` typed at the bot (FV-67): Factory counts it from what it already read.
+    workload: (input, signal) => bounded(bb.sdk.plugins.callRpc({ pluginId: FACTORY_PLUGIN_ID, method: 'workload_get', input: input as never, outputSchema: z.unknown(), signal }), signal, HOST_MS),
     // Steering (FV-16): the owner's reply as the run's next message, an answer to its question, Stop.
     // Called only while `discordSteering` is on, each right after the gate's check (`steer.ts`).
     steer: {
@@ -248,8 +258,20 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       pullRequest,
       // A finished run's final message, for the `Next:` lines its card suggests (NM-3896).
       output: args => bb.sdk.threads.output(args),
+      // The run's todo list, as BB reports it for the thread: the steps on its card (NM-3889).
+      steps: ({ threadId }) => bb.sdk.status.get({ threadId }),
+    },
+    // The harness seat (NM-3936): a thread on bb-harness, its state and last reply, and a follow-up as its next message.
+    harness: {
+      spawn: args => bb.sdk.threads.spawn(args as never),
+      get: args => bb.sdk.threads.get(args),
+      output: args => bb.sdk.threads.output(args),
+      send: args => bb.sdk.threads.send(args as never),
+      lastTurn: async ({ threadId }) => (await bb.sdk.threads.events.list({ threadId, order: 'desc', limit: '1', types: ['turn/started'] }))[0]?.seq ?? 0,
     },
   };
+  /** Root threads started outside intake (NM-3933): counted, never stopped. */
+  const outside = createOutsideLog(intake.db, seal);
   const bot = createBot(bb, intake, { delivery: discord, limiter, wake: () => wakeDelivery?.() }, { current: () => botSettings(current) }, deps, live);
   // A project with an environment command gets its worktree from that command, on the run's machine (`workspace.ts`).
   registerWorkspaceProvider(bb, { db: intake.db, seal, environments: () => parseProjectEnvironments(current.projectEnvironments) });
@@ -351,6 +373,29 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   }
   // A run the bot started that came to rest: its final reply is looked for now, not at the next tick.
   const rested = (thread: Thread) => { if (thread.originPluginId === BOT_PLUGIN_ID) bot.runRested(); };
+  /**
+   * A root thread started outside intake (NM-3933, `outside.ts`) is logged the moment BB says it was
+   * created. Its machine and model are read after: the machine from its environment, which may not be
+   * provisioned yet, so a thread still missing either is read again when it turns active.
+   */
+  /** Threads read once with their environment known: never read again, whatever a value came to. */
+  const outsideRead = new Set<string>();
+  const fillOutside = async (thread: Thread) => {
+    const signal = lifecycle.signal;
+    if (thread.environmentId) outsideRead.add(thread.id);
+    // Each read on its own: one that fails leaves only its own value unknown.
+    const read = async <T>(call: () => Promise<T>): Promise<T | null> => { try { return await bounded(call(), signal, HOST_MS); } catch { return null; } };
+    const environmentId = thread.environmentId;
+    const hostId = environmentId ? (await read(() => bb.sdk.environments.get({ environmentId })))?.hostId ?? null : null;
+    const model = (await read(() => bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id })))?.model ?? null;
+    if (!signal.aborted) outside.fill(thread.id, { hostId, model });
+  };
+  bb.events.on('thread.created', ({ thread }) => {
+    if (outside.record(thread)) return fillOutside(thread).catch(() => undefined);
+  });
+  bb.events.on('thread.active', ({ thread }) => {
+    if (!outsideRead.has(thread.id) && outside.missing(thread.id)) return fillOutside(thread).catch(() => undefined);
+  });
   bb.events.on('thread.idle', ({ thread }) => { rested(thread); return terminal(thread, false); });
   bb.events.on('thread.failed', ({ thread }) => { rested(thread); return terminal(thread, true); });
 
@@ -427,7 +472,7 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
   });
 
   bb.rpc.register(rpcContract, {
-    overview: async () => ({ ...(await intake.overview()), bot: bot.status() }),
+    overview: async () => ({ ...(await intake.overview()), bot: bot.status(), outsideIntake: outsideCounts() }),
     'channels.list': () => intake.listChannels(),
     // A Discord thread's id is not a channel's: asked before the record is saved (`bot.channelProblem`).
     // Saving a channel connects nothing again: what a channel answers is a rule the gate applies.
@@ -505,9 +550,13 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
         channels: intake.channels.list().length, registry: r instanceof Error ? r.message : `v${r.version} with ${Object.keys(r.seats).length} seats`,
         jevConfigured: !!current.typesafeApiKey, learningMode: current.learningMode, activeVersion: intake.ledger.activeVersion().id, ...counts,
         images: intake.images.usage(),
+        // Root threads started outside intake (NM-3933): no ledger row, no route, no Discord thread.
+        outsideIntake: outsideCounts(),
       },
     };
   }
+  /** How many root threads were started outside intake, in all and today. */
+  const outsideCounts = () => { const c = outside.counts(dayOf(Date.now()).from); return { total: c.total, today: c.since }; };
   const json = { type: 'boolean', description: 'Emit machine-readable JSON' } as const;
   const fail = (e: unknown, code: string): never => {
     throw new PluginCliError(e instanceof Error ? e.message : String(e), { code });
@@ -580,6 +629,28 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
               : r.state === 'cleared' ? 'That start is already cleared' : 'That start is still being made; try again in a minute'), 'not_cleared');
           }
           return { exitCode: 0, stdout: input.options.json ? `${JSON.stringify({ requestId: id, state: r.state })}\n` : `Cleared ${id}. It no longer counts as a run going. If BB shows its thread after all, it counts while BB shows it working; stop it in BB.\n` };
+        },
+      }),
+      start: cliCommand({
+        summary: 'Start a run for a person as their own Discord message would: the bot posts the request in the channel, and the same route, ledger row, start gate, thread and card follow. Call it in place of bb thread spawn.',
+        positionals: [{ name: 'request', description: 'The request in plain words, quoted, with any tags at its end', required: true }],
+        options: {
+          person: { type: 'string', required: true, description: 'Whom it is for: a name or Discord user id from the People page' },
+          channel: { type: 'string', required: true, description: 'Channel name from the Channels page' },
+          json,
+        },
+        async run(input, ctx) {
+          const r = await bot.startFromCommand({ person: input.options.person, channel: input.options.channel, text: input.positionals.request, fromThread: ctx.threadId ?? null }, ctx.signal ?? lifecycle.signal);
+          // Still open: the request may yet start, or has started and BB has not confirmed it, or waits on
+          // a question in its Discord thread. Sending it again would be a second request, so it is not a failure.
+          const open = r.state === 'queued' || r.state === 'handling' || r.state === 'unconfirmed' || r.state === 'asked';
+          const again = r.requestId ? ` Do not send it again; it is request ${r.requestId}.` : '';
+          const said = r.state === 'started' ? `Started ${r.work} as BB thread ${r.runThreadId}. Its Discord thread is ${r.discordThreadId}.`
+            : r.state === 'asked' ? `Asked which kind of work it is, in its Discord thread ${r.discordThreadId}; the answer there starts it.${again}`
+              : r.state === 'unconfirmed' ? `Sent to BB, which has not confirmed the thread yet.${again}`
+                : open ? `Still being handled.${again}`
+                  : `${r.state}${r.why ? `: ${r.why}` : ''}${r.requestId ? ` (request ${r.requestId})` : ''}`;
+          return { exitCode: r.state === 'started' || open ? 0 : 1, stdout: input.options.json ? `${JSON.stringify({ ...r, final: !open }, null, 2)}\n` : `${said}\n` };
         },
       }),
       classify: cliCommand({

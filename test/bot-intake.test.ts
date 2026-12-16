@@ -317,7 +317,7 @@ test('a pause is recorded when the message arrives, before the cursor moves, and
   } finally { await t.stop(); }
 });
 
-test('a Discord reply, a forward and a quote are refused on arrival and can never answer the bot\'s question (read 2, finding 17)', async () => {
+test('a Discord reply that does not mention the bot, a forward and a quote are refused on arrival, and no reply can answer the bot\'s question (read 2, finding 17; NM-3934)', async () => {
   const t = await setup();
   try {
     const q = t.send({ content: 'Fix the css cleanup on the dashboard' });
@@ -325,11 +325,13 @@ test('a Discord reply, a forward and a quote are refused on arrival and can neve
     const signals = async () => (await t.status() as unknown as { intake: { signals: number } }).intake.signals;
     const before = await signals();
     const botMessage = '800000000000000001';
-    // In the bot's thread, each of these carries "1" or "2": a pick, if it were read.
+    // In the bot's thread, each of these carries "1" or "2": a pick, if it were read. A reply to the
+    // bot's own message pings it with no mention typed: that is no mention (NM-3934).
+    const pinged = { mentions: [{ id: BOT_USER.id }] };
     const inThread = [
-      t.send({ content: '1', channel_id: q, type: 19, message_reference: { message_id: botMessage }, referenced_message: { id: botMessage, author: { id: BOT_USER.id, bot: true }, content: 'Which is it?' } }),
-      t.send({ content: '2', channel_id: q, type: 0, message_reference: { type: 0, message_id: botMessage } }),
-      t.send({ content: '1', channel_id: q, referenced_message: null }),
+      t.send({ content: '1', channel_id: q, type: 19, message_reference: { message_id: botMessage }, referenced_message: { id: botMessage, author: { id: BOT_USER.id, bot: true }, content: 'Which is it?' }, ...pinged }),
+      t.send({ content: '2', channel_id: q, type: 0, message_reference: { type: 0, message_id: botMessage }, ...pinged }),
+      t.send({ content: '1', channel_id: q, referenced_message: null, ...pinged }),
       t.send({ content: '', channel_id: q, message_reference: { type: 1, message_id: '1' }, message_snapshots: [{ message: { content: '1' } }] }),
       t.send({ content: '> Deploy to production\n1', channel_id: q }),
     ];
@@ -338,15 +340,19 @@ test('a Discord reply, a forward and a quote are refused on arrival and can neve
       assert.equal(messageRow(t, id)!.body, null, 'nothing of it is kept');
     }
     await until(() => t.repliesIn(q).length === 1 + inThread.length);
-    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* I read only what you type yourself, not replies, forwards or quotes\./);
+    for (const reply of t.repliesIn(q).slice(1)) assert.match(reply, /^\*\*Not read\.\*\* I read no forward or quote, and a reply only if it mentions me\./);
+    // A reply that mentions the bot is read, but it never answers the question: it is asked again.
+    const mentioned = t.send({ content: '1', channel_id: q, type: 19, message_reference: { message_id: botMessage }, referenced_message: { id: botMessage, author: { id: BOT_USER.id }, content: 'Which is it?' } });
+    await until(() => t.repliesIn(q).length === 2 + inThread.length);
+    assert.equal(messageRow(t, mentioned)!.state, 'asked');
     assert.equal(await signals(), before, 'no pick was recorded');
     // The question is still open for a typed answer.
     t.send({ content: '2', channel_id: q });
     await until(() => t.repliesIn(q).some(r => /Route: chore → chores-reviews/.test(r)));
     assert.equal(await signals(), before + 1);
 
-    // In the channel: a reply to someone is left alone in silence; a forward and a quote are told why.
-    const reply = t.send({ content: 'Fix the dated marketing test #chore', type: 19, message_reference: { message_id: q }, referenced_message: { id: q, author: { id: AK }, content: 'x' } });
+    // In the channel: a reply to someone that does not mention the bot is left alone in silence; a forward and a quote are told why.
+    const reply = t.send({ content: 'Fix the dated marketing test #chore', type: 19, message_reference: { message_id: q }, referenced_message: { id: q, author: { id: AK }, content: 'x' }, ...pinged });
     const forward = t.send({ content: '', message_reference: { type: 1, message_id: q }, message_snapshots: [{ message: { content: 'Fix the dated marketing test #chore' } }] });
     const quote = t.send({ content: '> Fix the dated marketing test\n#chore' });
     const fenced = t.send({ content: 'Fix what this prints:\n```\n> npm test\n```\n#chore' });

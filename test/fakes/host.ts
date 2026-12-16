@@ -60,8 +60,14 @@ export interface FakeThread {
   status?: string;
   /** The thread's last assistant text, as `threads.output` gives it; unset is none. */
   output?: string | null;
+  /** The model BB says the thread runs on (`defaultExecutionOptions`); unset is gpt-5.5. */
+  model?: string;
   /** The pull request on the thread's environment, as the GitHub PR Status plugin's `pullRequests` gives it; unset is none. */
   pullRequest?: string;
+  /** How many turns BB has started in the thread: its last `turn/started` event's sequence number. Unset: BB's event log is not read. */
+  turns?: number;
+  /** The thread's todo list, as `status.get` gives it in `pendingTodos`; unset is none (NM-3889). */
+  todos?: { id: string; text: string; status: 'completed' | 'in_progress' | 'pending' }[];
 }
 /** A BB Tasks task. `liveStatus` is what BB Tasks recorded about an attachment, which may lag BB's own state for the thread. */
 export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[] }
@@ -70,6 +76,8 @@ const canonicalKey = (key: string) => key.toUpperCase().replace(/-0+(?=\d)/, '-'
 /** BB as the plugin sees it when starting runs: threads, machines, logins and the tasks plugin. */
 export interface FakeBb {
   threads: FakeThread[];
+  /** The Factory plugin's RPC methods, by name (`workload_get`). Unset: Factory is not installed, and a call to it throws. */
+  factory?: Record<string, (input: Record<string, unknown>) => unknown>;
   /** What the next spawn calls do: answer; fail and create nothing; create the thread but lose the answer; create it and never answer. */
   spawn: 'ok' | 'error' | 'lost' | 'hang';
   /** While set, a spawn waits for it before doing anything. */
@@ -97,6 +105,10 @@ export interface FakeBb {
   getGate: ((threadId: string) => Promise<void> | void) | null;
   /** Thread ids BB cannot answer for when asked one by one. */
   getDown: Set<string>;
+  /** Every thread id BB's status was read for (`status.get`), in order. */
+  statusReads?: string[];
+  /** While set, BB's status read fails, and nothing else does. */
+  statusDown?: boolean;
   /** Machines BB shows disconnected. */
   offline: Set<string>;
   /** A machine's most permission mode, where a test lowers it from `full`. */
@@ -183,7 +195,7 @@ interface FakeHost {
     behavior: {
       callRpc(method: string, input: unknown): Promise<unknown>;
       runService(name: string): { controller: AbortController; done: Promise<unknown> };
-      runCli(argv: string[]): Promise<{ stdout: string; stderr?: string; exitCode?: number }>;
+      runCli(argv: string[], ctx?: { threadId?: string }): Promise<{ stdout: string; stderr?: string; exitCode?: number }>;
       setSettings(patch: Record<string, unknown>): Promise<unknown>;
       emitThreadEvent(type: string, payload: unknown): Promise<unknown>;
     };
@@ -255,8 +267,23 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
       list: () => (world.dead.hosts ? never() : Promise.all([bbWorld.hostsHold, bbWorld.hostsGate?.(++bbWorld.hostsCalls)]).then(hosts)),
       pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: Object.fromEntries(paths.map(p => [p, bbWorld.paths.has(p)])) }),
     },
+    // An environment's machine, read for a thread started outside intake (NM-3933). Every fake environment is on Peter's mini.
+    environments: { get: async ({ environmentId }: { environmentId: string }) => ({ id: environmentId, hostId: 'host_peter' }) },
     // The models BB reports per provider, for the Seats page (NM-3670).
     providers: bbWorld.providers.area,
+    // One thread's status, as BB gives it: its todo list in `pendingTodos` (NM-3889).
+    status: {
+      get: async ({ threadId }: { threadId?: string } = {}) => {
+        (bbWorld.statusReads ??= []).push(threadId ?? '');
+        const t = bbWorld.threads.find(x => x.id === threadId);
+        if (world.dead.threads || bbWorld.statusDown || (threadId && bbWorld.getDown.has(threadId))) throw new Error('BB is not answering for that thread');
+        return {
+          childThreads: null, project: null,
+          thread: t ? { id: t.id, projectId: t.projectId, environmentId: t.environmentId, parentThreadId: null, pinnedAt: null, status: t.status ?? 'active', title: t.title } : null,
+          pendingTodos: t?.todos ? { items: t.todos.map(x => ({ ...x })), sourceSeq: 1, updatedAt: Date.now() } : null,
+        };
+      },
+    },
     system: {
       providerStates: async ({ hostId }: { hostId: string }) => {
         bbWorld.loginReads.push(hostId);
@@ -278,7 +305,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
     plugins: {
       callRpc: async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: Record<string, unknown>; outputSchema?: { parse(v: unknown): unknown } }) => {
         if (pluginId === 'tasks' && method === 'getTaskByKey' && bbWorld.tasksHold) await bbWorld.tasksHold;
-        const out = pluginId === 'tasks' ? tasksRpc(method, input) : pluginId === 'bb--github-pr-status' && method === 'pullRequests' ? pullRequests(input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
+        const factoryMethod = pluginId === 'factory-views' ? bbWorld.factory?.[method] : undefined;
+        const out = pluginId === 'tasks' ? tasksRpc(method, input) : pluginId === 'bb--github-pr-status' && method === 'pullRequests' ? pullRequests(input) : factoryMethod ? factoryMethod(input) : (() => { throw new Error(`no plugin ${pluginId}`); })();
         return outputSchema ? outputSchema.parse(out) : out;
       },
     },
@@ -330,6 +358,8 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         return { ...thread, status: t.status ?? 'active', archivedAt: archived ? t.updatedAt : null, deletedAt: null };
       },
       getPluginMetadata: async ({ threadId }: { threadId: string }) => bbWorld.threads.find(t => t.id === threadId)?.metadata ?? null,
+      // The model a thread runs on, read for a thread started outside intake (NM-3933).
+      defaultExecutionOptions: async ({ threadId }: { threadId: string }) => (() => { const t = bbWorld.threads.find(x => x.id === threadId); return t ? { model: t.model ?? 'gpt-5.5', permissionMode: 'auto', reasoningLevel: 'high' } : null; })(),
       // The thread's last assistant text, as GET /threads/:id/output assembles it.
       output: async ({ threadId }: { threadId: string }) => {
         const t = bbWorld.threads.find(x => x.id === threadId);
@@ -346,6 +376,14 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         const t = bbWorld.threads.find(x => x.id === threadId);
         if (t) { t.status = 'idle'; t.updatedAt = Date.now(); }
         return { ok: true };
+      },
+      // A thread's last `turn/started` event, for a thread whose turns a test counts. Any other read fails, as before.
+      events: {
+        list: async ({ threadId }: { threadId: string }) => {
+          const t = bbWorld.threads.find(x => x.id === threadId);
+          if (t?.turns === undefined) throw new Error('the fake BB keeps no event log for this thread');
+          return t.turns ? [{ seq: t.turns, type: 'turn/started' }] : [];
+        },
       },
       send: async (args: unknown) => {
         world.sends.push(args);

@@ -15,7 +15,10 @@
  * anything else someone wrote, whatever a reply's full form holds. The name of the Discord thread a
  * reply goes into is a summary line too (`threadName`), in every channel: the request's name
  * (`requestTitle`), made of the request's own words. They are already in the channel, on the message
- * the thread is opened on, and the outbox seals the name like every other text it sends.
+ * the thread is opened on, and the outbox seals the name like every other text it sends. The words
+ * typed at the bot (`words.ts`) show two more typed values: a run's request title, the name of its
+ * Discord thread, only in the channel the run started from; and the name the owner entered on a
+ * People record, only when it is shaped like a name.
  *
  * A summary still says how to act on it. Where a reply asks for the request again with its work
  * named, the summary says the work is named with a hashtag and shows one (`hashtag`).
@@ -31,6 +34,7 @@ import type { Candidate, Outcome, SeatRoute } from '../intake/route.ts';
 import { REDACTED, shownId } from './starts.ts';
 import { effortShown } from '../intake/seat-rules.ts';
 import { LIMITS } from '../discord/limits.ts';
+import { renderCountLine, renderRunLine, renderWorkloadLine, type CountLine, type RunLine, type WorkloadLine } from './words.ts';
 
 export interface Reply { full: string[]; summary: SummaryLine[] }
 
@@ -115,12 +119,25 @@ const FIXED = {
   'reply-here': 'I will post the result here.',
   'run-finished': '**Finished.** The reply is in BB.',
   'run-failed': '**Failed.** The run stopped with an error. Details are in BB.',
+  // The harness seat (NM-3936, `harness.ts`): a question answered, or a request scoped, in its thread.
+  'seat-answering': '**Looking into it.** I will answer here. Nothing was started.',
+  'seat-scoping': '**A few questions first.** I will ask them here. Nothing was started yet.',
+  'seat-answered': '**Answered.** This channel shows summaries only, so the answer is in BB.',
+  'seat-scoped': '**Scoped.** The scoped request is in BB. This channel shows summaries only, so `start` here starts nothing.',
+  'seat-reply': 'Nothing was sent: the message you replied to would not reach the harness. Send it here as a plain message.',
+  'seat-busy': 'I am still answering your last message. Send this again once the answer is here.',
+  'seat-unseen': 'The scoped request was not shown here in full, so nothing was started. Read it in BB.',
+  'seat-start': 'Reply `start` here to start it as written. Anything else goes on with the conversation.',
+  'seat-nothing': 'There is no scoped request to start yet. Answer the questions above first.',
+  'seat-failed': '**Failed.** I could not answer. Details are in BB.',
   'not-confirmed': '**Not confirmed.** BB did not confirm the start, and I will not retry it. It holds its task until BB shows the thread or you clear it.',
   'bb-refused': '**Not started.** BB refused the start, and nothing is running. Send it again to retry.',
   'setup-off': `**No route.** I could not read the routing setup. ${NOTHING_STARTED} The owner can check the registry path in plugin settings.`,
   'setup-on': `**No route.** I could not read the routing setup. ${NOTHING_WAS_STARTED} The owner can check the registry path in plugin settings.`,
-  'typed-off': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_STARTED}`,
-  'typed-on': `**Not read.** I read only what you type yourself, not replies, forwards or quotes. Send it as a plain message. ${NOTHING_WAS_STARTED}`,
+  'typed-off': `**Not read.** I read no forward or quote, and a reply only if it mentions me. Mention me, or send a plain message. ${NOTHING_STARTED}`,
+  'typed-on': `**Not read.** I read no forward or quote, and a reply only if it mentions me. Mention me, or send a plain message. ${NOTHING_WAS_STARTED}`,
+  'reply-deleted': 'The message you replied to was deleted, so the run has your request alone.',
+  'reply-unreadable': 'I could not read the message you replied to, so the run has your request alone.',
   reach: 'In the channel I read only messages that mention me.',
   'not-read': `Not read: a tag before the end. ${TAG_PLACE}`,
   // Steering a run from its Discord thread (FV-16, `steer.ts`).
@@ -132,6 +149,7 @@ const FIXED = {
   'steer-approval-waiting': 'This run waits on an approval, so nothing was sent. Give it in BB.',
   'steer-question': 'This run waits on a question, so nothing was sent. Pick an option on the card, or answer in BB.',
   'steer-redacted': 'I removed a secret or private link from your reply, so nothing was sent. Send it again without it.',
+  'steer-reply': 'Nothing was sent: the message you replied to would not reach the run. Send it here as a plain message.',
   'steer-images': 'Images do not reach a run from Discord, so nothing was sent. Add them in BB.',
   'steer-unread': 'I could not read BB, so nothing was sent. Try again.',
   'steer-refused': 'BB did not take it, so nothing was sent. Try again.',
@@ -147,6 +165,23 @@ const FIXED = {
   spawned: '**Spawned.** It has its own thread.',
   'spawned-unthreaded': '**Spawned.** Its thread could not be opened, so follow it in BB.',
   ...Object.fromEntries((Object.keys(SPAWN_WHY) as SpawnWhy[]).map(w => [`spawn-${w}`, `**Not spawned.** ${SPAWN_WHY[w]}`])) as Record<`spawn-${SpawnWhy}`, string>,
+  // The words typed at the bot (FV-60, FV-67, `words.ts`).
+  'help-ask': '**Ask:** post what you need and mention me, such as `Fix the login copy #chore`. I start a run or ask which kind of work it is.',
+  'help-steer': '**Steer:** reply in a run\'s thread to send it a message. Answer its questions with the buttons on its card.',
+  'help-stop': '**Stop:** press Stop on the run\'s card. Mention me with `status`, `mine` or `workload` to see what is going.',
+  'status-all': '**Open runs from Discord.**',
+  'status-own': '**Your open runs from Discord.**',
+  'status-none-all': '**Open runs from Discord.** None right now.',
+  'status-none-own': '**Your open runs from Discord.** None right now.',
+  'mine-head': '**Your last runs from Discord.**',
+  'mine-none-capped': '**Your last runs from Discord.** None among the newest starts I read.',
+  'words-capped': 'Only the newest starts from Discord were read; older ones are not counted.',
+  'mine-none': '**Your last runs from Discord.** You have started none from Discord in the last 30 days.',
+  'workload-all': '**Workload.** Open runs and pull requests per person.',
+  'workload-own': '**Your workload.** Open runs and pull requests.',
+  'workload-off': '**Workload.** Factory did not answer, so nothing was counted. Check that the Factory plugin is running.',
+  'workload-partial': 'Some sources could not be read, so their counts show as unknown.',
+  'workload-hidden': 'Runs started in someone\'s own BB are not visible here, which is not the same as idle.',
 } as const;
 type Fixed = keyof typeof FIXED;
 /**
@@ -175,6 +210,16 @@ export type SummaryLine =
   | { thread: ThreadLabel }
   /** The seat of an unconfirmed start on a provider other than Claude Code and Codex, to check on the Seats page. */
   | { seatCheck: { seat: string; provider: string } }
+  /** A run's line for `status` or `mine` (`words.ts`). */
+  | { runLine: RunLine }
+  /** A person's line for `workload` (`words.ts`). */
+  | { workloadLine: WorkloadLine }
+  /** A count after a word's lines: more runs, runs in other channels, runs BB could not read, more people. */
+  | { countLine: CountLine }
+  /** A blank line: ends a list, so the line after it is not read as part of its last item. */
+  | { gap: true }
+  /** How many messages of context a start from a reply or a thread left out because the seal changed them (NM-3934). */
+  | { leftOut: number }
   /**
    * A Discord thread the bot opened, as a link: Discord's ids for its server and the thread, both
    * snowflakes. `to` says which: a spawned run's own thread, or the thread it was spawned from.
@@ -207,6 +252,7 @@ export function renderSummary(lines: SummaryLine[]): string {
       return reasons.length ? [`**Skipped ${reasons.length === 1 ? '1 file' : `${reasons.length} files`}:**`, bullets(reasons.map(r => skipWords(r, max)))] : [];
     }
     if ('clearStart' in l) return /^\d{17,20}$/.test(l.clearStart) ? [`If BB has no such thread: \`bb discord-notifications clear-start ${l.clearStart}\`.`] : [];
+    if ('leftOut' in l) return Number.isSafeInteger(l.leftOut) && l.leftOut > 0 ? [leftOutLine(l.leftOut)] : [];
     if ('seatCheck' in l) return NAME.test(l.seatCheck.seat) && NAME.test(l.seatCheck.provider) ? [seatCheck(l.seatCheck)] : [];
     if ('hashtag' in l) return NAME.test(l.hashtag) ? [`A hashtag is \`#\` and the name, for example \`#${l.hashtag}\`.`] : ['A hashtag is `#` and the name.'];
     if ('link' in l) {
@@ -214,6 +260,10 @@ export function renderSummary(lines: SummaryLine[]): string {
       return link ? [l.link.to === 'child' ? `Thread: ${link}` : l.link.to === 'retried' ? `Retry of: ${link}` : l.link.to === 'followed' ? `Follow-up of: ${link}` : `Spawned from: ${link}`] : [];
     }
     if ('thread' in l) return [l.thread.title.replace(/\s+/g, ' ').trim().slice(0, LIMITS.threadName) || 'Request'];
+    if ('runLine' in l) return [renderRunLine(l.runLine)];
+    if ('workloadLine' in l) return [renderWorkloadLine(l.workloadLine)];
+    if ('countLine' in l) { const c = renderCountLine(l.countLine); return c ? [c] : []; }
+    if ('gap' in l) return [''];
     return Number.isSafeInteger(l.pick) && l.pick > 0 ? [`Reply with a number from 1 to ${l.pick}, or post a new message in the channel.`] : [];
   }).join('\n');
 }
@@ -223,6 +273,19 @@ export function renderSummary(lines: SummaryLine[]): string {
  * summary line, on one line and within Discord's 100 characters.
  */
 export const threadName = (label: ThreadLabel): string => renderSummary([{ thread: label }]);
+
+/**
+ * A word's reply (`words.ts`): typed lines only, so the full form is the summary form. `notRead`: the
+ * sources Factory named as not read, said by name only in the full form.
+ */
+export function wordReply(given: SummaryLine[], notRead: string[] = []): Reply {
+  // A line after a list would be read as part of its last item: a gap ends the list first.
+  const listed = (l: SummaryLine) => 'runLine' in l || 'workloadLine' in l;
+  const lines = given.flatMap((l, i): SummaryLine[] => (i > 0 && listed(given[i - 1]!) && !listed(l) ? [{ gap: true }, l] : [l]));
+  const full = renderSummary(lines).split('\n');
+  if (notRead.length) full.push(`Not read: ${notRead.join('; ')}`.replace(/\s+/g, ' ').slice(0, MAX_FIXED_REPLY));
+  return { full, summary: lines };
+}
 
 export function render(reply: Reply, level: 'full' | 'summary'): string {
   return level === 'full' ? reply.full.join('\n') : renderSummary(reply.summary);
@@ -501,6 +564,16 @@ export const notRetried = (why: string): Reply =>
  * anyone wrote, gets a fixed line in its place.
  */
 export const runFinished = (markdown: string): Reply => ({ full: [markdown], summary: [{ say: 'run-finished' }] });
+/** What the harness seat says when it takes a message on (`harness.ts`): fixed lines in both forms. */
+export const seatTaken = (kind: 'answer' | 'scope'): Reply => fixed(kind === 'answer' ? 'seat-answering' : 'seat-scoping');
+/** The harness seat's answer: its text in full, a fixed line in a summary. One with a scoped request says how to start it. */
+export const seatAnswer = (markdown: string, scoped: boolean): Reply => ({ full: [markdown], summary: [{ say: scoped ? 'seat-scoped' : 'seat-answered' }] });
+export const SEAT_START = FIXED['seat-start'];
+export const seatNothing = (): Reply => fixed('seat-nothing');
+export const seatBusy = (): Reply => fixed('seat-busy');
+export const seatReply = (): Reply => fixed('seat-reply');
+export const seatUnseen = (): Reply => fixed('seat-unseen');
+export const seatFailed = (): Reply => fixed('seat-failed');
 /** A run that ended in an error: a fixed line in both forms, never the run's text. */
 export const runFailed = (): Reply => fixed('run-failed');
 /** What a reply in a run's Discord thread came to when steering is on (`steer.ts`): a fixed line in both forms. */
@@ -517,6 +590,19 @@ export const unconfirmed = (s: { hostId: string; title: string; task: string | n
   full: [`**Not confirmed.** BB did not confirm the start, and I will not retry it. It may still be running on ${shownId(s.hostId)}${s.task ? `, and it holds ${s.task}` : ''}. Look in BB for "${s.title}". If it is not there, clear it with \`bb discord-notifications clear-start ${s.requestId}\`.${s.check ? ` ${seatCheck(s.check)}` : ''}`],
   summary: [{ say: 'not-confirmed' }, { task: s.task }, { clearStart: s.requestId }, ...(s.check ? [{ seatCheck: s.check }] : [])],
 });
+const leftOutLine = (n: number) => `Left out ${n === 1 ? '1 message' : `${n} messages`} of context that held a secret or private link.`;
+
+/**
+ * What a start from a reply or a thread could not give its run (NM-3934): the message replied to
+ * when it was gone, and how many messages of context the seal changed. Fixed lines, and a count.
+ */
+export function contextNotes(n: { replied: 'deleted' | 'unreadable' | null; leftOut: number }): Reply {
+  return join(
+    n.replied ? fixed(n.replied === 'deleted' ? 'reply-deleted' : 'reply-unreadable') : join(),
+    n.leftOut > 0 ? { full: [leftOutLine(n.leftOut)], summary: [{ leftOut: n.leftOut }] } : join(),
+  );
+}
+
 /** Made of the registry's seat name and BB's provider id, both typed values. */
 export const seatCheck = (c: { seat: string; provider: string }) =>
   `If BB refused it, the ${c.seat} seat may name a tier or effort BB no longer takes for ${shownId(c.provider)}. Change it on the Seats page.`;

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import type { DiscordCall } from './fakes/discord.ts';
+import { BOT_USER, type DiscordCall } from './fakes/discord.ts';
 import { gif, gifWith, jpeg, png, pngOf, webpLossy as webp } from './fakes/images.ts';
 import { AK, CH, hostSetup, JEV_KEY, PETER, STRANGER, until, type Host } from './fakes/host.ts';
 
@@ -224,7 +224,7 @@ test('no image is fetched for a message the gate refuses: an unlisted sender, a 
     const image = () => [attach(t, 'shot.png', png)];
     const ids: string[] = [];
     ids.push(t.send({ content: 'Fix it #chore', author: { id: STRANGER }, attachments: image() }));
-    ids.push(t.send({ content: 'Fix it #chore', type: 19, message_reference: { message_id: '1' }, referenced_message: { id: '1', author: { id: AK }, content: 'x', attachments: image() }, attachments: image() }));
+    ids.push(t.send({ content: 'Fix it #chore', type: 19, message_reference: { message_id: '1' }, referenced_message: { id: '1', author: { id: AK }, content: 'x', attachments: image() }, attachments: image(), mentions: [{ id: BOT_USER.id }] }));
     ids.push(t.send({ content: '', message_reference: { type: 1, message_id: '1' }, message_snapshots: [{ message: { content: 'Fix it #chore', attachments: image() } }] }));
     ids.push(t.send({ content: '> Fix it\n#chore', attachments: image() }));
     await t.harness.behavior.setSettings({ intakePaused: true });
