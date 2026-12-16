@@ -562,7 +562,10 @@ one message as a run's final reply is. The owner's later messages in that
 thread go to the same harness thread as its next message, quoted, and each
 gets the answer from the turn it started. One sent while an answer is still
 due, or while the harness thread is working (continued in BB), is refused, so
-every answer is posted for the message it answers. A harness thread that fails,
+every answer is posted for the message it answers. A Discord reply is not
+taken by the seat: it routes as before, with its context (NM-3934). In a
+seat's thread a Discord reply other than `start` is not sent on, and the
+sender is told to send a plain message. A harness thread that fails,
 or has not answered in 30 minutes, gets a short failure line, and the thread
 takes messages again.
 

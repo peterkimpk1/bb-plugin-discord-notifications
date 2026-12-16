@@ -826,8 +826,9 @@ export function createBotIntake(d: BotIntakeDeps) {
     // A question, or a request the classifier could not place, that would start a run as it is: the
     // harness seat takes it while it is available (NM-3936). Otherwise, or when its spawn fails, as before.
     // Only the owner's own words reach it, with no tag but a work tag: the harness thread runs with
-    // full permissions, held back by its brief alone (`harness.ts`).
-    const seatKind = why === null && !bound && e.authorId === owner && onlyWork(c.parsed.spec) && d.harness && !d.starts?.store.get(e.id) ? harnessKind(c, context) : null;
+    // full permissions, held back by its brief alone (`harness.ts`). A Discord reply carries context
+    // (NM-3934) the harness thread would not see, so it routes as before.
+    const seatKind = why === null && !bound && !e.reply && e.authorId === owner && onlyWork(c.parsed.spec) && d.harness && !d.starts?.store.get(e.id) ? harnessKind(c, context) : null;
     if (seatKind) {
       const taken = await harnessFor(e, c, seatKind, channel, Object.keys(context.registry.work), signal);
       if (taken) return taken;
@@ -956,6 +957,8 @@ export function createBotIntake(d: BotIntakeDeps) {
       if (!seat.proposal) return { state: 'replied', why: 'harness seat: there is no scoped request to start', reply: say.seatNothing(), label: none, row: null };
       return scopedFor(e, claim, channel, bound, seat.proposal, signal);
     }
+    // A Discord reply is not sent on: the message it replies to would not reach the harness thread (as for a run, `steer.ts`).
+    if (e.reply) return { state: 'refused', why: 'harness seat: a Discord reply, and the message it replies to would not reach the harness thread', reply: say.seatReply(), label: none, row: null };
     if (seat.waiting) return busy;
     if (!await d.harness!.available(signal)) return null;
     let since: number;

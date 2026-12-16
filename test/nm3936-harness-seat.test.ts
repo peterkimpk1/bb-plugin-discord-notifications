@@ -11,7 +11,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { AK, ceiling, hostSetup, JEV_KEY, PETER, until, type Host } from './fakes/host.ts';
+import { AK, ceiling, hostSetup, JEV_KEY, nextId, PETER, until, type Host } from './fakes/host.ts';
+import { BOT_USER } from './fakes/discord.ts';
 import { DEFAULT_HARNESS_MODEL, HARNESS_PROVIDER, proposalOf } from '../src/bot/harness.ts';
 import { createSealer } from '../src/egress.ts';
 
@@ -367,6 +368,45 @@ test('a reply is not sent into a harness thread that is working', async () => {
     await settled(t, more);
     assert.equal(stateOf(t, more)!.state, 'refused', stateOf(t, more)!.detail);
     assert.equal(sends(t).length, before);
+  } finally { await t.stop(); }
+});
+
+// The merge train (NM-3934 under NM-3936): a Discord reply carries context the harness thread would not see.
+const discordReply = (content: string, over: Record<string, unknown> = {}) => ({
+  content, type: 19, message_reference: { message_id: nextId() }, referenced_message: { id: nextId(), author: { id: AK }, content: 'The other page' }, ...over,
+});
+
+test('a Discord reply that mentions the bot is not taken by the harness: it routes as before, with its context', async () => {
+  const t = await live();
+  try {
+    harness(t);
+    unsure(t);
+    const q = t.send(discordReply(`<@${BOT_USER.id}> The login page looks off`));
+    await settled(t, q);
+    // Today's route for an unclear request: the question, with numbers that start it.
+    assert.equal(stateOf(t, q)!.state, 'asked', stateOf(t, q)!.detail);
+    await until(() => t.repliesIn(q).length === 1);
+    assert.match(t.repliesIn(q)[0]!, /^\*\*Which kind of work is this\?\*\*/);
+    assert.doesNotMatch(stateOf(t, q)!.detail, /harness seat/);
+    assert.equal(t.rows('SELECT 1 FROM bot_harness').length, 0);
+    assert.ok(spawned(t).every(s => s.providerId !== HARNESS_PROVIDER));
+  } finally { await t.stop(); }
+});
+
+test('a Discord reply in a harness thread is not sent on, but start still starts', async () => {
+  const t = await live();
+  try {
+    const { q } = await scoped(t);
+    const before = sends(t).length;
+    const more = t.send({ ...discordReply('Also the footer'), channel_id: q });
+    await settled(t, more);
+    assert.equal(stateOf(t, more)!.state, 'refused', stateOf(t, more)!.detail);
+    await until(() => t.repliesIn(q).some(r => /would not reach the harness/.test(r)));
+    assert.equal(sends(t).length, before);
+    const go = t.send({ ...discordReply('start'), channel_id: q });
+    await settled(t, go);
+    assert.equal(stateOf(t, go)!.state, 'started', stateOf(t, go)!.detail);
+    assert.equal(starts(t).length, 1);
   } finally { await t.stop(); }
 });
 

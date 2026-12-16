@@ -124,6 +124,7 @@ const FIXED = {
   'seat-scoping': '**A few questions first.** I will ask them here. Nothing was started yet.',
   'seat-answered': '**Answered.** This channel shows summaries only, so the answer is in BB.',
   'seat-scoped': '**Scoped.** The scoped request is in BB. This channel shows summaries only, so `start` here starts nothing.',
+  'seat-reply': 'Nothing was sent: the message you replied to would not reach the harness. Send it here as a plain message.',
   'seat-busy': 'I am still answering your last message. Send this again once the answer is here.',
   'seat-unseen': 'The scoped request was not shown here in full, so nothing was started. Read it in BB.',
   'seat-start': 'Reply `start` here to start it as written. Anything else goes on with the conversation.',
@@ -549,6 +550,7 @@ export const seatAnswer = (markdown: string, scoped: boolean): Reply => ({ full:
 export const SEAT_START = FIXED['seat-start'];
 export const seatNothing = (): Reply => fixed('seat-nothing');
 export const seatBusy = (): Reply => fixed('seat-busy');
+export const seatReply = (): Reply => fixed('seat-reply');
 export const seatUnseen = (): Reply => fixed('seat-unseen');
 export const seatFailed = (): Reply => fixed('seat-failed');
 /** A run that ended in an error: a fixed line in both forms, never the run's text. */
