@@ -1438,7 +1438,8 @@ It prints the state the request settled in, why, the request's id, its Discord
 thread and the BB thread it started (`--json` adds `final`). It exits 0 for
 `started` and for a request still open: `asked` (the answer in its Discord
 thread starts it), `unconfirmed` (BB has not confirmed the thread yet), or
-`queued`/`handling` after two minutes. Do not send an open request again: each
+`queued`/`handling` after 20 seconds (under the 25 seconds BB's MCP `run` tool
+allows a call). Do not send an open request again: each
 call posts a new message, which is a second request. It exits 1 for a request
 that ended without starting.
 
