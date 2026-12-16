@@ -15,6 +15,7 @@ import { ROLE_MIGRATIONS } from './bot/roles.ts';
 import { RUN_REPLY_MIGRATIONS } from './bot/run-replies.ts';
 import { TEAM_FEED_EVIDENCE_MIGRATIONS, TEAM_FEED_MIGRATIONS } from './team-feed/store.ts';
 import { EVIDENCE_MIGRATIONS } from './evidence/collect.ts';
+import { OUTSIDE_MIGRATIONS } from './intake/outside.ts';
 
 /** The plugin database handle, typed from the SDK so plugin code never imports the driver. */
 export type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -71,6 +72,7 @@ export const MIGRATIONS: string[] = [
   ...EVIDENCE_MIGRATIONS,
   ...TEAM_FEED_EVIDENCE_MIGRATIONS,
   ...SENDER_MIGRATIONS,
+  ...OUTSIDE_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

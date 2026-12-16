@@ -18,7 +18,7 @@ const notice: Notice = { kind: 'question', threadId: 'thr_test', projectId: 'pro
 function question(origin: 'provider' | 'plugin', id = 'q1'): Interaction {
   const base = { id, threadId: 'thr_test', turnId: 'turn_test', createdAt: 1000,
     status: 'pending' as const, statusReason: null, resolvedAt: null, resolution: null };
-  const questions = [{ id: 'destination', prompt: 'Which destination?', shortLabel: 'Destination', multiSelect: false, allowFreeText: true }];
+  const questions = [{ id: 'destination', prompt: 'Which destination?', shortLabel: 'Destination', multiSelect: false, allowFreeText: true, required: true }];
   return origin === 'provider' ? { ...base,
     providerId: 'claude-code', providerRequestId: id, providerThreadId: 'session_test',
     payload: { kind: 'user_question', questions } } : { ...base,

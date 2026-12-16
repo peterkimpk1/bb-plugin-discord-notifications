@@ -739,6 +739,23 @@ thread; it gets `BB_THREAD_ID`, `BB_TASK_KEY`, `BB_TASK_NUMBER`,
 last line of output is `{"path": "/absolute/path"}`. With `"needsTask": true` a
 request without a task is not started in that project.
 
+The command runs through the environment provider `discord-project-command`,
+on BB's environment provider API 2 (NM-3938). BB hands `create` the
+environment, not the thread, and links the thread to it only after `create`
+returns. `BB_BRANCH_NAME` is BB's `branchName()`, asked for only when the
+command is about to run, and `BB_THREAD_ID` is the thread id it ends in: BB
+names a thread's branch `<prefix><slug(title)>-<threadId>`, or
+`<prefix><threadId>` with no title. Both are the values version 1 gave. An
+environment with no thread gets a branch named after the environment, runs no
+command, and fails with a line saying so. The path is the project's tooling's
+(`ownsPath: false`), so BB runs no setup script there and the provider never
+calls `setup(path)`; the path is known only once the command printed it, so
+there is no `locate()`. A create BB repeats for the same path key reuses the
+printed path, while it still exists, without running the command again. On
+API 2, BB no longer joins a path another live environment already holds: a
+command that prints such a path fails the start. Commands that name the
+worktree after the thread never do.
+
 The command runs in a process group of its own. When the call answers, the
 whole group is killed: at `timeoutMinutes`, when BB gives the call up, and when
 the command's shell has exited and left something running behind it. So nothing the
@@ -1222,6 +1239,44 @@ brief a run would use, and why. It runs nothing and records nothing. `--user` ch
 allow-list as that Discord user. `--channel history` uses every registry seat
 with no ceiling. `learn` runs the learning pass now. `seed` indexes BB history
 incrementally and classifies new seed messages.
+
+### Starting a run outside Discord (NM-3933)
+
+An agent or MCP client that starts work for a person calls this in place of
+`bb thread spawn`:
+
+```sh
+bb discord-notifications start "Tidy the dated fixture records #chore" --person Peter --channel factory --json
+```
+
+`--person` is a name or Discord user id from the People page; `--channel` a
+channel name from the Channels page. The bot posts the request in that channel
+as its own message, with a line naming the person and no mention, and the
+message is then that person's own Discord message that mentions the bot: the
+same ledger row, route, start gate, thread and card. It refuses, posting
+nothing, a person with no People record, a collaborator while collaborators may
+not start runs, a channel with no Discord channel, a request the sealer would
+change, a request that quotes a line (`> `, outside code), the bot not running,
+intake paused or starting off. Called from inside a run this plugin started, it
+starts work only for that run's starter. Everything else is the start gate's,
+which answers in the request's thread as it does for a typed message.
+
+It prints the state the request settled in, why, the request's id, its Discord
+thread and the BB thread it started (`--json` adds `final`). It exits 0 for
+`started` and for a request still open: `asked` (the answer in its Discord
+thread starts it), `unconfirmed` (BB has not confirmed the thread yet), or
+`queued`/`handling` after two minutes. Do not send an open request again: each
+call posts a new message, which is a second request. It exits 1 for a request
+that ended without starting.
+
+A root BB thread started any other way (over BB's MCP endpoint, in BB, by
+another plugin, or a fork) has no gate record. A hidden helper thread is not
+counted. The plugin logs each once as **started
+outside intake**, with its machine, provider and model and no text
+(`intake_outside`, `src/intake/outside.ts`), and counts them in `status`
+(`intake.outsideIntake`) and on the Intake page. Nothing stops such a start: the
+count measures how often the door is bypassed. Factory names the person for a
+start made through the command, and shows **Outside intake** for the rest.
 
 ### Order of decisions
 

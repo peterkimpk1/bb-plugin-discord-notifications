@@ -466,6 +466,29 @@ export function createBotIntake(d: BotIntakeDeps) {
   }
 
   /**
+   * A request made with the `start` command (NM-3933): the bot's own message in the channel that
+   * carries it, admitted as its person's own message that mentions the bot. From here it is that
+   * message typed in the channel: the same settings check now, the same 👀, and the same handling,
+   * routing, ledger row, start gate, thread and card. The text is the request as given, never the
+   * bot's message around it. A message the settings check would not read is settled as the gate
+   * settles one on arrival.
+   */
+  function admitCommand(c: { id: string; channelId: string; authorId: string; text: string }): { kind: 'admitted' } | { kind: 'settled'; state: Refusal; why: string } {
+    const asked: Asked = { id: c.id, channelId: c.channelId, authorId: c.authorId, mentioned: true };
+    const no = allowed(asked, view());
+    if (no) {
+      d.store.dispose(asked, no.state, no.why, now());
+      return { kind: 'settled', ...no };
+    }
+    const e: Envelope = { id: c.id, channelId: c.channelId, authorId: c.authorId, where: 'channel', text: c.text, mentioned: true };
+    d.store.transaction(() => {
+      if (d.store.admit(e, now())) react(e, e.id, 'seen', 'seen');
+    });
+    d.queued?.();
+    return { kind: 'admitted' };
+  }
+
+  /**
    * Handles one admitted message the caller took with `store.begin`. Resolves once it is settled.
    * Rejects when `signal` aborts or something fails before the commit; then nothing was done, except
    * a start record, which the next pass finds.
@@ -1473,6 +1496,6 @@ export function createBotIntake(d: BotIntakeDeps) {
     return write.threadId === origin.id && (write.under === null || write.under.channelId === origin.channelId);
   }
 
-  return { admit, fetch, handle, interrupt, sendable, anchor, endUnended, view, press: { check: checkPress, admit: admitPress }, retry: { possible: retryPossible, admit: admitRetry } };
+  return { admit, admitCommand, fetch, handle, interrupt, sendable, anchor, endUnended, view, press: { check: checkPress, admit: admitPress }, retry: { possible: retryPossible, admit: admitRetry } };
 }
 export type BotIntake = ReturnType<typeof createBotIntake>;

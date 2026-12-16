@@ -609,6 +609,26 @@ export async function botOpenThread(o: BotHttp, channelId: string, name: string,
   return { kind: 'opened', id: thread.data.id, guildId: thread.data.guild_id };
 }
 
+/** What posting the bot's own channel message came to, read as `OpenedThread` is: only `refused` is known to have posted nothing. */
+export type PostedMessage = { kind: 'posted'; id: string } | { kind: 'refused'; error: string } | { kind: 'unknown'; error: string };
+const postedSchema = z.object({ id: z.string().regex(SNOWFLAKE), channel_id: z.string() }).passthrough();
+
+/**
+ * Create Message: `POST /channels/{channel}/messages`, the bot's own message in a text channel, which
+ * mentions no one. It carries a request made through the `start` command (NM-3933): the thread and the
+ * run's card then open under it, as under a request typed in the channel.
+ */
+export async function botPostMessage(o: BotHttp, channelId: string, content: Sealed<string>, signal: AbortSignal): Promise<PostedMessage> {
+  if (!SNOWFLAKE.test(channelId)) return { kind: 'refused', error: 'The channel id is invalid' };
+  const outcome = await discordRequest(new URL(`${API}/channels/${channelId}/messages`), 'POST',
+    { content: open(content), allowed_mentions: { parse: [], users: [] } }, [], signal,
+    { limiter: o.limiter, scope: botScope(o.token), route: `messages:${channelId}`, headers: { Authorization: `Bot ${o.token}` }, ...(o.fetch ? { fetch: o.fetch } : {}) });
+  if (!outcome.ok) return outcome.ambiguous ? { kind: 'unknown', error: outcome.error } : { kind: 'refused', error: outcome.error };
+  const message = postedSchema.safeParse(outcome.json);
+  if (!message.success || message.data.channel_id !== channelId) return { kind: 'unknown', error: 'Discord did not answer with a message in that channel' };
+  return { kind: 'posted', id: message.data.id };
+}
+
 /** `ambiguous` and `held` mean what they mean on a `TransportResult`. */
 export type Delivery = { ok: true } | { ok: false; retryMs: number | null; error: string; ambiguous?: boolean; held?: boolean };
 

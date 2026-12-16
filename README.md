@@ -43,6 +43,18 @@ will not be sent again; `test` exits non-zero for `failed` and `unknown`.
 Status and logs never print the webhook URL or its token.
 
 ```sh
+bb discord-notifications start "<request>" --person <name or Discord id> --channel <channel> [--json]
+```
+
+`start` (NM-3933) is what an agent or MCP client calls in place of `bb thread
+spawn` when it starts work for a person. The bot posts the request in the
+channel as its own message, which mentions no one, and from there it is that
+person's own Discord message: the same ledger row, route, start gate, thread
+and card. A root BB thread started any other way is logged once as **started
+outside intake** (its machine, provider and model, no text), and counted in
+`status` and on the Intake page. Nothing stops such a start.
+
+```sh
 bb discord-notifications preview --file reply.md [--event ui] [--image shot.png#"alt text"]
 bb discord-notifications sample [--again]
 ```
@@ -369,7 +381,8 @@ enforces that line. The bot never sends into a BB thread. A project can name its
 environment command (`src/bot/workspace.ts`, run on the machine by `host.ts`
 in a process group of its own, which is killed whole when the call answers;
 the result is the shell's own exit, and an exit seen after the deadline is a
-timeout whatever its code: `src/host/run.ts`).
+timeout whatever its code: `src/host/run.ts`), through an environment
+provider on BB's environment provider API 2.
 The message grammar, commands, settings and safety rules are in
 `skills/discord-notifications/SKILL.md`.
 
