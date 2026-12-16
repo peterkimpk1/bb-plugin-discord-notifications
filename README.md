@@ -361,6 +361,15 @@ Factory could not read is named to the owner only. A word's reply thread is
 not bound to a request, so Factory does not list it. The owner's `workload` and
 `status` are posted in the thread under their message, so everyone who can
 read that channel sees them.
+
+A Discord reply that mentions the bot is read like a new message (NM-3934):
+its own text is the request, and its brief quotes the message it replies to
+under the author's People name, after up to 10 messages the bot stored before
+it in that channel, as context and not as the request. A spawn command carries
+its thread's stored messages the same way. Context comes only from the sealed
+copies the plugin already stored, never from Discord at start time; a context
+message the seal changed is left out and counted in the reply. A forward, and
+a reply with no mention typed in it, are still refused.
 With `discordCollaboratorStarts` on too (the default, FV-14), a collaborator's
 own typed message starts a run without the owner's say, under the same rules:
 on the machine their People record names and never another, in its projects,

@@ -763,6 +763,8 @@ export function createSteering(d: SteerDeps) {
     if (finishedRun(run, stopOf(runId))) return out('refused', 'the run has finished', 'steer-finished');
     if (asksApproval(e.text)) return out('refused', 'it asks to merge, deploy, approve or touch production', 'steer-approval');
     if (run.waiting.some(w => w.kind === 'approval')) return out('refused', 'the run waits on an approval', 'steer-approval-waiting');
+    // The message a Discord reply replies to would not reach the run, so the reply would say less than its sender meant (NM-3934).
+    if (e.reply) return out('refused', 'it is a Discord reply, and the message it replies to would not reach the run', 'steer-reply');
     if (!facts.unchanged) return out('refused', 'the sealer changed the text', 'steer-redacted');
     const text = e.text.trim();
     if (!text) return out('refused', 'it has no text, and images do not reach a run', 'steer-images');

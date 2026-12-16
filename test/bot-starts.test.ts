@@ -12,6 +12,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AK, CH, hostSetup, NO_RECORD, notifyHook, PETER, registryPath, until, type Host } from './fakes/host.ts';
+import { BOT_USER } from './fakes/discord.ts';
 
 const setup = hostSetup(createFakePluginHost as never);
 /** Starting runs on, the channel starting chores and small UI work. */
@@ -177,7 +178,7 @@ test('only the owner\'s own typed text starts a run: every other source is refus
     const q = await said(t, '> Fix the dated marketing test #chore');
     assert.match(q.reply, /^\*\*Not read\.\*\*[\s\S]*Nothing was started\./);
     t.send({ content: 'Fix the dated marketing test #chore', message_reference: { type: 1, message_id: other, channel_id: CH } });
-    t.send({ content: 'Fix the dated marketing test #chore', type: 19, message_reference: { type: 0, message_id: other, channel_id: CH }, referenced_message: null });
+    t.send({ content: 'Fix the dated marketing test #chore', type: 19, message_reference: { type: 0, message_id: other, channel_id: CH }, referenced_message: null, mentions: [{ id: BOT_USER.id }] });
     t.send({ content: 'Fix the dated marketing test #chore', webhook_id: '999999999999999999' });
     t.send({ content: 'Fix the dated marketing test #chore', author: { id: PETER, bot: true } });
     t.send({ content: 'Fix the dated marketing test #chore', edited_timestamp: '2026-12-02T00:00:00Z' });

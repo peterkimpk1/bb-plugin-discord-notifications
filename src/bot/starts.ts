@@ -70,7 +70,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Db } from '../db.ts';
 import type { Sealer } from '../egress.ts';
 import { bounded } from '../lifecycle.ts';
-import { buildBrief, startTier } from '../intake/brief.ts';
+import { buildBrief, startTier, type BriefContext } from '../intake/brief.ts';
 import { requestTitle } from '../intake/title.ts';
 import { PERMISSION_MODES, PULL_REQUEST_LIMITS, RUN_PERMISSION_MODE, RUN_PULL_REQUEST, type PermissionMode, type PullRequestLimit } from '../intake/channels.ts';
 import { channelFor, type Person } from '../intake/people.ts';
@@ -273,6 +273,11 @@ export interface StartAsk {
    * none. The new run is no child of the old one.
    */
   retry?: RetryOf;
+  /**
+   * What was said before a request sent as a Discord reply or in a thread (NM-3934), from the copies
+   * the plugin stored when each message arrived. It goes in the brief as context, never as the request.
+   */
+  context?: BriefContext;
 }
 
 export interface RetryOf { thread: string; origin: string; runId: string }
@@ -616,6 +621,7 @@ export function startGate(ask: StartAsk, facts: StartFacts, v: StartView): Verdi
         collaborator, request: ask.classified.text, startedFromDiscord: true, whole: true, permissionMode,
         ...(collaborator ? { requester: { name: person.name, discordUserId: person.discordUserId, githubLogin: person.githubLogin } } : {}),
         ...(ask.classified.images > 0 ? { images: ask.classified.images } : {}),
+        ...(ask.context ? { context: ask.context } : {}),
       }),
       parentThreadId: from?.runId ?? null,
     },

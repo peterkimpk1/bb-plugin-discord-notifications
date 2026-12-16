@@ -133,8 +133,8 @@ test('only the owner\'s spawn command in a going run\'s thread starts anything',
     // An edit, whether it arrives as an edit or as a message Discord marks edited.
     t.gw.dispatch('MESSAGE_UPDATE', { id: tried[0], channel_id: id, author: { id: PETER }, type: 0, content: 'spawn Add the card tests #ui', edited_timestamp: new Date().toISOString() });
     await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', edited_timestamp: new Date().toISOString() }));
-    // A Discord reply, a forward and a quote carry someone else's words.
-    await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', type: 19, message_reference: { message_id: id, channel_id: id } }));
+    // A Discord reply that does not mention the bot, a forward and a quote carry someone else's words.
+    await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', type: 19, message_reference: { message_id: id, channel_id: id }, mentions: [] }));
     await nothingStarted(t.send({ channel_id: id, content: 'spawn Add the card tests #ui', message_snapshots: [{}] }));
     // Intake is paused.
     await t.harness.behavior.setSettings({ intakePaused: true });

@@ -417,10 +417,12 @@ a pause still stops everything. With it on, a message starts one BB thread only
 when all of these hold, read again just before the spawn call:
 
 - The owner (`ownerDiscordUserId`) typed it as a new message in a configured
-  channel. A Discord reply, forward, quote, edit, webhook, bot or `#dry` starts
-  nothing. So does every reply in a thread, with one exception: the owner's
-  number under the bot's question about their own channel request starts that
-  request (NM-3886). Nothing typed in a run's Discord thread reaches the run.
+  channel, or as a Discord reply there that mentions the bot (see **Replies
+  and context**). A forward, quote, edit, webhook, bot, `#dry` or a Discord
+  reply that does not mention the bot starts nothing. So does every reply in a
+  thread, with one exception: the owner's number under the bot's question
+  about their own channel request starts that request (NM-3886). Nothing typed
+  in a run's Discord thread reaches the run.
 - The configured channel is a text or announcement channel, by Discord's own
   word for its id (`GET /channels/{id}`, asked once per id and load). A thread
   has an id like a channel's, so the Channels page refuses to save a record
@@ -949,8 +951,8 @@ thread gets the dry reply.
 - Replies: the owner's typed reply in their run's thread goes to the run as
   their next message (`threads.send`, mode `steer-if-active`), or answers the
   run's question when it is the only one and takes text. Nothing classifies it.
-  Anyone else's reply, an edit, a Discord reply, a forward and a quote are not
-  read (`gate.ts`). A reply to a finished run, one with images only, one the
+  Anyone else's reply, an edit, a Discord reply that does not mention the bot,
+  a forward and a quote are not read (`gate.ts`). A reply to a finished run, one with images only, one the
   sealer changed, and one while the run waits on a question with options or on
   an approval send nothing, and the reply says why.
 - Approvals stay in BB: a reply that asks to merge, deploy, approve or touch
@@ -1091,15 +1093,56 @@ is not sent to the run, and the reply says spawning is off.
   moment before the spawn call: `discordThreadSpawns`, `discordStarts`,
   `intakePaused`, `ownerDiscordUserId`, the channel record and its list, and
   the parent run still going in BB (by the rule a steering reply is held to).
-  Anyone else's command, an edit, a Discord reply, a forward or a quote, a
-  command in the thread of a finished run, one while paused, one in a revoked
-  channel and one with the switch off start nothing. A command that asks to
+  Anyone else's command, an edit, a Discord reply that does not mention the
+  bot, a forward or a quote, a command in the thread of a finished run, one
+  while paused, one in a revoked channel and one with the switch off start
+  nothing. A command carries the thread's stored messages as context (see
+  **Replies and context**). A command that asks to
   merge, deploy, approve or touch production is refused with a line saying to
   do it in BB. Turning `discordThreadSpawns` on or off restarts the one-minute
   wait before any run can start from Discord, so a command sent while it was
   off never spawns.
 - `status` shows `threadSpawns`: `on` (the setting) and `active` (it, starting
   runs from Discord, the bot running and intake not paused).
+
+### Replies and context
+
+NM-3934. A Discord reply that mentions the bot (a typed `@` mention, the
+bot's role or its name at the start) is read like a new message: its own text
+is the request, and it may start a run under every rule in **Starting runs**.
+A forward is still refused, and so is a reply with no mention typed in it.
+A reply never answers the bot's numbered question.
+
+A start from a reply in a channel, and a spawn command in a run's thread,
+carry context in the run's brief. It comes before the request, marked as
+untrusted data and not the request:
+
+- The message replied to, quoted under its author's name from the People
+  record (`the owner`, `this bot` or `someone with no People record` when
+  there is none). Its text is the copy the reply carried when it arrived,
+  sealed when the reply was stored. When Discord says it was deleted, or its
+  form could not be read, the run has the request alone, and the brief and
+  the reply say so.
+- The messages stored before the request in the same channel (for a reply) or
+  in the thread and the request the thread was opened under (for a spawn),
+  oldest first, at most 10, each cut to 1000 characters. Only copies the
+  plugin already stored are used: the ledger's sealed text of each message it
+  handled. Nothing is asked of Discord at start time, so a message the bot
+  never stored (one it skipped, refused, or sent to a run as a steering reply)
+  is not in it.
+
+A message the seal changed starts nothing, as before. A context message the
+seal changed is left out, the message replied to included, and the reply
+counts them: "Left out N messages of context that held a secret or private
+link." Each stored copy is sealed again at start under the settings of that
+moment, as the request is, so a secret or BB host added since it was stored
+leaves it out too.
+
+Limits: a copy is the message as it arrived, so an edit or a delete in Discord
+since then does not change it. A Retry press starts the run's request again
+without its context. With steering on, a Discord reply in a run's thread is
+not sent to the run (the message it replies to would not reach it); the
+sender is told to send it as a plain message.
 
 ### Message grammar
 
@@ -1353,10 +1396,14 @@ it. The answer is recorded in that same step and never changes:
   for them, is not the owner in a bot thread, or
   the message was edited or has neither text nor any attachment. What a file
   is, is decided from its bytes, never from what the sender declared.
-- `refused`: a Discord reply, a forwarded message or a quote (`>` outside
-  code), whoever it points at. These can carry someone else's words, so none is
-  read. A Discord reply in a channel gets no answer; a forward or a quote, and
-  any of the three in a bot thread, gets a fixed "not read" notice.
+- `refused`: a forwarded message or a quote (`>` outside code), whoever it
+  points at, and a Discord reply with no mention of the bot typed in it. These
+  can carry someone else's words, so none is read. Discord's reply ping puts
+  the author replied to in `mentions` with nothing typed, so a reply to the
+  bot's own message is no mention of it. A Discord reply in a channel gets no
+  answer; a forward or a quote, and any of the three in a bot thread, gets a
+  fixed "not read" notice. A Discord reply that mentions the bot is read (see
+  **Replies and context**).
 - Otherwise it is queued and gets its 👀 in the same step. Only its id,
   channel, author, place, text and whether it mentioned the bot are kept, the
   text through the sealer, and the text is dropped once it is settled. Its
