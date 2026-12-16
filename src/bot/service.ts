@@ -45,6 +45,7 @@ import { createHistory, historyProblems, type RegisterEnrollment, type HistoryPl
 import { createBotStore, tokenHash, type MessageState } from './store.ts';
 import { createArchiveSweep, recordCreatedRunThread } from './archive.ts';
 import { createRunReplies, type RunSource } from './run-replies.ts';
+import { createHarness, DEFAULT_HARNESS_MODEL, type HarnessSettings, type HarnessSource } from './harness.ts';
 import type { AttachmentSource, ClipShrinker, RunEvidence } from '../evidence/collect.ts';
 import { createKinds } from './kinds.ts';
 import { createRoleKeeper, notATag, type RoleSyncInput } from './roles.ts';
@@ -59,6 +60,8 @@ export interface BotSettings {
   /** The largest image intake keeps, in MiB (`intakeImageMaxMiB`). */
   imageMaxMiB: number;
   starts: StartSettings;
+  /** The harness seat (`discordHarness`, `discordHarnessModel`, NM-3936). Absent: off. */
+  harness?: HarnessSettings;
   /** Whether a run's card links to its BB thread (`discordCardBbLink`, NM-3887). */
   cardBbLink?: boolean;
   /** Steering a run from its Discord thread (`discordSteering`, `steer.ts`). Off by default. */
@@ -89,6 +92,8 @@ export interface LiveDeps {
   steer?: SteerSource;
   /** Factory's `workload_get`, for `workload` typed at the bot (`words.ts`). Without it the word says Factory did not answer. */
   workload?: AnswerDeps['workload'];
+  /** What the harness seat calls in BB (`harness.ts`). Without it no message goes to the seat, whatever the setting says. */
+  harness?: HarnessSource;
 }
 
 /** Test seams: a fake gateway socket and a fake HTTP transport. Production uses the runtime's own. */
@@ -175,6 +180,16 @@ export function createBot(
   });
   /** Looks at the runs for a final reply now, while the bot runs; null while it does not. */
   let checkReplies: (() => void) | null = null;
+  /** The harness seat (NM-3936): a question or an unclear request answered and scoped on `bb-harness`. */
+  const harness = live?.harness ? createHarness({
+    db: intake.db, seal: intake.seal, source: live.harness, catalog: live.catalog,
+    settings: () => settings.current().harness ?? { on: false, model: DEFAULT_HARNESS_MODEL },
+    works: () => { const reg = intake.registry(); return reg && !(reg instanceof RegistryError) ? Object.keys(reg.work) : []; },
+    inScope: ({ discordThreadId }) => { const t = store.thread(discordThreadId); return !!t && intake.channels.get(t.channel)?.discordChannelId === t.parentChannelId; },
+    delivery: outbox.delivery, paused: () => settings.current().paused, queued: () => outbox.wake?.(),
+  }) : null;
+  /** Looks for the harness seat's answers now, while the bot runs; null while it does not. */
+  let checkAnswers: (() => void) | null = null;
   // A role's name is reduced as it arrives to the work key it equals, of the registry's and every
   // recorded work type (`role-names.ts`); the directory never keeps the name.
   const directory = createDirectory(intake.db, intake.seal, () => {
@@ -271,6 +286,7 @@ export function createBot(
     ...(queue ? { claims: queue } : {}),
     ...(queue ? { openChild: (commandId: string, channelId: string, name: string, signal: AbortSignal) => openChild(queue, commandId, channelId, name, signal) } : {}),
     childBound: runThreadOpened,
+    ...(harness ? { harness, harnessChanged: () => checkAnswers?.() } : {}),
     intake, store, delivery: outbox.delivery, queued: () => outbox.wake?.(),
     ...(deps.classifyMs ? { classifyMs: deps.classifyMs } : {}), ...(deps.imagesMs ? { imagesMs: deps.imagesMs } : {}),
     ...(deps.spawnMs ? { spawnMs: deps.spawnMs } : {}), ...(deps.mono ? { mono: deps.mono } : {}), ...(deps.spacingMs ? { spacingMs: deps.spacingMs } : {}),
@@ -774,6 +790,15 @@ export function createBot(
         checkReplies = lookForReplies;
         lookForReplies();
         const repliesTimer = setInterval(lookForReplies, deps.repliesMs ?? 60_000);
+        // The harness seat's answers, with this run's token only, like a run's final reply.
+        const lookForAnswers = () => {
+          void harness?.sweep(() => !run.signal.aborted && settings.current().token === token, run.signal).catch(error => {
+            if (!run.signal.aborted) bb.log.warn(line(`discord harness answers: ${safeReason(error)}`));
+          });
+        };
+        checkAnswers = lookForAnswers;
+        lookForAnswers();
+        const answersTimer = setInterval(lookForAnswers, deps.repliesMs ?? 60_000);
         // Runs' cards are kept with this run's token only, like their final replies (`steer.ts`).
         steering?.attach(() => !run.signal.aborted && settings.current().token === token, run.signal);
         const cardsTimer = setInterval(() => steering?.look(), deps.cardsMs ?? 15_000);
@@ -822,6 +847,8 @@ export function createBot(
         }, run.signal).catch(e => `The gateway stopped: ${safeReason(e)}`);
         clearInterval(archiveTimer);
         clearInterval(repliesTimer);
+        clearInterval(answersTimer);
+        if (checkAnswers === lookForAnswers) checkAnswers = null;
         clearInterval(cardsTimer);
         if (checkReplies === lookForReplies) checkReplies = null;
         connection = null;
@@ -898,7 +925,7 @@ export function createBot(
       return sender.transport;
     },
     /** A thread this plugin started came to rest: its final reply is looked for now (`run-replies.ts`), and its card changes. */
-    runRested() { checkReplies?.(); steering?.changed(); },
+    runRested() { checkReplies?.(); checkAnswers?.(); steering?.changed(); },
     /** Something a run this plugin started shows changed in BB (a question, an approval): its card changes (`steer.ts`). */
     runChanged() { steering?.changed(); },
     /** Call from the settings listener. A new or removed token restarts the bot. */

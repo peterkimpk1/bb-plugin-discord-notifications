@@ -119,6 +119,17 @@ const FIXED = {
   'reply-here': 'I will post the result here.',
   'run-finished': '**Finished.** The reply is in BB.',
   'run-failed': '**Failed.** The run stopped with an error. Details are in BB.',
+  // The harness seat (NM-3936, `harness.ts`): a question answered, or a request scoped, in its thread.
+  'seat-answering': '**Looking into it.** I will answer here. Nothing was started.',
+  'seat-scoping': '**A few questions first.** I will ask them here. Nothing was started yet.',
+  'seat-answered': '**Answered.** This channel shows summaries only, so the answer is in BB.',
+  'seat-scoped': '**Scoped.** The scoped request is in BB. This channel shows summaries only, so `start` here starts nothing.',
+  'seat-reply': 'Nothing was sent: the message you replied to would not reach the harness. Send it here as a plain message.',
+  'seat-busy': 'I am still answering your last message. Send this again once the answer is here.',
+  'seat-unseen': 'The scoped request was not shown here in full, so nothing was started. Read it in BB.',
+  'seat-start': 'Reply `start` here to start it as written. Anything else goes on with the conversation.',
+  'seat-nothing': 'There is no scoped request to start yet. Answer the questions above first.',
+  'seat-failed': '**Failed.** I could not answer. Details are in BB.',
   'not-confirmed': '**Not confirmed.** BB did not confirm the start, and I will not retry it. It holds its task until BB shows the thread or you clear it.',
   'bb-refused': '**Not started.** BB refused the start, and nothing is running. Send it again to retry.',
   'setup-off': `**No route.** I could not read the routing setup. ${NOTHING_STARTED} The owner can check the registry path in plugin settings.`,
@@ -532,6 +543,16 @@ export const notRetried = (why: string): Reply =>
  * anyone wrote, gets a fixed line in its place.
  */
 export const runFinished = (markdown: string): Reply => ({ full: [markdown], summary: [{ say: 'run-finished' }] });
+/** What the harness seat says when it takes a message on (`harness.ts`): fixed lines in both forms. */
+export const seatTaken = (kind: 'answer' | 'scope'): Reply => fixed(kind === 'answer' ? 'seat-answering' : 'seat-scoping');
+/** The harness seat's answer: its text in full, a fixed line in a summary. One with a scoped request says how to start it. */
+export const seatAnswer = (markdown: string, scoped: boolean): Reply => ({ full: [markdown], summary: [{ say: scoped ? 'seat-scoped' : 'seat-answered' }] });
+export const SEAT_START = FIXED['seat-start'];
+export const seatNothing = (): Reply => fixed('seat-nothing');
+export const seatBusy = (): Reply => fixed('seat-busy');
+export const seatReply = (): Reply => fixed('seat-reply');
+export const seatUnseen = (): Reply => fixed('seat-unseen');
+export const seatFailed = (): Reply => fixed('seat-failed');
 /** A run that ended in an error: a fixed line in both forms, never the run's text. */
 export const runFailed = (): Reply => fixed('run-failed');
 /** What a reply in a run's Discord thread came to when steering is on (`steer.ts`): a fixed line in both forms. */

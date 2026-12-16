@@ -13,6 +13,7 @@ import { WORKSPACE_MIGRATIONS } from './bot/workspace.ts';
 import { DIRECTORY_MIGRATIONS } from './bot/directory.ts';
 import { ROLE_MIGRATIONS } from './bot/roles.ts';
 import { RUN_REPLY_MIGRATIONS } from './bot/run-replies.ts';
+import { HARNESS_MIGRATIONS } from './bot/harness.ts';
 import { TEAM_FEED_EVIDENCE_MIGRATIONS, TEAM_FEED_MIGRATIONS } from './team-feed/store.ts';
 import { EVIDENCE_MIGRATIONS } from './evidence/collect.ts';
 import { OUTSIDE_MIGRATIONS } from './intake/outside.ts';
@@ -73,6 +74,7 @@ export const MIGRATIONS: string[] = [
   ...TEAM_FEED_EVIDENCE_MIGRATIONS,
   ...SENDER_MIGRATIONS,
   ...OUTSIDE_MIGRATIONS,
+  ...HARNESS_MIGRATIONS,
 ];
 
 export function openDatabase(bb: Pick<BbPluginApi, 'storage'>): Db {

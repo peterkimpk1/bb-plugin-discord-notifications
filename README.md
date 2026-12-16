@@ -527,6 +527,68 @@ the plugin stops before it answers; reading the seats again afterwards can fail
 on its own without undoing it. The next start
 reads the new file; a run already started keeps its model.
 
+### Questions and scoping on the bb harness (FV-68)
+
+With `discordHarness` on (off by default, `src/bot/harness.ts`) and starting
+runs on, two kinds of message go to a BB thread on bb's harness provider
+(`bb-harness`), which runs in the bb server with no worktree and no machine:
+
+- a question: a message routed to the registry's `questionWork` (else the
+  criteria's, `triage`);
+- an unclear request: one the classifier read and scored below
+  `routeThreshold`, which would otherwise get "Which kind of work is this?".
+
+Only the owner's own message goes there, and only one that would start a run
+as it is: addressed to the bot, unchanged by the seal, with no tag but a work
+tag, and a route that fits the channel's and the owner's ceilings. A
+collaborator's message routes as before. The harness thread runs on
+`discordHarnessModel` (default `account-pool-claude/claude-haiku-5-5`), is
+filed under the project the message routed in, and is attributed to the
+request by `discordHarness` metadata, so nothing takes it for a run. Its brief
+lets it read BB and the Factory and forbids starting, messaging or stopping a
+thread, merging, pushing, deploying and answering an approval; the request is
+quoted as data. That is the brief's rule only: bb 0.52.0's harness offers the
+`full` permission mode alone, with shell, file and BB SDK tools on the bb
+server, and a spawn cannot narrow them. Only the owner's messages are sent to
+it, but anything it reads in BB and the Factory, which other people write
+(tasks, threads, collaborators' asks and pull requests), can steer it as well.
+Turn it on knowing that, and prefer a stronger model than the default for
+`discordHarnessModel`.
+
+The bot says "Looking into it" (a question) or "A few questions first" (an
+unclear request) in the Discord thread under the message. When the harness
+thread comes to rest, its last reply is posted there once, redacted and cut to
+one message as a run's final reply is. The owner's later messages in that
+thread go to the same harness thread as its next message, quoted, and each
+gets the answer from the turn it started. One sent while an answer is still
+due, or while the harness thread is working (continued in BB), is refused, so
+every answer is posted for the message it answers. A Discord reply is not
+taken by the seat: it routes as before, with its context (NM-3934). In a
+seat's thread a Discord reply other than `start` is not sent on, and the
+sender is told to send a plain message. A harness thread that fails,
+or has not answered in 30 minutes, gets a short failure line, and the thread
+takes messages again.
+
+For an unclear request, the harness thread asks its scoping questions, then
+ends a reply with `SCOPED REQUEST` and the request in one paragraph ending in
+one work tag. A scoped request with any other tag, a mention or `#dry` is not
+kept. The bot posts it under "Scoped request" with "Reply `start` here to
+start it as written". The owner's `start` starts that text as the request's
+own run, through the same start gate as any start (as a number
+picked under the bot's question does): the start record, thread and card are
+the request's, every ceiling, People record and limit holds, and the scoped
+text is the run's brief. It starts at most once, and a refusal is said in the
+thread as any refusal is. A channel that shows summaries never shows the
+scoped text, so `start` there starts nothing. After the run starts, the thread
+is the run's.
+
+The seat is used only while BB's provider list has `bb-harness` with that
+model. With the setting off, the harness signed out or missing, or a spawn BB
+did not take, the message routes exactly as before; turned off, the seat also
+lets go of the threads it took. A crash between the harness spawn and the
+commit that records it can leave a second harness thread, of which only the
+second is followed, and a crash after a follow-up was sent can send it again.
+
 ### Four work types, fallbacks and efforts (FV-42)
 
 The routing registry decides the work types. With the four-bucket registry

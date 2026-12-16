@@ -64,6 +64,8 @@ export interface FakeThread {
   model?: string;
   /** The pull request on the thread's environment, as the GitHub PR Status plugin's `pullRequests` gives it; unset is none. */
   pullRequest?: string;
+  /** How many turns BB has started in the thread: its last `turn/started` event's sequence number. Unset: BB's event log is not read. */
+  turns?: number;
 }
 /** A BB Tasks task. `liveStatus` is what BB Tasks recorded about an attachment, which may lag BB's own state for the thread. */
 export interface FakeTask { id: string; tracker: string; threads: { threadId: string; title: string; liveStatus: string }[] }
@@ -355,6 +357,14 @@ async function setupWith(createFakePluginHost: CreateFakeHost, settings: Record<
         const t = bbWorld.threads.find(x => x.id === threadId);
         if (t) { t.status = 'idle'; t.updatedAt = Date.now(); }
         return { ok: true };
+      },
+      // A thread's last `turn/started` event, for a thread whose turns a test counts. Any other read fails, as before.
+      events: {
+        list: async ({ threadId }: { threadId: string }) => {
+          const t = bbWorld.threads.find(x => x.id === threadId);
+          if (t?.turns === undefined) throw new Error('the fake BB keeps no event log for this thread');
+          return t.turns ? [{ seq: t.turns, type: 'turn/started' }] : [];
+        },
       },
       send: async (args: unknown) => {
         world.sends.push(args);
