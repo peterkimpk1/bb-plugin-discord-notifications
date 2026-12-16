@@ -5,7 +5,8 @@
  *
  * With it on, each run this plugin started from Discord, while it is going, has one card in the
  * Discord thread the bot opened for it (`card.ts`): its state, its task's GitHub issue, its pull
- * request, the question it waits on with an option per button, and Stop. The card is one message,
+ * request, its steps from the todo list BB keeps for it (at most five, NM-3889), the question it
+ * waits on with an option per button, and Stop. The card is one message,
  * edited in place, and an edit goes out only when what it shows changed: a burst of changes waits
  * `debounceMs` after the last one and becomes one edit, and a newer card replaces an edit still
  * waiting (a rate limit included, which the outbox waits out through `limiter.ts`). A run that
@@ -47,7 +48,7 @@ import { gitHubPullUrl } from '../discord/safety.ts';
 import type { Intake } from '../intake/service.ts';
 import { bounded, Stopped } from '../lifecycle.ts';
 import { bbThreadUrl } from '../notification.ts';
-import { asksApproval, bbLink, cardBody, cardKeep, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardView } from './card.ts';
+import { asksApproval, bbLink, cardBody, cardKeep, cardSteps, decodeButton, encodeButton, MAX_OPTIONS, MAX_QUESTIONS, retryClaim, runText, type CardOption, type CardSteps, type CardView } from './card.ts';
 import { allowed, mayReply, type Envelope, type GateView } from './gate.ts';
 import * as say from './replies.ts';
 import { BOT, replyLane } from './seam.ts';
@@ -65,6 +66,8 @@ export interface SteerSource {
   stop(input: { threadId: string }): Promise<unknown>;
   /** The pull request on an environment's branch: its row from the GitHub PR Status plugin. */
   pullRequest(input: { environmentId: string }): Promise<unknown>;
+  /** BB's status of one thread (`status.get`), read for the run's todo list, `pendingTodos`: the steps on its card (NM-3889). */
+  steps?(input: { threadId: string }): Promise<unknown>;
 }
 
 export interface SteerDeps {
@@ -143,6 +146,9 @@ const questionSchema = z.object({
   }).passthrough()).min(1),
 }).passthrough();
 const pullSchema = z.object({ outcome: z.literal('available'), pullRequest: z.object({ url: z.string() }).passthrough() }).passthrough();
+const stepsSchema = z.object({ pendingTodos: z.object({ items: z.array(z.unknown()) }).passthrough().nullable() }).passthrough();
+/** One step BB lists. One of another shape, or with a status this plugin does not know, is left off the card; the rest still show. */
+const stepSchema = z.object({ text: z.string(), status: z.enum(['completed', 'in_progress', 'pending']) }).passthrough();
 
 /** The private lines a press can get. Fixed text: none names anyone or anything a run wrote. */
 const PRIVATE = {
@@ -246,6 +252,8 @@ export function createSteering(d: SteerDeps) {
   const picking = new Map<string, Promise<void>>();
   /** Presses already handled, by interaction id: a delivery repeated by the gateway is not answered twice. */
   const pressed = new Set<string>();
+  /** The steps last read for each run's card, by its Discord thread: a read that fails shows these, so it changes nothing. */
+  const stepsShown = new Map<string, CardSteps | null>();
   let seq = 0;
 
   /** The gateway run cards are kept for, while there is one. */
@@ -368,6 +376,7 @@ export function createSteering(d: SteerDeps) {
     } else status = 'working';
     if (!finished && (stop?.state === 'stopping' || run.status === 'stopping')) notes.push('Stopping.');
 
+    const steps = run.gone ? null : await stepsOf(row.discord_id, row.run_id, signal);
     let prompt: string | null = null;
     let options: CardOption[] = [];
     let open = false;
@@ -411,12 +420,31 @@ export function createSteering(d: SteerDeps) {
     const view: CardView = {
       title: record.title, taskKey: record.task, status, issue: d.issueFor(record.task), pullRequest, prompt, notes,
       bb: run.gone ? null : bbThreadUrl(d.appUrl?.() ?? '', record.projectId, row.run_id),
-      options: full ? options : [], open, send, stop: !finished && stop === null, level, at: record.sentAt,
+      options: full ? options : [], open, send, steps, stop: !finished && stop === null, level, at: record.sentAt,
       retry: finished && (status === 'failed' || status === 'stopped') && retryable(row.discord_id, row.run_id),
     };
     const name = run.title && run.title !== record.title ? runName(run.title) : null;
     const approval = first?.kind === 'approval' || (first?.kind === 'question' && first.why === 'approval') ? first.interactionId : null;
     return { view, finished, approval, name };
+  }
+
+  /**
+   * The run's steps, from the todo list BB keeps for its thread (`cardSteps`). A read that fails or
+   * answers with something else gives what the card showed last, so the card is not edited for it.
+   */
+  async function stepsOf(discordId: string, runId: string, signal: AbortSignal): Promise<CardSteps | null> {
+    if (!d.bb.steps) return null;
+    try {
+      const read = stepsSchema.safeParse(await bounded(d.bb.steps({ threadId: runId }), signal, hostMs));
+      if (!read.success) return stepsShown.get(discordId) ?? null;
+      const items = (read.data.pendingTodos?.items ?? []).flatMap(raw => { const i = stepSchema.safeParse(raw); return i.success ? [{ text: i.data.text, status: i.data.status }] : []; });
+      const steps = cardSteps(items);
+      stepsShown.set(discordId, steps);
+      return steps;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return stepsShown.get(discordId) ?? null;
+    }
   }
 
   async function pullRequestOf(environmentId: string, signal: AbortSignal): Promise<string | null> {
@@ -465,10 +493,10 @@ export function createSteering(d: SteerDeps) {
         [{ part: 0, write: { kind: 'rename', threadId: id, name: decided.name }, body: { allowed_mentions: { parse: [], users: [] } }, files: [], rootReaction: null }], new Map()).queued;
       const root = cardRoot(id);
       // A run that finished before it had a card gets none, and is never looked at again.
-      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); return named; }
+      if (decided.finished && root === null) { queue.claim(finalKey(id), 'none', now()); stepsShown.delete(id); return named; }
       // Discord may show a card the outbox never heard back about: it is not posted again, and nothing
       // can edit it, so the run is left as it is.
-      if (root === 'unconfirmed') { if (decided.finished) queue.claim(finalKey(id), 'unconfirmed', now()); return named; }
+      if (root === 'unconfirmed') { if (decided.finished) { queue.claim(finalKey(id), 'unconfirmed', now()); stepsShown.delete(id); } return named; }
       let added = named;
       const payload = cardPayload(id, decided.view);
       const shown = JSON.stringify(payload.body);
@@ -489,7 +517,7 @@ export function createSteering(d: SteerDeps) {
         added = d.delivery.postOnce(`steer:needs:${id}:${one}`, false, null, `steer:${id}~needs${one}`, lane, BOT,
           [pingPayload(id, row.author_id, 'This run needs your approval. Open it in BB to decide.', decided.view.bb)], new Map()).queued || added;
       }
-      if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); progress.delete(id); }
+      if (decided.finished) { queue.claim(finalKey(id), 'card', now()); last.delete(id); answered.delete(id); progress.delete(id); stepsShown.delete(id); }
       return added;
     })();
   }

@@ -929,12 +929,22 @@ thread gets the dry reply.
   one (`trackerMirrorCache`, the absolute path to the mirror's
   `mirror-cache.json`, and `githubIssueRepo`, `owner/repo`; the link is
   rebuilt and checked as `https://github.com/owner/repo/issues/N`, never a BB
-  link), its pull request once it is ready, the question it waits on with one
-  button per option, and Stop. A run that finished before it had a card never
+  link), its pull request once it is ready, its steps, the question it waits
+  on with one button per option, and Stop. A run that finished before it had a card never
   gets one. Run text, the question, its option labels and an answer quoted on
   the card, goes through `runText` (`redactRunText` after the sealer) and the
   formatter's last pass. A summary-only channel's card shows fixed words and typed values only:
   no title, no question, no names.
+- Steps (NM-3889): the card lists the run's steps from the todo list BB keeps
+  for its thread (`status.get`, `pendingTodos`), at most five lines: one done
+  step, the current one marked and in bold (the first in progress, or else the
+  first not done), then what comes next; near the end more of what is done
+  fills the room. Each line is run text, sealed as above, and shown in a code
+  span, so no Markdown, masked link or bare link in it renders. A summary-only
+  channel shows the count alone (`3 of 8 done`). The steps are one more read
+  of BB per look at the card, so they change the card only through the edits
+  below; a read that fails keeps the steps shown last, and a step BB lists in a
+  shape the plugin does not know is left off.
 - Edits: a change waits `cardDebounceMs` (2 seconds) after the last change, so
   a burst is one edit. A newer card replaces an edit still waiting, a
   rate-limited one included: the outbox waits out `retry_after` through

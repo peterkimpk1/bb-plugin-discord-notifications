@@ -256,6 +256,8 @@ export default async function plugin(bb: BbPluginApi, deps: BotDeps = {}) {
       send: args => bb.sdk.threads.send(args as never),
       stop: args => bb.sdk.threads.stop(args),
       pullRequest,
+      // The run's todo list, as BB reports it for the thread: the steps on its card (NM-3889).
+      steps: ({ threadId }) => bb.sdk.status.get({ threadId }),
     },
     // The harness seat (NM-3936): a thread on bb-harness, its state and last reply, and a follow-up as its next message.
     harness: {
